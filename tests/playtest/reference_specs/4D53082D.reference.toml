@@ -28,7 +28,7 @@ hdr_edram_notes = """Unreal Engine 3.5 (Epic Games / Microsoft Game Studios) on 
 
 [perceptual_thresholds]
 min_structural_ssim = 0.72
-max_color_hist_distance = 0.24
+max_color_hist_distance = 0.22
 max_tile_seam_score = 1.25
 max_fps_drop_pct = 15.0
 allow_dynamic_sky_particles = true
@@ -100,12 +100,12 @@ known_emulation_glitches_to_watch = "Infamous UE3 black tiling / blocky self-sha
 id = "early_gameplay"
 expected_menu_inputs = "Move forward (LS up) through Jacinto Medical Center -> take cover (A) during initial Locust assault -> aim Lancer (LT) and fire (RT) with active reload (RB)"
 local_reference_png = ".local-baselines/playtest/4D53082D/reference/early_gameplay.png"
-visual_expectations = "Over-the-shoulder third-person framing with top-right Lancer weapon silhouette, ammo counter, and active-reload timing bar cleanly aligned; crisp 2x MSAA architectural cover edges; grounded soft character/weapon shadows; clean shell casings and stone-chip debris; and steady ~30 fps pacing."
-known_emulation_glitches_to_watch = "Missing or offset active-reload HUD bar and targeting reticle (viewport/scissor or kRectangleList mismatch), inverted Z-culling hiding Marcus's Lancer behind cover, flickering shadow cascades across hospital floors, missing bullet-impact decals/smoke (memexport), or XMA2 gunfire/dialogue dropout."
+visual_expectations = "Native 1280x720 Xbox 360 over-the-shoulder third-person framing with top-right Lancer weapon silhouette, ammo counter, and active-reload timing bar cleanly aligned; selective 2x MSAA Predicated Tiling cover edges; grounded soft character/weapon shadows; clean shell casings and stone-chip debris; and steady ~30 fps pacing."
+known_emulation_glitches_to_watch = "Missing or offset active-reload HUD bar and targeting reticle (PA_SC_WINDOW_OFFSET Predicated Tiling or kRectangleList mismatch), inverted Z-culling hiding Marcus's Lancer behind cover, flickering shadow cascades across hospital floors, missing bullet-impact decals/smoke (memexport), or XMA2 gunfire/dialogue dropout."
 
 [[checkpoints]]
 id = "heavy_lighting_stress"
 expected_menu_inputs = "Advance into Act I Assault on Landown exterior Derrick convoy / locust battleground -> pan RS across sunlit ash plumes, explosion bloom, and dense Locust wave fire"
 local_reference_png = ".local-baselines/playtest/4D53082D/reference/heavy_lighting_stress.png"
-visual_expectations = "Dramatic 7e3 HDR sun shafts piercing dense volumetric ash/smoke clouds, bright orange-white explosion and muzzle-flash bloom with smooth roll-off (zero black/magenta NaN blocks), intact distant Landown terrain without far-plane Z-fighting, readable armored silhouettes in shadow, and ~26-30 fps pacing matching real Xbox 360 hardware."
-known_emulation_glitches_to_watch = "Spreading black or magenta NaN squares across HDR explosion bloom (7e3 clamp/math-mode bug), full-screen whiteout from broken eye-adaptation tone-mapping, severe 80x16 eDRAM tile-seam striping when Tier-B ROV escalation fails on depth-as-color post-process passes, or Z-fighting on distant cliffs from 20e4 depth precision loss."
+visual_expectations = "Dramatic Xenos 7e3 FP10 HDR sun shafts piercing dense volumetric ash/smoke clouds, bright orange-white explosion and muzzle-flash bloom with smooth roll-off (zero black/magenta NaN blocks and preserved sRGB 1..12 dark shadow toe), intact distant Landown terrain without far-plane Z-fighting, readable armored silhouettes in shadow, and ~26-30 fps pacing matching original Xbox 360 hardware."
+known_emulation_glitches_to_watch = "Spreading black or magenta NaN squares across HDR explosion bloom (7e3 clamp/math-mode bug), full-screen whiteout from broken eye-adaptation tone-mapping, severe 80x16 eDRAM tile-seam striping when Tier-B ROV escalation fails on depth-as-color post-process passes, >100 ms warm PSO hitches, or Z-fighting on distant cliffs from 20e4 depth precision loss."

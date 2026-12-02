@@ -710,9 +710,9 @@ TEST_CASE("P1-7 RecommendHostTierDefaults scales across M3/M4/M5/M6 and respects
   CHECK(d_m5.background_aot_threads == 4U);
   CHECK(d_m5.mtl4_compiler_threads == 3U);
   CHECK(d_m5.aot_hot_threshold == 48ULL);
-  CHECK(d_m5.texture_cache_budget_mib == 3072ULL);
+  CHECK(d_m5.texture_cache_budget_mib == 2048ULL);
 
-  // 4. 16 GiB & 32 GiB Apple M6 (Apple11, 3-tier 2S+4P+6E).
+  // 4. 8/12/16/24/32/64 GiB Apple M6 (Apple11, 3-tier 2S+4P+6E) UMA budget curve.
   HostCapabilityProbe m6_16g = m5_24g;
   m6_16g.supports_apple11 = true;
   m6_16g.total_physical_cpus = 12U;
@@ -732,11 +732,31 @@ TEST_CASE("P1-7 RecommendHostTierDefaults scales across M3/M4/M5/M6 and respects
   CHECK(d_m6_16g.mtl4_compiler_threads == 4U);
   CHECK(d_m6_16g.texture_cache_budget_mib == 1536ULL);
 
+  HostCapabilityProbe m6_12g = m6_16g;
+  m6_12g.unified_memory_bytes = 12ULL * k_gib;
+  CHECK(RecommendHostTierDefaults(m6_12g).texture_cache_budget_mib == 768ULL);
+
+  HostCapabilityProbe m6_23g = m6_16g;
+  m6_23g.unified_memory_bytes = 23ULL * k_gib;
+  CHECK(RecommendHostTierDefaults(m6_23g).texture_cache_budget_mib == 1536ULL);
+
+  HostCapabilityProbe m6_24g = m6_16g;
+  m6_24g.unified_memory_bytes = 24ULL * k_gib;
+  CHECK(RecommendHostTierDefaults(m6_24g).texture_cache_budget_mib == 2048ULL);
+
+  HostCapabilityProbe m6_31g = m6_16g;
+  m6_31g.unified_memory_bytes = 31ULL * k_gib;
+  CHECK(RecommendHostTierDefaults(m6_31g).texture_cache_budget_mib == 2048ULL);
+
   HostCapabilityProbe m6_32g = m6_16g;
   m6_32g.unified_memory_bytes = 32ULL * k_gib;
   const HostTierDefaults d_m6_32g = RecommendHostTierDefaults(m6_32g);
   CHECK(d_m6_32g.upscaler == "temporal");
   CHECK(d_m6_32g.texture_cache_budget_mib == 3072ULL);
+
+  HostCapabilityProbe m6_64g = m6_16g;
+  m6_64g.unified_memory_bytes = 64ULL * k_gib;
+  CHECK(RecommendHostTierDefaults(m6_64g).texture_cache_budget_mib == 3072ULL);
 
   // 5. Unsupported GPU device (missing Apple9/Metal4 floor).
   HostCapabilityProbe unsupported{};

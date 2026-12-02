@@ -125,6 +125,7 @@ struct RectQuadMeshDrawRequest {
   bool reset_enabled = false;
   std::uint32_t reset_index = 0xFFFFU;
   RectDiagonalMode diagonal_mode = RectDiagonalMode::kAuto;
+  bool provoking_vtx_last = false;
 
   std::uint32_t pos_offset_bytes = 0U;
   std::uint32_t color_offset_bytes = 16U;

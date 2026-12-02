@@ -12,9 +12,11 @@ This directory hosts reusable, generic `.playtest.toml` scripts and real-hardwar
 | :--- | :---: | :--- |
 | [title_boot_and_press_start.playtest.toml](templates/title_boot_and_press_start.playtest.toml) | `10,000 ms` | Fast menu-navigation smoke probe (`boot → capture → START → DPAD_DOWN + A → capture`). |
 | [deep_boot_progression.playtest.toml](templates/deep_boot_progression.playtest.toml) | `26,000 ms` | **Deep retail boot probe (`45 / 95 / 145` swaps):** waits for ~45, ~95 (`+50`), and ~145 (`+50`) `VdSwap`s interspersed with `START` & `A` presses, capturing `swap_45`, `swap_95`, and `swap_145` PNGs (`settle_non_black_swaps = 15` to ride through inter-logo fade-to-black transitions cleanly) and checking non-magenta / tile-seam invariants past initial MPQ/package loads. |
-| [extended_bink_and_menu.playtest.toml](templates/extended_bink_and_menu.playtest.toml) | `40,000 ms` | **Extended Bink FMV & 3D menu probe (`45 / 120 / 240 / 400` swaps):** advances past multi-screen legal/trademark sequences into Bink intro FMVs (e.g., *Midnight Club: LA* Rockstar `R★` FMV at `swap_400`) and 3D title menus. |
+| [extended_bink_and_menu.playtest.toml](templates/extended_bink_and_menu.playtest.toml) | `45,000 ms` | **Extended Multi-Bink FMV & 3D menu probe (`45 / 120 / 240 / 400` swaps, `RES-MULTI-BINK`):** advances past multi-screen legal/trademark sequences and multi-movie UE3/Blam!/MT-Framework Bink intro chains into 3D title menus with `settle_non_black_swaps = 20` (`240..420` swaps) and `forbid_geometry_explosion = true`. |
 | [menu_to_gameplay.playtest.toml](templates/menu_to_gameplay.playtest.toml) | `60,000 ms` | **Interactive Menu-to-Gameplay probe (`45 / 120 / 240 / 320 / 420 / 560` swaps + live analog probe):** drives retail titles from boot splash (`START`), legal/autosave (`A`), title screen (`START`), storage/profile confirm (`A`), and main menu (`A`) into live 3D gameplay (`swap_560` + stick/trigger probe → `early_gameplay` checkpoint auto-matched against `.reference.toml`). |
 | [gameplay_input_sweep.playtest.toml](templates/gameplay_input_sweep.playtest.toml) | `12,000 ms` | Analog stick (`LX/LY`, `RX/RY`), trigger (`LT/RT`), bumper, and face-button sweep with frametime, RSS & AUHAL underrun gates. |
+| [soak_streaming_stability.playtest.toml](templates/soak_streaming_stability.playtest.toml) | `60,000 ms` | **Streaming & UMA residency soak (`--playtest-max-ms=1800000` for 30-min soak):** multi-stage menu + controller/camera streaming sweep with periodic `capture` (`settle_non_black_swaps = 15`, `forbid_geometry_explosion = true`) and `assert_perf` enforcing `max_rss_mib = 3584.0` (`<= 3.5 GiB`), `max_hitches_100ms = 0`, and `max_audio_underruns = 0`. |
+| [multi_disc_swap_probe.playtest.toml](templates/multi_disc_swap_probe.playtest.toml) | `30,000 ms` | **Multi-disc VFS hot-swap probe (`action = "swap_disc"`, `disc_path = "{DISC2}"`):** boots Disc 1, captures initial state, atomically swaps `\Device\Cdrom0` to `--playtest-disc2`, pumps post-swap frames, and asserts clean rendering + `0` underruns/crashes. |
 
 ---
 
@@ -53,6 +55,21 @@ xello-cli --stage=playtest \
 
 # 4. Read-only corpus sweep (--smoke selects one anchor title; --full tests all titles)
 xello-cli --stage=playtest --games-dir=./games --smoke --playtest-max-ms=8000
+
+# 5. 30-minute streaming & UMA residency soak (<= 3.5 GiB RSS, 0 hitches > 100 ms, 0 AUHAL underruns)
+xello-cli --stage=playtest \
+  --title="./games/<TITLE_ISO_OR_DIR>" \
+  --playtest-script=tests/playtest/templates/soak_streaming_stability.playtest.toml \
+  --playtest-ref-spec=tests/playtest/reference_specs/<TITLE_ID>.reference.toml \
+  --playtest-max-ms=1800000 \
+  --playtest-out=.local-baselines/playtest/soak_30m
+
+# 6. Multi-disc hot-swap probe (Disc 1 -> Disc 2 live VFS swap via {DISC2})
+xello-cli --stage=playtest \
+  --title="./games/<DISC1_ISO_OR_DIR>" \
+  --playtest-disc2="./games/<DISC2_ISO_OR_DIR>" \
+  --playtest-script=tests/playtest/templates/multi_disc_swap_probe.playtest.toml \
+  --playtest-out=.local-baselines/playtest/multi_disc_swap
 ```
 
 ## CLI Flags (`--stage=playtest`)
@@ -62,6 +79,7 @@ xello-cli --stage=playtest --games-dir=./games --smoke --playtest-max-ms=8000
 | `--title=<path>` | — | Single Xbox 360 title (`.iso`, `.zar`, `.xex`, GOD/SVOD, STFS/PIRS, or directory). |
 | `--games-dir=<dir>` | — | Read-only title corpus directory (auto-discovers sibling `dlc/`). |
 | `--playtest-script=<path.toml>` | Built-in probe | Declarative `.playtest.toml` input & assertion script. |
+| `--playtest-disc2=<path>` | — | Secondary disc path (`.iso`, `.zar`, STFS/PIRS, GOD/SVOD, or directory) substituted for `disc_path = "{DISC2}"` during `swap_disc` steps. |
 | `--playtest-ref-spec=<path.reference.toml>` | — | Real Xbox 360 hardware reference spec ([reference_specs/README.md](reference_specs/README.md)). |
 | `--playtest-out=<dir>` | `.local-baselines/playtest` | Output directory for `playtest_report.json`, `frames/*.png`, diff heatmaps, and `.gputrace`. |
 | `--playtest-golden-dir=<dir>` | — | Directory containing golden reference `.png` images referenced by `golden_file`. |
@@ -93,6 +111,7 @@ Each `[[steps]]` entry supports:
 | `capture` | `label`, optional `golden_file`, `settle_non_black_swaps`, `settle_min_non_black_ratio`, `forbid_geometry_explosion`, `[[steps.roi]]` | Reads back lossless RGBA8 frame (pumping up to `settle_non_black_swaps` additional `VdSwap`s if mid-fade below `settle_min_non_black_ratio`, recording `settled_swaps=N`), writes `frames/frame_NNNNNN_<label>.png`, computes visual/geometry-explosion metrics, evaluates optional `[[steps.roi]]` sub-rect assertions, and writes `_diff.png` if `golden_file` is set. |
 | `assert_visual` | `expect_not_black`, `expect_changed_from_prev`, `min_non_black_ratio`, `max_tile_seam_score`, `max_magenta_ratio`, `min_golden_ssim`, `golden_file`, `forbid_geometry_explosion`, `max_geometry_explosion_span_ratio`, `[[steps.roi]]` | Fails the step with a structured `PlaytestIssue` if any global visual predicate, geometry-explosion check, or `[[steps.roi]]` assertion fails. |
 | `assert_perf` | `min_fps`, `max_p99_frame_ms`, `max_hitches_100ms`, `max_audio_underruns`, `max_rss_mib` | Fails the step if rolling frametime, audio underrun, or resident memory budgets are exceeded. |
+| `swap_disc` | `disc_path`, optional `duration_ms` / `duration_frames` / `wait_swaps` | Resolves `disc_path` (`"{DISC2}"` → `--playtest-disc2`, or a relative sibling filename resolved against `--title`'s parent directory), mounts a read-only replacement `VfsDevice` via `vfs::DetectPackageFormat` (`DiscImageDevice`, `DiscZArchiveDevice`, `StfsContainerDevice`, `XContentContainerDevice`, or read-only `HostPathDevice`), calls `VirtualFileSystem::SwapDisc` on `\Device\Cdrom0`, optionally pumps post-swap frames, and records `disc_swap_gen=N` in the step `detail` (failing cleanly with `assertion_failed` if missing or invalid). |
 
 Supported Xbox 360 buttons: `A`, `B`, `X`, `Y`, `START`, `BACK`, `GUIDE`, `DPAD_UP`, `DPAD_DOWN`, `DPAD_LEFT`, `DPAD_RIGHT`, `LB`, `RB`, `LS`, `RS`.
 
@@ -114,6 +133,7 @@ Every `playtest_report.json` includes a zero-runtime-overhead `"diagnostics"` ob
 | `hle_calls_total` | uint64 | Total HLE kernel/XAM ordinal dispatches executed during the run. |
 | `unimplemented_ordinals_hit` | uint64 | Cumulative calls to unimplemented kernel/XAM ordinals across the run (`unimplemented_ordinals[]` lists top hits as `{library, ordinal, name, calls}`). |
 | `active_thread_count` | uint32 | Number of live/registered guest `XThread`s immediately before harness shutdown. |
+| `disc_swap_generation` | uint64 | Final `VirtualFileSystem::disc_swap_generation()` counter observed before shutdown (`0` when no `swap_disc` ran; increments monotonically on each live disc swap). |
 | `stalled` / `stall_swap` / `stall_since_ms` | bool / uint64 / float | Flags runs that stopped advancing both `swaps` and `draws` for `>= 3000 ms` prior to shutdown (excluding clean `title_terminated` exits), recording the exact swap count and timestamp where progress ceased. |
 | `active_threads` | array | Pre-shutdown guest thread snapshot (`{thread_id, name, state, start_address, last_pc}`) pinpointing where stalled threads were executing or blocked. |
 | `swap_timeline` | array | Step-boundary GPU progress checkpoints (`{step_index, step_label, elapsed_ms, swaps, draws, resolves, tier_a, tier_b}`) revealing exact stall boundaries across multi-stage menu progressions. |

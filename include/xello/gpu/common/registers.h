@@ -399,22 +399,22 @@ struct SqContextMisc {
 };
 
 // SQ_INTERPOLATOR_CNTL (0x2182)
-//   bits [15:0]  sampling_pattern: per-interpolator MSAA sampling location when
+//   bits [15:0]  param_shade: per-interpolator shading mode (0 = flat, 1 = smooth).
+//   bits [31:16] sampling_pattern: per-interpolator MSAA sampling location when
 //                SQ_CONTEXT_MISC::sc_sample_cntl == 2 (0 = centroid, 1 = center).
-//   bits [31:16] param_shade: per-interpolator shading mode (0 = flat, 1 = smooth).
 struct SqInterpolatorCntl {
   std::uint32_t raw = 0U;
 
-  [[nodiscard]] constexpr std::uint16_t sampling_pattern() const noexcept {
+  [[nodiscard]] constexpr std::uint16_t param_shade() const noexcept {
     return static_cast<std::uint16_t>(xello::base::ExtractBits(raw, 0U, 16U));
   }
-  constexpr void set_sampling_pattern(std::uint16_t value) noexcept {
+  constexpr void set_param_shade(std::uint16_t value) noexcept {
     raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(value), 0U, 16U);
   }
-  [[nodiscard]] constexpr std::uint16_t param_shade() const noexcept {
+  [[nodiscard]] constexpr std::uint16_t sampling_pattern() const noexcept {
     return static_cast<std::uint16_t>(xello::base::ExtractBits(raw, 16U, 16U));
   }
-  constexpr void set_param_shade(std::uint16_t value) noexcept {
+  constexpr void set_sampling_pattern(std::uint16_t value) noexcept {
     raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(value), 16U, 16U);
   }
 };

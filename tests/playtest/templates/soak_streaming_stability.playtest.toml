@@ -1,0 +1,300 @@
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Generic Xello Playtest Template: Multi-Stage Streaming, Save-Checkpoint & 16 GiB UMA Stability Soak
+# Default wall-clock budget: 60,000 ms (1-minute smoke soak); override to 30 minutes via:
+#   --playtest-max-ms=1800000
+# Exercises menu-to-gameplay progression, storage/autosave confirmation, continuous multi-axis
+# movement/camera/trigger streaming waves, periodic lossless PNG captures (`settle_non_black_swaps = 15`,
+# `forbid_geometry_explosion = true`), and strict Sprint #9 warm-cache & UMA residency gates
+# (`max_rss_mib = 3584.0` <= 3.5 GiB, `max_hitches_100ms = 0`, `max_audio_underruns = 0`).
+
+name = "soak_streaming_stability"
+description = "Multi-stage streaming, autosave checkpoint, and controller input soak enforcing <= 3.5 GiB UMA RSS (3584 MiB), 0 warm hitches > 100 ms, and 0 AUHAL underruns (60 s default; override to 30 min via --playtest-max-ms=1800000)."
+default_max_ms = 60000
+sample_interval_ms = 4
+
+# Stage 1: Boot splash & initial Bink/shader streaming -> title_screen
+[[steps]]
+action = "wait"
+label = "wait_boot_splash"
+duration_ms = 9000
+wait_swaps = 45
+
+[[steps]]
+action = "capture"
+label = "title_screen"
+settle_non_black_swaps = 15
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_title_screen_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "press"
+label = "press_start_title"
+button = "START"
+user_index = 0
+duration_ms = 140
+release_after_ms = 250
+
+# Stage 2: Storage / profile / autosave container selection -> main_menu
+[[steps]]
+action = "wait"
+label = "wait_storage_and_menu"
+duration_ms = 8000
+wait_swaps = 95
+
+[[steps]]
+action = "press"
+label = "confirm_storage_profile"
+button = "A"
+user_index = 0
+duration_ms = 140
+release_after_ms = 280
+
+[[steps]]
+action = "wait"
+label = "wait_main_menu_settle"
+duration_ms = 7000
+wait_swaps = 80
+
+[[steps]]
+action = "capture"
+label = "main_menu"
+settle_non_black_swaps = 15
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_main_menu_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "press"
+label = "enter_campaign_or_race"
+button = "A"
+user_index = 0
+duration_ms = 140
+release_after_ms = 300
+
+# Stage 3: Level load & first 3D zone streaming wave -> early_gameplay + 1-min UMA/hitch gate
+[[steps]]
+action = "wait"
+label = "wait_initial_world_stream"
+duration_ms = 10000
+wait_swaps = 150
+
+[[steps]]
+action = "analog"
+label = "stream_traversal_wave_1"
+user_index = 0
+lx = 0.0
+ly = 0.90
+rx = 0.45
+ry = 0.0
+rt = 0.85
+ramp_ms = 150
+duration_ms = 1200
+
+[[steps]]
+action = "capture"
+label = "early_gameplay"
+settle_non_black_swaps = 15
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_early_gameplay_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "assert_perf"
+label = "verify_wave_1_uma_and_pacing"
+max_rss_mib = 3584.0
+max_hitches_100ms = 0
+max_audio_underruns = 0
+
+# Stage 4: Combat / high-speed lighting & Bink/texture LRU churn -> heavy_lighting_stress
+[[steps]]
+action = "analog"
+label = "stream_traversal_wave_2"
+user_index = 0
+lx = -0.35
+ly = 0.95
+rx = -0.60
+ry = 0.10
+lt = 0.75
+rt = 1.0
+ramp_ms = 150
+duration_ms = 1400
+
+[[steps]]
+action = "press"
+label = "action_and_checkpoint_pulse"
+buttons = ["RB", "A"]
+user_index = 0
+duration_ms = 140
+release_after_ms = 240
+
+[[steps]]
+action = "wait"
+label = "wait_lighting_stress_stream"
+duration_ms = 9000
+wait_swaps = 150
+
+[[steps]]
+action = "capture"
+label = "heavy_lighting_stress"
+settle_non_black_swaps = 15
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_heavy_lighting_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "assert_perf"
+label = "verify_wave_2_uma_and_pacing"
+max_rss_mib = 3584.0
+max_hitches_100ms = 0
+max_audio_underruns = 0
+
+# Stage 5: Extended 30-Minute Streaming Soak Wave A (~10 min when --playtest-max-ms=1800000)
+[[steps]]
+action = "wait"
+label = "soak_stream_interval_a"
+duration_ms = 540000
+wait_swaps = 16200
+
+[[steps]]
+action = "analog"
+label = "soak_camera_and_drive_sweep_a"
+user_index = 0
+lx = 0.25
+ly = 0.90
+rx = 0.55
+ry = -0.05
+rt = 0.90
+ramp_ms = 200
+duration_ms = 1500
+
+[[steps]]
+action = "capture"
+label = "soak_checkpoint_10min"
+settle_non_black_swaps = 15
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_soak_10min_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "assert_perf"
+label = "verify_soak_10min_perf"
+max_rss_mib = 3584.0
+max_hitches_100ms = 0
+max_audio_underruns = 0
+
+# Stage 6: Extended 30-Minute Streaming Soak Wave B (~20 min, pause/autosave flush + resume)
+[[steps]]
+action = "press"
+label = "pause_for_checkpoint_save"
+button = "START"
+user_index = 0
+duration_ms = 140
+release_after_ms = 500
+
+[[steps]]
+action = "press"
+label = "resume_from_pause"
+button = "B"
+user_index = 0
+duration_ms = 140
+release_after_ms = 300
+
+[[steps]]
+action = "wait"
+label = "soak_stream_interval_b"
+duration_ms = 580000
+wait_swaps = 17400
+
+[[steps]]
+action = "analog"
+label = "soak_camera_and_drive_sweep_b"
+user_index = 0
+lx = -0.30
+ly = 0.90
+rx = -0.50
+ry = 0.05
+lt = 0.50
+rt = 0.95
+ramp_ms = 200
+duration_ms = 1500
+
+[[steps]]
+action = "capture"
+label = "soak_checkpoint_20min"
+settle_non_black_swaps = 15
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_soak_20min_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "assert_perf"
+label = "verify_soak_20min_perf"
+max_rss_mib = 3584.0
+max_hitches_100ms = 0
+max_audio_underruns = 0
+
+# Stage 7: Extended 30-Minute Streaming Soak Wave C (~30 min final verification)
+[[steps]]
+action = "wait"
+label = "soak_stream_interval_c"
+duration_ms = 580000
+wait_swaps = 17400
+
+[[steps]]
+action = "release"
+label = "neutralize_soak_inputs"
+user_index = 0
+duration_ms = 150
+
+[[steps]]
+action = "capture"
+label = "soak_checkpoint_30min"
+settle_non_black_swaps = 15
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_soak_30min_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "assert_perf"
+label = "verify_soak_30min_final_perf"
+max_rss_mib = 3584.0
+max_hitches_100ms = 0
+max_audio_underruns = 0

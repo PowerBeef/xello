@@ -409,8 +409,10 @@ PpcFunctionCfg ScanFunction(const memory::Memory& memory, std::uint32_t start_ad
   std::set<std::uint32_t> block_starts;
   std::set<std::uint32_t> visited_entries;
   std::queue<std::uint32_t> worklist;
-  // Records the immediate predecessor block instructions for fallthrough/branch into a block,
-  // enabling cross-block `cmplwi` + `bgt` bound recovery at `bctr` switch sites.
+  // Records a bounded trailing window of predecessor instructions (at most 64 insns) for
+  // fallthrough/branch into an unvisited block, enabling cross-block `cmplwi` + `bgt` bound
+  // recovery at `bctr` switch sites in O(B) total memory instead of O(B^2) cumulative copies.
+  constexpr std::size_t k_max_switch_pred_trace_insns = 64U;
   std::unordered_map<std::uint32_t, std::vector<DecodedInstr>> pred_trace_by_entry;
   std::set<std::uint32_t> processed_bctr;
 
@@ -427,10 +429,14 @@ PpcFunctionCfg ScanFunction(const memory::Memory& memory, std::uint32_t start_ad
       return;
     }
     block_starts.insert(target);
-    if (pred_trace != nullptr && !pred_trace_by_entry.contains(target)) {
-      pred_trace_by_entry.emplace(target, *pred_trace);
-    }
     if (!visited_entries.contains(target)) {
+      if (pred_trace != nullptr && !pred_trace->empty() && !pred_trace_by_entry.contains(target)) {
+        const std::size_t keep = std::min(pred_trace->size(), k_max_switch_pred_trace_insns);
+        const auto tail_begin =
+            pred_trace->end() - static_cast<std::vector<DecodedInstr>::difference_type>(keep);
+        pred_trace_by_entry.emplace(target,
+                                    std::vector<DecodedInstr>(tail_begin, pred_trace->end()));
+      }
       visited_entries.insert(target);
       worklist.push(target);
     }
@@ -448,7 +454,8 @@ PpcFunctionCfg ScanFunction(const memory::Memory& memory, std::uint32_t start_ad
     std::vector<DecodedInstr> trace;
     if (const auto pred_it = pred_trace_by_entry.find(entry_pc);
         pred_it != pred_trace_by_entry.end()) {
-      trace = pred_it->second;
+      trace = std::move(pred_it->second);
+      pred_trace_by_entry.erase(pred_it);
     }
 
     std::uint32_t pc = entry_pc;

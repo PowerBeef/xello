@@ -3503,6 +3503,19 @@ void EmitMeshCallableHelpers(std::ostringstream& out, bool emit_ucp) {
   out << "  s.point_coord = point_coord;\n";
   out << "  return s;\n";
   out << "}\n\n";
+
+  out << "inline XelloVsEvalOut xenos_mesh_apply_flat_provoking(XelloVsEvalOut ev,\n";
+  out << "                                                      XelloVsEvalOut prov,\n";
+  out << "                                                      uint flat_mask) {\n";
+  out << "  if (flat_mask == 0u) {\n";
+  out << "    return ev;\n";
+  out << "  }\n";
+  for (std::uint32_t i = 0U; i < max_interpolators; ++i) {
+    out << std::format(
+        "  if ((flat_mask & (1u << {0}u)) != 0u) {{ ev.interp{0} = prov.interp{0}; }}\n", i);
+  }
+  out << "  return ev;\n";
+  out << "}\n\n";
 }
 
 void EmitStageStructs(const ShaderModule& module, const EmitOptions& options, bool dual_source_hw,
@@ -3593,11 +3606,12 @@ void EmitStageStructs(const ShaderModule& module, const EmitOptions& options, bo
     }
     for (std::uint32_t i = 0U; i < max_interpolators; ++i) {
       if ((interp_mask & (1U << i)) != 0U) {
-        if (module.shader_type == ShaderType::kPixel &&
-            (options.interpolator_flat_mask & (1U << i)) != 0U) {
+        const bool is_real_ps_interp = module.shader_type == ShaderType::kPixel &&
+                                       (meta.interpolator_mask & (1U << i)) != 0U &&
+                                       (!options.param_gen_enable || i != options.param_gen_pos);
+        if (is_real_ps_interp && (options.interpolator_flat_mask & (1U << i)) != 0U) {
           out << std::format("  float4 interp{0} [[user(interp{0}), flat]];\n", i);
-        } else if (module.shader_type == ShaderType::kPixel &&
-                   (options.interpolator_centroid_mask & (1U << i)) != 0U) {
+        } else if (is_real_ps_interp && (options.interpolator_centroid_mask & (1U << i)) != 0U) {
           out << std::format("  float4 interp{0} [[user(interp{0}), centroid_perspective]];\n", i);
         } else {
           out << std::format("  float4 interp{0} [[user(interp{0})]];\n", i);
@@ -4282,6 +4296,15 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
     out << std::format("    tg_verts[lane] = {}({});\n", mesh_vs_eval_function_name, eval_args);
     out << "  }\n";
     out << "  threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+    out << std::format(
+        "  const bool prov_last = {} || ((mesh_params.flags & {}u) != 0u) ||\n"
+        "                         ((sys.d3d9_state_flags & {}u) != 0u);\n",
+        options.provoking_vtx_last ? "true" : "false", mesh_flag_provoking_vtx_last,
+        d3d9_flag_provoking_vtx_last);
+    out << std::format("  const uint flat_mask = ((sys.d3d9_state_flags >> {}u) | {}u) & {}u;\n",
+                       d3d9_flat_interp_shift,
+                       static_cast<std::uint32_t>(options.interpolator_flat_mask),
+                       static_cast<std::uint32_t>(meta.interpolator_mask));
     out << "  if (kind == 0u) {\n";
     out << "    const uint diag = xenos_mesh_resolve_rect_diag(\n";
     out << "        tg_verts[0].position, tg_verts[1].position, tg_verts[2].position,\n";
@@ -4296,36 +4319,80 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
     out << "    } else {\n";
     out << "      ev = xenos_mesh_extrapolate_vertex(tg_verts[1], tg_verts[2], tg_verts[0]);\n";
     out << "    }\n";
+    out << "    ev = xenos_mesh_apply_flat_provoking(ev, tg_verts[prov_last ? 2u : 0u], "
+           "flat_mask);\n";
     out << "    m.set_vertex(lane, xenos_mesh_to_stage_out(ev, float2(0.0f)));\n";
     out << "    if (lane == 0u) {\n";
     out << "      m.set_primitive_count(2u);\n";
-    out << "      m.set_index(0u, 0u);\n";
-    out << "      m.set_index(1u, 1u);\n";
-    out << "      m.set_index(2u, 2u);\n";
     out << "      if (diag == 1u) {\n";
-    out << "        m.set_index(3u, 0u);\n";
-    out << "        m.set_index(4u, 2u);\n";
-    out << "        m.set_index(5u, 3u);\n";
+    out << "        if (prov_last) {\n";
+    out << "          m.set_index(0u, 2u);\n";
+    out << "          m.set_index(1u, 0u);\n";
+    out << "          m.set_index(2u, 1u);\n";
+    out << "          m.set_index(3u, 2u);\n";
+    out << "          m.set_index(4u, 3u);\n";
+    out << "          m.set_index(5u, 0u);\n";
+    out << "        } else {\n";
+    out << "          m.set_index(0u, 0u);\n";
+    out << "          m.set_index(1u, 1u);\n";
+    out << "          m.set_index(2u, 2u);\n";
+    out << "          m.set_index(3u, 0u);\n";
+    out << "          m.set_index(4u, 2u);\n";
+    out << "          m.set_index(5u, 3u);\n";
+    out << "        }\n";
     out << "      } else if (diag == 2u) {\n";
-    out << "        m.set_index(3u, 0u);\n";
-    out << "        m.set_index(4u, 3u);\n";
-    out << "        m.set_index(5u, 1u);\n";
+    out << "        if (prov_last) {\n";
+    out << "          m.set_index(0u, 2u);\n";
+    out << "          m.set_index(1u, 0u);\n";
+    out << "          m.set_index(2u, 3u);\n";
+    out << "          m.set_index(3u, 2u);\n";
+    out << "          m.set_index(4u, 3u);\n";
+    out << "          m.set_index(5u, 1u);\n";
+    out << "        } else {\n";
+    out << "          m.set_index(0u, 0u);\n";
+    out << "          m.set_index(1u, 1u);\n";
+    out << "          m.set_index(2u, 2u);\n";
+    out << "          m.set_index(3u, 0u);\n";
+    out << "          m.set_index(4u, 3u);\n";
+    out << "          m.set_index(5u, 1u);\n";
+    out << "        }\n";
+    out << "      } else if (prov_last) {\n";
+    out << "        m.set_index(0u, 2u);\n";
+    out << "        m.set_index(1u, 0u);\n";
+    out << "        m.set_index(2u, 1u);\n";
+    out << "        m.set_index(3u, 2u);\n";
+    out << "        m.set_index(4u, 1u);\n";
+    out << "        m.set_index(5u, 3u);\n";
     out << "      } else {\n";
+    out << "        m.set_index(0u, 0u);\n";
+    out << "        m.set_index(1u, 1u);\n";
+    out << "        m.set_index(2u, 2u);\n";
     out << "        m.set_index(3u, 1u);\n";
     out << "        m.set_index(4u, 3u);\n";
     out << "        m.set_index(5u, 2u);\n";
     out << "      }\n";
     out << "    }\n";
     out << "  } else if (kind == 1u) {\n";
-    out << "    m.set_vertex(lane, xenos_mesh_to_stage_out(tg_verts[lane], float2(0.0f)));\n";
+    out << "    XelloVsEvalOut ev = xenos_mesh_apply_flat_provoking(\n";
+    out << "        tg_verts[lane], tg_verts[prov_last ? 3u : 0u], flat_mask);\n";
+    out << "    m.set_vertex(lane, xenos_mesh_to_stage_out(ev, float2(0.0f)));\n";
     out << "    if (lane == 0u) {\n";
     out << "      m.set_primitive_count(2u);\n";
-    out << "      m.set_index(0u, 0u);\n";
-    out << "      m.set_index(1u, 1u);\n";
-    out << "      m.set_index(2u, 2u);\n";
-    out << "      m.set_index(3u, 0u);\n";
-    out << "      m.set_index(4u, 2u);\n";
-    out << "      m.set_index(5u, 3u);\n";
+    out << "      if (prov_last) {\n";
+    out << "        m.set_index(0u, 3u);\n";
+    out << "        m.set_index(1u, 0u);\n";
+    out << "        m.set_index(2u, 1u);\n";
+    out << "        m.set_index(3u, 3u);\n";
+    out << "        m.set_index(4u, 1u);\n";
+    out << "        m.set_index(5u, 2u);\n";
+    out << "      } else {\n";
+    out << "        m.set_index(0u, 0u);\n";
+    out << "        m.set_index(1u, 1u);\n";
+    out << "        m.set_index(2u, 2u);\n";
+    out << "        m.set_index(3u, 0u);\n";
+    out << "        m.set_index(4u, 2u);\n";
+    out << "        m.set_index(5u, 3u);\n";
+    out << "      }\n";
     out << "    }\n";
     out << "  } else {\n";
     out << "    XelloVsEvalOut ev = tg_verts[0];\n";
@@ -4406,10 +4473,12 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
 std::uint32_t PackD3D9StateFlags(const RegisterFile& regs, bool half_pixel_offset_enable) noexcept {
   const RbColorControl color_control = regs.rb_color_control();
   const PaClVteCntl vte = regs.pa_cl_vte_cntl();
+  const InterpolatorQualifierMasks interp_q = ComputeInterpolatorQualifierMasks(regs);
   return PackD3D9StateFlags(
       color_control.alpha_test_enable(), static_cast<std::uint32_t>(color_control.alpha_func()),
       regs.pa_su_vtx_cntl().pix_center(), vte.vtx_xy_fmt(), vte.vtx_z_fmt(), vte.vtx_w0_fmt(),
-      regs.pa_cl_clip_cntl().dx_clip_space_def(), half_pixel_offset_enable);
+      regs.pa_cl_clip_cntl().dx_clip_space_def(), half_pixel_offset_enable,
+      regs.pa_su_sc_mode_cntl().provoking_vtx_last(), interp_q.flat_mask);
 }
 
 void PopulateUserClipPlanes(const RegisterFile& regs, XelloSystemConstantsLayout* out) noexcept {
@@ -4436,23 +4505,30 @@ InterpolatorQualifierMasks ComputeInterpolatorQualifierMasks(const RegisterFile&
   if (ic.raw == 0U) {
     return masks;
   }
-  // SQ_INTERPOLATOR_CNTL[31:16] param_shade: bit i == 0 => flat, bit i == 1 => smooth.
-  // Uninitialized register (ic.raw == 0) already returned early above.
+  const SqProgramCntl prog = regs.sq_program_cntl();
+  const SqContextMisc misc = regs.sq_context_misc();
+  const std::uint32_t param_gen_excl_mask =
+      (prog.param_gen() && misc.param_gen_pos() < max_interpolators) ? ~(1U << misc.param_gen_pos())
+                                                                     : 0xFFFFU;
+  // SQ_INTERPOLATOR_CNTL[15:0] param_shade: bit i == 0 => flat, bit i == 1 => smooth.
+  // Uninitialized register (ic.raw == 0) already returned early above; param_gen_pos (VPOS/VFACE)
+  // is per-pixel rasterizer-generated and never flat/centroid qualified.
   const std::uint32_t param_shade = ic.param_shade();
-  const std::uint32_t flat_bits = (~param_shade) & 0xFFFFU;
+  const std::uint32_t flat_bits = (~param_shade) & param_gen_excl_mask & 0xFFFFU;
   masks.flat_mask = static_cast<std::uint16_t>(flat_bits);
   // MSAA centroid qualification only applies when MSAA > 1x.
   const bool msaa_active = regs.rb_surface_info().msaa_samples() != MsaaSamples::k1X;
   if (msaa_active) {
-    const std::uint32_t sample_cntl = regs.sq_context_misc().sc_sample_cntl();
+    const std::uint32_t sample_cntl = misc.sc_sample_cntl();
     if (sample_cntl == 0U) {
       // kCentroidsOnly: all non-flat interpolators use centroid sampling.
-      masks.centroid_mask = static_cast<std::uint16_t>((~flat_bits) & 0xFFFFU);
-    } else if (sample_cntl == 2U) {
-      // kCentroidsAndCenters: SQ_INTERPOLATOR_CNTL[15:0] sampling_pattern bit i == 0 => centroid.
-      const std::uint32_t sampling_pattern = ic.sampling_pattern();
       masks.centroid_mask =
-          static_cast<std::uint16_t>((~sampling_pattern) & (~flat_bits) & 0xFFFFU);
+          static_cast<std::uint16_t>((~flat_bits) & param_gen_excl_mask & 0xFFFFU);
+    } else if (sample_cntl == 2U) {
+      // kCentroidsAndCenters: SQ_INTERPOLATOR_CNTL[31:16] sampling_pattern bit i == 0 => centroid.
+      const std::uint32_t sampling_pattern = ic.sampling_pattern();
+      masks.centroid_mask = static_cast<std::uint16_t>((~sampling_pattern) & (~flat_bits) &
+                                                       param_gen_excl_mask & 0xFFFFU);
     }
   }
   return masks;

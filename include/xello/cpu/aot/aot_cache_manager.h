@@ -36,6 +36,7 @@ void RegisterAotCVars();
 struct AotCacheConfig {
   bool enabled = true;
   bool enable_background_worker = true;
+  bool enable_live_promotion = true;
   bool auto_save_on_shutdown = true;
   std::uint64_t hot_threshold = default_aot_hot_threshold;
   std::uint32_t worker_thread_count = 2U;
@@ -55,12 +56,14 @@ struct AotCacheStats {
   std::size_t active_aot_functions = 0U;
   std::size_t background_compiled_functions = 0U;
   std::size_t background_compile_failures = 0U;
+  std::uint64_t background_promotions = 0ULL;
   std::size_t pending_queue_depth = 0U;
   std::uint64_t warm_boot_wx_toggles = 0U;
   std::uint64_t gameplay_wx_toggles = 0U;
   std::uint64_t smc_invalidations = 0U;
   std::uint64_t smc_discarded_compiles = 0U;
   double warm_load_ms = 0.0;
+  double max_lookup_us = 0.0;
   qos_class_t worker_qos_class = QOS_CLASS_UNSPECIFIED;
   std::filesystem::path active_cache_path;
 };
@@ -94,6 +97,12 @@ class AotCacheManager {
 
   // Records a hot-path guest function entry (lock-free). Returns updated execution count.
   std::uint64_t RecordFunctionEntry(std::uint32_t guest_addr) noexcept;
+
+  // Lock-free Tier-2 AOT host entry lookup (covers both warm-loaded .xlaot functions and live
+  // QOS_CLASS_UTILITY background-promoted functions) while recording worst-case lookup latency.
+  [[nodiscard]] void* LookupEntry(std::uint32_t guest_addr) const noexcept;
+
+  [[nodiscard]] bool ContainsPromotedHostPc(std::uintptr_t host_pc) const noexcept;
 
   // Records a runtime-observed indirect bctr/blr jump target (lock-free fast path).
   void RecordIndirectTarget(std::uint32_t site_addr, std::uint32_t target_addr);
@@ -137,12 +146,35 @@ class AotCacheManager {
   [[nodiscard]] const std::filesystem::path& active_cache_path() const noexcept {
     return active_cache_path_;
   }
+  [[nodiscard]] std::size_t retired_promotion_arena_count() const;
   [[nodiscard]] AotCacheStats Stats() const;
 
  private:
+  struct PromotedFunctionInfo {
+    std::uint32_t guest_addr = 0U;
+    std::uint32_t guest_size = 0U;
+    void* host_code = nullptr;
+    std::size_t host_code_bytes = 0U;
+    std::size_t word_offset = 0U;
+    std::vector<std::uint32_t> covered_pages;
+    bool active = true;
+  };
+
+  struct RetiredPromotionArena {
+    std::uint8_t* base = nullptr;
+    std::size_t size = 0U;
+  };
+
   void WorkerLoop();
   void StopWorkerThreads(bool discard_pending);
   void InvalidateStagedSummaryDependentsLocked(std::uint32_t callee_addr);
+  [[nodiscard]] bool EnsurePromotionArenaLocked();
+  std::size_t PromoteCompiledBatch(std::span<const AotCompiledFunction> functions,
+                                   std::uint64_t expected_smc_generation);
+  std::size_t InvalidatePromotedRange(std::uint32_t guest_addr, std::uint32_t size);
+  void RetirePromotionArena(bool reset_dispatch);
+  void UnmapAllPromotionArenas();
+  void RecordLookupLatencyNs(std::uint64_t elapsed_ns) const noexcept;
 
   bool initialized_ = false;
   AotCacheConfig config_{};
@@ -172,11 +204,29 @@ class AotCacheManager {
   bool archive_dirty_ = false;
   a64::A64Backend::SmcListenerGuard smc_listener_guard_;
 
+  // Dedicated lazy MAP_JIT arena for zero-stall batched background promotion (never contends with
+  // P/S-core Tier-1 A64CodeCache::emit_mutex_; retired on DeactivateLiveSession and unmapped on
+  // Shutdown after all guest threads join).
+  mutable std::mutex promotion_mutex_;
+  std::uint8_t* promo_arena_ptr_ = nullptr;
+  std::size_t promo_arena_capacity_ = 0U;
+  std::size_t promo_write_words_ = 0U;
+  std::atomic<std::uintptr_t> promo_arena_base_{0U};
+  std::atomic<std::size_t> promo_arena_bytes_{0U};
+  std::vector<RetiredPromotionArena> retired_promo_arenas_;
+  std::unordered_map<std::uint32_t, PromotedFunctionInfo> promoted_functions_;
+  std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> promoted_page_to_functions_;
+  std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> promoted_direct_callers_;
+
   std::atomic<bool> warm_cache_loaded_{false};
   std::atomic<std::size_t> warm_loaded_count_{0U};
+  std::atomic<std::size_t> active_promoted_count_{0U};
   std::atomic<std::size_t> bg_compiled_count_{0U};
   std::atomic<std::size_t> bg_failed_count_{0U};
+  std::atomic<std::uint64_t> background_promotions_{0ULL};
+  std::atomic<std::uint64_t> smc_promoted_invalidations_{0ULL};
   std::atomic<std::uint64_t> smc_discarded_compiles_{0U};
+  mutable std::atomic<std::uint64_t> max_lookup_ns_{0ULL};
 };
 
 }  // namespace xello::cpu::aot

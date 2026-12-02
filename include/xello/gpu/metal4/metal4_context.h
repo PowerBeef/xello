@@ -39,7 +39,7 @@ struct Metal4ContextConfig {
   // Total size of the shared constant/index staging ring buffer (divided across frames-in-flight).
   std::size_t constant_ring_bytes = 16ULL * 1024ULL * 1024ULL;
   // Number of lightweight texture descriptor slots in MTLTextureViewPool.
-  // Default 16,384: slot 0 fallback + 4,095 persistent + 3 x 4,096 per-frame transient slots.
+  // Default 16,384: slot 0 fallback + 8,192 persistent + 3 x 2,730 per-frame transient slots.
   std::uint32_t texture_view_pool_capacity = 16384U;
   // Maximum buffer/texture/sampler binding counts in MTL4ArgumentTable.
   std::uint32_t max_buffer_bindings = 31U;
@@ -72,6 +72,9 @@ struct Metal4ContextStats {
   std::uint64_t gputrace_captures_completed = 0U;
   std::uint64_t deferred_retirements_queued = 0U;
   std::uint64_t deferred_retirements_completed = 0U;
+  std::uint64_t active_persistent_view_slots = 0U;
+  std::uint64_t free_persistent_view_slots = 0U;
+  std::uint64_t pending_deferred_retirements = 0U;
 };
 
 // Core Metal 4.1 device, zero-copy UMA 512 MiB guest RAM buffer, triple-buffered
@@ -141,6 +144,9 @@ class Metal4Context {
 
   // Resource metadata & telemetry.
   [[nodiscard]] std::uint32_t TextureViewPoolCapacity() const noexcept;
+  [[nodiscard]] std::uint32_t PersistentViewSlotCapacity() const noexcept;
+  [[nodiscard]] std::uint32_t ActivePersistentViewSlotCount() const noexcept;
+  [[nodiscard]] std::uint32_t FreePersistentViewSlotCount() const noexcept;
   [[nodiscard]] std::uint64_t TextureViewPoolBaseResourceId() const noexcept;
   [[nodiscard]] std::uint64_t ResidencySetAllocationCount() const noexcept;
   [[nodiscard]] std::size_t PendingRetirementCount() const noexcept;

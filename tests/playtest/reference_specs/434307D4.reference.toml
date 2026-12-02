@@ -84,12 +84,12 @@ known_emulation_glitches_to_watch = "Harsh crushed black shadows or broken SSAO 
 id = "early_gameplay"
 expected_menu_inputs = "Walk forward (LS up) through Civilian Checkpoint market -> enter butcher building -> meet Reynard and receive handgun -> equip and aim (LT)"
 local_reference_png = ".local-baselines/playtest/434307D4/reference/early_gameplay.png"
-visual_expectations = "Over-the-shoulder third-person framing with red laser sight beam projecting cleanly onto geometry, bottom-right translucent curved green health ring + partner Sheva bar + ammo readout, sharp 4x/2x MSAA character silhouettes, and accurate interior-to-exterior doorway bloom."
-known_emulation_glitches_to_watch = "Missing or clipped red laser sight beam (depth-buffer readback or line-primitive bug), severe doorway HDR whiteout/blackout when stepping from dim interior to sunlit alley (7e3 exposure bug), broken alpha transparency on HUD health arc, or erratic shadow flickering on Chris/Sheva."
+visual_expectations = "Native 1280x720 Xbox 360 over-the-shoulder third-person framing with warm Kijuju 3D-LUT grading, red laser sight beam projecting cleanly onto geometry, bottom-right translucent curved green health ring + partner Sheva bar + ammo readout, sharp dynamic 4x/2x MSAA character silhouettes, and accurate UMA fast-readback interior-to-exterior doorway exposure."
+known_emulation_glitches_to_watch = "Missing or clipped red laser sight beam (depth-buffer readback or line-primitive bug), severe doorway HDR whiteout/blackout when stepping from dim interior to sunlit alley (7e3 exposure / readback_mode bug), broken 11+11+10-bit SQ_TEX_2 3D color LUT shifting hues, broken alpha transparency on HUD health arc, or erratic shadow flickering on Chris/Sheva."
 
 [[checkpoints]]
 id = "heavy_lighting_stress"
 expected_menu_inputs = "Advance into Chapter 1-1 Public Assembly ambush -> hold LT + RT firing amid Majini crowd, sunlight dust, and exploding red barrels"
 local_reference_png = ".local-baselines/playtest/434307D4/reference/heavy_lighting_stress.png"
-visual_expectations = "Dense dust-lit shafts of harsh sunlight cutting through Public Assembly shacks, bright orange-white explosion bloom with smooth 7e3 HDR roll-off and heat distortion, readable Majini silhouettes in shadowed interiors, and ~26-30 fps pacing consistent with real Xbox 360 hardware."
-known_emulation_glitches_to_watch = "Black NaN blocks or rainbow corruption inside barrel explosion bloom, broken heat-haze distortion quad rendering solid black or inverted upside-down, severe eDRAM tile-seam corruption during dynamic 4x->2x MSAA transitions, or XMA2 multi-voice audio crackle."
+visual_expectations = "Dense dust-lit shafts of harsh sunlight cutting through Public Assembly shacks, bright orange-white explosion bloom with smooth Xenos 7e3 FP10 HDR roll-off and heat distortion, readable Majini silhouettes in shadowed interiors (preserved sRGB 1..12 shadow toe), and ~26-30 fps adaptive v-sync pacing consistent with original Xbox 360 console output."
+known_emulation_glitches_to_watch = "Black NaN blocks or rainbow corruption inside barrel explosion bloom, broken kRectangleList heat-haze distortion quad rendering solid black or inverted upside-down, severe 80x16 eDRAM tile-seam corruption during dynamic 4x->2x MSAA transitions, >100 ms warm PSO hitches, or XMA2 multi-voice audio crackle."

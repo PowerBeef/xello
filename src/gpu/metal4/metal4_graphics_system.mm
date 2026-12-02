@@ -2511,6 +2511,7 @@ struct Metal4GraphicsSystem::Impl {
         (dirty_flags & (static_cast<std::uint32_t>(RegisterDirtyFlag::kViewport) |
                         static_cast<std::uint32_t>(RegisterDirtyFlag::kScissor) |
                         static_cast<std::uint32_t>(RegisterDirtyFlag::kRasterizer) |
+                        static_cast<std::uint32_t>(RegisterDirtyFlag::kShaderConfig) |
                         static_cast<std::uint32_t>(RegisterDirtyFlag::kBoolConstants) |
                         static_cast<std::uint32_t>(RegisterDirtyFlag::kLoopConstants) |
                         static_cast<std::uint32_t>(RegisterDirtyFlag::kFetchConstants) |
@@ -3794,10 +3795,12 @@ struct Metal4GraphicsSystem::Impl {
     mparams.primitive_kind =
         is_point ? ucode::mesh_kind_point_list
                  : (is_quad ? ucode::mesh_kind_quad_list : ucode::mesh_kind_rectangle_list);
-    mparams.flags = (info.is_indexed() ? ucode::mesh_flag_indexed : 0U) |
-                    ((info.index_format == IndexFormat::kInt32) ? ucode::mesh_flag_index32 : 0U) |
-                    (reset_enabled ? ucode::mesh_flag_reset_enabled : 0U) |
-                    (is_immediate ? ucode::mesh_flag_immediate_indices : 0U);
+    mparams.flags =
+        (info.is_indexed() ? ucode::mesh_flag_indexed : 0U) |
+        ((info.index_format == IndexFormat::kInt32) ? ucode::mesh_flag_index32 : 0U) |
+        (reset_enabled ? ucode::mesh_flag_reset_enabled : 0U) |
+        (is_immediate ? ucode::mesh_flag_immediate_indices : 0U) |
+        (regs.pa_su_sc_mode_cntl().provoking_vtx_last() ? ucode::mesh_flag_provoking_vtx_last : 0U);
     mparams.index_base_bytes =
         is_immediate ? 0U : (info.index_buffer_phys_addr & xello::memory::physical_address_mask);
     mparams.index_endian = is_immediate ? static_cast<std::uint32_t>(Endian::kNone)
@@ -4061,6 +4064,7 @@ struct Metal4GraphicsSystem::Impl {
       rreq.base_vertex = info.base_vertex;
       rreq.reset_enabled = reset_enabled;
       rreq.reset_index = reset_index;
+      rreq.provoking_vtx_last = regs.pa_su_sc_mode_cntl().provoking_vtx_last();
       rreq.viewport_width = static_cast<float>(rt_width);
       rreq.viewport_height = static_cast<float>(rt_height);
       rreq.target.color_format = active_edram_pass.color_formats[0];
@@ -4233,7 +4237,15 @@ Metal4GraphicsSystem::Metal4GraphicsSystem(Metal4GraphicsConfig config)
   impl_->display_mode.height = impl_->base_rt_height;
 }
 
-Metal4GraphicsSystem::~Metal4GraphicsSystem() { Shutdown(); }
+Metal4GraphicsSystem::~Metal4GraphicsSystem() {
+  try {
+    Shutdown();
+  } catch (...) {
+    if (impl_ != nullptr) {
+      impl_->initialized.store(false, std::memory_order_release);
+    }
+  }
+}
 
 bool Metal4GraphicsSystem::Initialize(xello::memory::Memory* memory) {
   XELLO_SIGNPOST_SCOPE(xello::base::LogCategory::kGpu, "metal4_graphics_initialize");
@@ -4495,6 +4507,27 @@ void Metal4GraphicsSystem::Shutdown() {
     if (impl_->context.IsInitialized()) {
       (void)impl_->FlushFrameLocked(/*perform_readback=*/false, /*wait_for_gpu=*/true);
       impl_->context.WaitForIdle(5000U);
+      const std::uint64_t mtl_alloc_mib =
+          (impl_->context.impl() != nullptr && impl_->context.impl()->device != nil)
+              ? (static_cast<std::uint64_t>(impl_->context.impl()->device.currentAllocatedSize) /
+                 (1024ULL * 1024ULL))
+              : 0ULL;
+      const TextureCacheStats tc_stats = impl_->texture_cache.Stats();
+      const EdramStats ed_stats = impl_->edram_manager.Stats();
+      XELLO_LOG_INFO(
+          xello::base::LogCategory::kGpu,
+          "Metal4GraphicsSystem::Shutdown UMA summary: mtlDeviceAlloc={} MiB, "
+          "texCacheResident={} MiB (count={}, evictions={}, staging={} KiB), "
+          "edramPrivate={} MiB (surfaces={}, evictions={}), residencyCount={}",
+          mtl_alloc_mib, tc_stats.resident_bytes / (1024ULL * 1024ULL),
+          tc_stats.cached_texture_count, tc_stats.lru_evictions,
+          tc_stats.staging_buffer_bytes / 1024ULL,
+          ed_stats.private_resident_bytes / (1024ULL * 1024ULL),
+          ed_stats.private_color_allocations + ed_stats.private_depth_allocations,
+          ed_stats.surface_evictions,
+          impl_->context.impl() != nullptr
+              ? impl_->context.impl()->stat_resident_allocations.load(std::memory_order_relaxed)
+              : 0ULL);
     }
 
     @autoreleasepool {

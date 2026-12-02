@@ -3349,6 +3349,50 @@ int32_t xello_engine_stop(XelloEngine* engine) {
   return 0;
 }
 
+int32_t xello_engine_swap_disc(XelloEngine* engine, const char* utf8_disc_path) {
+  if (engine == nullptr) {
+    return -1;
+  }
+  if (utf8_disc_path == nullptr || utf8_disc_path[0] == '\0') {
+    std::scoped_lock meta_lock(engine->meta_mutex);
+    engine->last_error = "empty_disc_path";
+    return -2;
+  }
+  const auto emu = AcquireEmulator(engine);
+  if (!IsEngineSessionActive(engine) || emu == nullptr) {
+    std::scoped_lock meta_lock(engine->meta_mutex);
+    engine->last_error = "no_active_session";
+    return -3;
+  }
+
+  std::string swap_err;
+  if (!emu->SwapDisc(fs::path(utf8_disc_path), &swap_err)) {
+    std::scoped_lock meta_lock(engine->meta_mutex);
+    engine->last_error = swap_err.empty() ? std::string("disc_swap_failed") : std::move(swap_err);
+    return -4;
+  }
+
+  {
+    std::scoped_lock meta_lock(engine->meta_mutex);
+    engine->last_error.clear();
+  }
+  return 0;
+}
+
+uint64_t xello_engine_get_disc_swap_generation(const XelloEngine* engine) {
+  if (engine == nullptr) {
+    return 0ULL;
+  }
+  const auto emu = AcquireEmulator(engine);
+  return (emu != nullptr) ? emu->DiscSwapGeneration() : 0ULL;
+}
+
+uint64_t xello_recommend_texture_cache_budget_mib(uint64_t unified_memory_bytes) {
+  xello::runtime::HostCapabilityProbe probe = xello::runtime::HostCapabilityProbe::DetectLiveHost();
+  probe.unified_memory_bytes = unified_memory_bytes;
+  return xello::runtime::RecommendHostTierDefaults(probe).texture_cache_budget_mib;
+}
+
 XelloSessionState xello_engine_get_session_state(const XelloEngine* engine) {
   if (engine == nullptr) {
     return XELLO_SESSION_IDLE;

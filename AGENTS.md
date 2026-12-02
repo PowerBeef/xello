@@ -38,7 +38,7 @@ Canonical manual for Antigravity & `/swarm` workers building **Xello** (`com.xel
 | **Corpus & Clean-Room** | Modifying/committing/hardcoding/bundling `games/` or `SystemUpdate/`; reversing `SystemUpdate/`; editing/committing/bundling `.local-baselines/`; leaked XDK/CPU keys/KV/NAND/BIOS; unprompted `git push` | `games/` & `SystemUpdate/` `.gitignore`d **READ-ONLY** (0 firmware needed; public XEX2 keys ok); `.local-baselines/` written only by `xello-cli`. |
 | **Copyleft Firewall** | **NO CODE COPYING** from `GPL-2.0` (`xenon`, `xenra`/`xemu`, `RPCS3`, `Dolphin`, `QEMU`, `SheepShaver`, `PearPC`), `MPL-2.0` (`Cemu`), `AGPL-3.0` (`Xendroid+`), `GPL-3.0` (`Velocity`, `DingusPPC`, `Darling`), or binary-only (`X360 Mobile`, Rosetta 1/2) | 100% clean-room BSD-3-Clause code; conceptual invariants only ([research/README.md §4](docs/research/README.md#4-strict-clean-room--spdx-licensing-governance)). |
 
-## 4. 28 Verified Apple M6 / macOS 27.2.1 / Metal 4.1 (`AGX G18G`) & Xenon/Xenos Pitfalls
+## 4. 30 Verified Apple M6 / macOS 27.2.1 / Metal 4.1 (`AGX G18G`) & Xenon/Xenos Pitfalls
 
 Verified live on M6 ([REFERENCE_HANDBOOK.md §2](docs/REFERENCE_HANDBOOK.md#2-verified-live-apple-m6--macos-2721--metal-41-agx-g18g-engineering-field-notes)):
 
@@ -57,6 +57,7 @@ Verified live on M6 ([REFERENCE_HANDBOOK.md §2](docs/REFERENCE_HANDBOOK.md#2-ve
 | **23–24** | `0x4908` loop `&0x1F` shifts +8; unmasked `WAIT_REG_MEM` stalls; `0x7F` fastmem/TLS/I/O APC traps (`S6-CPU-04`, `S6-KRN-03`). | Subtract `0x908`; mask `val` & `ref`; `FastmemMmioTrampoline`, `lse_in_flight`, direct `KPCR+0x00` `.tls`, `UserMode` (`1`) `PIO_APC_ROUTINE`. |
 | **25–26** | XMA2 loops straddle `buf0→buf1`; forced `*_AS_16` PWL washes blacks & `<1/255` clips `sRGB 1..12` (`S6-GPU-01..03`). | `AV_CODEC_FLAG2_SKIP_MANUAL`+128-sample trim; PWL strictly on `GAMMA` + preserve `sRGB 1..12` toe + `present_snapshot_tex[3]` + keep Memoryless MSAA open. |
 | **27–28** | ARM64 `ccmp #2` (`C=1`) inverts `fsel` on `+` floats; XAM `AddHandle` leaks handle; `k8in32` 16b IB swaps `(hw^1)`. | Pass `#4` (`Z=1`) to `ccmp` (test 10 IEEE classes); anchor XAM via `RegisterGuestObject`; `FetchGuestIndex16`; `tls_static_addr_-4*slot`. |
+| **29–30** | `SQ_INTERPOLATOR_CNTL` `[15:0]` is `param_shade` (swap forces `[[flat]]` on MSAA); `O(N^2)` `ppc_cfg`/`FpcrPlan` stalls 37k-blk fns. | Decode `[15:0]=shade`, `[31:16]=sampling`; 64-insn switch cap & gen loops; `XELLO_SUPPRESS_SYSTEM_SETTINGS_UI=1` in tests. |
 
 ## 5. Exact Build, Test, Lint, Hygiene, Coverage & Release Commands
 

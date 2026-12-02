@@ -5,6 +5,7 @@
 
 #include "xello/vfs/disc_image_device.h"
 #include "xello/vfs/host_path_device.h"
+#include "xello/vfs/overlay_device.h"
 #include "xello/vfs/stfs_container_device.h"
 #include "xello/vfs/xcontent_device.h"
 #include "xello/vfs/zarchive_device.h"
@@ -16,6 +17,7 @@
 #include <array>
 #include <cstring>
 #include <fcntl.h>
+#include <ranges>
 #include <sys/stat.h>
 #include <utility>
 #include <vector>
@@ -73,6 +75,27 @@ constexpr std::uint64_t k_zarchive_footer_size = 144ULL;
 [[nodiscard]] std::string NormalizeMountKey(std::string_view mount_path) {
   std::string norm = VirtualFileSystem::NormalizePath(mount_path);
   return detail::ToLowerAscii(norm);
+}
+
+[[nodiscard]] std::unique_ptr<VfsDevice> CreatePackageDevice(PackageFormat format,
+                                                             std::string_view mount_path,
+                                                             const std::filesystem::path& path,
+                                                             bool host_dir_read_only) {
+  switch (format) {
+    case PackageFormat::kHostDirectory:
+      return std::make_unique<HostPathDevice>(mount_path, path, host_dir_read_only);
+    case PackageFormat::kDiscImage:
+      return std::make_unique<DiscImageDevice>(mount_path, path);
+    case PackageFormat::kZArchive:
+      return std::make_unique<DiscZArchiveDevice>(mount_path, path);
+    case PackageFormat::kStfs:
+      return std::make_unique<StfsContainerDevice>(mount_path, path);
+    case PackageFormat::kSvod:
+      return std::make_unique<XContentContainerDevice>(mount_path, path);
+    case PackageFormat::kUnknown:
+      return nullptr;
+  }
+  return nullptr;
 }
 
 }  // namespace
@@ -812,9 +835,19 @@ VfsStatus VirtualFileSystem::MountDeviceShared(std::shared_ptr<VfsDevice> shared
   }
 
   const std::string mount_key = detail::ToLowerAscii(norm_mount);
+  const std::string cdrom_key = NormalizeMountKey(kCdromDevicePath);
+  const std::string update_key = NormalizeMountKey(kUpdateDevicePath);
   std::shared_ptr<VfsDevice> replaced_device;
+  std::vector<std::shared_ptr<VfsDevice>> stale_devices;
   {
     std::unique_lock lock(mutex_);
+    if (mount_key == update_key) {
+      for (auto& old_tu : tu_overlays_) {
+        stale_devices.push_back(std::move(old_tu));
+      }
+      tu_overlays_.clear();
+      update_overlay_managed_ = false;
+    }
     for (auto& existing : devices_) {
       if (NormalizeMountKey(existing->MountPath()) == mount_key) {
         replaced_device = std::move(existing);
@@ -824,6 +857,9 @@ VfsStatus VirtualFileSystem::MountDeviceShared(std::shared_ptr<VfsDevice> shared
     }
     if (shared_device != nullptr) {
       devices_.push_back(std::move(shared_device));
+    }
+    if (mount_key == cdrom_key || mount_key == update_key) {
+      RebuildOverlayViewsLocked(&stale_devices);
     }
   }
   return VfsStatus::kSuccess;
@@ -851,7 +887,10 @@ VfsStatus VirtualFileSystem::UnmountDevice(std::string_view mount_path) {
     return VfsStatus::kInvalidPath;
   }
 
+  const std::string cdrom_key = NormalizeMountKey(kCdromDevicePath);
+  const std::string update_key = NormalizeMountKey(kUpdateDevicePath);
   std::shared_ptr<VfsDevice> removed_device;
+  std::vector<std::shared_ptr<VfsDevice>> stale_devices;
   {
     std::unique_lock lock(mutex_);
     const auto it =
@@ -863,14 +902,203 @@ VfsStatus VirtualFileSystem::UnmountDevice(std::string_view mount_path) {
     }
     removed_device = std::move(*it);
     devices_.erase(it);
+    if (mount_key == update_key) {
+      for (auto& old_tu : tu_overlays_) {
+        stale_devices.push_back(std::move(old_tu));
+      }
+      tu_overlays_.clear();
+      update_overlay_managed_ = false;
+    }
+    if (mount_key == cdrom_key || mount_key == update_key) {
+      RebuildOverlayViewsLocked(&stale_devices);
+    }
   }
   return VfsStatus::kSuccess;
+}
+
+void VirtualFileSystem::RebuildOverlayViewsLocked(
+    std::vector<std::shared_ptr<VfsDevice>>* out_stale_devices) {
+  const std::string cdrom_key = NormalizeMountKey(kCdromDevicePath);
+  const std::string update_key = NormalizeMountKey(kUpdateDevicePath);
+
+  const auto stash = [out_stale_devices](std::shared_ptr<VfsDevice> dev) {
+    if (dev != nullptr && out_stale_devices != nullptr) {
+      out_stale_devices->push_back(std::move(dev));
+    }
+  };
+
+  // 1. Synchronize \Device\Update0 in `devices_` when Title Update overlays are managed via
+  //    MountTitleUpdateOverlay / ClearTitleUpdateOverlays.
+  if (!tu_overlays_.empty()) {
+    std::vector<std::shared_ptr<VfsDevice>> tu_priority;
+    tu_priority.reserve(tu_overlays_.size());
+    for (const auto& tu_overlay : std::views::reverse(tu_overlays_)) {
+      if (tu_overlay != nullptr && tu_overlay->is_mounted()) {
+        tu_priority.push_back(tu_overlay);
+      }
+    }
+
+    std::shared_ptr<VfsDevice> update_mount_dev;
+    if (tu_priority.size() == 1U) {
+      update_mount_dev = tu_priority.front();
+    } else if (tu_priority.size() > 1U) {
+      auto merged_update = std::make_shared<OverlayDevice>(kUpdateDevicePath, tu_priority);
+      merged_update->BindSharedOwner(merged_update);
+      if (merged_update->Mount() == VfsStatus::kSuccess) {
+        update_mount_dev = std::move(merged_update);
+      }
+    }
+
+    if (update_mount_dev != nullptr) {
+      bool replaced = false;
+      for (auto& existing : devices_) {
+        if (NormalizeMountKey(existing->MountPath()) == update_key) {
+          if (existing.get() != update_mount_dev.get()) {
+            stash(std::move(existing));
+            existing = update_mount_dev;
+          }
+          replaced = true;
+          break;
+        }
+      }
+      if (!replaced) {
+        devices_.push_back(update_mount_dev);
+      }
+      update_overlay_managed_ = true;
+    }
+  } else if (update_overlay_managed_) {
+    const auto it =
+        std::ranges::find_if(devices_, [&update_key](const std::shared_ptr<VfsDevice>& dev) {
+          return NormalizeMountKey(dev->MountPath()) == update_key;
+        });
+    if (it != devices_.end()) {
+      stash(std::move(*it));
+      devices_.erase(it);
+    }
+    update_overlay_managed_ = false;
+  }
+
+  // 2. Collect effective Title Update layers (highest priority -> lowest priority).
+  std::vector<std::shared_ptr<VfsDevice>> effective_tu_layers;
+  effective_tu_layers.reserve(tu_overlays_.size() + 1U);
+  for (const auto& tu_overlay : std::views::reverse(tu_overlays_)) {
+    if (tu_overlay != nullptr && tu_overlay->is_mounted()) {
+      effective_tu_layers.push_back(tu_overlay);
+    }
+  }
+  if (!update_overlay_managed_) {
+    for (const auto& dev : devices_) {
+      if (NormalizeMountKey(dev->MountPath()) == update_key && dev->is_mounted()) {
+        effective_tu_layers.push_back(dev);
+        break;
+      }
+    }
+  }
+
+  // 3. Rebuild merged \Device\Cdrom0 overlay view whenever >= 1 TU layer is active.
+  if (effective_tu_layers.empty()) {
+    if (cdrom_overlay_view_ != nullptr) {
+      stash(std::move(cdrom_overlay_view_));
+      cdrom_overlay_view_.reset();
+    }
+    return;
+  }
+
+  std::shared_ptr<VfsDevice> base_cdrom;
+  for (const auto& dev : devices_) {
+    if (NormalizeMountKey(dev->MountPath()) == cdrom_key && dev->is_mounted()) {
+      base_cdrom = dev;
+      break;
+    }
+  }
+
+  std::vector<std::shared_ptr<VfsDevice>> cdrom_layers = std::move(effective_tu_layers);
+  if (base_cdrom != nullptr) {
+    cdrom_layers.push_back(std::move(base_cdrom));
+  }
+
+  auto merged_cdrom = std::make_shared<OverlayDevice>(kCdromDevicePath, std::move(cdrom_layers));
+  merged_cdrom->BindSharedOwner(merged_cdrom);
+  if (merged_cdrom->Mount() == VfsStatus::kSuccess) {
+    if (cdrom_overlay_view_ != nullptr) {
+      stash(std::move(cdrom_overlay_view_));
+    }
+    cdrom_overlay_view_ = std::move(merged_cdrom);
+  } else if (cdrom_overlay_view_ != nullptr) {
+    stash(std::move(cdrom_overlay_view_));
+    cdrom_overlay_view_.reset();
+  }
+}
+
+VfsStatus VirtualFileSystem::MountTitleUpdateOverlay(std::unique_ptr<VfsDevice> tu_device) {
+  if (tu_device == nullptr) {
+    return VfsStatus::kInvalidPath;
+  }
+  std::shared_ptr<VfsDevice> shared_tu(std::move(tu_device));
+  shared_tu->SetMountPath(kUpdateDevicePath);
+  shared_tu->BindSharedOwner(shared_tu);
+  if (!shared_tu->is_mounted()) {
+    const VfsStatus status = shared_tu->Mount();
+    if (status != VfsStatus::kSuccess) {
+      return status;
+    }
+  }
+
+  std::vector<std::shared_ptr<VfsDevice>> stale_devices;
+  {
+    std::unique_lock lock(mutex_);
+    tu_overlays_.push_back(std::move(shared_tu));
+    bool found_update_link = false;
+    for (auto& s : symlinks_) {
+      if (s.link == "update:") {
+        s.target = std::string(kUpdateDevicePath);
+        found_update_link = true;
+        break;
+      }
+    }
+    if (!found_update_link) {
+      symlinks_.push_back(
+          SymlinkEntry{.link = "update:", .target = std::string(kUpdateDevicePath)});
+    }
+    RebuildOverlayViewsLocked(&stale_devices);
+  }
+  return VfsStatus::kSuccess;
+}
+
+void VirtualFileSystem::ClearTitleUpdateOverlays() {
+  std::vector<std::shared_ptr<VfsDevice>> stale_devices;
+  {
+    std::unique_lock lock(mutex_);
+    for (auto& old_tu : tu_overlays_) {
+      stale_devices.push_back(std::move(old_tu));
+    }
+    tu_overlays_.clear();
+    RebuildOverlayViewsLocked(&stale_devices);
+  }
+}
+
+std::size_t VirtualFileSystem::TitleUpdateOverlayCount() const noexcept {
+  try {
+    std::shared_lock lock(mutex_);
+    if (!tu_overlays_.empty()) {
+      return tu_overlays_.size();
+    }
+    const std::string update_key = NormalizeMountKey(kUpdateDevicePath);
+    for (const auto& dev : devices_) {
+      if (NormalizeMountKey(dev->MountPath()) == update_key && dev->is_mounted()) {
+        return 1U;
+      }
+    }
+    return 0U;
+  } catch (...) {
+    return 0U;
+  }
 }
 
 std::shared_ptr<VfsDevice> VirtualFileSystem::FindDeviceShared(std::string_view path) const {
   std::shared_lock lock(mutex_);
   const std::string resolved = ResolveSymbolicLinksLocked(path);
-  return MatchDeviceLocked(resolved).first;
+  return MatchDeviceLocked(resolved, /*require_base_mount=*/true).first;
 }
 
 VfsDevice* VirtualFileSystem::FindDevice(std::string_view path) const {
@@ -966,7 +1194,7 @@ std::string VirtualFileSystem::ResolveSymbolicLinksLocked(std::string_view path)
 }
 
 std::pair<std::shared_ptr<VfsDevice>, std::string> VirtualFileSystem::MatchDeviceLocked(
-    std::string_view resolved_path) const {
+    std::string_view resolved_path, bool require_base_mount) const {
   std::shared_ptr<VfsDevice> best_device;
   std::size_t best_len = 0U;
 
@@ -983,6 +1211,16 @@ std::pair<std::shared_ptr<VfsDevice>, std::string> VirtualFileSystem::MatchDevic
     if (mp.size() > best_len) {
       best_device = dev;
       best_len = mp.size();
+    }
+  }
+
+  if (cdrom_overlay_view_ != nullptr && best_len <= kCdromDevicePath.size() &&
+      detail::StartsWithIgnoreCaseAscii(resolved_path, kCdromDevicePath)) {
+    const bool boundary_ok = (resolved_path.size() == kCdromDevicePath.size()) ||
+                             (resolved_path[kCdromDevicePath.size()] == '\\');
+    if (boundary_ok && (!require_base_mount || best_device != nullptr)) {
+      best_device = cdrom_overlay_view_;
+      best_len = kCdromDevicePath.size();
     }
   }
 
@@ -1159,11 +1397,10 @@ bool VirtualFileSystem::UnregisterDiscChangeCallback(std::uint64_t token) {
   return true;
 }
 
-VfsStatus VirtualFileSystem::SwapDisc(std::unique_ptr<VfsDevice> new_device) {
-  if (new_device == nullptr) {
+VfsStatus VirtualFileSystem::SwapDiscShared(const std::shared_ptr<VfsDevice>& shared_new) {
+  if (shared_new == nullptr) {
     return VfsStatus::kInvalidPath;
   }
-  std::shared_ptr<VfsDevice> shared_new(std::move(new_device));
   shared_new->SetMountPath(kCdromDevicePath);
   shared_new->BindSharedOwner(shared_new);
   if (!shared_new->is_mounted()) {
@@ -1175,6 +1412,7 @@ VfsStatus VirtualFileSystem::SwapDisc(std::unique_ptr<VfsDevice> new_device) {
 
   VfsDevice* mounted_raw = shared_new.get();
   std::shared_ptr<VfsDevice> replaced_old;
+  std::vector<std::shared_ptr<VfsDevice>> stale_devices;
   std::vector<DiscChangeCallback> callbacks_snapshot;
   std::uint64_t generation = 0U;
   const std::thread::id self_tid = std::this_thread::get_id();
@@ -1209,6 +1447,9 @@ VfsStatus VirtualFileSystem::SwapDisc(std::unique_ptr<VfsDevice> new_device) {
     ensure_link("game:");
     ensure_link("d:");
 
+    // Preserve active Title Update overlays transparently across disc swaps.
+    RebuildOverlayViewsLocked(&stale_devices);
+
     generation = disc_swap_generation_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
     callbacks_snapshot.reserve(disc_callbacks_.size());
     for (const auto& cb : disc_callbacks_) {
@@ -1224,8 +1465,10 @@ VfsStatus VirtualFileSystem::SwapDisc(std::unique_ptr<VfsDevice> new_device) {
     }
   }
 
-  // Drop old device outside mutex_ (still stays alive if any VfsFile retains shared_ptr to it).
+  // Drop old device and old overlay views outside mutex_ (still stays alive if any VfsFile retains
+  // shared_ptr to them).
   replaced_old.reset();
+  stale_devices.clear();
 
   if (!callbacks_snapshot.empty()) {
     struct CallbackDrainGuard {
@@ -1257,6 +1500,37 @@ VfsStatus VirtualFileSystem::SwapDisc(std::unique_ptr<VfsDevice> new_device) {
   return VfsStatus::kSuccess;
 }
 
+VfsStatus VirtualFileSystem::SwapDisc(std::unique_ptr<VfsDevice> new_device) {
+  if (new_device == nullptr) {
+    return VfsStatus::kInvalidPath;
+  }
+  return SwapDiscShared(std::shared_ptr<VfsDevice>(std::move(new_device)));
+}
+
+AutoMountResult VirtualFileSystem::AutoSwapDiscPackage(const std::filesystem::path& path) {
+  AutoMountResult result{};
+  result.mount_path = std::string(kCdromDevicePath);
+  result.format = DetectPackageFormat(path);
+
+  std::unique_ptr<VfsDevice> device =
+      CreatePackageDevice(result.format, result.mount_path, path, /*host_dir_read_only=*/true);
+  if (device == nullptr) {
+    std::error_code ec;
+    result.status =
+        std::filesystem::exists(path, ec) ? VfsStatus::kInvalidFormat : VfsStatus::kNotFound;
+    return result;
+  }
+
+  std::shared_ptr<VfsDevice> shared_device(std::move(device));
+  result.status = SwapDiscShared(shared_device);
+  if (result.status == VfsStatus::kSuccess) {
+    result.shared_device = std::move(shared_device);
+    result.device = result.shared_device.get();
+    result.format_name = std::string(result.device->FormatName());
+  }
+  return result;
+}
+
 std::uint64_t VirtualFileSystem::disc_swap_generation() const noexcept {
   return disc_swap_generation_.load(std::memory_order_acquire);
 }
@@ -1268,29 +1542,13 @@ AutoMountResult VirtualFileSystem::AutoMountPackage(const std::filesystem::path&
   result.mount_path = NormalizePath(mount_path);
   result.format = DetectPackageFormat(path);
 
-  std::unique_ptr<VfsDevice> device;
-  switch (result.format) {
-    case PackageFormat::kHostDirectory:
-      device = std::make_unique<HostPathDevice>(result.mount_path, path, host_dir_read_only);
-      break;
-    case PackageFormat::kDiscImage:
-      device = std::make_unique<DiscImageDevice>(result.mount_path, path);
-      break;
-    case PackageFormat::kZArchive:
-      device = std::make_unique<DiscZArchiveDevice>(result.mount_path, path);
-      break;
-    case PackageFormat::kStfs:
-      device = std::make_unique<StfsContainerDevice>(result.mount_path, path);
-      break;
-    case PackageFormat::kSvod:
-      device = std::make_unique<XContentContainerDevice>(result.mount_path, path);
-      break;
-    case PackageFormat::kUnknown: {
-      std::error_code ec;
-      result.status =
-          std::filesystem::exists(path, ec) ? VfsStatus::kInvalidFormat : VfsStatus::kNotFound;
-      return result;
-    }
+  std::unique_ptr<VfsDevice> device =
+      CreatePackageDevice(result.format, result.mount_path, path, host_dir_read_only);
+  if (device == nullptr) {
+    std::error_code ec;
+    result.status =
+        std::filesystem::exists(path, ec) ? VfsStatus::kInvalidFormat : VfsStatus::kNotFound;
+    return result;
   }
 
   std::shared_ptr<VfsDevice> shared_device(std::move(device));

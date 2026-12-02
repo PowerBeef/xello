@@ -13,6 +13,7 @@ target_sources(xello-tests PRIVATE
   shader_archive_test.mm
   sprint2_d3d9_test.mm
   sprint3_metal4_test.mm
+  sprint9_uma_lru_test.mm
 )
 
 target_include_directories(xello-tests PRIVATE

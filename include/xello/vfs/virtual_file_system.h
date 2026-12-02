@@ -24,6 +24,8 @@
 
 namespace xello::vfs {
 
+class OverlayDevice;
+
 inline constexpr std::string_view kCdromDevicePath = R"(\Device\Cdrom0)";
 inline constexpr std::string_view kHarddiskPartition1Path = R"(\Device\Harddisk0\Partition1)";
 inline constexpr std::string_view kCacheDevicePath = R"(\Device\Harddisk0\Cache0)";
@@ -114,10 +116,17 @@ class VirtualFileSystem {
   VfsStatus RenameEntry(std::string_view src_path, std::string_view dst_path,
                         bool replace_if_exists) const;
 
+  // Title Update (\Device\Update0 / update:) transparent read-only overlay over \Device\Cdrom0.
+  // Later overlays take precedence over earlier overlays, and all active overlays survive SwapDisc.
+  VfsStatus MountTitleUpdateOverlay(std::unique_ptr<VfsDevice> tu_device);
+  void ClearTitleUpdateOverlays();
+  [[nodiscard]] std::size_t TitleUpdateOverlayCount() const noexcept;
+
   // Multi-Disc Swap: remounts \Device\Cdrom0 and fires registered disc-change callbacks.
   std::uint64_t RegisterDiscChangeCallback(DiscChangeCallback callback);
   bool UnregisterDiscChangeCallback(std::uint64_t token);
   VfsStatus SwapDisc(std::unique_ptr<VfsDevice> new_device);
+  AutoMountResult AutoSwapDiscPackage(const std::filesystem::path& path);
   [[nodiscard]] std::uint64_t disc_swap_generation() const noexcept;
 
   // Auto-detects .iso/.xiso, .zar, STFS/PIRS, GOD/SVOD, or host directory and mounts it.
@@ -139,12 +148,17 @@ class VirtualFileSystem {
   };
 
   VfsStatus MountDeviceShared(std::shared_ptr<VfsDevice> shared_device);
+  VfsStatus SwapDiscShared(const std::shared_ptr<VfsDevice>& shared_new);
+  void RebuildOverlayViewsLocked(std::vector<std::shared_ptr<VfsDevice>>* out_stale_devices);
   [[nodiscard]] std::string ResolveSymbolicLinksLocked(std::string_view path) const;
   [[nodiscard]] std::pair<std::shared_ptr<VfsDevice>, std::string> MatchDeviceLocked(
-      std::string_view resolved_path) const;
+      std::string_view resolved_path, bool require_base_mount = false) const;
 
   mutable std::shared_mutex mutex_;
   std::vector<std::shared_ptr<VfsDevice>> devices_;
+  std::vector<std::shared_ptr<VfsDevice>> tu_overlays_;
+  std::shared_ptr<OverlayDevice> cdrom_overlay_view_;
+  bool update_overlay_managed_ = false;
   std::vector<SymlinkEntry> symlinks_;
   std::vector<CallbackEntry> disc_callbacks_;
   std::uint64_t next_callback_token_ = 1U;

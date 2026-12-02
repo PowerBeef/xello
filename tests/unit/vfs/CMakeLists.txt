@@ -6,5 +6,6 @@
 
 target_sources(xello-tests PRIVATE
   hardening_vfs_test.cc
+  sprint9_disc_tu_save_test.cc
   vfs_test.cc
 )

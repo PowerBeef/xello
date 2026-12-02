@@ -1902,6 +1902,16 @@ bool GCInputDriver::OpenGuideButtonSettings(std::string* out_error) const {
       return false;
     }
 
+    const char* suppress_ui = std::getenv("XELLO_SUPPRESS_SYSTEM_SETTINGS_UI");
+    const char* xctest_cfg = std::getenv("XCTestConfigurationFilePath");
+    if ((suppress_ui != nullptr && suppress_ui[0] != '\0' && suppress_ui[0] != '0') ||
+        (xctest_cfg != nullptr && xctest_cfg[0] != '\0')) {
+      if (out_error != nullptr) {
+        *out_error = "System Settings UI suppressed in automated test mode";
+      }
+      return false;
+    }
+
     NSError* error = nil;
     const BOOL opened = [mgr openControllerHomeButtonSettingsForActivity:
                                  GCControllerHomeButtonSettingsCustomizeInAppActionActivity

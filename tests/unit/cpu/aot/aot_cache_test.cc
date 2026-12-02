@@ -2636,3 +2636,174 @@ TEST_CASE("AotCompiler Tier-2 optimizer, Cast, i64 SIMD, scalar vec-shifts & mul
     b.Return();
   });
 }
+
+// ============================================================================
+// 14. Sprint 9 Track 2: Zero-Stall E-Core Live Background Promotion & SMC Safety
+// ============================================================================
+
+TEST_CASE(
+    "Sprint 9 Track 2: AotCacheManager live-promotes hot functions on QOS_CLASS_UTILITY via "
+    "batched JitCodeWriter without stalling executing guest PPC threads",
+    "[aot][sprint9]") {
+  ScopedTempDir tmp("s9_live_promo");
+  TestBackendEnv env;
+
+  // Install lazy Tier-1 JIT resolver so initial guest executions run Tier-1 while background
+  // QOS_CLASS_UTILITY workers compile & batch-promote Tier-2 AOT functions live!
+  env.backend.SetResolveCallback([&](std::uint32_t addr) -> void* {
+    HIRBuilder builder;
+    if (!PpcFrontend::TranslateFunction(env.mem, addr, 0U, builder).ok) {
+      return nullptr;
+    }
+    const A64CompileResult res = env.backend.CompileHIR(builder.Module(), addr, "tier1_initial");
+    return res.ok ? res.host_code : nullptr;
+  });
+
+  constexpr std::uint32_t k_base_addr = 0x82040000U;
+  constexpr std::uint32_t k_leaf_count = 7U;
+  // Write 7 independent hot leaf functions on separate 4 KiB pages + 1 direct BL caller -> leaf 0.
+  std::vector<PdataFunctionRange> pdata;
+  for (std::uint32_t i = 0U; i < k_leaf_count; ++i) {
+    const std::uint32_t fn_addr = k_base_addr + i * 0x1000U;
+    const std::array<std::uint32_t, 4U> code = {
+        PpcAddi(5U, 3U, static_cast<std::int32_t>(i + 3U)),
+        PpcMullw(5U, 5U, 4U, /*rc=*/true),
+        PpcAddi(3U, 5U, static_cast<std::int32_t>(i * 7U + 1U)),
+        k_blr,
+    };
+    env.WriteGuestCode(fn_addr, code);
+    pdata.push_back(PdataFunctionRange{.start_addr = fn_addr, .end_addr = fn_addr + 16U});
+  }
+
+  constexpr std::uint32_t k_caller_addr = k_base_addr + k_leaf_count * 0x1000U;
+  const std::array<std::uint32_t, 5U> caller_code = {
+      PpcMflr(10U),
+      EncB(static_cast<std::int32_t>(k_base_addr) - static_cast<std::int32_t>(k_caller_addr + 4U),
+           false, true),
+      PpcAddi(3U, 3U, 9),
+      PpcMtlr(10U),
+      k_blr,
+  };
+  env.WriteGuestCode(k_caller_addr, caller_code);
+  pdata.push_back(PdataFunctionRange{.start_addr = k_caller_addr, .end_addr = k_caller_addr + 20U});
+
+  AotCacheConfig cfg{};
+  cfg.cache_dir = tmp.path;
+  cfg.hot_threshold = 4ULL;
+  cfg.worker_thread_count = 2U;
+  cfg.enable_background_worker = true;
+  cfg.enable_live_promotion = true;
+  cfg.auto_save_on_shutdown = true;
+
+  AotCacheManager manager;
+  REQUIRE(manager.Initialize(&env.backend, cfg));
+  (void)manager.TryLoadWarmCache(MakeTestXexSha256(0x99U));
+  manager.RegisterPdataFunctions(pdata);
+
+  // Execute all 8 functions once via Tier-1 JIT and verify none are in AOT promotion arena yet.
+  for (std::uint32_t i = 0U; i < k_leaf_count; ++i) {
+    const std::uint32_t fn_addr = k_base_addr + i * 0x1000U;
+    CHECK(manager.LookupEntry(fn_addr) == nullptr);
+    PPCContext ctx{};
+    ctx.r[3] = 10ULL;
+    ctx.r[4] = 2ULL;
+    REQUIRE(env.backend.Execute(&ctx, fn_addr));
+    const std::uint64_t expected = (10ULL + i + 3ULL) * 2ULL + (i * 7ULL + 1ULL);
+    REQUIRE(ctx.r[3] == expected);
+  }
+  {
+    PPCContext ctx{};
+    ctx.r[3] = 10ULL;
+    ctx.r[4] = 2ULL;
+    REQUIRE(env.backend.Execute(&ctx, k_caller_addr));
+    REQUIRE(ctx.r[3] == 36ULL);  // ((10 + 3) * 2 + 1) + 9
+  }
+
+  // Spawn a concurrent guest execution & LookupEntry thread while background QOS_CLASS_UTILITY
+  // workers compile and batch-promote all 8 functions live into MAP_JIT!
+  std::atomic<bool> stop_guest{false};
+  std::atomic<std::uint64_t> guest_iters{0ULL};
+  std::thread guest_thread([&]() {
+    while (!stop_guest.load(std::memory_order_acquire) ||
+           guest_iters.load(std::memory_order_relaxed) < 256ULL) {
+      for (std::uint32_t i = 0U; i < k_leaf_count; ++i) {
+        const std::uint32_t fn_addr = k_base_addr + i * 0x1000U;
+        (void)manager.LookupEntry(fn_addr);
+        PPCContext ctx{};
+        ctx.r[3] = 10ULL;
+        ctx.r[4] = 2ULL;
+        if (!env.backend.Execute(&ctx, fn_addr)) {
+          return;
+        }
+      }
+      guest_iters.fetch_add(1ULL, std::memory_order_relaxed);
+    }
+  });
+
+  for (const auto& r : pdata) {
+    for (int hit = 0; hit < 5; ++hit) {
+      (void)manager.RecordFunctionEntry(r.start_addr);
+    }
+  }
+  REQUIRE(manager.EnqueueHotFunctions(16U) == pdata.size());
+  manager.WaitForBackgroundIdle();
+
+  stop_guest.store(true, std::memory_order_release);
+  guest_thread.join();
+  CHECK(guest_iters.load() >= 256ULL);
+
+  const AotCacheStats st = manager.Stats();
+  CHECK(st.worker_qos_class == QOS_CLASS_UTILITY);
+  CHECK(st.background_compiled_functions == pdata.size());
+  CHECK(st.background_promotions == pdata.size());
+  CHECK(st.active_aot_functions == pdata.size());
+  CHECK(st.gameplay_wx_toggles == 0ULL);
+  CHECK(st.max_lookup_us > 0.0);
+  CHECK(st.max_lookup_us < 100000.0);
+
+  // Verify every promoted function now resolves directly inside the live promotion arena (without
+  // warm reboot!), registers in JitSymbolTable as "aot_promoted", and executes bit-identically!
+  for (std::uint32_t i = 0U; i < k_leaf_count; ++i) {
+    const std::uint32_t fn_addr = k_base_addr + i * 0x1000U;
+    void* const promo_ptr = manager.LookupEntry(fn_addr);
+    REQUIRE(promo_ptr != nullptr);
+    CHECK(manager.ContainsPromotedHostPc(reinterpret_cast<std::uintptr_t>(promo_ptr)));
+    const auto sym =
+        env.backend.symbol_table().LookupHostPc(reinterpret_cast<std::uintptr_t>(promo_ptr));
+    REQUIRE(sym.has_value());
+    CHECK(sym->guest_addr == fn_addr);
+    CHECK(sym->module_name == "aot_promoted");
+  }
+  {
+    void* const caller_promo = manager.LookupEntry(k_caller_addr);
+    REQUIRE(caller_promo != nullptr);
+    PPCContext ctx{};
+    ctx.r[3] = 10ULL;
+    ctx.r[4] = 2ULL;
+    REQUIRE(env.backend.Execute(&ctx, k_caller_addr));
+    CHECK(ctx.r[3] == 36ULL);
+  }
+
+  // SMC patch leaf 0 -> must transitively evict BOTH leaf 0 and direct-BL caller k_caller_addr
+  // while leaving leaves 1..6 live-promoted!
+  const std::array<std::uint32_t, 2U> patched_leaf0 = {PpcAddi(3U, 0U, 777), k_blr};
+  env.WriteGuestCode(k_base_addr, patched_leaf0);
+  (void)env.backend.InvalidateGuestRange(k_base_addr, 4U);
+
+  CHECK(manager.LookupEntry(k_base_addr) == nullptr);
+  CHECK(manager.LookupEntry(k_caller_addr) == nullptr);
+  CHECK(manager.LookupEntry(k_base_addr + 0x1000U) != nullptr);
+  CHECK(manager.Stats().smc_invalidations >= 2U);
+  {
+    PPCContext ctx{};
+    REQUIRE(env.backend.Execute(&ctx, k_caller_addr));
+    CHECK(ctx.r[3] == 786ULL);  // 777 + 9
+  }
+
+  // DeactivateLiveSession retires the promotion arena without unmapping until Shutdown()!
+  manager.DeactivateLiveSession();
+  CHECK(manager.retired_promotion_arena_count() == 1U);
+  CHECK(env.backend.code_cache().LookupCompiledEntry(k_base_addr + 0x1000U) == nullptr);
+  manager.Shutdown();
+  CHECK(manager.retired_promotion_arena_count() == 0U);
+}

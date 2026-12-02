@@ -6,6 +6,7 @@ xello_add_library(xello-vfs
     module_info.cc
     gdfx_parser.cc
     virtual_file_system.cc
+    overlay_device.cc
     disc_image_device.cc
     zarchive_device.cc
     stfs_container_device.cc
@@ -17,6 +18,7 @@ xello_add_library(xello-vfs
     ${PROJECT_SOURCE_DIR}/include/xello/vfs/vfs_entry.h
     ${PROJECT_SOURCE_DIR}/include/xello/vfs/vfs_device.h
     ${PROJECT_SOURCE_DIR}/include/xello/vfs/virtual_file_system.h
+    ${PROJECT_SOURCE_DIR}/include/xello/vfs/overlay_device.h
     ${PROJECT_SOURCE_DIR}/include/xello/vfs/disc_image_device.h
     ${PROJECT_SOURCE_DIR}/include/xello/vfs/zarchive_device.h
     ${PROJECT_SOURCE_DIR}/include/xello/vfs/stfs_container_device.h

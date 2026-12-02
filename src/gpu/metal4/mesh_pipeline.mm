@@ -166,6 +166,7 @@ constant uint kPrimFlagHasUvAttr = 1u << 4u;
 constant uint kPrimFlagHasExtraAttr = 1u << 5u;
 constant uint kPrimFlagOutputUvAsColor = 1u << 8u;
 constant uint kPrimFlagApplyViewportXform = 1u << 9u;
+constant uint kPrimFlagProvokingVtxLast = 1u << 10u;
 
 struct alignas(16) PrimRectQuadParams {
   uint vertex_base_bytes;
@@ -512,35 +513,79 @@ inline PrimMeshVertexOut extrapolate_vertex(PrimMeshVertexOut a, PrimMeshVertexO
   const PrimMeshVertexOut v2 = pull_guest_vertex(params, guest_ram, idx.z);
 
   PrimMeshVertexOut v3;
+  uint t0_a = 0u;
+  uint t0_b = 1u;
+  uint t0_c = 2u;
   uint t1_a = 1u;
   uint t1_b = 3u;
   uint t1_c = 2u;
+  const bool prov_last = (params.flags & kPrimFlagProvokingVtxLast) != 0u;
 
   if (params.topology == kPrimTopoQuadList) {
     v3 = pull_guest_vertex(params, guest_ram, idx.w);
-    t1_a = 0u;
-    t1_b = 2u;
-    t1_c = 3u;
+    if (prov_last) {
+      // PA_SU_SC_MODE_CNTL::provoking_vtx_last = 1: rotate both triangles cyclically so v3 is
+      // Metal's first-vertex [[flat]] provoking vertex on BOTH halves while preserving CW/CCW
+      // winding.
+      t0_a = 3u;
+      t0_b = 0u;
+      t0_c = 1u;
+      t1_a = 3u;
+      t1_b = 1u;
+      t1_c = 2u;
+    } else {
+      // D3D9 default provoking_vtx_last = 0: both triangles share v0 as first vertex.
+      t1_a = 0u;
+      t1_b = 2u;
+      t1_c = 3u;
+    }
   } else {
     const uint diag = resolve_rect_diagonal_convention(
         v0.position, v1.position, v2.position, params.diag_convention,
         float2(max(params.viewport_width, 1.0f), max(params.viewport_height, 1.0f)));
     if (diag == kRectDiagV0V2) {
       v3 = extrapolate_vertex(v0, v2, v1);
-      t1_a = 0u;
-      t1_b = 2u;
-      t1_c = 3u;
+      if (prov_last) {
+        t0_a = 2u;
+        t0_b = 0u;
+        t0_c = 1u;
+        t1_a = 2u;
+        t1_b = 3u;
+        t1_c = 0u;
+      } else {
+        t1_a = 0u;
+        t1_b = 2u;
+        t1_c = 3u;
+      }
     } else if (diag == kRectDiagV0V1) {
       v3 = extrapolate_vertex(v0, v1, v2);
-      t1_a = 0u;
-      t1_b = 3u;
-      t1_c = 1u;
+      if (prov_last) {
+        t0_a = 2u;
+        t0_b = 0u;
+        t0_c = 3u;
+        t1_a = 2u;
+        t1_b = 3u;
+        t1_c = 1u;
+      } else {
+        t1_a = 0u;
+        t1_b = 3u;
+        t1_c = 1u;
+      }
     } else {
       // Canonical Xenos diagonal (v1, v2): v3 = v1 + v2 - v0.
       v3 = extrapolate_vertex(v1, v2, v0);
-      t1_a = 1u;
-      t1_b = 3u;
-      t1_c = 2u;
+      if (prov_last) {
+        t0_a = 2u;
+        t0_b = 0u;
+        t0_c = 1u;
+        t1_a = 2u;
+        t1_b = 1u;
+        t1_c = 3u;
+      } else {
+        t1_a = 1u;
+        t1_b = 3u;
+        t1_c = 2u;
+      }
     }
   }
 
@@ -551,9 +596,9 @@ inline PrimMeshVertexOut extrapolate_vertex(PrimMeshVertexOut a, PrimMeshVertexO
   out_mesh.set_vertex(base_v + 3u, v3);
 
   const uint base_i = tid * 6u;
-  out_mesh.set_index(base_i + 0u, base_v + 0u);
-  out_mesh.set_index(base_i + 1u, base_v + 1u);
-  out_mesh.set_index(base_i + 2u, base_v + 2u);
+  out_mesh.set_index(base_i + 0u, base_v + t0_a);
+  out_mesh.set_index(base_i + 1u, base_v + t0_b);
+  out_mesh.set_index(base_i + 2u, base_v + t0_c);
   out_mesh.set_index(base_i + 3u, base_v + t1_a);
   out_mesh.set_index(base_i + 4u, base_v + t1_b);
   out_mesh.set_index(base_i + 5u, base_v + t1_c);
@@ -2998,6 +3043,9 @@ bool MeshPipelineManager::EncodeRectQuadMeshDraw(void* mtl4_render_encoder,
   }
   if (request.apply_viewport_transform) {
     flags |= shaders::k_prim_flag_apply_viewport_xform;
+  }
+  if (request.provoking_vtx_last) {
+    flags |= shaders::k_prim_flag_provoking_vtx_last;
   }
 
   shaders::PrimRectQuadParams params{};

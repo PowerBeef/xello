@@ -240,10 +240,16 @@ struct PipelineCacheStats {
   bool archive_loaded = false;
   double archive_load_ms = 0.0;
   std::uint64_t archive_lookup_enabled_compiles = 0U;
+  std::uint64_t archive_binary_hits = 0U;
   std::uint64_t archive_flush_count = 0U;
   std::uint64_t archive_bytes_on_disk = 0U;
   std::uint64_t archive_corrupt_recoveries = 0U;
   std::string archive_path;
+
+  // Sprint #9 Warm-Cache Hitch Elimination & E-core specialization telemetry.
+  double max_get_or_create_ms = 0.0;
+  std::uint64_t hitches_gt_100ms = 0U;
+  std::uint64_t async_specializations_completed = 0U;
 };
 
 // Asynchronous MTL4Compiler pipeline cache implementing Metal 4.1's unspecialized-first
@@ -351,6 +357,10 @@ class PipelineCache {
 
   // Returns the live effective background MTL4Compiler worker thread cap (clamped 1..8).
   [[nodiscard]] std::uint32_t EffectiveCompilerThreads() const noexcept;
+
+  // Returns the observed Darwin QoS class (`qos_class_self()`) of the last background
+  // specialization worker execution (0 if none has executed yet).
+  [[nodiscard]] std::uint32_t LastSpecializationWorkerQosClass() const noexcept;
 
   // Flushes captured pipeline binaries to an explicit on-disk MTL4Archive via atomic temp-file +
   // POSIX rename() (when serializer is enabled).

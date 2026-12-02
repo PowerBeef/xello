@@ -27,7 +27,7 @@ hdr_edram_notes = """Blam! Engine (343 Industries) on ATI Xenos 10 MiB eDRAM:
 
 [perceptual_thresholds]
 min_structural_ssim = 0.72
-max_color_hist_distance = 0.24
+max_color_hist_distance = 0.22
 max_tile_seam_score = 1.25
 max_fps_drop_pct = 10.0
 allow_dynamic_sky_particles = true
@@ -92,12 +92,12 @@ known_emulation_glitches_to_watch = "Missing or spiky deformed character/hologra
 id = "early_gameplay"
 expected_menu_inputs = "Complete cryo exit prompt (press X/A/LS forward as prompted) -> climb elevator shaft and enter first Covenant boarding corridor on Mission 1: Dawn"
 local_reference_png = ".local-baselines/playtest/4D530919/reference/early_gameplay.png"
-visual_expectations = "Curved Master Chief Mjolnir visor HUD border clearly visible around screen periphery, top-center blue shield bar, top-right Assault Rifle ammo counter & icon, bottom-left motion tracker radar disc, clean 1280x720 weapon viewmodel specular reflections, and grounded dynamic shadows on metallic deck grates."
-known_emulation_glitches_to_watch = "Missing or stretched visor HUD overlay due to kRectangleList / viewport scissor mismatch, floating/missing decals and bullet casings (memexport streams), blocky/offset shadow maps on corridors, inverted depth culling weapons behind walls, or 6-thread Xenon LL/SC physics deadlock."
+visual_expectations = "Native 1280x720 30 fps Xbox 360 FXAA framing (strictly original Blam! console output, excluding Halo MCC) with curved Master Chief Mjolnir visor HUD border around periphery, top-center blue shield bar, top-right Assault Rifle ammo counter & icon, bottom-left motion tracker radar disc, clean weapon viewmodel specular reflections, and grounded dynamic shadows on metallic deck grates."
+known_emulation_glitches_to_watch = "Missing or stretched visor HUD overlay due to kRectangleList / Predicated Tiling scissor mismatch, floating/missing scorch decals and bullet casings (memexport streams), physics fast-forward when 30 Hz VdSwap VBlank lock is bypassed, inverted 20e4 depth culling weapons behind walls, or 6-thread Xenon 128 B LL/SC job deadlock."
 
 [[checkpoints]]
 id = "heavy_lighting_stress"
 expected_menu_inputs = "Advance onto exterior hull breach of Forward Unto Dawn (or Requiem opening canyon vista in Mission 2: Requiem) -> pan RS across sun shafts and Covenant plasma fire"
 local_reference_png = ".local-baselines/playtest/4D530919/reference/heavy_lighting_stress.png"
-visual_expectations = "Intense yet controlled 7e3 HDR sun shafts and Covenant plasma/shield bloom with smooth roll-off (no hard clipping or black NaN squares), crisp distant Forerunner spires without Z-fighting, intact alpha particle smoke/sparks, and steady ~30 fps pacing."
-known_emulation_glitches_to_watch = "Spreading black or neon-magenta NaN squares across bright bloom highlights, full-screen over-bright whiteout from wrong 7e3 exponent decode/PWL gamma, severe eDRAM tile-seam striping when Tier-B ROV escalation fails to engage, or Z-fighting on distant vistas from 20e4 depth precision loss."
+visual_expectations = "Intense yet controlled dual-target Xenos 7e3 FP10 HDR sun shafts and Covenant plasma/shield bloom with smooth roll-off (zero hard clipping or black NaN squares and preserved sRGB 1..12 vacuum shadow toe), crisp distant Forerunner/wreckage geometry without 20e4 Z-fighting, intact alpha particle smoke/sparks, and steady locked 30 fps pacing at <= 3.5 GiB UMA residency."
+known_emulation_glitches_to_watch = "Spreading black or neon-magenta NaN squares across bright bloom highlights, full-screen over-bright whiteout from wrong 7e3 exponent decode/PWL gamma, severe 80x16 eDRAM tile-seam striping when Tier-B ROV escalation fails to engage, >3.5 GiB TextureCache RSS bloat across streaming transitions, or Z-fighting on distant vistas."

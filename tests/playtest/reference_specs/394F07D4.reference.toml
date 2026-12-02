@@ -26,8 +26,8 @@ hdr_edram_notes = """Blizzard Isometric Action-RPG Engine on ATI Xenos 10 MiB eD
 - Streams dense multi-voice XMA2 gothic soundtrack, ambient wind, and combat sound effects."""
 
 [perceptual_thresholds]
-min_structural_ssim = 0.70
-max_color_hist_distance = 0.25
+min_structural_ssim = 0.72
+max_color_hist_distance = 0.22
 max_tile_seam_score = 1.25
 max_fps_drop_pct = 20.0
 allow_dynamic_sky_particles = true
@@ -85,12 +85,12 @@ known_emulation_glitches_to_watch = "Missing warm torch point-light pools or bro
 id = "early_gameplay"
 expected_menu_inputs = "Push LS up-right toward New Tristram gates -> trigger primary attack (A) and secondary skill (RT/X) against Risen zombies at the gate"
 local_reference_png = ".local-baselines/playtest/394F07D4/reference/early_gameplay.png"
-visual_expectations = "Fluid 50-60 fps isometric combat, visible floating damage numbers and glowing item labels, clean kPointList blood/magic impact bursts and weapon swing trails, crisp red/blue HUD globes with active cooldown sweeps, and intact New Tristram wooden gate and guard NPCs."
-known_emulation_glitches_to_watch = "Invisible or oversized full-screen broken kPointList spell/impact sprites (Metal 4 Object+Mesh point-size bug), missing weapon swing ribbon alpha, autosave icon hang/crash when entering New Tristram checkpoint, or choppy XMA2 combat audio."
+visual_expectations = "Fluid 50-60 fps isometric Xbox 360 combat upscaled from native 1120x584 MSAA to 1280x720 output with native-720p UI overlay, visible floating damage numbers and glowing item labels, clean kPointList blood/magic impact bursts and weapon swing trails, smooth kQuadList bridge/stone paving normals without diagonal facet seams, crisp red/blue HUD globes with active cooldown sweeps, and intact New Tristram wooden gate and guard NPCs."
+known_emulation_glitches_to_watch = "Invisible or oversized full-screen broken kPointList spell/impact sprites (Metal 4 Object+Mesh point-size bug), diagonal flat-shaded quad facets across stone bridges (kQuadList provoking-vertex or SQ_INTERPOLATOR_CNTL mismatch), missing weapon swing ribbon alpha, account.dat autosave corruption/hang when entering New Tristram checkpoint, or choppy XMA2 combat audio."
 
 [[checkpoints]]
 id = "heavy_lighting_stress"
 expected_menu_inputs = "Enter New Tristram cathedral courtyard or Act V Westmarch burning street encounter -> cast rapid area-of-effect skills (A/X/Y/RB) amid multiple enemies and fire sources"
 local_reference_png = ".local-baselines/playtest/394F07D4/reference/heavy_lighting_stress.png"
-visual_expectations = "Layered overlapping spell lights, fire embers, and glowing loot beams rendered with accurate 7e3 HDR bloom (no black NaN blocks), readable enemy silhouettes amidst dense alpha particles, intact isometric depth sorting behind arches/pillars, and stable ~48-60 fps."
-known_emulation_glitches_to_watch = "Alpha-particle overdraw collapse or Z-sorting inversion drawing background flames over HUD/characters, black-square NaN bloom artifacts on bright magic bursts, heavy frame-rate collapse below 40 fps from uncached pipeline compiles, or hang on exiting to main menu."
+visual_expectations = "Layered overlapping spell lights, fire embers, and glowing loot beams rendered with accurate Xenos 7e3 FP10 HDR bloom (zero black NaN blocks and preserved sRGB 1..12 dark shadow toe), readable enemy silhouettes amidst dense alpha particles, intact isometric depth sorting behind cathedral arches/pillars, and stable ~48-60 fps."
+known_emulation_glitches_to_watch = "Alpha-particle overdraw collapse or Z-sorting inversion drawing background flames over HUD/characters, black-square NaN bloom artifacts on bright magic bursts, crushed dark cobblestone toe (<1/255 linear clamp error), heavy frame-rate collapse below 40 fps or >100 ms warm-cache hitches, or hang on exiting to main menu."

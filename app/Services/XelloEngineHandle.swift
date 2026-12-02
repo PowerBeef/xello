@@ -278,12 +278,7 @@ nonisolated struct XelloEngineHandle: ~Copyable {
     var mutableSpan: MutableSpan<Double> = ring.mutableSpan
     let status: Int32 = mutableSpan.withUnsafeMutableBufferPointer { buffer in
       guard let baseAddress = buffer.baseAddress else { return -1 }
-      return xello_engine_copy_frame_times(
-        rawPointer,
-        baseAddress,
-        UInt32(buffer.count),
-        &written
-      )
+      return xello_engine_copy_frame_times(rawPointer, baseAddress, UInt32(buffer.count), &written)
     }
     guard status == 0 else { return 0 }
     return min(Int(written), ring.count)
@@ -388,17 +383,9 @@ nonisolated struct XelloEngineHandle: ~Copyable {
   func registerCallbacks(bridge: EngineCallbackBridge) -> Bool {
     let rawContext = Unmanaged.passUnretained(bridge).toOpaque()
     let guideOK =
-      xello_engine_set_guide_button_callback(
-        rawPointer,
-        xelloBridgeGuideButtonTrampoline,
-        rawContext
-      ) == 0
+      xello_engine_set_guide_button_callback(rawPointer, xelloBridgeGuideButtonTrampoline, rawContext) == 0
     let stateOK =
-      xello_engine_set_state_change_callback(
-        rawPointer,
-        xelloBridgeStateChangeTrampoline,
-        rawContext
-      ) == 0
+      xello_engine_set_state_change_callback(rawPointer, xelloBridgeStateChangeTrampoline, rawContext) == 0
     return guideOK && stateOK
   }
 
@@ -581,6 +568,23 @@ nonisolated extension XelloEngineHandle {
   func captureFramePng(to path: String) -> Bool {
     guard !path.isEmpty else { return false }
     return path.withCString { xello_engine_capture_frame_png(rawPointer, $0) == 0 }
+  }
+
+  var discSwapGeneration: UInt64 { xello_engine_get_disc_swap_generation(rawPointer) }
+
+  func swapDisc(path: String) throws {
+    guard !path.isEmpty else {
+      throw EngineBridgeError.bridgeCallFailed(
+        operation: "Swap Disc",
+        message: "Replacement disc path must not be empty."
+      )
+    }
+    let status = path.withCString { xello_engine_swap_disc(rawPointer, $0) }
+    guard status == 0 else {
+      let detail = runtimeSnapshot()?.lastError ?? ""
+      let message = detail.isEmpty ? "Unable to mount replacement disc at '\(path)'." : detail
+      throw EngineBridgeError.bridgeCallFailed(operation: "Swap Disc", message: message)
+    }
   }
 
   @discardableResult

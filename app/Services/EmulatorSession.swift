@@ -1,9 +1,11 @@
 // Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
+import AppKit
 import Foundation
 import Observation
 import QuartzCore
+import UniformTypeIdentifiers
 import XelloBridge
 
 /// Central @MainActor observable coordinator owning `EngineSessionBox`, library state,
@@ -35,6 +37,7 @@ final class EmulatorSession {
   var activeGameTitle = ""
   var activeTitleIDHex = "00000000"
   var activePackagePath: String?
+  var activeDiscPath: String?
   var activeXexRelativePath: String?
   var activeTitleID: UInt32 = 0
   var pausedAtDate: Date?
@@ -83,17 +86,9 @@ final class EmulatorSession {
 
   // MARK: - Derived State
 
-  var hasActiveSession: Bool {
-    sessionState.isActiveSession
-  }
-
-  var isInExperienceMode: Bool {
-    hasActiveSession
-  }
-
-  var isHardwareSupported: Bool {
-    hardwareCapabilities != nil && hardwareFloorError == nil
-  }
+  var hasActiveSession: Bool { sessionState.isActiveSession }
+  var isInExperienceMode: Bool { hasActiveSession }
+  var isHardwareSupported: Bool { hardwareCapabilities != nil && hardwareFloorError == nil }
 
   var selectedGame: LibraryGameItem? {
     guard let selectedGameID else { return nil }
@@ -103,19 +98,15 @@ final class EmulatorSession {
   var filteredGames: [LibraryGameItem] {
     let base: [LibraryGameItem]
     switch selectedCollection {
-    case .allGames:
-      base = games
+    case .allGames: base = games
     case .recentlyPlayed:
       base =
         games
         .filter { $0.lastPlayedDate != nil }
         .sorted { ($0.lastPlayedDate ?? .distantPast) > ($1.lastPlayedDate ?? .distantPast) }
-    case .multiDisc:
-      base = games.filter(\.isMultiDisc)
-    case .customOverrides:
-      base = games.filter(\.hasUserOverride)
-    case .folder(let path):
-      base = games.filter { $0.sourceFolderPath == path }
+    case .multiDisc: base = games.filter(\.isMultiDisc)
+    case .customOverrides: base = games.filter(\.hasUserOverride)
+    case .folder(let path): base = games.filter { $0.sourceFolderPath == path }
     }
 
     let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -130,37 +121,19 @@ final class EmulatorSession {
 
   // MARK: - Live Bridge Readback Accessors
 
-  var bridgeEdramMode: EdramMode {
-    engineBox?.withHandle { $0.edramMode } ?? .auto
-  }
-
-  var bridgeReadbackMode: ReadbackMode {
-    engineBox?.withHandle { $0.readbackMode } ?? .auto
-  }
-
+  var bridgeEdramMode: EdramMode { engineBox?.withHandle { $0.edramMode } ?? .auto }
+  var bridgeReadbackMode: ReadbackMode { engineBox?.withHandle { $0.readbackMode } ?? .auto }
   var bridgeLicenseMask: UInt32 {
     engineBox?.withHandle { $0.licenseMask } ?? LicenseMaskOption.fullRetail.rawValue
   }
-
   var bridgeResolutionScale: ResolutionScaleOption {
     engineBox?.withHandle { $0.resolutionScale } ?? .scale1x
   }
-
-  var bridgeRumbleEnabled: Bool {
-    engineBox?.withHandle { $0.rumbleEnabled } ?? true
-  }
-
-  var bridgeAotCacheEnabled: Bool {
-    engineBox?.withHandle { $0.aotCacheEnabled } ?? true
-  }
-
-  var bridgeShaderCacheEnabled: Bool {
-    engineBox?.withHandle { $0.shaderCacheEnabled } ?? true
-  }
-
-  var bridgeNetworkMode: NetworkModeOption {
-    engineBox?.withHandle { $0.networkMode } ?? .offline
-  }
+  var bridgeRumbleEnabled: Bool { engineBox?.withHandle { $0.rumbleEnabled } ?? true }
+  var bridgeAotCacheEnabled: Bool { engineBox?.withHandle { $0.aotCacheEnabled } ?? true }
+  var bridgeShaderCacheEnabled: Bool { engineBox?.withHandle { $0.shaderCacheEnabled } ?? true }
+  var bridgeNetworkMode: NetworkModeOption { engineBox?.withHandle { $0.networkMode } ?? .offline }
+  var discSwapGeneration: UInt64 { engineBox?.withHandle { $0.discSwapGeneration } ?? 0 }
 
   // MARK: - Lifecycle
 
@@ -207,9 +180,7 @@ final class EmulatorSession {
     engineBox?.callbackBridge.clearHandlers()
   }
 
-  /// Non-blocking @MainActor teardown: detaches CAMetalLayer strictly on main thread, clears
-  /// callbacks, and destroys the engine box off @MainActor so UI never stalls (CRIT-1, CRIT-2, CRIT-3).
-  func shutdown() {
+  private func detachAndTakeEngineBoxForTeardown() -> EngineSessionBox? {
     telemetryTask?.cancel()
     telemetryTask = nil
     scanTask?.cancel()
@@ -221,38 +192,26 @@ final class EmulatorSession {
     sessionGeneration &+= 1
     isPausedOverlayMounted = false
     isPerfHudMounted = false
+    activeDiscPath = nil
     activeMetalLayer = nil
     sessionState = .idle
-
-    guard let box = engineBox else { return }
+    guard let box = engineBox else { return nil }
     engineBox = nil
     box.callbackBridge.clearHandlers()
     _ = box.withHandle { $0.detachMetalLayer() }
-    Task.detached(priority: .utility) {
-      box.teardownSync()
-    }
+    return box
+  }
+
+  /// Non-blocking @MainActor teardown: detaches CAMetalLayer strictly on main thread, clears
+  /// callbacks, and destroys the engine box off @MainActor so UI never stalls (CRIT-1, CRIT-2, CRIT-3).
+  func shutdown() {
+    guard let box = detachAndTakeEngineBoxForTeardown() else { return }
+    Task.detached(priority: .utility) { box.teardownSync() }
   }
 
   /// Synchronous cooperative teardown for `NSApplicationDelegate.applicationWillTerminate` (HIGH-3).
   func shutdownSynchronously() {
-    telemetryTask?.cancel()
-    telemetryTask = nil
-    scanTask?.cancel()
-    scanTask = nil
-    lifecycleTask?.cancel()
-    lifecycleTask = nil
-    cacheFootprintTask?.cancel()
-    cacheFootprintTask = nil
-    sessionGeneration &+= 1
-    isPausedOverlayMounted = false
-    isPerfHudMounted = false
-    activeMetalLayer = nil
-    sessionState = .idle
-
-    guard let box = engineBox else { return }
-    engineBox = nil
-    box.callbackBridge.clearHandlers()
-    _ = box.withHandle { $0.detachMetalLayer() }
+    guard let box = detachAndTakeEngineBoxForTeardown() else { return }
     box.teardownSync()
   }
 
@@ -315,17 +274,9 @@ extension EmulatorSession {
     fallbackTitle: String? = nil
   ) {
     guard isHardwareSupported else { return }
-    if engineBox == nil {
-      initializeEngine()
-    }
+    if engineBox == nil { initializeEngine() }
     guard let box = engineBox else { return }
-
-    prepareForLaunch(
-      path: path,
-      xexRelativePath: xexRelativePath,
-      titleID: titleID,
-      fallbackTitle: fallbackTitle
-    )
+    prepareForLaunch(path: path, xexRelativePath: xexRelativePath, titleID: titleID, fallbackTitle: fallbackTitle)
 
     sessionGeneration &+= 1
     let gen = sessionGeneration
@@ -352,11 +303,7 @@ extension EmulatorSession {
               patchesDir: patchesDir
             )
           }
-          return handle.launchTitleAsync(
-            path: path,
-            profilesDir: profilesDir,
-            patchesDir: patchesDir
-          )
+          return handle.launchTitleAsync(path: path, profilesDir: profilesDir, patchesDir: patchesDir)
         } ?? false
 
       guard self.sessionGeneration == gen else { return }
@@ -372,6 +319,7 @@ extension EmulatorSession {
   ) {
     errorBannerMessage = nil
     activePackagePath = path
+    activeDiscPath = path
     activeXexRelativePath = xexRelativePath
     if let titleID, titleID != 0 {
       activeTitleID = titleID
@@ -394,6 +342,7 @@ extension EmulatorSession {
         "Could not boot '\(name)' — verify the package exists and is readable."
       sessionState = .idle
       activePackagePath = nil
+      activeDiscPath = nil
       activeXexRelativePath = nil
       return
     }
@@ -471,6 +420,7 @@ extension EmulatorSession {
     pausedAtDate = nil
     sessionState = .idle
     activePackagePath = nil
+    activeDiscPath = nil
     activeXexRelativePath = nil
     activeTitleID = 0
     sessionGeneration &+= 1
@@ -493,6 +443,63 @@ extension EmulatorSession {
       self.refreshTelemetry()
       self.refreshCacheFootprintAsync()
     }
+  }
+
+  @MainActor
+  func swapDisc(url: URL) {
+    guard hasActiveSession, let box = engineBox else {
+      errorBannerMessage = "Cannot swap disc when no game session is active."
+      return
+    }
+    let resolvedPath = url.standardizedFileURL.path
+    let outcome: Result<Void, EngineBridgeError>? = box.withHandle { handle in
+      do {
+        try handle.swapDisc(path: resolvedPath)
+        return .success(())
+      } catch let bridgeError as EngineBridgeError {
+        return .failure(bridgeError)
+      } catch {
+        return .failure(.bridgeCallFailed(operation: "Swap Disc", message: error.localizedDescription))
+      }
+    }
+    guard let outcome else {
+      errorBannerMessage = EngineBridgeError.engineUnavailable.localizedDescription
+      return
+    }
+    switch outcome {
+    case .success:
+      errorBannerMessage = nil
+      activeDiscPath = resolvedPath
+      if !isPausedOverlayMounted {
+        requestViewportFocus()
+      }
+      refreshTelemetry()
+    case .failure(let error):
+      errorBannerMessage = error.localizedDescription
+    }
+  }
+
+  func promptAndSwapDisc() {
+    guard hasActiveSession else { return }
+    let panel = NSOpenPanel()
+    panel.title = "Swap Xbox 360 Disc"
+    panel.message =
+      "Choose replacement disc (.iso, .zar, STFS/GOD file, or extracted disc folder). Mounted read-only."
+    panel.prompt = "Swap Disc"
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = true
+    panel.allowsMultipleSelection = false
+    if let currentPath = activeDiscPath ?? activePackagePath {
+      panel.directoryURL = URL(fileURLWithPath: currentPath).deletingLastPathComponent()
+    }
+    var allowedTypes: [UTType] = [.folder, .data]
+    if let isoType = UTType(filenameExtension: "iso") { allowedTypes.append(isoType) }
+    if let xisoType = UTType(filenameExtension: "xiso") { allowedTypes.append(xisoType) }
+    if let zarType = UTType(filenameExtension: "zar") { allowedTypes.append(zarType) }
+    panel.allowedContentTypes = allowedTypes
+    // Standard modal NSOpenPanel; ZERO NSGlassEffectView / .glassEffect() mounted onto gameplay viewport.
+    guard panel.runModal() == .OK, let selectedURL = panel.url else { return }
+    swapDisc(url: selectedURL)
   }
 
   func togglePerfHud() {

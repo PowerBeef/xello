@@ -368,11 +368,18 @@ HostTierDefaults RecommendHostTierDefaults(const HostCapabilityProbe& probe,
   const std::uint32_t total_cores =
       (probe.total_physical_cpus > 0U) ? probe.total_physical_cpus : (high_perf_cores + eff_cores);
 
-  // Texture residency budget scales with unified memory capacity (8 GiB vs 16 GiB vs 24+ GiB).
-  if (constrained_8gib) {
+  // Texture residency budget scales with unified memory capacity so 16 GiB UMA Macs sustain
+  // <= 3.5 GiB total process RSS (512 MiB guest RAM + 384 MiB eDRAM + 128 MiB JIT + 1.5 GiB tex):
+  //   < 16 GiB   ->  768 MiB
+  //   16..23 GiB -> 1536 MiB (1.5 GiB)
+  //   24..31 GiB -> 2048 MiB (2.0 GiB)
+  //   >= 32 GiB  -> 3072 MiB (3.0 GiB)
+  if (ram_bytes > 0ULL && ram_bytes < 16ULL * k_gib) {
     out.texture_cache_budget_mib = 768ULL;
-  } else if (spacious_24gib_plus) {
+  } else if (ram_bytes >= 32ULL * k_gib) {
     out.texture_cache_budget_mib = 3072ULL;
+  } else if (ram_bytes >= 24ULL * k_gib) {
+    out.texture_cache_budget_mib = 2048ULL;
   } else {
     out.texture_cache_budget_mib = 1536ULL;
   }

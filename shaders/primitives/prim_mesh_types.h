@@ -108,6 +108,7 @@ XELLO_CONSTEXPR XELLO_U32 k_prim_flag_per_vertex_psize = 1U << 6U;
 XELLO_CONSTEXPR XELLO_U32 k_prim_flag_flip_viewport_y = 1U << 7U;
 XELLO_CONSTEXPR XELLO_U32 k_prim_flag_output_uv_as_color = 1U << 8U;
 XELLO_CONSTEXPR XELLO_U32 k_prim_flag_apply_viewport_xform = 1U << 9U;
+XELLO_CONSTEXPR XELLO_U32 k_prim_flag_provoking_vtx_last = 1U << 10U;
 
 // TessPatchParams::patch_topology
 XELLO_CONSTEXPR XELLO_U32 k_tess_topo_triangle = 0U;

@@ -11,11 +11,13 @@
 
 #include <CommonCrypto/CommonDigest.h>
 #include <dispatch/dispatch.h>
+#include <pthread/qos.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -546,12 +548,10 @@ void PushLatencySample(std::vector<double>& ring, std::size_t& cursor, double ms
   ++cursor;
 }
 
-[[nodiscard]] bool FlushSerializerToPathAtomic(id<MTL4PipelineDataSetSerializer> serializer,
-                                               const std::filesystem::path& output_path,
-                                               std::string_view gpu_family_tag,
-                                               std::atomic<std::uint64_t>& tmp_seq,
-                                               std::uint64_t* out_bytes_written,
-                                               std::string* error_out) {
+[[nodiscard]] bool FlushSerializerToPathAtomic(
+    id<MTL4PipelineDataSetSerializer> serializer, std::shared_mutex* serializer_mutex,
+    const std::filesystem::path& output_path, std::string_view gpu_family_tag,
+    std::atomic<std::uint64_t>& tmp_seq, std::uint64_t* out_bytes_written, std::string* error_out) {
   if (serializer == nil || output_path.empty()) {
     if (error_out != nullptr) {
       *error_out = "Serializer is nil or archive output path is empty";
@@ -585,7 +585,15 @@ void PushLatencySample(std::vector<double>& ring, std::size_t& cursor, double ms
     NSString* ns_tmp_path = [NSString stringWithUTF8String:tmp_path.string().c_str()];
     NSURL* tmp_url = [NSURL fileURLWithPath:ns_tmp_path];
     NSError* error = nil;
-    const BOOL serialized = [serializer serializeAsArchiveAndFlushToURL:tmp_url error:&error];
+    BOOL serialized = NO;
+    // Hold exclusive serializer lock ONLY across the in-memory serializer harvest snapshot —
+    // never across directory creation, SHA-256 disk readback, POSIX rename, or .xmeta sidecar I/O.
+    if (serializer_mutex != nullptr) {
+      std::unique_lock serializer_lock(*serializer_mutex);
+      serialized = [serializer serializeAsArchiveAndFlushToURL:tmp_url error:&error];
+    } else {
+      serialized = [serializer serializeAsArchiveAndFlushToURL:tmp_url error:&error];
+    }
     if (serialized == NO) {
       std::error_code rm_ec;
       std::filesystem::remove(tmp_path, rm_ec);
@@ -1034,6 +1042,41 @@ struct ShaderVariantKeyHash {
   return mask;
 }
 
+struct MaskedInterpolatorQualifiers {
+  std::uint16_t flat_mask = 0U;
+  std::uint16_t centroid_mask = 0U;
+};
+
+[[nodiscard]] constexpr MaskedInterpolatorQualifiers MaskQualifiersForPixelShader(
+    const ucode::ShaderMetadata& ps_metadata, bool param_gen_enable, std::uint8_t param_gen_pos,
+    std::uint16_t raw_flat_mask, std::uint16_t raw_centroid_mask) noexcept {
+  const std::uint32_t param_gen_excl =
+      (param_gen_enable && param_gen_pos < ucode::max_interpolators)
+          ? (~(1U << static_cast<std::uint32_t>(param_gen_pos)) & 0xFFFFU)
+          : 0xFFFFU;
+  const std::uint32_t active_ps_mask =
+      static_cast<std::uint32_t>(ps_metadata.interpolator_mask) & param_gen_excl;
+  const std::uint32_t flat = static_cast<std::uint32_t>(raw_flat_mask) & active_ps_mask;
+  const std::uint32_t centroid =
+      static_cast<std::uint32_t>(raw_centroid_mask) & active_ps_mask & (~flat & 0xFFFFU);
+  return MaskedInterpolatorQualifiers{
+      .flat_mask = static_cast<std::uint16_t>(flat),
+      .centroid_mask = static_cast<std::uint16_t>(centroid),
+  };
+}
+
+constexpr std::uint64_t k_hitch_threshold_ns = 100'000'000ULL;  // 100.0 ms
+
+void DispatchDetachedUtilityBlock(dispatch_queue_t queue, dispatch_block_t body) {
+  dispatch_block_t qos_block =
+      dispatch_block_create_with_qos_class(DISPATCH_BLOCK_DETACHED, QOS_CLASS_UTILITY, 0, body);
+  if (qos_block != nullptr) {
+    dispatch_async(queue, qos_block);
+  } else {
+    dispatch_async(queue, body);
+  }
+}
+
 struct CompiledShaderEntry {
   std::uint64_t hash = 0U;
   ShaderType type = ShaderType::kVertex;
@@ -1371,19 +1414,23 @@ struct PipelineCache::Impl {
   dispatch_queue_t flush_queue = nil;
   dispatch_group_t flush_group = nil;
   std::atomic<bool> shutting_down{false};
+  std::atomic<bool> async_flush_in_flight{false};
   std::atomic<std::uint64_t> specialization_generation{0U};
   std::atomic<std::uint64_t> pending_specializations{0U};
+  std::atomic<std::uint32_t> last_worker_qos_class{0U};
   mutable std::atomic<std::uint64_t> flush_tmp_seq{0U};
   std::uint64_t cache_generation = 0U;
 
   // Lock ordering invariant: flush_mutex -> compiler_serializer_mutex -> mutex.
   // Apple Metal 4.1's MTL4PipelineDataSetSerializer mutates internal _MTLBinaryArchive state
   // unsafely if serializeAsArchiveAndFlushToURL: runs concurrently with any MTL4Compiler call
-  // harvesting into that serializer. Compiles take shared_lock (preserving parallel compilation
-  // across E-core/P-core threads) while archive flushes take unique_lock to quiesce compiles.
+  // harvesting into that serializer. Warm in-memory PSO/shader hits take ONLY shared_lock(mutex)
+  // with atomic hit counters, and warm on-disk MTL4Archive binary hits resolve directly via
+  // [MTL4Archive newRenderPipelineStateWithDescriptor:error:] with ZERO compiler_serializer_mutex
+  // acquisition so render threads never stall behind E-core specialization or archive flushes.
   mutable std::mutex flush_mutex;
   mutable std::shared_mutex compiler_serializer_mutex;
-  mutable std::mutex mutex;
+  mutable std::shared_mutex mutex;
   std::unordered_map<std::uint64_t, CompiledShaderEntry> shaders;
   std::unordered_map<ShaderVariantKey, CompiledShaderEntry, ShaderVariantKeyHash> shader_variants;
   std::unordered_map<PsVariantKey, CompiledShaderEntry, PsVariantKeyHash> ps_blend_variants;
@@ -1405,7 +1452,8 @@ struct PipelineCache::Impl {
   bool archive_enabled = false;
   bool archive_loaded = false;
   double archive_load_ms = 0.0;
-  mutable std::uint64_t archive_lookup_enabled_compiles = 0U;
+  mutable std::atomic<std::uint64_t> archive_lookup_enabled_compiles{0U};
+  mutable std::atomic<std::uint64_t> archive_binary_hits{0U};
   mutable std::uint64_t archive_flush_count = 0U;
   mutable std::uint64_t archive_bytes_on_disk = 0U;
   std::uint64_t archive_corrupt_recoveries = 0U;
@@ -1413,19 +1461,33 @@ struct PipelineCache::Impl {
   std::uint64_t pipelines_harvested_in_serializer = 0U;
   mutable std::uint64_t pipelines_harvested_at_last_flush = 0U;
 
-  // Compile telemetry.
+  // Compile & hitch telemetry (atomic hot-path counters so shared_lock warm hits stay lock-free).
   std::uint64_t compiled_shaders = 0U;
   std::uint64_t compiled_unspecialized_psos = 0U;
   std::uint64_t specialized_pso_count = 0U;
   std::uint64_t compiled_rov_psos = 0U;
   std::uint64_t compiled_compute_memexport_psos = 0U;
   std::uint64_t compiled_guest_mesh_psos = 0U;
-  std::uint64_t cache_hits = 0U;
+  mutable std::atomic<std::uint64_t> cache_hits{0U};
   std::uint64_t compile_failures = 0U;
+  std::atomic<std::uint64_t> max_get_or_create_ns{0U};
+  std::atomic<std::uint64_t> hitches_gt_100ms{0U};
+  std::atomic<std::uint64_t> async_specializations_completed{0U};
   std::vector<double> library_compile_ms;
   std::size_t library_compile_cursor = 0U;
   std::vector<double> cold_pso_compile_ms;
   std::size_t cold_pso_compile_cursor = 0U;
+
+  void RecordGetOrCreateLatencyNs(std::uint64_t elapsed_ns) noexcept {
+    std::uint64_t prev = max_get_or_create_ns.load(std::memory_order_relaxed);
+    while (elapsed_ns > prev &&
+           !max_get_or_create_ns.compare_exchange_weak(prev, elapsed_ns, std::memory_order_relaxed,
+                                                       std::memory_order_relaxed)) {
+    }
+    if (elapsed_ns > k_hitch_threshold_ns) {
+      hitches_gt_100ms.fetch_add(1U, std::memory_order_relaxed);
+    }
+  }
 
   struct CompilerBundle {
     id<MTL4Compiler> compiler = nil;
@@ -1598,8 +1660,10 @@ bool PipelineCache::Initialize(Metal4Context* context, const PipelineCacheConfig
     impl_->context = context;
     impl_->config = config;
     impl_->shutting_down.store(false, std::memory_order_release);
+    impl_->async_flush_in_flight.store(false, std::memory_order_release);
     impl_->specialization_generation.store(0U, std::memory_order_relaxed);
     impl_->pending_specializations.store(0U, std::memory_order_relaxed);
+    impl_->last_worker_qos_class.store(0U, std::memory_order_relaxed);
     impl_->gpu_family_tag = DetectDeviceGpuFamilyTag(device);
 
     const bool enable_serializer = config.enable_pipeline_serializer && IsShaderCacheEnabled();
@@ -1607,6 +1671,12 @@ bool PipelineCache::Initialize(Metal4Context* context, const PipelineCacheConfig
     impl_->archive_loaded = false;
     impl_->archive_load_ms = 0.0;
     impl_->archive_bytes_on_disk = 0U;
+    impl_->archive_lookup_enabled_compiles.store(0U, std::memory_order_relaxed);
+    impl_->archive_binary_hits.store(0U, std::memory_order_relaxed);
+    impl_->cache_hits.store(0U, std::memory_order_relaxed);
+    impl_->max_get_or_create_ns.store(0U, std::memory_order_relaxed);
+    impl_->hitches_gt_100ms.store(0U, std::memory_order_relaxed);
+    impl_->async_specializations_completed.store(0U, std::memory_order_relaxed);
     impl_->archive_path_str.clear();
     impl_->active_title_id = 0U;
     impl_->active_archive_path.clear();
@@ -1734,6 +1804,7 @@ void PipelineCache::Shutdown() {
     impl_->archive_loaded = false;
     impl_->archive_load_ms = 0.0;
     impl_->archive_bytes_on_disk = 0U;
+    impl_->async_flush_in_flight.store(false, std::memory_order_release);
     impl_->pipelines_harvested_in_serializer = 0U;
     impl_->pipelines_harvested_at_last_flush = 0U;
     impl_->shaders.reserve(256U);
@@ -1827,7 +1898,7 @@ ShaderCompileResult PipelineCache::GetOrCompileShader(std::span<const std::uint3
 
   id<MTL4Compiler> compiler = nil;
   {
-    std::scoped_lock lock(impl_->mutex);
+    std::shared_lock lock(impl_->mutex);
     if (!impl_->initialized || impl_->compiler == nil) {
       res.error_message = "PipelineCache is not initialized";
       return res;
@@ -1845,7 +1916,7 @@ ShaderCompileResult PipelineCache::GetOrCompileShader(std::span<const std::uint3
     }
 
     if (cached_entry != nullptr) {
-      ++impl_->cache_hits;
+      impl_->cache_hits.fetch_add(1U, std::memory_order_relaxed);
       res.ok = true;
       res.cache_hit = true;
       res.entry_point_name = cached_entry->entry_point_name;
@@ -1959,14 +2030,14 @@ ShaderCompileResult PipelineCache::RegisterMsl4Shader(std::uint64_t shader_hash,
 
   id<MTL4Compiler> compiler = nil;
   {
-    std::scoped_lock lock(impl_->mutex);
+    std::shared_lock lock(impl_->mutex);
     if (!impl_->initialized || impl_->compiler == nil) {
       res.error_message = "PipelineCache is not initialized";
       return res;
     }
     compiler = impl_->compiler;
     if (const auto it = impl_->shaders.find(shader_hash); it != impl_->shaders.end()) {
-      ++impl_->cache_hits;
+      impl_->cache_hits.fetch_add(1U, std::memory_order_relaxed);
       res.ok = true;
       res.cache_hit = true;
       res.entry_point_name = it->second.entry_point_name;
@@ -2027,13 +2098,13 @@ ShaderCompileResult PipelineCache::RegisterMsl4Shader(std::uint64_t shader_hash,
 }
 
 bool PipelineCache::HasShader(std::uint64_t shader_hash) const noexcept {
-  std::scoped_lock lock(impl_->mutex);
+  std::shared_lock lock(impl_->mutex);
   return impl_->shaders.contains(shader_hash);
 }
 
 std::optional<ucode::ShaderMetadata> PipelineCache::FindShaderMetadata(
     std::uint64_t shader_hash) const {
-  std::scoped_lock lock(impl_->mutex);
+  std::shared_lock lock(impl_->mutex);
   const auto it = impl_->shaders.find(shader_hash);
   if (it != impl_->shaders.end()) {
     return it->second.metadata;
@@ -2043,7 +2114,7 @@ std::optional<ucode::ShaderMetadata> PipelineCache::FindShaderMetadata(
 
 ucode::MemExportEmitInfo PipelineCache::FindShaderMemExportInfo(
     std::uint64_t shader_hash) const noexcept {
-  std::scoped_lock lock(impl_->mutex);
+  std::shared_lock lock(impl_->mutex);
   if (const auto it = impl_->shaders.find(shader_hash); it != impl_->shaders.end()) {
     return it->second.memexport_info;
   }
@@ -2057,7 +2128,7 @@ ucode::MemExportEmitInfo PipelineCache::FindShaderMemExportInfo(
 
 std::vector<ucode::RgbVFetchBinding> PipelineCache::FindRgbVFetchBindings(
     std::uint64_t shader_hash) const {
-  std::scoped_lock lock(impl_->mutex);
+  std::shared_lock lock(impl_->mutex);
   const auto it = impl_->shaders.find(shader_hash);
   return (it != impl_->shaders.end()) ? it->second.rgb_vfetch_bindings
                                       : std::vector<ucode::RgbVFetchBinding>{};
@@ -2069,6 +2140,22 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
     result.error_message = "PipelineCache is not initialized";
     return result;
   }
+
+  const auto call_t0 = std::chrono::steady_clock::now();
+  struct ScopedLatencyGuard {
+    Impl* impl = nullptr;
+    std::chrono::steady_clock::time_point t0{};
+    bool armed = false;
+    ~ScopedLatencyGuard() {
+      if (armed && impl != nullptr) {
+        const auto ns =
+            static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                           std::chrono::steady_clock::now() - t0)
+                                           .count());
+        impl->RecordGetOrCreateLatencyNs(ns);
+      }
+    }
+  } latency_guard{.impl = impl_.get(), .t0 = call_t0, .armed = true};
 
   const std::uint8_t active_mask =
       (key.rasterization_enabled && !key.depth_only_pass)
@@ -2087,7 +2174,7 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
   const std::uint16_t packed_modes =
       key.rov_edram_mode ? 0U : PackBlendModesKey(effective_blend_modes, active_mask);
 
-  const BasePipelineKey base_key{
+  BasePipelineKey base_key{
       .vs_hash = key.vs_hash,
       .ps_hash = key.rasterization_enabled ? key.ps_hash : 0U,
       .color_target_mask = key.color_target_mask,
@@ -2118,12 +2205,15 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
   std::uint64_t base_handle = 0U;
   CompiledShaderEntry vs_copy{};
   CompiledShaderEntry ps_copy{};
+  std::uint16_t eff_flat_mask = key.interpolator_flat_mask;
+  std::uint16_t eff_centroid_mask = key.interpolator_centroid_mask;
   bool has_ps = false;
   bool need_ps_blend_variant = false;
   bool need_ps_rov_variant = false;
   bool need_vs_void_memexport_variant = false;
   bool need_vs_custom_variant = false;
   bool need_schedule_spec = false;
+  bool want_schedule_spec_on_base_hit = false;
   bool has_any_hw_blend_rt = false;
   bool all_hw_blend_write_masks_full = true;
   bool build_direct_specialized = false;
@@ -2131,6 +2221,7 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
   std::string vs_compat_entry_point;
 
   id<MTL4Compiler> active_compiler = nil;
+  id<MTL4Archive> active_lookup_archive = nil;
   MTL4CompilerTaskOptions* active_task_options = nil;
   dispatch_queue_t spec_queue = nil;
   dispatch_group_t spec_group = nil;
@@ -2138,19 +2229,21 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
   std::uint64_t captured_gen = 0U;
 
   {
-    std::scoped_lock lock(impl_->mutex);
+    std::shared_lock lock(impl_->mutex);
     if (!impl_->initialized || impl_->compiler == nil) {
+      latency_guard.armed = false;
       result.error_message = "PipelineCache is not initialized";
       return result;
     }
     active_compiler = impl_->compiler;
+    active_lookup_archive = impl_->lookup_archive;
     active_task_options = impl_->task_options;
     captured_gen = impl_->cache_generation;
 
-    // Fast path 1: specialized PSO already compiled and ready.
+    // Fast path 1: specialized PSO already compiled and ready (reader-only shared_lock + atomic!).
     if (const auto spec_it = impl_->specialized_psos.find(key);
         spec_it != impl_->specialized_psos.end()) {
-      ++impl_->cache_hits;
+      impl_->cache_hits.fetch_add(1U, std::memory_order_relaxed);
       result.ok = true;
       result.cache_hit = true;
       result.is_specialized = true;
@@ -2206,6 +2299,17 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
     }
 
     if (key.rasterization_enabled) {
+      const auto base_ps_it = impl_->shaders.find(key.ps_hash);
+      if (base_ps_it != impl_->shaders.end()) {
+        const MaskedInterpolatorQualifiers mq = MaskQualifiersForPixelShader(
+            base_ps_it->second.metadata, key.param_gen_enable, key.param_gen_pos,
+            key.interpolator_flat_mask, key.interpolator_centroid_mask);
+        eff_flat_mask = mq.flat_mask;
+        eff_centroid_mask = mq.centroid_mask;
+        base_key.interpolator_flat_mask = eff_flat_mask;
+        base_key.interpolator_centroid_mask = eff_centroid_mask;
+      }
+
       if (key.rov_edram_mode) {
         ucode::EmitOptions rov_opts{};
         rov_opts.rov_edram_mode = true;
@@ -2213,38 +2317,35 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
         rov_opts.param_gen_pos =
             key.param_gen_enable ? key.param_gen_pos : static_cast<std::uint8_t>(0U);
         rov_opts.ps_point_sprite_coord_input = key.ps_point_sprite_coord_input;
-        rov_opts.interpolator_flat_mask = key.interpolator_flat_mask;
-        rov_opts.interpolator_centroid_mask = key.interpolator_centroid_mask;
+        rov_opts.interpolator_flat_mask = eff_flat_mask;
+        rov_opts.interpolator_centroid_mask = eff_centroid_mask;
         const ShaderVariantKey rov_vkey = MakeShaderVariantKey(key.ps_hash, rov_opts);
         if (const auto rvit = impl_->shader_variants.find(rov_vkey);
             rvit != impl_->shader_variants.end()) {
           ps_ptr = &rvit->second;
           has_ps = true;
-        } else if (const auto ps_it = impl_->shaders.find(key.ps_hash);
-                   ps_it != impl_->shaders.end()) {
-          ps_ptr = &ps_it->second;
+        } else if (base_ps_it != impl_->shaders.end()) {
+          ps_ptr = &base_ps_it->second;
           has_ps = true;
           need_ps_rov_variant =
               (!ps_ptr->uses_rov_edram || key.param_gen_enable || key.ps_point_sprite_coord_input ||
-               key.interpolator_flat_mask != 0U || key.interpolator_centroid_mask != 0U) &&
+               eff_flat_mask != 0U || eff_centroid_mask != 0U) &&
               !ps_ptr->raw_dwords.empty();
         } else {
           result.error_message = "Pixel shader not compiled in PipelineCache";
           return result;
         }
       } else {
-        const auto ps_it = impl_->shaders.find(key.ps_hash);
-        if (ps_it == impl_->shaders.end()) {
+        if (base_ps_it == impl_->shaders.end()) {
           result.error_message = "Pixel shader not compiled in PipelineCache";
           return result;
         }
-        ps_ptr = &ps_it->second;
+        ps_ptr = &base_ps_it->second;
         has_ps = true;
 
         const bool needs_custom_ps_variant =
             (packed_modes != 0U || key.param_gen_enable || key.ps_point_sprite_coord_input ||
-             key.interpolator_flat_mask != 0U || key.interpolator_centroid_mask != 0U ||
-             key.dual_source_rt0);
+             eff_flat_mask != 0U || eff_centroid_mask != 0U || key.dual_source_rt0);
         if (needs_custom_ps_variant && !ps_ptr->raw_dwords.empty()) {
           const PsVariantKey pv_key{
               .ps_hash = key.ps_hash,
@@ -2253,8 +2354,8 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
               .param_gen_pos =
                   key.param_gen_enable ? key.param_gen_pos : static_cast<std::uint8_t>(0U),
               .ps_point_sprite_coord_input = key.ps_point_sprite_coord_input,
-              .interpolator_flat_mask = key.interpolator_flat_mask,
-              .interpolator_centroid_mask = key.interpolator_centroid_mask,
+              .interpolator_flat_mask = eff_flat_mask,
+              .interpolator_centroid_mask = eff_centroid_mask,
               .dual_source_rt0 = key.dual_source_rt0,
           };
           if (const auto pv_it = impl_->ps_blend_variants.find(pv_key);
@@ -2294,27 +2395,23 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
     if (!build_direct_specialized) {
       if (const auto base_it = impl_->unspecialized_psos.find(base_key);
           base_it != impl_->unspecialized_psos.end()) {
-        ++impl_->cache_hits;
+        impl_->cache_hits.fetch_add(1U, std::memory_order_relaxed);
         base_pso = base_it->second.pso;
         base_handle = base_it->second.handle;
         result.cache_hit = true;
-        if (impl_->config.enable_async_specialization && key.rasterization_enabled &&
-            !key.rov_edram_mode && has_any_hw_blend_rt &&
-            !impl_->in_flight_specializations.contains(key) &&
-            !impl_->shutting_down.load(std::memory_order_acquire) && impl_->utility_queue != nil &&
-            impl_->spec_group != nil) {
-          impl_->in_flight_specializations.insert(key);
-          spec_queue = impl_->utility_queue;
-          spec_group = impl_->spec_group;
-          captured_spec_gate = impl_->compiler_gate;
-          dispatch_group_enter(spec_group);
-          need_schedule_spec = true;
-        } else {
+        const bool can_schedule = impl_->config.enable_async_specialization &&
+                                  key.rasterization_enabled && !key.rov_edram_mode &&
+                                  has_any_hw_blend_rt &&
+                                  !impl_->in_flight_specializations.contains(key) &&
+                                  !impl_->shutting_down.load(std::memory_order_acquire) &&
+                                  impl_->utility_queue != nil && impl_->spec_group != nil;
+        if (!can_schedule) {
           result.ok = true;
           result.is_specialized = !has_any_hw_blend_rt;
           result.pipeline_handle = base_handle;
           return result;
         }
+        want_schedule_spec_on_base_hit = true;
         vs_copy = *vs_ptr;
         if (has_ps && ps_ptr != nullptr) {
           ps_copy = *ps_ptr;
@@ -2334,6 +2431,28 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
       if (has_ps && ps_ptr != nullptr) {
         ps_copy = *ps_ptr;
       }
+    }
+  }
+
+  if (want_schedule_spec_on_base_hit) {
+    std::unique_lock lock(impl_->mutex);
+    if (const auto spec_it = impl_->specialized_psos.find(key);
+        spec_it != impl_->specialized_psos.end()) {
+      result.ok = true;
+      result.is_specialized = true;
+      result.pipeline_handle = spec_it->second.handle;
+      return result;
+    }
+    if (impl_->initialized && !impl_->shutting_down.load(std::memory_order_acquire) &&
+        impl_->cache_generation == captured_gen &&
+        !impl_->in_flight_specializations.contains(key) && impl_->utility_queue != nil &&
+        impl_->spec_group != nil) {
+      impl_->in_flight_specializations.insert(key);
+      spec_queue = impl_->utility_queue;
+      spec_group = impl_->spec_group;
+      captured_spec_gate = impl_->compiler_gate;
+      dispatch_group_enter(spec_group);
+      need_schedule_spec = true;
     }
   }
 
@@ -2425,8 +2544,8 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
     rov_opts.param_gen_pos =
         key.param_gen_enable ? key.param_gen_pos : static_cast<std::uint8_t>(0U);
     rov_opts.ps_point_sprite_coord_input = key.ps_point_sprite_coord_input;
-    rov_opts.interpolator_flat_mask = key.interpolator_flat_mask;
-    rov_opts.interpolator_centroid_mask = key.interpolator_centroid_mask;
+    rov_opts.interpolator_flat_mask = eff_flat_mask;
+    rov_opts.interpolator_centroid_mask = eff_centroid_mask;
     const ucode::CompiledShader rebuilt_ps =
         ucode::CompileUcodeToMsl4(ps_copy.raw_dwords, ucode::ShaderType::kPixel, rov_opts);
     if (!rebuilt_ps.ok) {
@@ -2475,8 +2594,8 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
     prog_opts.param_gen_pos =
         key.param_gen_enable ? key.param_gen_pos : static_cast<std::uint8_t>(0U);
     prog_opts.ps_point_sprite_coord_input = key.ps_point_sprite_coord_input;
-    prog_opts.interpolator_flat_mask = key.interpolator_flat_mask;
-    prog_opts.interpolator_centroid_mask = key.interpolator_centroid_mask;
+    prog_opts.interpolator_flat_mask = eff_flat_mask;
+    prog_opts.interpolator_centroid_mask = eff_centroid_mask;
     prog_opts.dual_source_blend_rt0 = key.dual_source_rt0;
     const ucode::CompiledShader rebuilt_ps =
         ucode::CompileUcodeToMsl4(ps_copy.raw_dwords, ucode::ShaderType::kPixel, prog_opts);
@@ -2509,8 +2628,8 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
                   .param_gen_pos =
                       key.param_gen_enable ? key.param_gen_pos : static_cast<std::uint8_t>(0U),
                   .ps_point_sprite_coord_input = key.ps_point_sprite_coord_input,
-                  .interpolator_flat_mask = key.interpolator_flat_mask,
-                  .interpolator_centroid_mask = key.interpolator_centroid_mask,
+                  .interpolator_flat_mask = eff_flat_mask,
+                  .interpolator_centroid_mask = eff_centroid_mask,
                   .dual_source_rt0 = key.dual_source_rt0,
               },
               ps_copy);
@@ -2548,7 +2667,7 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
     const ShaderVariantKey compat_key = MakeShaderVariantKey(key.vs_hash, compat_opts);
     bool found_cached_compat = false;
     {
-      std::scoped_lock lock(impl_->mutex);
+      std::shared_lock lock(impl_->mutex);
       if (const auto cit = impl_->shader_variants.find(compat_key);
           cit != impl_->shader_variants.end()) {
         vs_copy = cit->second;
@@ -2597,9 +2716,20 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
       MTL4RenderPipelineDescriptor* desc =
           impl_->BuildPipelineDescriptor(vs_copy, has_ps ? &ps_copy : nullptr, key,
                                          /*unspecialized=*/compile_unspecialized);
-      const bool used_lookup_archive = (active_task_options != nil);
+      const bool used_lookup_archive =
+          (active_lookup_archive != nil) || (active_task_options != nil);
+      bool hit_warm_archive_binary = false;
       NSError* error = nil;
-      {
+      if (active_lookup_archive != nil) {
+        // Resolve directly from the thread-safe read-only MTL4Archive FIRST with zero
+        // compiler_serializer_mutex lock so warm archive binary hits never block behind E-core
+        // specialization or FlushTitleArchiveAsync().
+        base_pso = [active_lookup_archive newRenderPipelineStateWithDescriptor:desc error:nullptr];
+        if (base_pso != nil) {
+          hit_warm_archive_binary = true;
+        }
+      }
+      if (base_pso == nil) {
         std::shared_lock compiler_lock(impl_->compiler_serializer_mutex);
         base_pso = [active_compiler newRenderPipelineStateWithDescriptor:desc
                                                      compilerTaskOptions:active_task_options
@@ -2608,11 +2738,15 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
       const auto t1 = std::chrono::steady_clock::now();
       result.cold_compile_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
+      if (used_lookup_archive) {
+        impl_->archive_lookup_enabled_compiles.fetch_add(1U, std::memory_order_relaxed);
+      }
+      if (hit_warm_archive_binary) {
+        impl_->archive_binary_hits.fetch_add(1U, std::memory_order_relaxed);
+      }
+
       if (base_pso == nil) {
         std::scoped_lock lock(impl_->mutex);
-        if (used_lookup_archive) {
-          ++impl_->archive_lookup_enabled_compiles;
-        }
         ++impl_->compile_failures;
         result.error_message = (error != nil && error.localizedDescription != nil)
                                    ? std::string([error.localizedDescription UTF8String])
@@ -2624,10 +2758,7 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
       }
 
       std::scoped_lock lock(impl_->mutex);
-      if (used_lookup_archive) {
-        ++impl_->archive_lookup_enabled_compiles;
-      }
-      if (active_compiler == impl_->compiler) {
+      if (!hit_warm_archive_binary && active_compiler == impl_->compiler) {
         ++impl_->pipelines_harvested_in_serializer;
       }
       if (build_direct_specialized) {
@@ -2703,6 +2834,7 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
     Impl* raw_impl = impl_.get();
     id<MTLRenderPipelineState> captured_base = base_pso;
     id<MTL4Compiler> captured_compiler = active_compiler;
+    id<MTL4Archive> captured_lookup_archive = active_lookup_archive;
     MTL4CompilerTaskOptions* captured_task_options = active_task_options;
     dispatch_group_t captured_group = spec_group;
     std::shared_ptr<CompilerConcurrencyGate> captured_gate = std::move(captured_spec_gate);
@@ -2711,8 +2843,10 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
     CompiledShaderEntry captured_ps = std::move(ps_copy);
     const bool captured_has_ps = has_ps;
 
-    dispatch_async(spec_queue, ^{
+    DispatchDetachedUtilityBlock(spec_queue, ^{
       @autoreleasepool {
+        raw_impl->last_worker_qos_class.store(static_cast<std::uint32_t>(::qos_class_self()),
+                                              std::memory_order_relaxed);
         ScopedCompilerWorkerSlot worker_slot(captured_gate, raw_impl->shutting_down);
         if (worker_slot.acquired() && !raw_impl->shutting_down.load(std::memory_order_acquire)) {
           MTL4RenderPipelineDescriptor* spec_desc = raw_impl->BuildPipelineDescriptor(
@@ -2720,13 +2854,19 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
               /*unspecialized=*/false);
           NSError* spec_err = nil;
           id<MTLRenderPipelineState> spec_pso = nil;
-          const bool used_archive_lookup = (captured_task_options != nil);
-          {
+          const bool used_archive_lookup =
+              (captured_lookup_archive != nil) || (captured_task_options != nil);
+          bool hit_warm_archive_binary = false;
+          if (captured_lookup_archive != nil) {
+            spec_pso = [captured_lookup_archive newRenderPipelineStateWithDescriptor:spec_desc
+                                                                               error:nullptr];
+            if (spec_pso != nil) {
+              hit_warm_archive_binary = true;
+            }
+          }
+          if (spec_pso == nil) {
             std::shared_lock compiler_lock(raw_impl->compiler_serializer_mutex);
-            if (used_archive_lookup) {
-              // When a warm MTL4Archive is loaded, resolve the specialized PSO through
-              // lookupArchives first (preserving serializer capture) and fall back to
-              // specialization from captured_base if needed.
+            if (captured_task_options != nil) {
               spec_pso =
                   [captured_compiler newRenderPipelineStateWithDescriptor:spec_desc
                                                       compilerTaskOptions:captured_task_options
@@ -2740,14 +2880,17 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
                                                                  error:&spec_err];
             }
           }
-          std::scoped_lock lock(raw_impl->mutex);
           if (used_archive_lookup) {
-            ++raw_impl->archive_lookup_enabled_compiles;
+            raw_impl->archive_lookup_enabled_compiles.fetch_add(1U, std::memory_order_relaxed);
           }
+          if (hit_warm_archive_binary) {
+            raw_impl->archive_binary_hits.fetch_add(1U, std::memory_order_relaxed);
+          }
+          std::scoped_lock lock(raw_impl->mutex);
           raw_impl->in_flight_specializations.erase(captured_key);
           if (raw_impl->cache_generation == captured_gen) {
             if (spec_pso != nil) {
-              if (captured_compiler == raw_impl->compiler) {
+              if (!hit_warm_archive_binary && captured_compiler == raw_impl->compiler) {
                 ++raw_impl->pipelines_harvested_in_serializer;
               }
               const std::uint64_t handle = raw_impl->RegisterPipelineHandleLocked(spec_pso);
@@ -2758,6 +2901,7 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
                                                                    .vs_compat_entry_point = {},
                                                                });
               ++raw_impl->specialized_pso_count;
+              raw_impl->async_specializations_completed.fetch_add(1U, std::memory_order_relaxed);
               raw_impl->specialization_generation.fetch_add(1U, std::memory_order_release);
             } else {
               ++raw_impl->compile_failures;
@@ -2789,6 +2933,26 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
 ComputePipelineLookupResult PipelineCache::GetOrCreateComputeMemExportPipeline(
     std::uint64_t vs_hash) {
   ComputePipelineLookupResult result{};
+  if (!impl_->initialized || impl_->compiler == nil) {
+    result.error_message = "PipelineCache is not initialized";
+    return result;
+  }
+
+  const auto call_t0 = std::chrono::steady_clock::now();
+  struct ScopedLatencyGuard {
+    Impl* impl = nullptr;
+    std::chrono::steady_clock::time_point t0{};
+    bool armed = false;
+    ~ScopedLatencyGuard() {
+      if (armed && impl != nullptr) {
+        const auto ns =
+            static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                           std::chrono::steady_clock::now() - t0)
+                                           .count());
+        impl->RecordGetOrCreateLatencyNs(ns);
+      }
+    }
+  } latency_guard{.impl = impl_.get(), .t0 = call_t0, .armed = true};
 
   CompiledShaderEntry cs_entry{};
   bool have_cs_library = false;
@@ -2798,19 +2962,22 @@ ComputePipelineLookupResult PipelineCache::GetOrCreateComputeMemExportPipeline(
   const ShaderVariantKey cs_vkey = MakeShaderVariantKey(vs_hash, cs_key_opts);
 
   id<MTL4Compiler> active_compiler = nil;
+  id<MTL4Archive> active_lookup_archive = nil;
   MTL4CompilerTaskOptions* active_task_options = nil;
   {
-    std::scoped_lock lock(impl_->mutex);
+    std::shared_lock lock(impl_->mutex);
     if (!impl_->initialized || impl_->compiler == nil) {
+      latency_guard.armed = false;
       result.error_message = "PipelineCache is not initialized";
       return result;
     }
     active_compiler = impl_->compiler;
+    active_lookup_archive = impl_->lookup_archive;
     active_task_options = impl_->task_options;
 
     if (const auto pit = impl_->compute_memexport_psos.find(vs_hash);
         pit != impl_->compute_memexport_psos.end()) {
-      ++impl_->cache_hits;
+      impl_->cache_hits.fetch_add(1U, std::memory_order_relaxed);
       result.ok = true;
       result.cache_hit = true;
       result.pipeline_handle = pit->second.handle;
@@ -2891,10 +3058,17 @@ ComputePipelineLookupResult PipelineCache::GetOrCreateComputeMemExportPipeline(
     comp_desc.label = [NSString
         stringWithFormat:@"Xello-CSMemExpPSO-%016llX", static_cast<unsigned long long>(vs_hash)];
 
-    const bool used_lookup_archive = (active_task_options != nil);
+    const bool used_lookup_archive = (active_lookup_archive != nil) || (active_task_options != nil);
+    bool hit_warm_archive_binary = false;
     NSError* pso_err = nil;
     id<MTLComputePipelineState> pso = nil;
-    {
+    if (active_lookup_archive != nil) {
+      pso = [active_lookup_archive newComputePipelineStateWithDescriptor:comp_desc error:nullptr];
+      if (pso != nil) {
+        hit_warm_archive_binary = true;
+      }
+    }
+    if (pso == nil) {
       std::shared_lock compiler_lock(impl_->compiler_serializer_mutex);
       pso = [active_compiler newComputePipelineStateWithDescriptor:comp_desc
                                                compilerTaskOptions:active_task_options
@@ -2903,11 +3077,15 @@ ComputePipelineLookupResult PipelineCache::GetOrCreateComputeMemExportPipeline(
     const auto t1 = std::chrono::steady_clock::now();
     result.compile_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
+    if (used_lookup_archive) {
+      impl_->archive_lookup_enabled_compiles.fetch_add(1U, std::memory_order_relaxed);
+    }
+    if (hit_warm_archive_binary) {
+      impl_->archive_binary_hits.fetch_add(1U, std::memory_order_relaxed);
+    }
+
     if (pso == nil) {
       std::scoped_lock lock(impl_->mutex);
-      if (used_lookup_archive) {
-        ++impl_->archive_lookup_enabled_compiles;
-      }
       ++impl_->compile_failures;
       result.error_message =
           (pso_err != nil && pso_err.localizedDescription != nil)
@@ -2917,10 +3095,7 @@ ComputePipelineLookupResult PipelineCache::GetOrCreateComputeMemExportPipeline(
     }
 
     std::scoped_lock lock(impl_->mutex);
-    if (used_lookup_archive) {
-      ++impl_->archive_lookup_enabled_compiles;
-    }
-    if (active_compiler == impl_->compiler) {
+    if (!hit_warm_archive_binary && active_compiler == impl_->compiler) {
       ++impl_->pipelines_harvested_in_serializer;
     }
     const auto [it, inserted] = impl_->compute_memexport_psos.try_emplace(vs_hash);
@@ -2943,6 +3118,26 @@ ComputePipelineLookupResult PipelineCache::GetOrCreateComputeMemExportPipeline(
 RenderPipelineLookupResult PipelineCache::GetOrCreateGuestMeshPipeline(
     const RenderPipelineKey& key) {
   RenderPipelineLookupResult result{};
+  if (!impl_->initialized || impl_->compiler == nil) {
+    result.error_message = "PipelineCache is not initialized";
+    return result;
+  }
+
+  const auto call_t0 = std::chrono::steady_clock::now();
+  struct ScopedLatencyGuard {
+    Impl* impl = nullptr;
+    std::chrono::steady_clock::time_point t0{};
+    bool armed = false;
+    ~ScopedLatencyGuard() {
+      if (armed && impl != nullptr) {
+        const auto ns =
+            static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                           std::chrono::steady_clock::now() - t0)
+                                           .count());
+        impl->RecordGetOrCreateLatencyNs(ns);
+      }
+    }
+  } latency_guard{.impl = impl_.get(), .t0 = call_t0, .armed = true};
 
   const std::uint8_t active_mask =
       (key.rasterization_enabled && !key.depth_only_pass)
@@ -2968,28 +3163,33 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateGuestMeshPipeline(
   ShaderVariantKey mesh_vs_vkey{};
 
   id<MTL4Compiler> active_compiler = nil;
+  id<MTL4Archive> active_lookup_archive = nil;
   MTL4CompilerTaskOptions* active_task_options = nil;
   CompiledShaderEntry vs_mesh{};
   CompiledShaderEntry ps_copy{};
   std::vector<std::uint32_t> vs_raw_dwords;
+  std::uint16_t eff_flat_mask = key.interpolator_flat_mask;
+  std::uint16_t eff_centroid_mask = key.interpolator_centroid_mask;
   bool have_vs_mesh = false;
   bool has_ps = false;
   bool need_ps_variant = false;
   bool need_ps_rov_variant = false;
 
   {
-    std::scoped_lock lock(impl_->mutex);
+    std::shared_lock lock(impl_->mutex);
     if (!impl_->initialized || impl_->compiler == nil) {
+      latency_guard.armed = false;
       result.error_message = "PipelineCache is not initialized";
       return result;
     }
     mesh_vs_opts.use_rgb_texture_buffers_vfetch = impl_->config.enable_rgb_vfetch_texture_buffers;
     mesh_vs_vkey = MakeShaderVariantKey(key.vs_hash, mesh_vs_opts);
     active_compiler = impl_->compiler;
+    active_lookup_archive = impl_->lookup_archive;
     active_task_options = impl_->task_options;
 
     if (const auto pit = impl_->guest_mesh_psos.find(key); pit != impl_->guest_mesh_psos.end()) {
-      ++impl_->cache_hits;
+      impl_->cache_hits.fetch_add(1U, std::memory_order_relaxed);
       result.ok = true;
       result.cache_hit = true;
       result.is_specialized = true;
@@ -3010,6 +3210,15 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateGuestMeshPipeline(
     }
 
     if (key.rasterization_enabled) {
+      const auto base_ps_it = impl_->shaders.find(key.ps_hash);
+      if (base_ps_it != impl_->shaders.end()) {
+        const MaskedInterpolatorQualifiers mq = MaskQualifiersForPixelShader(
+            base_ps_it->second.metadata, key.param_gen_enable, key.param_gen_pos,
+            key.interpolator_flat_mask, key.interpolator_centroid_mask);
+        eff_flat_mask = mq.flat_mask;
+        eff_centroid_mask = mq.centroid_mask;
+      }
+
       if (key.rov_edram_mode) {
         ucode::EmitOptions rov_opts{};
         rov_opts.rov_edram_mode = true;
@@ -3017,38 +3226,35 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateGuestMeshPipeline(
         rov_opts.param_gen_pos =
             key.param_gen_enable ? key.param_gen_pos : static_cast<std::uint8_t>(0U);
         rov_opts.ps_point_sprite_coord_input = key.ps_point_sprite_coord_input;
-        rov_opts.interpolator_flat_mask = key.interpolator_flat_mask;
-        rov_opts.interpolator_centroid_mask = key.interpolator_centroid_mask;
+        rov_opts.interpolator_flat_mask = eff_flat_mask;
+        rov_opts.interpolator_centroid_mask = eff_centroid_mask;
         const ShaderVariantKey rov_vkey = MakeShaderVariantKey(key.ps_hash, rov_opts);
         if (const auto rvit = impl_->shader_variants.find(rov_vkey);
             rvit != impl_->shader_variants.end()) {
           ps_copy = rvit->second;
           has_ps = true;
-        } else if (const auto ps_it = impl_->shaders.find(key.ps_hash);
-                   ps_it != impl_->shaders.end()) {
-          ps_copy = ps_it->second;
+        } else if (base_ps_it != impl_->shaders.end()) {
+          ps_copy = base_ps_it->second;
           has_ps = true;
           need_ps_rov_variant =
               (!ps_copy.uses_rov_edram || key.param_gen_enable || key.ps_point_sprite_coord_input ||
-               key.interpolator_flat_mask != 0U || key.interpolator_centroid_mask != 0U) &&
+               eff_flat_mask != 0U || eff_centroid_mask != 0U) &&
               !ps_copy.raw_dwords.empty();
         } else {
           result.error_message = "Guest pixel shader not compiled in PipelineCache";
           return result;
         }
       } else {
-        const auto ps_it = impl_->shaders.find(key.ps_hash);
-        if (ps_it == impl_->shaders.end()) {
+        if (base_ps_it == impl_->shaders.end()) {
           result.error_message = "Guest pixel shader not compiled in PipelineCache";
           return result;
         }
-        ps_copy = ps_it->second;
+        ps_copy = base_ps_it->second;
         has_ps = true;
 
         const bool wants_ps_variant =
             (packed_modes != 0U || key.param_gen_enable || key.ps_point_sprite_coord_input ||
-             key.interpolator_flat_mask != 0U || key.interpolator_centroid_mask != 0U ||
-             key.dual_source_rt0);
+             eff_flat_mask != 0U || eff_centroid_mask != 0U || key.dual_source_rt0);
         if (wants_ps_variant && !ps_copy.raw_dwords.empty()) {
           const PsVariantKey pv_key{
               .ps_hash = key.ps_hash,
@@ -3057,8 +3263,8 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateGuestMeshPipeline(
               .param_gen_pos =
                   key.param_gen_enable ? key.param_gen_pos : static_cast<std::uint8_t>(0U),
               .ps_point_sprite_coord_input = key.ps_point_sprite_coord_input,
-              .interpolator_flat_mask = key.interpolator_flat_mask,
-              .interpolator_centroid_mask = key.interpolator_centroid_mask,
+              .interpolator_flat_mask = eff_flat_mask,
+              .interpolator_centroid_mask = eff_centroid_mask,
               .dual_source_rt0 = key.dual_source_rt0,
           };
           if (const auto pv_it = impl_->ps_blend_variants.find(pv_key);
@@ -3130,8 +3336,8 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateGuestMeshPipeline(
     rov_opts.param_gen_pos =
         key.param_gen_enable ? key.param_gen_pos : static_cast<std::uint8_t>(0U);
     rov_opts.ps_point_sprite_coord_input = key.ps_point_sprite_coord_input;
-    rov_opts.interpolator_flat_mask = key.interpolator_flat_mask;
-    rov_opts.interpolator_centroid_mask = key.interpolator_centroid_mask;
+    rov_opts.interpolator_flat_mask = eff_flat_mask;
+    rov_opts.interpolator_centroid_mask = eff_centroid_mask;
     const ucode::CompiledShader rebuilt_ps =
         ucode::CompileUcodeToMsl4(ps_copy.raw_dwords, ucode::ShaderType::kPixel, rov_opts);
     if (!rebuilt_ps.ok) {
@@ -3178,8 +3384,8 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateGuestMeshPipeline(
     ps_opts.param_gen_pos =
         key.param_gen_enable ? key.param_gen_pos : static_cast<std::uint8_t>(0U);
     ps_opts.ps_point_sprite_coord_input = key.ps_point_sprite_coord_input;
-    ps_opts.interpolator_flat_mask = key.interpolator_flat_mask;
-    ps_opts.interpolator_centroid_mask = key.interpolator_centroid_mask;
+    ps_opts.interpolator_flat_mask = eff_flat_mask;
+    ps_opts.interpolator_centroid_mask = eff_centroid_mask;
     ps_opts.dual_source_blend_rt0 = key.dual_source_rt0;
     const ucode::CompiledShader rebuilt_ps =
         ucode::CompileUcodeToMsl4(ps_copy.raw_dwords, ucode::ShaderType::kPixel, ps_opts);
@@ -3212,8 +3418,8 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateGuestMeshPipeline(
                   .param_gen_pos =
                       key.param_gen_enable ? key.param_gen_pos : static_cast<std::uint8_t>(0U),
                   .ps_point_sprite_coord_input = key.ps_point_sprite_coord_input,
-                  .interpolator_flat_mask = key.interpolator_flat_mask,
-                  .interpolator_centroid_mask = key.interpolator_centroid_mask,
+                  .interpolator_flat_mask = eff_flat_mask,
+                  .interpolator_centroid_mask = eff_centroid_mask,
                   .dual_source_rt0 = key.dual_source_rt0,
               },
               ps_copy);
@@ -3295,10 +3501,17 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateGuestMeshPipeline(
                                             static_cast<unsigned long long>(key.ps_hash),
                                             static_cast<unsigned long long>(state_hash)];
 
-    const bool used_lookup_archive = (active_task_options != nil);
+    const bool used_lookup_archive = (active_lookup_archive != nil) || (active_task_options != nil);
+    bool hit_warm_archive_binary = false;
     NSError* pso_err = nil;
     id<MTLRenderPipelineState> pso = nil;
-    {
+    if (active_lookup_archive != nil) {
+      pso = [active_lookup_archive newRenderPipelineStateWithDescriptor:desc error:nullptr];
+      if (pso != nil) {
+        hit_warm_archive_binary = true;
+      }
+    }
+    if (pso == nil) {
       std::shared_lock compiler_lock(impl_->compiler_serializer_mutex);
       pso = [active_compiler newRenderPipelineStateWithDescriptor:desc
                                               compilerTaskOptions:active_task_options
@@ -3307,11 +3520,15 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateGuestMeshPipeline(
     const auto t1 = std::chrono::steady_clock::now();
     result.cold_compile_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
+    if (used_lookup_archive) {
+      impl_->archive_lookup_enabled_compiles.fetch_add(1U, std::memory_order_relaxed);
+    }
+    if (hit_warm_archive_binary) {
+      impl_->archive_binary_hits.fetch_add(1U, std::memory_order_relaxed);
+    }
+
     if (pso == nil) {
       std::scoped_lock lock(impl_->mutex);
-      if (used_lookup_archive) {
-        ++impl_->archive_lookup_enabled_compiles;
-      }
       ++impl_->compile_failures;
       result.error_message =
           (pso_err != nil && pso_err.localizedDescription != nil)
@@ -3324,10 +3541,7 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateGuestMeshPipeline(
     }
 
     std::scoped_lock lock(impl_->mutex);
-    if (used_lookup_archive) {
-      ++impl_->archive_lookup_enabled_compiles;
-    }
-    if (active_compiler == impl_->compiler) {
+    if (!hit_warm_archive_binary && active_compiler == impl_->compiler) {
       ++impl_->pipelines_harvested_in_serializer;
     }
     const auto [it, inserted] = impl_->guest_mesh_psos.try_emplace(key);
@@ -3475,6 +3689,7 @@ void PipelineCache::CloseTitleArchive(bool flush_before_close) {
     std::unique_lock serializer_lock(impl_->compiler_serializer_mutex);
     std::scoped_lock lock(impl_->mutex);
     ++impl_->cache_generation;
+    impl_->async_flush_in_flight.store(false, std::memory_order_release);
     if (impl_->context != nullptr && impl_->context->impl() != nullptr) {
       auto* ctx_impl = impl_->context->impl();
       for (id<MTLRenderPipelineState> pso : impl_->handle_table) {
@@ -3527,7 +3742,7 @@ bool PipelineCache::FlushTitleArchiveSync(std::string* error_out) {
   std::uint64_t harvested_count = 0U;
   bool already_loaded = false;
   {
-    std::scoped_lock lock(impl_->mutex);
+    std::shared_lock lock(impl_->mutex);
     if (!impl_->initialized || !impl_->archive_enabled || impl_->serializer == nil ||
         impl_->active_archive_path.empty()) {
       if (error_out != nullptr) {
@@ -3554,12 +3769,9 @@ bool PipelineCache::FlushTitleArchiveSync(std::string* error_out) {
   }
 
   std::uint64_t bytes_written = 0U;
-  {
-    std::unique_lock serializer_lock(impl_->compiler_serializer_mutex);
-    if (!FlushSerializerToPathAtomic(ser, target_path, family_tag, impl_->flush_tmp_seq,
-                                     &bytes_written, error_out)) {
-      return false;
-    }
+  if (!FlushSerializerToPathAtomic(ser, &impl_->compiler_serializer_mutex, target_path, family_tag,
+                                   impl_->flush_tmp_seq, &bytes_written, error_out)) {
+    return false;
   }
 
   {
@@ -3586,12 +3798,15 @@ bool PipelineCache::FlushTitleArchiveAsync() {
   dispatch_queue_t q = nil;
   dispatch_group_t g = nil;
   {
-    std::scoped_lock lock(impl_->mutex);
+    std::shared_lock lock(impl_->mutex);
     if (impl_->shutting_down.load(std::memory_order_acquire) || !impl_->initialized ||
         !impl_->archive_enabled || impl_->serializer == nil || impl_->active_archive_path.empty() ||
         impl_->flush_queue == nil || impl_->flush_group == nil ||
         impl_->pipelines_harvested_in_serializer == 0U) {
       return false;
+    }
+    if (impl_->async_flush_in_flight.exchange(true, std::memory_order_acq_rel)) {
+      return true;
     }
     captured_ser = impl_->serializer;
     captured_path = impl_->active_archive_path;
@@ -3603,19 +3818,17 @@ bool PipelineCache::FlushTitleArchiveAsync() {
   }
 
   Impl* raw_impl = impl_.get();
-  dispatch_async(q, ^{
+  DispatchDetachedUtilityBlock(q, ^{
     @autoreleasepool {
       XELLO_SIGNPOST_SCOPE(xello::base::LogCategory::kGpu,
                            "metal4_pipeline_cache_async_archive_flush");
       std::scoped_lock flush_lock(raw_impl->flush_mutex);
+      raw_impl->async_flush_in_flight.store(false, std::memory_order_release);
       std::uint64_t bytes_written = 0U;
       std::string err;
-      bool flushed = false;
-      {
-        std::unique_lock serializer_lock(raw_impl->compiler_serializer_mutex);
-        flushed = FlushSerializerToPathAtomic(captured_ser, captured_path, captured_family,
-                                              raw_impl->flush_tmp_seq, &bytes_written, &err);
-      }
+      const bool flushed = FlushSerializerToPathAtomic(
+          captured_ser, &raw_impl->compiler_serializer_mutex, captured_path, captured_family,
+          raw_impl->flush_tmp_seq, &bytes_written, &err);
       if (flushed) {
         std::scoped_lock lock(raw_impl->mutex);
         ++raw_impl->archive_flush_count;
@@ -3638,27 +3851,31 @@ void PipelineCache::WaitForPendingArchiveFlushes() {
 }
 
 std::uint32_t PipelineCache::ActiveTitleId() const noexcept {
-  std::scoped_lock lock(impl_->mutex);
+  std::shared_lock lock(impl_->mutex);
   return impl_->active_title_id;
 }
 
 std::filesystem::path PipelineCache::ActiveArchivePath() const {
-  std::scoped_lock lock(impl_->mutex);
+  std::shared_lock lock(impl_->mutex);
   return impl_->active_archive_path;
 }
 
 std::string_view PipelineCache::ActiveGpuFamilyTag() const noexcept {
-  std::scoped_lock lock(impl_->mutex);
+  std::shared_lock lock(impl_->mutex);
   return impl_->gpu_family_tag;
 }
 
 bool PipelineCache::HasLoadedArchive() const noexcept {
-  std::scoped_lock lock(impl_->mutex);
+  std::shared_lock lock(impl_->mutex);
   return impl_->archive_loaded;
 }
 
 std::uint32_t PipelineCache::EffectiveCompilerThreads() const noexcept {
   return GetConfiguredCompilerThreads();
+}
+
+std::uint32_t PipelineCache::LastSpecializationWorkerQosClass() const noexcept {
+  return impl_ ? impl_->last_worker_qos_class.load(std::memory_order_acquire) : 0U;
 }
 
 bool PipelineCache::FlushArchiveToPath(const std::filesystem::path& output_path,
@@ -3676,7 +3893,7 @@ bool PipelineCache::FlushArchiveToPath(const std::filesystem::path& output_path,
   std::string_view family_tag = "unknown";
   std::uint64_t harvested_count = 0U;
   {
-    std::scoped_lock lock(impl_->mutex);
+    std::shared_lock lock(impl_->mutex);
     if (!impl_->initialized || impl_->serializer == nil || output_path.empty()) {
       if (error_out != nullptr) {
         *error_out = "PipelineCache not initialized or serializer disabled";
@@ -3689,12 +3906,9 @@ bool PipelineCache::FlushArchiveToPath(const std::filesystem::path& output_path,
   }
 
   std::uint64_t bytes_written = 0U;
-  {
-    std::unique_lock serializer_lock(impl_->compiler_serializer_mutex);
-    if (!FlushSerializerToPathAtomic(ser, output_path, family_tag, impl_->flush_tmp_seq,
-                                     &bytes_written, error_out)) {
-      return false;
-    }
+  if (!FlushSerializerToPathAtomic(ser, &impl_->compiler_serializer_mutex, output_path, family_tag,
+                                   impl_->flush_tmp_seq, &bytes_written, error_out)) {
+    return false;
   }
 
   {
@@ -3712,7 +3926,7 @@ bool PipelineCache::FlushArchiveToPath(const std::filesystem::path& output_path,
 PipelineCacheStats PipelineCache::Stats() const noexcept {
   PipelineCacheStats stats{};
   try {
-    std::scoped_lock lock(impl_->mutex);
+    std::shared_lock lock(impl_->mutex);
     stats.compiled_shaders = impl_->compiled_shaders;
     stats.compiled_unspecialized_psos = impl_->compiled_unspecialized_psos;
     stats.specialized_psos = impl_->specialized_pso_count;
@@ -3720,7 +3934,7 @@ PipelineCacheStats PipelineCache::Stats() const noexcept {
     stats.compiled_compute_memexport_psos = impl_->compiled_compute_memexport_psos;
     stats.compiled_guest_mesh_psos = impl_->compiled_guest_mesh_psos;
     stats.pending_specializations = impl_->pending_specializations.load(std::memory_order_acquire);
-    stats.cache_hits = impl_->cache_hits;
+    stats.cache_hits = impl_->cache_hits.load(std::memory_order_relaxed);
     stats.compile_failures = impl_->compile_failures;
     stats.median_library_ms = ComputePercentile(impl_->library_compile_ms, 0.50);
     stats.p95_library_ms = ComputePercentile(impl_->library_compile_ms, 0.95);
@@ -3729,11 +3943,18 @@ PipelineCacheStats PipelineCache::Stats() const noexcept {
     stats.archive_enabled = impl_->archive_enabled;
     stats.archive_loaded = impl_->archive_loaded;
     stats.archive_load_ms = impl_->archive_load_ms;
-    stats.archive_lookup_enabled_compiles = impl_->archive_lookup_enabled_compiles;
+    stats.archive_lookup_enabled_compiles =
+        impl_->archive_lookup_enabled_compiles.load(std::memory_order_relaxed);
+    stats.archive_binary_hits = impl_->archive_binary_hits.load(std::memory_order_relaxed);
     stats.archive_flush_count = impl_->archive_flush_count;
     stats.archive_bytes_on_disk = impl_->archive_bytes_on_disk;
     stats.archive_corrupt_recoveries = impl_->archive_corrupt_recoveries;
     stats.archive_path = impl_->archive_path_str;
+    stats.max_get_or_create_ms =
+        static_cast<double>(impl_->max_get_or_create_ns.load(std::memory_order_relaxed)) * 1.0e-6;
+    stats.hitches_gt_100ms = impl_->hitches_gt_100ms.load(std::memory_order_relaxed);
+    stats.async_specializations_completed =
+        impl_->async_specializations_completed.load(std::memory_order_relaxed);
   } catch (...) {
     return stats;
   }
@@ -3748,15 +3969,19 @@ void PipelineCache::ResetStats() noexcept {
   impl_->compiled_rov_psos = 0U;
   impl_->compiled_compute_memexport_psos = 0U;
   impl_->compiled_guest_mesh_psos = 0U;
-  impl_->cache_hits = 0U;
+  impl_->cache_hits.store(0U, std::memory_order_relaxed);
   impl_->compile_failures = 0U;
   impl_->library_compile_ms.clear();
   impl_->library_compile_cursor = 0U;
   impl_->cold_pso_compile_ms.clear();
   impl_->cold_pso_compile_cursor = 0U;
-  impl_->archive_lookup_enabled_compiles = 0U;
+  impl_->archive_lookup_enabled_compiles.store(0U, std::memory_order_relaxed);
+  impl_->archive_binary_hits.store(0U, std::memory_order_relaxed);
   impl_->archive_flush_count = 0U;
   impl_->archive_corrupt_recoveries = 0U;
+  impl_->max_get_or_create_ns.store(0U, std::memory_order_relaxed);
+  impl_->hitches_gt_100ms.store(0U, std::memory_order_relaxed);
+  impl_->async_specializations_completed.store(0U, std::memory_order_relaxed);
 }
 
 id<MTLRenderPipelineState> LookupPipelineStateObject(const PipelineCache& cache,
@@ -3765,7 +3990,7 @@ id<MTLRenderPipelineState> LookupPipelineStateObject(const PipelineCache& cache,
   if (impl == nullptr || pipeline_handle == 0U) {
     return nil;
   }
-  std::scoped_lock lock(impl->mutex);
+  std::shared_lock lock(impl->mutex);
   const auto idx = static_cast<std::size_t>(pipeline_handle - 1U);
   if (idx >= impl->handle_table.size()) {
     return nil;
@@ -3779,7 +4004,7 @@ id<MTLComputePipelineState> LookupComputePipelineStateObject(
   if (impl == nullptr || compute_handle == 0U) {
     return nil;
   }
-  std::scoped_lock lock(impl->mutex);
+  std::shared_lock lock(impl->mutex);
   const auto idx = static_cast<std::size_t>(compute_handle - 1U);
   if (idx >= impl->compute_handle_table.size()) {
     return nil;
@@ -3797,7 +4022,7 @@ bool TryLookupWarmShaderInternal(PipelineCache& cache, std::span<const std::uint
     return false;
   }
   const std::uint64_t hash = ucode::ComputeUcodeHash(ucode_words, ToUcodeShaderType(type));
-  std::scoped_lock lock(impl->mutex);
+  std::shared_lock lock(impl->mutex);
   if (!impl->initialized || impl->compiler == nil) {
     return false;
   }
@@ -3805,7 +4030,7 @@ bool TryLookupWarmShaderInternal(PipelineCache& cache, std::span<const std::uint
   if (it == impl->shaders.end() || it->second.library == nil) {
     return false;
   }
-  ++impl->cache_hits;
+  impl->cache_hits.fetch_add(1U, std::memory_order_relaxed);
   const CompiledShaderEntry& entry = it->second;
   out_info->ucode_hash = hash;
   out_info->texture_slot_mask = entry.texture_slot_mask;
@@ -3834,21 +4059,13 @@ ResolvedGuestFragmentFunction LookupGuestFragmentFunctionInternal(
 
   id<MTL4Compiler> active_compiler = nil;
   CompiledShaderEntry ps_copy{};
+  std::uint16_t eff_flat_mask = interpolator_flat_mask;
+  std::uint16_t eff_centroid_mask = interpolator_centroid_mask;
+  PsVariantKey pv_key{};
   bool need_variant = false;
-  const bool wants_variant =
-      param_gen_enable || interpolator_flat_mask != 0U || interpolator_centroid_mask != 0U;
-  const PsVariantKey pv_key{
-      .ps_hash = ps_hash,
-      .packed_blend_modes = 0U,
-      .param_gen_enable = param_gen_enable,
-      .param_gen_pos = param_gen_enable ? param_gen_pos : static_cast<std::uint8_t>(0U),
-      .ps_point_sprite_coord_input = false,
-      .interpolator_flat_mask = interpolator_flat_mask,
-      .interpolator_centroid_mask = interpolator_centroid_mask,
-  };
 
   {
-    std::scoped_lock lock(impl->mutex);
+    std::shared_lock lock(impl->mutex);
     if (!impl->initialized || impl->compiler == nil) {
       return out;
     }
@@ -3858,6 +4075,21 @@ ResolvedGuestFragmentFunction LookupGuestFragmentFunctionInternal(
       return out;
     }
     const CompiledShaderEntry* ps_ptr = &it->second;
+    const MaskedInterpolatorQualifiers mq =
+        MaskQualifiersForPixelShader(ps_ptr->metadata, param_gen_enable, param_gen_pos,
+                                     interpolator_flat_mask, interpolator_centroid_mask);
+    eff_flat_mask = mq.flat_mask;
+    eff_centroid_mask = mq.centroid_mask;
+    const bool wants_variant = param_gen_enable || eff_flat_mask != 0U || eff_centroid_mask != 0U;
+    pv_key = PsVariantKey{
+        .ps_hash = ps_hash,
+        .packed_blend_modes = 0U,
+        .param_gen_enable = param_gen_enable,
+        .param_gen_pos = param_gen_enable ? param_gen_pos : static_cast<std::uint8_t>(0U),
+        .ps_point_sprite_coord_input = false,
+        .interpolator_flat_mask = eff_flat_mask,
+        .interpolator_centroid_mask = eff_centroid_mask,
+    };
     if (wants_variant && !ps_ptr->raw_dwords.empty()) {
       if (const auto pv_it = impl->ps_blend_variants.find(pv_key);
           pv_it != impl->ps_blend_variants.end() && pv_it->second.library != nil) {
@@ -3881,8 +4113,8 @@ ResolvedGuestFragmentFunction LookupGuestFragmentFunctionInternal(
     ucode::EmitOptions ps_opts{};
     ps_opts.param_gen_enable = param_gen_enable;
     ps_opts.param_gen_pos = param_gen_enable ? param_gen_pos : static_cast<std::uint8_t>(0U);
-    ps_opts.interpolator_flat_mask = interpolator_flat_mask;
-    ps_opts.interpolator_centroid_mask = interpolator_centroid_mask;
+    ps_opts.interpolator_flat_mask = eff_flat_mask;
+    ps_opts.interpolator_centroid_mask = eff_centroid_mask;
     const ucode::CompiledShader rebuilt =
         ucode::CompileUcodeToMsl4(ps_copy.raw_dwords, ucode::ShaderType::kPixel, ps_opts);
     if (rebuilt.ok) {
@@ -3890,12 +4122,11 @@ ResolvedGuestFragmentFunction LookupGuestFragmentFunctionInternal(
         MTL4LibraryDescriptor* lib_desc = [[MTL4LibraryDescriptor alloc] init];
         lib_desc.source = [NSString stringWithUTF8String:rebuilt.msl_source.c_str()];
         lib_desc.options = MakeMsl41CompileOptions();
-        lib_desc.name =
-            [NSString stringWithFormat:@"Xello-PSTessVar-%016llX-P%u-F%04X-C%04X",
-                                       static_cast<unsigned long long>(ps_hash),
-                                       static_cast<unsigned>(pv_key.param_gen_pos),
-                                       static_cast<unsigned>(interpolator_flat_mask),
-                                       static_cast<unsigned>(interpolator_centroid_mask)];
+        lib_desc.name = [NSString stringWithFormat:@"Xello-PSTessVar-%016llX-P%u-F%04X-C%04X",
+                                                   static_cast<unsigned long long>(ps_hash),
+                                                   static_cast<unsigned>(pv_key.param_gen_pos),
+                                                   static_cast<unsigned>(eff_flat_mask),
+                                                   static_cast<unsigned>(eff_centroid_mask)];
         NSError* err = nil;
         id<MTLLibrary> lib = nil;
         {

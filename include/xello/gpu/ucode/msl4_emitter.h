@@ -201,20 +201,22 @@ inline constexpr std::uint32_t d3d9_flag_vtx_w_reciprocal = 1U << 7U;   // !PA_C
 // Informational (already folded into ndc_z_* / ndc_xy_offset by the host; never re-applied).
 inline constexpr std::uint32_t d3d9_flag_dx_clip_space_def = 1U << 8U;         // PA_CL_CLIP_CNTL
 inline constexpr std::uint32_t d3d9_flag_half_pixel_offset_enable = 1U << 9U;  // gpu CVar
+inline constexpr std::uint32_t d3d9_flag_provoking_vtx_last = 1U << 10U;  // PA_SU_SC_MODE_CNTL b19
+inline constexpr std::uint32_t d3d9_flat_interp_shift = 16U;  // [31:16] flat interpolator mask
 
-[[nodiscard]] constexpr std::uint32_t PackD3D9StateFlags(bool alpha_test_enable,
-                                                         std::uint32_t alpha_func,
-                                                         bool pix_center_ogl, bool vtx_xy_fmt,
-                                                         bool vtx_z_fmt, bool vtx_w0_fmt,
-                                                         bool dx_clip_space_def,
-                                                         bool half_pixel_offset_enable) noexcept {
+[[nodiscard]] constexpr std::uint32_t PackD3D9StateFlags(
+    bool alpha_test_enable, std::uint32_t alpha_func, bool pix_center_ogl, bool vtx_xy_fmt,
+    bool vtx_z_fmt, bool vtx_w0_fmt, bool dx_clip_space_def, bool half_pixel_offset_enable,
+    bool provoking_vtx_last = false, std::uint16_t flat_interp_mask = 0U) noexcept {
   return (alpha_test_enable ? d3d9_flag_alpha_test_enable : 0U) |
          ((alpha_func & 0x7U) << d3d9_flag_alpha_func_shift) |
          (pix_center_ogl ? d3d9_flag_pix_center_ogl : 0U) |
          (vtx_xy_fmt ? d3d9_flag_vtx_xy_fmt : 0U) | (vtx_z_fmt ? d3d9_flag_vtx_z_fmt : 0U) |
          (vtx_w0_fmt ? 0U : d3d9_flag_vtx_w_reciprocal) |
          (dx_clip_space_def ? d3d9_flag_dx_clip_space_def : 0U) |
-         (half_pixel_offset_enable ? d3d9_flag_half_pixel_offset_enable : 0U);
+         (half_pixel_offset_enable ? d3d9_flag_half_pixel_offset_enable : 0U) |
+         (provoking_vtx_last ? d3d9_flag_provoking_vtx_last : 0U) |
+         (static_cast<std::uint32_t>(flat_interp_mask) << d3d9_flat_interp_shift);
 }
 
 // Packs d3d9_state_flags straight from the guest register file (RB_COLORCONTROL alpha test,
@@ -264,6 +266,7 @@ inline constexpr std::uint32_t mesh_flag_indexed = 1U << 0U;
 inline constexpr std::uint32_t mesh_flag_index32 = 1U << 1U;
 inline constexpr std::uint32_t mesh_flag_reset_enabled = 1U << 2U;
 inline constexpr std::uint32_t mesh_flag_immediate_indices = 1U << 3U;
+inline constexpr std::uint32_t mesh_flag_provoking_vtx_last = 1U << 4U;
 
 struct alignas(16) XelloMeshDrawParamsLayout {
   std::uint32_t primitive_kind = mesh_kind_rectangle_list;  // mesh_kind_*
@@ -652,6 +655,12 @@ struct EmitOptions {
   // which emits [[centroid_perspective]]).
   std::uint16_t interpolator_flat_mask = 0U;
   std::uint16_t interpolator_centroid_mask = 0U;
+
+  // PA_SU_SC_MODE_CNTL::provoking_vtx_last (bit 19): when true (or set dynamically in
+  // XelloMeshDrawParams::flags / XelloSystemConstants::d3d9_state_flags), mesh-callable
+  // primitive decomposition selects the last vertex of the quad/rect (`v3` / `v2`) as Metal's
+  // first-vertex [[flat]] provoking vertex while preserving exact CW/CCW winding.
+  bool provoking_vtx_last = false;
 
   // Tier-A Dual-Source SRC1 blending on RT0: routes guest oC0 -> [[color(0), index(0)]] and
   // oC1 -> [[color(0), index(1)]] (or local src1 when RT0 uses programmable Tile Memory blending).

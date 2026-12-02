@@ -41,6 +41,12 @@
 #include "xello/kernel/kernel_state.h"
 #include "xello/memory/memory.h"
 #include "xello/runtime/title_profile.h"
+#include "xello/vfs/disc_image_device.h"
+#include "xello/vfs/host_path_device.h"
+#include "xello/vfs/stfs_container_device.h"
+#include "xello/vfs/virtual_file_system.h"
+#include "xello/vfs/xcontent_device.h"
+#include "xello/vfs/zarchive_device.h"
 
 #include <algorithm>
 #include <array>
@@ -542,6 +548,16 @@ struct HuffmanTree {
 // ============================================================================
 // String, JSON, Memory & Process Helpers
 // ============================================================================
+
+[[nodiscard]] std::string_view TrimAscii(std::string_view text) noexcept {
+  while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front())) != 0) {
+    text.remove_prefix(1U);
+  }
+  while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back())) != 0) {
+    text.remove_suffix(1U);
+  }
+  return text;
+}
 
 [[nodiscard]] bool EqualsIgnoreCaseAscii(std::string_view lhs, std::string_view rhs) noexcept {
   if (lhs.size() != rhs.size()) {
@@ -1553,6 +1569,55 @@ struct PlaytestLaunchTarget {
   std::span<const std::byte> xex_bytes;
 };
 
+[[nodiscard]] fs::path SiblingBaseDirectory(const fs::path& path) {
+  if (path.empty()) {
+    return {};
+  }
+  if (path.filename().empty()) {
+    return path.parent_path().parent_path();
+  }
+  return path.parent_path();
+}
+
+[[nodiscard]] std::unique_ptr<vfs::VfsDevice> CreateReadOnlyDiscDevice(
+    const fs::path& resolved_path, vfs::PackageFormat* out_format, std::string* out_error) {
+  if (out_format != nullptr) {
+    *out_format = vfs::PackageFormat::kUnknown;
+  }
+  std::error_code ec;
+  if (!fs::exists(resolved_path, ec)) {
+    if (out_error != nullptr) {
+      *out_error = "target disc path not found: '" + resolved_path.string() + "'";
+    }
+    return nullptr;
+  }
+
+  const vfs::PackageFormat fmt = vfs::DetectPackageFormat(resolved_path);
+  if (out_format != nullptr) {
+    *out_format = fmt;
+  }
+  switch (fmt) {
+    case vfs::PackageFormat::kDiscImage:
+      return std::make_unique<vfs::DiscImageDevice>(vfs::kCdromDevicePath, resolved_path);
+    case vfs::PackageFormat::kZArchive:
+      return std::make_unique<vfs::DiscZArchiveDevice>(vfs::kCdromDevicePath, resolved_path);
+    case vfs::PackageFormat::kStfs:
+      return std::make_unique<vfs::StfsContainerDevice>(vfs::kCdromDevicePath, resolved_path);
+    case vfs::PackageFormat::kSvod:
+      return std::make_unique<vfs::XContentContainerDevice>(vfs::kCdromDevicePath, resolved_path);
+    case vfs::PackageFormat::kHostDirectory:
+      return std::make_unique<vfs::HostPathDevice>(vfs::kCdromDevicePath, resolved_path,
+                                                   /*read_only=*/true);
+    case vfs::PackageFormat::kUnknown:
+      if (out_error != nullptr) {
+        *out_error =
+            "unsupported or unrecognized disc package format at '" + resolved_path.string() + "'";
+      }
+      return nullptr;
+  }
+  return nullptr;
+}
+
 [[nodiscard]] PlaytestReport ExecutePlaytestSession(const PlaytestLaunchTarget& target,
                                                     const EmulatorConfig& emu_config,
                                                     const PlaytestScript& script,
@@ -2103,6 +2168,12 @@ struct PlaytestLaunchTarget {
         // histogram distance rather than pixel-exact raw SSIM.
         cap_thr.default_min_golden_ssim = 0.0;
       }
+      if (!report.frames.empty() && cf.swap_count > report.frames.back().swap_count &&
+          (cf.swap_count - report.frames.back().swap_count) > 8ULL) {
+        // Checkpoints separated by >8 VdSwaps span distinct logo/menu scenes (e.g. dark boot logo
+        // -> white Microsoft Studios splash); suppress consecutive-frame strobing false positives.
+        cap_thr.flicker_min_luma_delta = 2.0;
+      }
       auto anomalies = FrameQualityAnalyzer::DetectVisualAnomalies(
           cf.metrics, step_idx, cf.capture_index, cf.screenshot_path, cf.diff_path, cap_thr,
           check_frozen_anomaly);
@@ -2559,6 +2630,70 @@ struct PlaytestLaunchTarget {
             rec.passed ? "performance assertions passed" : "performance assertion(s) failed";
         break;
       }
+
+      case PlaytestAction::kSwapDisc: {
+        const fs::path ref_title_path =
+            target.is_buffer ? fs::path(target.module_name) : target.title_path;
+        const fs::path resolved_disc_path = PlaytestHarness::ResolveDiscSwapPath(
+            step.disc_path, ref_title_path, run_config.disc2_path);
+        const auto fail_swap = [&](std::string msg) {
+          rec.passed = false;
+          rec.detail = msg;
+          schedule_gputrace_if_requested();
+          report.issues.push_back(
+              MakeIssue(IssueSeverity::kError, IssueCategory::kAssertionFailed, step_idx,
+                        report.frames.empty() ? 0U : report.frames.back().capture_index,
+                        std::move(msg), "xello-vfs (swap_disc)"));
+        };
+
+        if (resolved_disc_path.empty()) {
+          fail_swap("swap_disc failed: target disc_path is empty" +
+                    (EqualsIgnoreCaseAscii(TrimAscii(step.disc_path), "{DISC2}")
+                         ? std::string(" ({DISC2} placeholder requires --playtest-disc2)")
+                         : std::string()));
+          break;
+        }
+
+        vfs::PackageFormat detected_fmt = vfs::PackageFormat::kUnknown;
+        std::string dev_err;
+        std::unique_ptr<vfs::VfsDevice> new_dev =
+            CreateReadOnlyDiscDevice(resolved_disc_path, &detected_fmt, &dev_err);
+        if (!new_dev) {
+          fail_swap("swap_disc failed: " + dev_err);
+          break;
+        }
+
+        vfs::VfsStatus swap_status = vfs::VfsStatus::kNotFound;
+        std::uint64_t new_gen = 0U;
+        {
+          const Emulator::ScopedSharedLifecycleLock lock(emulator);
+          if (vfs::VirtualFileSystem* vfs_ptr = emulator.vfs(); vfs_ptr != nullptr) {
+            swap_status = vfs_ptr->SwapDisc(std::move(new_dev));
+            new_gen = vfs_ptr->disc_swap_generation();
+          }
+        }
+
+        if (swap_status != vfs::VfsStatus::kSuccess) {
+          fail_swap("swap_disc failed: VirtualFileSystem::SwapDisc returned " +
+                    std::string(vfs::ToString(swap_status)) + " for '" +
+                    resolved_disc_path.string() + "'");
+          break;
+        }
+
+        if (step.duration_ms > 0U || step.wait_swaps > 0U || step.duration_frames > 0U) {
+          const std::uint32_t target_swaps =
+              (step.wait_swaps > 0U) ? step.wait_swaps : step.duration_frames;
+          wait_loop(step.duration_ms, target_swaps, rec.swaps_at_start);
+        }
+
+        const std::string display_name = resolved_disc_path.filename().empty()
+                                             ? resolved_disc_path.parent_path().filename().string()
+                                             : resolved_disc_path.filename().string();
+        rec.detail = "swapped disc to '" + display_name + "' [" +
+                     std::string(vfs::ToString(detected_fmt)) +
+                     "] (disc_swap_gen=" + std::to_string(new_gen) + ")";
+        break;
+      }
     }
 
     const std::string tl_label = rec.label.empty() ? std::string(ToString(rec.action)) : rec.label;
@@ -2671,6 +2806,9 @@ struct PlaytestLaunchTarget {
 
   {
     const Emulator::ScopedSharedLifecycleLock lock(emulator);
+    if (const vfs::VirtualFileSystem* vfs_ptr = emulator.vfs(); vfs_ptr != nullptr) {
+      report.diagnostics.disc_swap_generation = vfs_ptr->disc_swap_generation();
+    }
     if (const auto gfx = emulator.graphics_system_shared(); gfx != nullptr) {
       report.gpu.backend_name = std::string(gfx->BackendName());
       report.gpu.swaps_committed = gfx->swap_count();
@@ -3143,6 +3281,8 @@ std::string_view ToString(PlaytestAction action) noexcept {
       return "assert_visual";
     case PlaytestAction::kAssertPerf:
       return "assert_perf";
+    case PlaytestAction::kSwapDisc:
+      return "swap_disc";
   }
   return "unknown";
 }
@@ -3171,6 +3311,9 @@ std::optional<PlaytestAction> ParsePlaytestAction(std::string_view name) noexcep
   }
   if (EqualsIgnoreCaseAscii(name, "assert_perf")) {
     return PlaytestAction::kAssertPerf;
+  }
+  if (EqualsIgnoreCaseAscii(name, "swap_disc")) {
+    return PlaytestAction::kSwapDisc;
   }
   return std::nullopt;
 }
@@ -3499,6 +3642,20 @@ PlaytestScriptLoadResult PlaytestScript::LoadFromString(std::string_view toml_te
         return result;
       }
       step.settle_min_non_black_ratio = v;
+    }
+
+    if (const auto* dp = tbl->get("disc_path")) {
+      const auto* s = dp->as_string();
+      if (s == nullptr) {
+        result.error_message = "Step #" + std::to_string(idx) + " 'disc_path' must be a string";
+        return result;
+      }
+      step.disc_path = std::string(TrimAscii(s->get()));
+    }
+    if (step.action == PlaytestAction::kSwapDisc && step.disc_path.empty()) {
+      result.error_message =
+          "Step #" + std::to_string(idx) + " action 'swap_disc' requires non-empty 'disc_path'";
+      return result;
     }
 
     if (const auto* gf = tbl->get("golden_file")) {
@@ -5388,6 +5545,47 @@ CompatibilityTier PlaytestHarness::ClassifyCompatibilityTier(
   return CompatibilityTier::kMenus;
 }
 
+std::filesystem::path PlaytestHarness::ResolveDiscSwapPath(
+    std::string_view step_disc_path, const std::filesystem::path& title_path,
+    const std::filesystem::path& disc2_path) {
+  const std::string_view trimmed = TrimAscii(step_disc_path);
+  if (trimmed.empty()) {
+    return {};
+  }
+  constexpr std::string_view k_placeholder = "{DISC2}";
+  if (EqualsIgnoreCaseAscii(trimmed, k_placeholder)) {
+    return disc2_path;
+  }
+  for (std::size_t pos = 0U; pos + k_placeholder.size() <= trimmed.size(); ++pos) {
+    if (EqualsIgnoreCaseAscii(trimmed.substr(pos, k_placeholder.size()), k_placeholder)) {
+      if (disc2_path.empty()) {
+        return {};
+      }
+      std::string expanded;
+      expanded.reserve(trimmed.size() - k_placeholder.size() + disc2_path.string().size());
+      expanded.append(trimmed.substr(0U, pos));
+      expanded.append(disc2_path.string());
+      expanded.append(trimmed.substr(pos + k_placeholder.size()));
+      return {expanded};
+    }
+  }
+
+  fs::path candidate(trimmed);
+  if (candidate.is_absolute()) {
+    return candidate;
+  }
+
+  const fs::path parent = SiblingBaseDirectory(title_path);
+  if (!parent.empty()) {
+    fs::path sibling = parent / candidate;
+    std::error_code ec;
+    if (fs::exists(sibling, ec) || !fs::exists(candidate, ec)) {
+      return sibling;
+    }
+  }
+  return candidate;
+}
+
 std::string PlaytestHarness::SerializeReportJson(const PlaytestReport& report) {
   std::ostringstream os;
   os << std::fixed << std::setprecision(4);
@@ -5553,6 +5751,7 @@ std::string PlaytestHarness::SerializeReportJson(const PlaytestReport& report) {
      << R"(    "hle_calls_total": )" << report.diagnostics.hle_calls_total << ",\n"
      << R"(    "unimplemented_ordinals_hit": )" << report.diagnostics.unimplemented_ordinals_hit
      << ",\n"
+     << R"(    "disc_swap_generation": )" << report.diagnostics.disc_swap_generation << ",\n"
      << R"(    "active_thread_count": )" << report.diagnostics.active_thread_count << ",\n"
      << R"(    "stalled": )" << (report.diagnostics.stalled ? "true" : "false") << ",\n"
      << R"(    "stall_swap": )" << report.diagnostics.stall_swap << ",\n"
@@ -7373,8 +7572,9 @@ class GoldenMockCommandBackend final : public gpu::ICommandBackend {
       gpu::metal4::EdramSampleOffsetBytes(0U, 32U, 0U, 0U, 3U, gpu::MsaaSamples::k4X, false, false);
 
   // SQ_INTERPOLATOR_CNTL + SQ_CONTEXT_MISC + RB_SURFACE_INFO qualifier derivation & MSL 4.1
+  // ([31:16] = sampling_pattern, [15:0] = param_shade).
   gpu::RegisterFile regs;
-  regs.Write(gpu::Register::kSqInterpolatorCntl, (0xFFFEU << 16U) | 0xFFFCU);
+  regs.Write(gpu::Register::kSqInterpolatorCntl, (0xFFFCU << 16U) | 0xFFFEU);
   const auto m_1x = gpu::ucode::ComputeInterpolatorQualifierMasks(regs);
 
   regs.Write(gpu::Register::kRbSurfaceInfo, static_cast<std::uint32_t>(gpu::MsaaSamples::k4X)
@@ -7382,7 +7582,7 @@ class GoldenMockCommandBackend final : public gpu::ICommandBackend {
   gpu::SqContextMisc misc{};
   misc.set_sc_sample_cntl(2U);  // kCentroidsAndCenters
   regs.Write(gpu::Register::kSqContextMisc, misc.raw);
-  regs.Write(gpu::Register::kSqInterpolatorCntl, (0xFFFCU << 16U) | 0xFFFAU);
+  regs.Write(gpu::Register::kSqInterpolatorCntl, (0xFFFAU << 16U) | 0xFFFCU);
   const auto m_4x_mixed = gpu::ucode::ComputeInterpolatorQualifierMasks(regs);
 
   regs.Write(gpu::Register::kSqContextMisc, 0U);  // kCentroidsOnly
@@ -7503,7 +7703,7 @@ class GoldenMockCommandBackend final : public gpu::ICommandBackend {
     gpu::SqContextMisc live_misc{};
     live_misc.set_sc_sample_cntl(2U);  // kCentroidsAndCenters
     pm4.WriteReg(gpu::Register::kSqContextMisc, live_misc.raw);
-    pm4.WriteReg(gpu::Register::kSqInterpolatorCntl, (0xFFFEU << 16U) | 0xFFFCU);
+    pm4.WriteReg(gpu::Register::kSqInterpolatorCntl, (0xFFFCU << 16U) | 0xFFFEU);
     pm4.WriteVertexFetchConst(0U, vb_phys, static_cast<std::uint32_t>(verts.size()),
                               gpu::Endian::k8in32);
     pm4.DrawAuto(gpu::PrimitiveType::kTriangleList, 3U);

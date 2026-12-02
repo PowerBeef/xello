@@ -22,20 +22,19 @@ Each manifest captures verified **original retail Xbox 360 hardware** ground tru
 
 ---
 
-## Curated Retail Reference Catalog (6 Active Titles)
+## Curated Retail Reference Catalog (7 Active Titles)
 
-All manifests align 1:1 with `profiles/<TITLE_ID>.toml`:
+All manifests align 1:1 with `profiles/<TITLE_ID>.toml` and enforce Sprint #9 perceptual parity (`min_structural_ssim >= 0.72`, `max_color_hist_distance <= 0.22`, `max_tile_seam_score <= 1.25`):
 
 | TitleID | Title | Engine | Native Res | AA Mode | Target FPS | Primary Xenos / Metal 4.1 Stress | Manifest |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `4D530919` | *Halo 4* | Blam! | `1280x720` | FXAA | `30` (locked) | Dual-HDR `7e3` bloom, depth-as-color eDRAM aliasing (Tier-B ROV), `memexport` skinning/particles, 6-thread LL/SC | [4D530919.reference.toml](4D530919.reference.toml) |
-| `4D530910` | *Forza Motorsport 4* | ForzaTech | `1280x720` | `2x` / `4x` MSAA | `60` (locked) | Dynamic `2x/4x` MSAA, `7e3` IBL HDR, GPU-to-CPU thumbnail/reflection readbacks, `memexport`, decoupled 30 Hz mirrors | [4D530910.reference.toml](4D530910.reference.toml) |
-| `394F07D4` | *Diablo III: Reaper of Souls – UEE* | Blizzard | `1120x584` | Hardware MSAA | `60` (50–60) | Sub-HD `1120x584` -> 720p scaling, dense `kPointList` particles & `kRectangleList` UI (Metal 4 Mesh shaders), multi-voice XMA2 | [394F07D4.reference.toml](394F07D4.reference.toml) |
+| `4D530919` | *Halo 4* | Blam! | `1280x720` | FXAA | `30` (locked) | Dual-HDR `7e3` bloom, depth-as-color eDRAM aliasing (Tier-B ROV), `memexport` skinning/particles, 6-thread LL/SC, Disc 1+2 | [4D530919.reference.toml](4D530919.reference.toml) |
+| `4D530910` | *Forza Motorsport 4* | ForzaTech | `1280x720` | `2x` / `4x` MSAA | `60` (locked) | Dynamic `2x/4x` MSAA, `7e3` IBL HDR, GPU-to-CPU thumbnail/reflection readbacks, `memexport`, decoupled 30 Hz mirrors, Disc 1+2 | [4D530910.reference.toml](4D530910.reference.toml) |
+| `394F07D4` | *Diablo III: Reaper of Souls – UEE* | Blizzard | `1120x584` | Hardware MSAA | `60` (50–60) | Sub-HD `1120x584` -> 720p scaling, dense `kPointList` particles & `kRectangleList` UI (Metal 4 Mesh shaders), `account.dat` saves, multi-voice XMA2 | [394F07D4.reference.toml](394F07D4.reference.toml) |
 | `434307D4` | *Resident Evil 5* | MT Framework 1.4 | `1280x720` | Dynamic `4x/2x/0x` MSAA | `30` (adaptive v-sync) | `7e3` HDR bloom/DoF/eye-adaptation, Kijuju LUT color grading, depth-as-color SSAO, `kRectangleList` post-process quads | [434307D4.reference.toml](434307D4.reference.toml) |
-| `43430840` | *Resident Evil: Revelations 2* | MT Framework 2.x | `1280x720` | FXAA | `30` (double-buffered) | Deferred MRT G-buffer, `20e4` reversed-Z floating-point depth resolves, volumetric flashlight/fog `kRectangleList` lighting | [43430840.reference.toml](43430840.reference.toml) |
+| `43430840` | *Resident Evil: Revelations 2* | MT Framework 2.x | `1280x720` | FXAA | `30` (double-buffered) | PIRS STFS relaunch (`5841144C`), deferred MRT G-buffer, `20e4` reversed-Z depth resolves, volumetric flashlight/fog `kRectangleList` lighting | [43430840.reference.toml](43430840.reference.toml) |
+| `4D53082D` | *Gears of War 2* | Unreal Engine 3 | `1280x720` | `2x` MSAA | `30` (adaptive v-sync) | `2x` MSAA Predicated Tiling, `7e3` sun-shaft/explosion bloom, `20e4` reversed-Z depth, `kRectangleList` deferred passes, `memexport` particles | [4D53082D.reference.toml](4D53082D.reference.toml) |
 | `545407F8` | *Midnight Club: Los Angeles* | RAGE | `1280x720` | `2x` MSAA | `30` (adaptive v-sync) | Open-world streaming, `7e3` neon/sun bloom, depth-as-color Tier-B ROV, dynamic car paint cube-maps, `memexport` decals | [545407F8.reference.toml](545407F8.reference.toml) |
-
-> **Next Expansion Candidate (Sprint #6):** *Gears of War 2* (`4D53082D`, Unreal Engine 3 — per-title profile [4D53082D.toml](../../../profiles/4D53082D.toml) landed in Sprint #5) is queued for real-hardware reference manifest curation (`4D53082D.reference.toml`) following the 5-step playbook below.
 
 ---
 
@@ -46,9 +45,9 @@ Parsed natively by `xello::runtime::LoadReferenceSpecFromFile()` (`include/xello
 - **`[title]`**: `title_id` (8-hex string), `name`, `engine`, `publisher`, `release_year`.
 - **`[hardware_spec]`**: `native_width`, `native_height`, `aa_mode`, `target_fps`, `vsync_behavior`, `hdr_edram_notes`.
 - **`[perceptual_thresholds]`**: Tolerances calibrated for comparing uncompressed Xello RGBA8 captures against compressed real-hardware HDMI/YouTube/web reference keyframes:
-  - `min_structural_ssim`: Downsampled luma structural SSIM floor (`0.68–0.75`; resilient to H.264/VP9 macroblocking, sensitive to missing geometry/HUD/UI corruption).
-  - `max_color_hist_distance`: Bhattacharyya color-histogram distance ceiling (`0.22–0.26`; catches gamma/PWL/`7e3`/channel-swap/bloom errors without false positives from capture-card variance).
-  - `max_tile_seam_score`: Xenos `80x16` eDRAM & `32x32` texture tile-boundary seam ratio ceiling (`1.20–1.25`).
+  - `min_structural_ssim`: Downsampled luma structural SSIM floor (`>= 0.72`, `0.72–0.75`; resilient to H.264/VP9 macroblocking, sensitive to missing geometry/HUD/UI corruption).
+  - `max_color_hist_distance`: Bhattacharyya color-histogram distance ceiling (`<= 0.22`; catches gamma/PWL/`7e3`/channel-swap/bloom errors without false positives from capture-card variance).
+  - `max_tile_seam_score`: Xenos `80x16` eDRAM & `32x32` texture tile-boundary seam ratio ceiling (`<= 1.25`, `1.20–1.25`).
   - `max_fps_drop_pct`: Maximum tolerated drop below `hardware_spec.target_fps` (`low_fps_threshold = target_fps * (1 - max_fps_drop_pct / 100)`).
   - `allow_dynamic_sky_particles`: Marks whether dynamic skyboxes/weather/particles are expected to vary frame-to-frame (`true`).
 - **`[[sources]]`**: Verified real Xbox 360 capture & technical analysis entries (`kind = "hardware_longplay" | "technical_analysis"`, `url`, `channel_or_site`, `verified_hardware = "Xbox 360"`, `notes`).

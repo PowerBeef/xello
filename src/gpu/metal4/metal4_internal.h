@@ -98,7 +98,7 @@ struct Metal4Context::Impl {
   //   [persistent_view_base .. transient_view_base): persistent TextureCache/EdramManager views
   //   [transient_view_base .. capacity)           : 3x per-frame transient view slices (RGB vfetch,
   //                                                 dynamic minLOD/swizzle overrides)
-  std::mutex view_pool_mutex;
+  mutable std::mutex view_pool_mutex;
   std::uint32_t persistent_view_base = 1U;
   std::uint32_t persistent_view_limit = 1U;
   std::uint32_t persistent_view_next = 1U;
@@ -161,6 +161,9 @@ struct Metal4Context::Impl {
   // Persistent view pool slot allocator (must only be freed via fence-tagged retirement).
   [[nodiscard]] std::uint32_t AllocatePersistentViewSlot();
   void FreePersistentViewSlot(std::uint32_t slot);
+  [[nodiscard]] std::uint32_t PersistentViewSlotCapacity() const noexcept;
+  [[nodiscard]] std::uint32_t ActivePersistentViewSlotCount() const noexcept;
+  [[nodiscard]] std::uint32_t FreePersistentViewSlotCount() const noexcept;
 
   // Per-frame transient view pool bump allocator (auto-reset after frame slot fence retires).
   [[nodiscard]] std::uint32_t AllocateTransientViewSlot() noexcept;

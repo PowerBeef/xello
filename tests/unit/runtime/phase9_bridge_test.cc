@@ -698,9 +698,12 @@ title_id = "584D0009"
   REQUIRE(xello_engine_get_runtime_snapshot(engine, &snap) == 0);
   CHECK(std::string_view(snap.last_error).find("mount_failed") != std::string_view::npos);
 
-  // 7. Exercise guide button settings bridge call cleanly on initialized engine.
+  // 7. Exercise guide button settings bridge call cleanly on initialized engine without
+  //    popping open macOS System Settings -> Game Controllers on the host desktop.
+  ::setenv("XELLO_SUPPRESS_SYSTEM_SETTINGS_UI", "1", 1);
   char guide_err[128]{};
   (void)xello_engine_open_guide_button_settings(engine, guide_err, sizeof(guide_err));
+  ::unsetenv("XELLO_SUPPRESS_SYSTEM_SETTINGS_UI");
 
   xello_engine_destroy(engine);
 }
@@ -2024,4 +2027,578 @@ value = 0x60000000
   (void)cvars.Set<bool>("net.bonjour_enabled", true, xello::base::CVarSource::kRuntimeOverride);
   (void)cvars.Set<std::string>("net.mode", std::string("offline"),
                                xello::base::CVarSource::kRuntimeOverride);
+}
+
+namespace {
+
+[[nodiscard]] constexpr std::uint32_t PpcLis(std::uint32_t rd, std::int16_t simm) noexcept {
+  return (15U << 26U) | ((rd & 31U) << 21U) |
+         static_cast<std::uint32_t>(static_cast<std::uint16_t>(simm));
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcOri(std::uint32_t ra, std::uint32_t rs,
+                                             std::uint16_t uimm) noexcept {
+  return (24U << 26U) | ((rs & 31U) << 21U) | ((ra & 31U) << 16U) |
+         static_cast<std::uint32_t>(uimm);
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcLwz(std::uint32_t rd, std::uint32_t ra,
+                                             std::int16_t d16) noexcept {
+  return (32U << 26U) | ((rd & 31U) << 21U) | ((ra & 31U) << 16U) |
+         static_cast<std::uint32_t>(static_cast<std::uint16_t>(d16));
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcStw(std::uint32_t rs, std::uint32_t ra,
+                                             std::int16_t d16) noexcept {
+  return (36U << 26U) | ((rs & 31U) << 21U) | ((ra & 31U) << 16U) |
+         static_cast<std::uint32_t>(static_cast<std::uint16_t>(d16));
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcStwu(std::uint32_t rs, std::uint32_t ra,
+                                              std::int16_t d16) noexcept {
+  return (37U << 26U) | ((rs & 31U) << 21U) | ((ra & 31U) << 16U) |
+         static_cast<std::uint32_t>(static_cast<std::uint16_t>(d16));
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcCmpw(std::uint32_t ra, std::uint32_t rb) noexcept {
+  return (31U << 26U) | ((ra & 31U) << 16U) | ((rb & 31U) << 11U);
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcBeq(std::uint32_t pc, std::uint32_t target) noexcept {
+  return (16U << 26U) | (12U << 21U) | (2U << 16U) | ((target - pc) & 0xFFFCU);
+}
+
+constexpr std::uint32_t k_disc_probe_data_va = 0x82004000U;
+constexpr std::uint32_t k_disc_probe_magic_va = k_disc_probe_data_va + 0x58U;
+constexpr std::uint32_t k_disc_probe_count_va = k_disc_probe_data_va + 0x5CU;
+
+// Builds a synthetic XEX2 guest executable whose main loop repeatedly calls
+// xboxkrnl.exe!NtOpenFile + NtReadFile + NtClose on "d:\disc_marker.bin" alongside VdSwap,
+// publishing the latest 4-byte big-endian marker to k_disc_probe_magic_va and incrementing
+// k_disc_probe_count_va. When `exit_on_magic != 0`, exits cleanly once that marker is observed.
+[[nodiscard]] std::vector<std::byte> BuildSyntheticDiscPollingXex(
+    std::uint32_t exit_on_magic, std::uint32_t title_id = 0x584D0099U) {
+  std::vector<std::byte> pe(k_img_size, std::byte{0});
+  auto* pe_u8 = reinterpret_cast<std::uint8_t*>(pe.data());
+
+  StoreLittleEndian<std::uint16_t>(pe_u8 + 0x00U, 0x5A4DU);
+  constexpr std::uint32_t k_pe_off = 0x80U;
+  StoreLittleEndian<std::uint32_t>(pe_u8 + 0x3CU, k_pe_off);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + k_pe_off, 0x00004550U);
+  StoreLittleEndian<std::uint16_t>(pe_u8 + k_pe_off + 4U, 0x01F2U);
+  StoreLittleEndian<std::uint16_t>(pe_u8 + k_pe_off + 6U, 4U);
+  StoreLittleEndian<std::uint16_t>(pe_u8 + k_pe_off + 20U, 0xE0U);
+  StoreLittleEndian<std::uint16_t>(pe_u8 + k_pe_off + 22U, 0x0102U);
+
+  const std::size_t opt_off = k_pe_off + 24U;
+  StoreLittleEndian<std::uint16_t>(pe_u8 + opt_off + 0U, 0x010BU);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 16U, k_main_rva);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 28U, k_img_base);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 56U, k_img_size);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 92U, 16U);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 96U + (3U * 8U) + 0U, 0x5000U);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 96U + (3U * 8U) + 4U, 16U);
+
+  const auto write_sec = [&](std::size_t idx, std::string_view name, std::uint32_t va,
+                             std::uint32_t sz, std::uint32_t chars) {
+    std::uint8_t* s = pe_u8 + opt_off + 0xE0U + (idx * 40U);
+    std::copy_n(reinterpret_cast<const std::uint8_t*>(name.data()),
+                std::min<std::size_t>(name.size(), 8U), s);
+    StoreLittleEndian<std::uint32_t>(s + 8U, sz);
+    StoreLittleEndian<std::uint32_t>(s + 12U, va);
+    StoreLittleEndian<std::uint32_t>(s + 16U, sz);
+    StoreLittleEndian<std::uint32_t>(s + 20U, va);
+    StoreLittleEndian<std::uint32_t>(s + 36U, chars);
+  };
+  write_sec(0U, ".text", 0x1000U, 0x2000U, 0x60000020U);
+  write_sec(1U, ".rdata", 0x3000U, 0x1000U, 0x40000040U);
+  write_sec(2U, ".data", 0x4000U, 0x1000U, 0xC0000040U);
+  write_sec(3U, ".pdata", 0x5000U, 0x1000U, 0x40000040U);
+
+  // Static .data block at 0x82004000: ANSI_STRING + OBJECT_ATTRIBUTES for "d:\disc_marker.bin".
+  constexpr std::string_view k_marker_path = "d:\\disc_marker.bin";
+  std::memcpy(pe_u8 + 0x4000U, k_marker_path.data(), k_marker_path.size());
+  StoreBigEndian<std::uint16_t>(pe_u8 + 0x4020U, static_cast<std::uint16_t>(k_marker_path.size()));
+  StoreBigEndian<std::uint16_t>(pe_u8 + 0x4022U,
+                                static_cast<std::uint16_t>(k_marker_path.size() + 1U));
+  StoreBigEndian<std::uint32_t>(pe_u8 + 0x4024U, k_disc_probe_data_va);
+  StoreBigEndian<std::uint32_t>(pe_u8 + 0x4028U, 0U);
+  StoreBigEndian<std::uint32_t>(pe_u8 + 0x402CU, k_disc_probe_data_va + 0x20U);
+  StoreBigEndian<std::uint32_t>(pe_u8 + 0x4030U, 0x00000040U);
+
+  // Spin helper at k_helper_va.
+  std::vector<std::uint32_t> helper_words;
+  helper_words.push_back(PpcAddi(9U, 0U, 1500));
+  const std::uint32_t spin_pc = k_helper_va + static_cast<std::uint32_t>(helper_words.size() * 4U);
+  helper_words.push_back(PpcAddi(9U, 9U, -1));
+  helper_words.push_back(PpcCmpwi(9U, 0));
+  helper_words.push_back(
+      PpcBne(k_helper_va + static_cast<std::uint32_t>(helper_words.size() * 4U), spin_pc));
+  helper_words.push_back(k_ppc_blr);
+  for (std::size_t i = 0U; i < helper_words.size(); ++i) {
+    StoreBigEndian<std::uint32_t>(pe_u8 + k_helper_rva + (i * 4U), helper_words[i]);
+  }
+
+  constexpr std::uint32_t k_nt_open_thunk_va = k_img_base + 0x2000U;
+  constexpr std::uint32_t k_nt_read_thunk_va = k_img_base + 0x2010U;
+  constexpr std::uint32_t k_nt_close_thunk_va = k_img_base + 0x2020U;
+  constexpr std::uint32_t k_swap_thunk_va = k_img_base + 0x2030U;
+
+  std::vector<std::uint32_t> main_words;
+  const auto cur_pc = [&]() {
+    return k_main_va + static_cast<std::uint32_t>(main_words.size() * 4U);
+  };
+
+  main_words.push_back(PpcMflr(20U));
+  main_words.push_back(PpcStwu(1U, 1U, -0x80));
+  main_words.push_back(PpcLis(21U, static_cast<std::int16_t>(0x8200U)));
+  main_words.push_back(PpcOri(21U, 21U, 0x4000U));
+  main_words.push_back(PpcLis(22U, static_cast<std::int16_t>(exit_on_magic >> 16U)));
+  main_words.push_back(PpcOri(22U, 22U, static_cast<std::uint16_t>(exit_on_magic & 0xFFFFU)));
+
+  const std::uint32_t loop_pc = cur_pc();
+  main_words.push_back(PpcAddi(3U, 0U, 0));
+  main_words.push_back(PpcStw(3U, 21U, 0x50));  // read_buf = 0
+
+  // NtOpenFile(&handle_slot, GENERIC_READ | SYNCHRONIZE, &obj_attr, &iosb, FILE_SHARE_READ, 0x60)
+  main_words.push_back(PpcAddi(3U, 21U, 0x38));
+  main_words.push_back(PpcLis(4U, static_cast<std::int16_t>(0x8010U)));
+  main_words.push_back(PpcAddi(5U, 21U, 0x28));
+  main_words.push_back(PpcAddi(6U, 21U, 0x40));
+  main_words.push_back(PpcAddi(7U, 0U, 1));
+  main_words.push_back(PpcAddi(8U, 0U, 0x60));
+  main_words.push_back(PpcBl(cur_pc(), k_nt_open_thunk_va));
+  main_words.push_back(PpcCmpwi(3U, 0));
+  const std::size_t skip_open_fail_idx = main_words.size();
+  main_words.push_back(0U);  // Patched to bne after_io_pc
+
+  main_words.push_back(PpcLwz(23U, 21U, 0x38));  // r23 = opened handle
+  main_words.push_back(PpcOri(3U, 23U, 0U));
+  main_words.push_back(PpcAddi(4U, 0U, 0));
+  main_words.push_back(PpcAddi(5U, 0U, 0));
+  main_words.push_back(PpcAddi(6U, 0U, 0));
+  main_words.push_back(PpcAddi(7U, 21U, 0x40));  // &iosb
+  main_words.push_back(PpcAddi(8U, 21U, 0x50));  // &read_buf
+  main_words.push_back(PpcAddi(9U, 0U, 4));
+  main_words.push_back(PpcAddi(10U, 0U, 0));
+  main_words.push_back(PpcBl(cur_pc(), k_nt_read_thunk_va));
+  main_words.push_back(PpcOri(24U, 3U, 0U));  // r24 = NtReadFile status
+
+  main_words.push_back(PpcOri(3U, 23U, 0U));
+  main_words.push_back(PpcBl(cur_pc(), k_nt_close_thunk_va));
+
+  main_words.push_back(PpcCmpwi(24U, 0));
+  const std::size_t skip_read_fail_idx = main_words.size();
+  main_words.push_back(0U);  // Patched to bne after_io_pc
+
+  main_words.push_back(PpcLwz(25U, 21U, 0x50));
+  main_words.push_back(PpcStw(25U, 21U, 0x58));  // last_observed_magic = read_buf
+  main_words.push_back(PpcLwz(11U, 21U, 0x5C));
+  main_words.push_back(PpcAddi(11U, 11U, 1));
+  main_words.push_back(PpcStw(11U, 21U, 0x5C));  // ++read_success_count
+
+  const std::uint32_t after_io_pc = cur_pc();
+  main_words[skip_open_fail_idx] =
+      PpcBne(k_main_va + static_cast<std::uint32_t>(skip_open_fail_idx * 4U), after_io_pc);
+  main_words[skip_read_fail_idx] =
+      PpcBne(k_main_va + static_cast<std::uint32_t>(skip_read_fail_idx * 4U), after_io_pc);
+
+  main_words.push_back(PpcAddi(3U, 0U, 0));
+  main_words.push_back(PpcAddi(4U, 0U, 0));
+  main_words.push_back(PpcAddi(5U, 0U, 0));
+  main_words.push_back(PpcAddi(6U, 0U, 0));
+  main_words.push_back(PpcBl(cur_pc(), k_swap_thunk_va));
+  main_words.push_back(PpcBl(cur_pc(), k_helper_va));
+
+  main_words.push_back(PpcCmpwi(22U, 0));
+  main_words.push_back(PpcBeq(cur_pc(), loop_pc));
+  main_words.push_back(PpcLwz(25U, 21U, 0x58));
+  main_words.push_back(PpcCmpw(25U, 22U));
+  main_words.push_back(PpcBne(cur_pc(), loop_pc));
+
+  main_words.push_back(PpcOri(3U, 25U, 0U));
+  main_words.push_back(PpcAddi(1U, 1U, 0x80));
+  main_words.push_back(PpcMtlr(20U));
+  main_words.push_back(k_ppc_blr);
+
+  for (std::size_t i = 0U; i < main_words.size(); ++i) {
+    StoreBigEndian<std::uint32_t>(pe_u8 + k_main_rva + (i * 4U), main_words[i]);
+  }
+
+  const auto write_pdata = [&](std::size_t idx, std::uint32_t va, std::uint32_t insn_count) {
+    std::uint8_t* p = pe_u8 + 0x5000U + (idx * 8U);
+    StoreBigEndian<std::uint32_t>(p + 0U, va);
+    StoreBigEndian<std::uint32_t>(p + 4U, 1U | ((insn_count & 0x3FFFFFU) << 8U) | (1U << 30U));
+  };
+  write_pdata(0U, k_main_va, static_cast<std::uint32_t>(main_words.size()));
+  write_pdata(1U, k_helper_va, static_cast<std::uint32_t>(helper_words.size()));
+
+  struct ImportDef {
+    std::uint16_t ordinal;
+    std::uint32_t iat_rva;
+    std::uint32_t thunk_rva;
+  };
+  constexpr std::array<ImportDef, 4> k_imports = {{
+      {.ordinal = 0x00DFU, .iat_rva = 0x3000U, .thunk_rva = 0x2000U},
+      {.ordinal = 0x00F0U, .iat_rva = 0x3004U, .thunk_rva = 0x2010U},
+      {.ordinal = 0x00CFU, .iat_rva = 0x3008U, .thunk_rva = 0x2020U},
+      {.ordinal = 0x025BU, .iat_rva = 0x300CU, .thunk_rva = 0x2030U},
+  }};
+  for (const ImportDef& imp : k_imports) {
+    StoreBigEndian<std::uint32_t>(pe_u8 + imp.iat_rva, (0x00U << 24U) | imp.ordinal);
+    StoreBigEndian<std::uint32_t>(pe_u8 + imp.thunk_rva, (0x01U << 24U) | imp.ordinal);
+  }
+
+  std::vector<std::byte> hdr;
+  const auto append_zeros = [&](std::size_t n) -> std::size_t {
+    const std::size_t off = hdr.size();
+    hdr.resize(off + n, std::byte{0});
+    return off;
+  };
+  const auto align_hdr = [&](std::size_t align) {
+    hdr.resize(AlignUp<std::size_t>(hdr.size(), align), std::byte{0});
+  };
+
+  constexpr std::uint32_t k_opt_count = 7U;
+  (void)append_zeros(sizeof(Xex2RawHeader) + (k_opt_count * sizeof(Xex2RawOptHeader)));
+  std::vector<Xex2OptHeader> opts;
+  const auto add_opt = [&](Xex2OptHeaderKey key, std::uint32_t val) {
+    opts.push_back(Xex2OptHeader{.key = static_cast<std::uint32_t>(key), .value = val});
+  };
+
+  align_hdr(4U);
+  const auto fmt_off = static_cast<std::uint32_t>(append_zeros(8U));
+  StoreBigEndian<std::uint32_t>(hdr.data() + fmt_off + 0U, 8U);
+  add_opt(Xex2OptHeaderKey::kBaseFileFormat, fmt_off);
+  add_opt(Xex2OptHeaderKey::kEntryPoint, k_main_va);
+  add_opt(Xex2OptHeaderKey::kImageBaseAddress, k_img_base);
+  add_opt(Xex2OptHeaderKey::kDefaultStackSize, 0x10000U);
+
+  align_hdr(4U);
+  const auto exec_off = static_cast<std::uint32_t>(append_zeros(sizeof(Xex2RawExecutionInfo)));
+  auto* exec_raw = reinterpret_cast<Xex2RawExecutionInfo*>(hdr.data() + exec_off);
+  exec_raw->media_id = k_phase9_media_id;
+  exec_raw->title_id = title_id;
+  exec_raw->disc_number = 1U;
+  exec_raw->disc_count = 2U;
+  add_opt(Xex2OptHeaderKey::kExecutionInfo, exec_off);
+
+  align_hdr(4U);
+  const auto pe_name_off = static_cast<std::uint32_t>(hdr.size());
+  constexpr std::string_view pe_name = "disc_swap_probe.exe";
+  const auto pe_name_sz =
+      AlignUp<std::uint32_t>(static_cast<std::uint32_t>(4U + pe_name.size() + 1U), 4U);
+  (void)append_zeros(pe_name_sz);
+  StoreBigEndian<std::uint32_t>(hdr.data() + pe_name_off, pe_name_sz);
+  std::memcpy(hdr.data() + pe_name_off + 4U, pe_name.data(), pe_name.size());
+  add_opt(Xex2OptHeaderKey::kOriginalPeName, pe_name_off);
+
+  align_hdr(4U);
+  const auto imp_off = static_cast<std::uint32_t>(hdr.size());
+  constexpr std::string_view k_lib_name = "xboxkrnl.exe";
+  const auto str_tbl_sz = AlignUp<std::size_t>(k_lib_name.size() + 1U, 4U);
+  const std::uint32_t ver_raw = (2U << 28U) | (17559U << 8U);
+  constexpr auto k_rec_count = static_cast<std::uint16_t>(k_imports.size() * 2U);
+  const std::uint32_t entry_sz = 0x28U + (static_cast<std::uint32_t>(k_rec_count) * 4U);
+  const std::uint32_t imp_total = 12U + static_cast<std::uint32_t>(str_tbl_sz) + entry_sz;
+  (void)append_zeros(imp_total);
+  StoreBigEndian<std::uint32_t>(hdr.data() + imp_off + 0U, imp_total);
+  StoreBigEndian<std::uint32_t>(hdr.data() + imp_off + 4U, static_cast<std::uint32_t>(str_tbl_sz));
+  StoreBigEndian<std::uint32_t>(hdr.data() + imp_off + 8U, 1U);
+  std::memcpy(hdr.data() + imp_off + 12U, k_lib_name.data(), k_lib_name.size() + 1U);
+  const std::size_t lib_off = imp_off + 12U + str_tbl_sz;
+  StoreBigEndian<std::uint32_t>(hdr.data() + lib_off + 0x00U, entry_sz);
+  StoreBigEndian<std::uint32_t>(hdr.data() + lib_off + 0x1CU, ver_raw);
+  StoreBigEndian<std::uint32_t>(hdr.data() + lib_off + 0x20U, ver_raw);
+  StoreBigEndian<std::uint16_t>(hdr.data() + lib_off + 0x24U, 0U);
+  StoreBigEndian<std::uint16_t>(hdr.data() + lib_off + 0x26U, k_rec_count);
+  for (std::size_t i = 0U; i < k_imports.size(); ++i) {
+    StoreBigEndian<std::uint32_t>(hdr.data() + lib_off + 0x28U + (i * 8U) + 0U,
+                                  k_img_base + k_imports[i].iat_rva);
+    StoreBigEndian<std::uint32_t>(hdr.data() + lib_off + 0x28U + (i * 8U) + 4U,
+                                  k_img_base + k_imports[i].thunk_rva);
+  }
+  add_opt(Xex2OptHeaderKey::kImportLibraries, imp_off);
+
+  align_hdr(16U);
+  const auto sec_off = static_cast<std::uint32_t>(append_zeros(sizeof(Xex2RawSecurityInfo)));
+  auto* sec_raw = reinterpret_cast<Xex2RawSecurityInfo*>(hdr.data() + sec_off);
+  sec_raw->header_size = static_cast<std::uint32_t>(sizeof(Xex2RawSecurityInfo));
+  sec_raw->image_size = k_img_size;
+  sec_raw->load_address = k_img_base;
+  sec_raw->import_table_count = 1U;
+
+  align_hdr(16U);
+  const auto pe_data_off = static_cast<std::uint32_t>(hdr.size());
+
+  auto* xex_raw = reinterpret_cast<Xex2RawHeader*>(hdr.data());
+  xex_raw->magic = kXex2Magic;
+  xex_raw->module_flags = static_cast<std::uint32_t>(Xex2ModuleFlags::kTitle);
+  xex_raw->pe_data_offset = pe_data_off;
+  xex_raw->security_offset = sec_off;
+  xex_raw->header_count = static_cast<std::uint32_t>(opts.size());
+
+  auto* raw_opts = reinterpret_cast<Xex2RawOptHeader*>(hdr.data() + sizeof(Xex2RawHeader));
+  for (std::size_t i = 0U; i < opts.size(); ++i) {
+    raw_opts[i].key = opts[i].key;
+    raw_opts[i].value = opts[i].value;
+  }
+
+  std::vector<std::byte> xex;
+  xex.reserve(hdr.size() + pe.size());
+  xex.insert(xex.end(), hdr.begin(), hdr.end());
+  xex.insert(xex.end(), pe.begin(), pe.end());
+  return xex;
+}
+
+// Builds a minimal valid trimmed GDFX XISO image containing a single root file (`disc_marker.bin`).
+[[nodiscard]] std::vector<std::byte> BuildMinimalSingleFileXiso(std::string_view file_name,
+                                                                std::string_view payload) {
+  constexpr std::size_t k_sector_size = 2048U;
+  constexpr std::uint32_t k_root_sector = 34U;
+  constexpr std::uint32_t k_file_sector = 35U;
+  constexpr std::size_t k_total_sectors = 38U;
+  std::vector<std::byte> img(k_total_sectors * k_sector_size, std::byte{0});
+
+  // GDFX Volume Descriptor at 0x10000 (sector 32).
+  constexpr std::string_view k_magic = "MICROSOFT*XBOX*MEDIA";
+  std::uint8_t* vd = reinterpret_cast<std::uint8_t*>(img.data()) + 0x10000U;
+  std::memcpy(vd + 0U, k_magic.data(), k_magic.size());
+  StoreLittleEndian<std::uint32_t>(vd + 20U, k_root_sector);
+  StoreLittleEndian<std::uint32_t>(vd + 24U, static_cast<std::uint32_t>(k_sector_size));
+  std::memcpy(vd + 0x7EC, k_magic.data(), k_magic.size());
+
+  // Single directory entry in root sector 34.
+  std::uint8_t* root =
+      reinterpret_cast<std::uint8_t*>(img.data()) + (k_root_sector * k_sector_size);
+  std::memset(root, 0xFF, k_sector_size);
+  StoreLittleEndian<std::uint16_t>(root + 0U, 0xFFFFU);
+  StoreLittleEndian<std::uint16_t>(root + 2U, 0xFFFFU);
+  StoreLittleEndian<std::uint32_t>(root + 4U, k_file_sector);
+  StoreLittleEndian<std::uint32_t>(root + 8U, static_cast<std::uint32_t>(payload.size()));
+  root[12U] = 0x01U;  // Read-only file attribute
+  root[13U] = static_cast<std::uint8_t>(file_name.size());
+  std::memcpy(root + 14U, file_name.data(), file_name.size());
+
+  // File payload at sector 35.
+  std::uint8_t* data_dst =
+      reinterpret_cast<std::uint8_t*>(img.data()) + (k_file_sector * k_sector_size);
+  if (!payload.empty()) {
+    std::memcpy(data_dst, payload.data(), payload.size());
+  }
+  return img;
+}
+
+}  // namespace
+
+TEST_CASE(
+    "Sprint 9 Track 4: 16 GiB vs 32 GiB UMA budget scaling, live Emulator::SwapDisc under "
+    "SharedLifecycleLock, and C99 xello_engine_swap_disc guest NtOpenFile/NtReadFile visibility",
+    "[runtime][bridge][emulator][sprint9]") {
+  constexpr std::uint64_t k_gib = 1024ULL * 1024ULL * 1024ULL;
+  constexpr std::uint32_t k_magic_dsc1 = 0x44534331U;  // "DSC1"
+  constexpr std::uint32_t k_magic_dsc2 = 0x44534332U;  // "DSC2"
+  constexpr std::uint32_t k_magic_iso3 = 0x49534F33U;  // "ISO3"
+
+  // 1. Verify UMA-aware texture_cache_budget_mib scaling across RecommendHostTierDefaults & C99
+  // ABI.
+  xello::runtime::HostCapabilityProbe m6_probe{};
+  m6_probe.has_metal4_gpu = true;
+  m6_probe.supports_apple9 = true;
+  m6_probe.supports_apple10 = true;
+  m6_probe.supports_apple11 = true;
+  m6_probe.supports_metal4 = true;
+  m6_probe.supports_metalfx4 = true;
+  m6_probe.feat_rpres = true;
+  m6_probe.feat_afp = true;
+  m6_probe.feat_cssc = true;
+  m6_probe.super_cores = 2U;
+  m6_probe.performance_cores = 4U;
+  m6_probe.efficiency_cores = 6U;
+  m6_probe.total_physical_cpus = 12U;
+
+  m6_probe.unified_memory_bytes = 8ULL * k_gib;
+  CHECK(xello::runtime::RecommendHostTierDefaults(m6_probe).texture_cache_budget_mib == 768ULL);
+  CHECK(xello_recommend_texture_cache_budget_mib(8ULL * k_gib) == 768ULL);
+  CHECK(xello_recommend_texture_cache_budget_mib(12ULL * k_gib) == 768ULL);
+
+  m6_probe.unified_memory_bytes = 16ULL * k_gib;
+  CHECK(xello::runtime::RecommendHostTierDefaults(m6_probe).texture_cache_budget_mib == 1536ULL);
+  CHECK(xello_recommend_texture_cache_budget_mib(16ULL * k_gib) == 1536ULL);
+  CHECK(xello_recommend_texture_cache_budget_mib(20ULL * k_gib) == 1536ULL);
+
+  m6_probe.unified_memory_bytes = 24ULL * k_gib;
+  CHECK(xello::runtime::RecommendHostTierDefaults(m6_probe).texture_cache_budget_mib == 2048ULL);
+  CHECK(xello_recommend_texture_cache_budget_mib(24ULL * k_gib) == 2048ULL);
+  CHECK(xello_recommend_texture_cache_budget_mib(28ULL * k_gib) == 2048ULL);
+
+  m6_probe.unified_memory_bytes = 32ULL * k_gib;
+  CHECK(xello::runtime::RecommendHostTierDefaults(m6_probe).texture_cache_budget_mib == 3072ULL);
+  CHECK(xello_recommend_texture_cache_budget_mib(32ULL * k_gib) == 3072ULL);
+  CHECK(xello_recommend_texture_cache_budget_mib(64ULL * k_gib) == 3072ULL);
+
+  ScopedTempDir tmp("sprint9_disc_swap");
+  const fs::path disc1_dir = tmp.path() / "Disc1";
+  const fs::path disc2_dir = tmp.path() / "Disc2";
+  const fs::path disc3_iso = tmp.path() / "Disc3.iso";
+  const fs::path bad_file = tmp.path() / "not_a_disc.bin";
+  fs::create_directories(disc1_dir);
+  fs::create_directories(disc2_dir);
+
+  WriteBinaryFile(disc1_dir / "default.xex", BuildSyntheticDiscPollingXex(/*exit_on_magic=*/0U));
+  WriteTextFile(disc1_dir / "disc_marker.bin", "DSC1");
+  WriteTextFile(disc2_dir / "disc_marker.bin", "DSC2");
+  WriteBinaryFile(disc3_iso, BuildMinimalSingleFileXiso("disc_marker.bin", "ISO3"));
+  WriteTextFile(bad_file, "NOT_AN_XBOX360_CONTAINER");
+
+  // 2. Live Emulator::SwapDisc WHILE ExecuteLoadedTitle holds SharedLifecycleLock (zero deadlock!).
+  {
+    xello::runtime::Emulator uninit_emu;
+    std::string uninit_err;
+    CHECK_FALSE(uninit_emu.SwapDisc(disc2_dir, &uninit_err));
+    CHECK(uninit_err == "emulator_not_initialized");
+    CHECK(uninit_emu.DiscSwapGeneration() == 0U);
+    CHECK(uninit_emu.ActiveDiscPath().empty());
+
+    xello::runtime::Emulator emu;
+    xello::runtime::EmulatorConfig cfg{};
+    cfg.gpu_backend = xello::runtime::GpuBackendKind::kNull;
+    cfg.audio_backend = xello::runtime::AudioBackendKind::kNull;
+    cfg.input_backend = xello::runtime::InputBackendKind::kNull;
+    cfg.network_backend = xello::runtime::NetworkBackendKind::kNull;
+    cfg.enable_vblank_thread = false;
+    cfg.enable_audio_pump = false;
+    cfg.enable_aot_cache = false;
+    cfg.content_root = tmp.path() / "content";
+    REQUIRE(emu.Initialize(cfg));
+
+    xello::runtime::BootReport boot_rep{};
+    std::thread runner([&]() { boot_rep = emu.LaunchTitle(disc1_dir, /*run_timeout_ms=*/15000U); });
+
+    const auto wait_for_guest_magic = [&](std::uint32_t expected_magic) -> bool {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+      while (std::chrono::steady_clock::now() < deadline) {
+        xello::runtime::Emulator::ScopedSharedLifecycleLock obs_lock(emu);
+        if (emu.memory() != nullptr && emu.memory()->IsInitialized() &&
+            emu.memory()->shadow_page_table().LoadAddress(k_disc_probe_magic_va).IsReadable()) {
+          const auto cur_magic = emu.memory()->Read<std::uint32_t>(k_disc_probe_magic_va);
+          const auto cur_count = emu.memory()->Read<std::uint32_t>(k_disc_probe_count_va);
+          if (cur_magic == expected_magic && cur_count >= 2U) {
+            return true;
+          }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      return false;
+    };
+
+    REQUIRE(wait_for_guest_magic(k_magic_dsc1));
+    CHECK(emu.DiscSwapGeneration() == 0U);
+    CHECK(emu.ActiveDiscPath() == disc1_dir.string());
+
+    // Swap to Disc 2 directory while guest thread is actively running in ExecuteLoadedTitle!
+    std::string swap_err;
+    REQUIRE(emu.SwapDisc(disc2_dir, &swap_err));
+    CHECK(swap_err.empty());
+    CHECK(emu.DiscSwapGeneration() == 1U);
+    CHECK(emu.ActiveDiscPath() == disc2_dir.string());
+    REQUIRE(wait_for_guest_magic(k_magic_dsc2));
+
+    // Swap to trimmed GDFX XISO image (.iso) while guest thread is still actively running!
+    REQUIRE(emu.SwapDisc(disc3_iso, &swap_err));
+    CHECK(swap_err.empty());
+    CHECK(emu.DiscSwapGeneration() == 2U);
+    CHECK(emu.ActiveDiscPath() == disc3_iso.string());
+    REQUIRE(wait_for_guest_magic(k_magic_iso3));
+
+    // Also verify re-entrant SwapDisc inside ScopedSharedLifecycleLock & clean error preservation!
+    {
+      xello::runtime::Emulator::ScopedSharedLifecycleLock reentrant_guard(emu);
+      CHECK_FALSE(emu.SwapDisc(fs::path{}, &swap_err));
+      CHECK(swap_err == "empty_disc_path");
+      CHECK_FALSE(emu.SwapDisc(tmp.path() / "missing_disc.iso", &swap_err));
+      CHECK(swap_err.find("disc_not_found") != std::string::npos);
+      CHECK_FALSE(emu.SwapDisc(bad_file, &swap_err));
+      CHECK(swap_err.find("invalid_disc_format") != std::string::npos);
+      CHECK(emu.DiscSwapGeneration() == 2U);
+      CHECK(emu.ActiveDiscPath() == disc3_iso.string());
+
+      REQUIRE(emu.SwapDisc(disc1_dir, &swap_err));
+      CHECK(emu.DiscSwapGeneration() == 3U);
+      CHECK(emu.ActiveDiscPath() == disc1_dir.string());
+    }
+    REQUIRE(wait_for_guest_magic(k_magic_dsc1));
+    CHECK(emu.kernel_state()->object_table().ActiveHandleCount() <= 1U);
+
+    emu.Shutdown();
+    runner.join();
+    CHECK(emu.kernel_state() == nullptr);
+    CHECK(boot_rep.ok);
+    CHECK_FALSE(boot_rep.crashed);
+    CHECK(emu.DiscSwapGeneration() == 0U);
+    CHECK(emu.ActiveDiscPath().empty());
+  }
+
+  // 3. C99 XelloBridge xello_engine_swap_disc & xello_engine_get_disc_swap_generation end-to-end.
+  {
+    CHECK(xello_engine_swap_disc(nullptr, disc2_dir.c_str()) < 0);
+    CHECK(xello_engine_get_disc_swap_generation(nullptr) == 0ULL);
+
+    XelloEngine* engine = xello_engine_create();
+    REQUIRE(engine != nullptr);
+
+    XelloRuntimeSnapshot snap{};
+    CHECK(xello_engine_get_disc_swap_generation(engine) == 0ULL);
+    CHECK(xello_engine_swap_disc(engine, nullptr) < 0);
+    REQUIRE(xello_engine_get_runtime_snapshot(engine, &snap) == 0);
+    CHECK(std::string_view(snap.last_error) == "empty_disc_path");
+
+    CHECK(xello_engine_swap_disc(engine, disc2_dir.c_str()) < 0);
+    REQUIRE(xello_engine_get_runtime_snapshot(engine, &snap) == 0);
+    CHECK(std::string_view(snap.last_error) == "no_active_session");
+
+    const fs::path bridge_disc1 = tmp.path() / "BridgeDisc1";
+    fs::create_directories(bridge_disc1);
+    // Guest stays RUNNING while polling "DSC1" until "ISO3" is mounted via xello_engine_swap_disc!
+    WriteBinaryFile(bridge_disc1 / "default.xex",
+                    BuildSyntheticDiscPollingXex(/*exit_on_magic=*/k_magic_iso3));
+    WriteTextFile(bridge_disc1 / "disc_marker.bin", "DSC1");
+
+    REQUIRE(xello_engine_launch_title_async(engine, bridge_disc1.c_str(), nullptr, nullptr) == 0);
+    REQUIRE(WaitForState(engine, XELLO_SESSION_RUNNING, std::chrono::milliseconds(5000)));
+
+    const auto swap_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+    while (std::chrono::steady_clock::now() < swap_deadline) {
+      REQUIRE(xello_engine_get_runtime_snapshot(engine, &snap) == 0);
+      if (snap.frame_count >= 3ULL) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(snap.state == XELLO_SESSION_RUNNING);
+    CHECK(xello_engine_get_disc_swap_generation(engine) == 0ULL);
+
+    // Invalid disc swap during RUNNING fails cleanly with last_error without killing the session.
+    CHECK(xello_engine_swap_disc(engine, bad_file.c_str()) < 0);
+    REQUIRE(xello_engine_get_runtime_snapshot(engine, &snap) == 0);
+    CHECK(snap.state == XELLO_SESSION_RUNNING);
+    CHECK(std::string_view(snap.last_error).find("invalid_disc_format") != std::string_view::npos);
+    CHECK(xello_engine_get_disc_swap_generation(engine) == 0ULL);
+
+    // Swap to Disc 2 ("DSC2" != "ISO3") -> generation becomes 1, guest keeps running!
+    REQUIRE(xello_engine_swap_disc(engine, disc2_dir.c_str()) == 0);
+    CHECK(xello_engine_get_disc_swap_generation(engine) == 1ULL);
+    REQUIRE(xello_engine_get_runtime_snapshot(engine, &snap) == 0);
+    CHECK(std::string_view(snap.last_error).empty());
+    CHECK(snap.state == XELLO_SESSION_RUNNING);
+
+    // Swap to Disc 3 ("ISO3") -> guest NtOpenFile/NtReadFile sees "ISO3" and exits cleanly to IDLE!
+    REQUIRE(xello_engine_swap_disc(engine, disc3_iso.c_str()) == 0);
+    REQUIRE(WaitForState(engine, XELLO_SESSION_IDLE, std::chrono::milliseconds(5000)));
+    REQUIRE(xello_engine_get_runtime_snapshot(engine, &snap) == 0);
+    CHECK(snap.state == XELLO_SESSION_IDLE);
+    CHECK(std::string_view(snap.last_error).empty());
+
+    xello_engine_destroy(engine);
+  }
 }

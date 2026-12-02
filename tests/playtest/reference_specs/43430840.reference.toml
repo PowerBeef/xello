@@ -25,8 +25,8 @@ hdr_edram_notes = """MT Framework 2.x (Capcom) on ATI Xenos 10 MiB eDRAM:
 - Episodic disc/package architecture (Episodes 1-4 + Raid Mode); requires proper STFS/DLC content-pack mounting for Episodes 2-4."""
 
 [perceptual_thresholds]
-min_structural_ssim = 0.69
-max_color_hist_distance = 0.26
+min_structural_ssim = 0.72
+max_color_hist_distance = 0.22
 max_tile_seam_score = 1.25
 max_fps_drop_pct = 15.0
 allow_dynamic_sky_particles = true
@@ -84,12 +84,12 @@ known_emulation_glitches_to_watch = "Inverted 20e4 reversed-Z floating-point dep
 id = "early_gameplay"
 expected_menu_inputs = "Exit cell (LS up) -> reunite with Moira -> pick up flashlight & crowbar -> press Y to swap/test Moira's flashlight beam down the dark detention corridor"
 local_reference_png = ".local-baselines/playtest/43430840/reference/early_gameplay.png"
-visual_expectations = "Focused cone of warm-white volumetric flashlight light piercing the dark corridor with accurate soft falloff, specular glint off wet stone floors and rusted metal doors, glowing bracelet/HUD weapon indicator in lower-right, and smooth 25-30 fps traversal."
-known_emulation_glitches_to_watch = "Flashlight cone failing to illuminate surfaces or rendering as a solid opaque white triangle (broken deferred kRectangleList light-volume quad), missing volumetric dust cone, blocky 80x16 eDRAM resolve seams in near-black shadow gradients, or severe micro-stutters on door transitions."
+visual_expectations = "Native 1280x720 30 fps Xbox 360 FXAA presentation (after launcher 43430840 -> 5841144C PIRS STFS handoff) with focused cone of warm-white volumetric flashlight light piercing the dark detention corridor, accurate soft deferred falloff and preserved sRGB 1..12 dark shadow toe, specular glint off wet stone floors and rusted metal doors, and glowing bracelet/HUD weapon indicator in lower-right."
+known_emulation_glitches_to_watch = "Flashlight cone failing to illuminate surfaces or rendering as a solid opaque white triangle (broken deferred kRectangleList light-volume quad), missing volumetric dust cone, blocky 80x16 eDRAM resolve seams or Tier-B ROV whiteout in near-black shadow gradients, or >100 ms warm-cache hitches on door streaming transitions."
 
 [[checkpoints]]
 id = "heavy_lighting_stress"
 expected_menu_inputs = "Reach the rusted gear/flame-trap execution room or outdoor rain/searchlight courtyard in Episode 1 -> sweep Moira's focused flashlight (LT) across Afflicted enemies and fire/fog"
 local_reference_png = ".local-baselines/playtest/43430840/reference/heavy_lighting_stress.png"
-visual_expectations = "Simultaneous dynamic shadow-casting flashlight beam, flickering amber fire-trap glow, and dense drifting volumetric fog layered cleanly with 7e3 HDR bloom and intact depth sorting around spinning trap blades and enemies."
-known_emulation_glitches_to_watch = "Full-screen black or magenta NaN bloom corruption when flashlight and fire HDR highlights overlap, Z-fighting or broken depth-buffer fog clipping (20e4 depth precision/aliasing bug), MRT G-buffer channel swap producing neon-green/purple normal-map leaks, or audio crackle under multi-enemy load."
+visual_expectations = "Simultaneous dynamic shadow-casting flashlight beam, flickering amber fire-trap glow, and dense drifting volumetric fog layered cleanly via deferred MRT G-buffer + Xenos 7e3 FP10 HDR bloom and 20e4 reversed-Z depth sorting around spinning trap blades and Afflicted enemies at ~26-30 fps."
+known_emulation_glitches_to_watch = "Full-screen black or magenta NaN bloom corruption when flashlight and fire HDR highlights overlap, Z-fighting or broken depth-buffer fog clipping (20e4 D24FS8 subnormal/aliasing bug), MRT G-buffer channel swap producing neon-green/purple normal-map leaks, or XMA2 audio crackle under multi-enemy load."

@@ -10,6 +10,7 @@ import SwiftUI
 /// - `["File", "Add Games Folder..."]` (`⇧⌘O`)
 /// - `["Edit", "Find..."]` (`⌘F`)
 /// - `["Emulation", "Pause / Resume"]` (`⌘P`, literal title regardless of state)
+/// - `["Emulation", "Swap Disc…"]` (`⇧⌘D`, `menu.emulation.swapDisc`)
 /// - `["Emulation", "Reset"]` (`⌘R`)
 /// - `["Emulation", "Stop"]` (`⌘.`)
 /// - `["Emulation", "Toggle Performance HUD"]` (`⌥⌘H`)
@@ -45,6 +46,13 @@ struct XelloCommands: Commands {
         session.togglePauseResume()
       }
       .keyboardShortcut("p", modifiers: .command)
+      .disabled(!session.hasActiveSession)
+
+      Button("Swap Disc…") {
+        session.promptAndSwapDisc()
+      }
+      .keyboardShortcut("d", modifiers: [.shift, .command])
+      .accessibilityIdentifier("menu.emulation.swapDisc")
       .disabled(!session.hasActiveSession)
 
       Button("Reset") {

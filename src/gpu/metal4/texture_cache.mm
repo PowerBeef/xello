@@ -30,6 +30,9 @@ namespace {
 
 constexpr std::uint32_t k_max_texture_dim = 8192U;
 constexpr std::size_t k_min_staging_bytes = 256ULL * 1024ULL;
+constexpr std::size_t k_staging_trim_capacity_threshold = 16ULL * 1024ULL * 1024ULL;
+constexpr std::size_t k_staging_trim_low_usage_threshold = 4ULL * 1024ULL * 1024ULL;
+constexpr std::uint64_t k_staging_trim_idle_threshold = 120ULL;
 constexpr std::uint64_t k_default_texture_cache_budget_mib = 1536ULL;
 constexpr std::uint64_t k_min_texture_cache_budget_mib = 64ULL;
 constexpr std::uint64_t k_max_texture_cache_budget_mib = 8192ULL;
@@ -531,6 +534,7 @@ struct TextureCache::Impl {
   Metal4Context* context = nullptr;
   xello::memory::Memory* memory = nullptr;
 
+  xello::base::CVar<std::uint64_t> cvar_budget_mib;
   xello::base::CVar<bool> cvar_clear_page_state;
   bool clear_page_state_override = false;
   bool has_clear_page_state_override = false;
@@ -553,6 +557,10 @@ struct TextureCache::Impl {
   id<MTLBuffer> linear_staging_buf = nil;
   std::size_t linear_staging_bytes = 0U;
   std::uint64_t linear_staging_last_used_fence = 0U;
+  std::uint64_t staging_observed_frame = 0U;
+  std::size_t staging_frame_peak_bytes = 0U;
+  std::uint64_t staging_low_usage_frames = 0U;
+  std::uint64_t staging_low_usage_resolves = 0U;
   MTLTextureViewDescriptor* reusable_view_desc = nil;
 
   // Per-4 KiB physical page monotonic dirty epoch table (512 KiB).
@@ -587,6 +595,9 @@ struct TextureCache::Impl {
     if (has_explicit_budget_override) {
       return config.max_cache_bytes;
     }
+    if (cvar_budget_mib.IsValid()) {
+      return ClampTextureCacheBudgetMib(cvar_budget_mib.Get()) * k_bytes_per_mib;
+    }
     return GetConfiguredTextureCacheBudgetBytes();
   }
 
@@ -616,8 +627,72 @@ struct TextureCache::Impl {
     return pso;
   }
 
+  void SyncStagingFrameWindow() noexcept {
+    if (context == nullptr || context->impl() == nullptr) {
+      return;
+    }
+    const std::uint64_t cur_frame =
+        context->impl()->stat_frames_begun.load(std::memory_order_relaxed);
+    if (staging_observed_frame == 0U) {
+      staging_observed_frame = cur_frame;
+      return;
+    }
+    if (cur_frame > staging_observed_frame) {
+      if (staging_frame_peak_bytes <= k_staging_trim_low_usage_threshold) {
+        ++staging_low_usage_frames;
+      } else {
+        staging_low_usage_frames = 0U;
+      }
+      const std::uint64_t skipped_idle_frames = cur_frame - staging_observed_frame - 1ULL;
+      staging_low_usage_frames += skipped_idle_frames;
+      staging_observed_frame = cur_frame;
+      staging_frame_peak_bytes = 0U;
+    }
+  }
+
+  void NoteStagingUsageAndMaybeTrim(std::size_t resolve_staging_bytes) {
+    SyncStagingFrameWindow();
+    staging_frame_peak_bytes = std::max(staging_frame_peak_bytes, resolve_staging_bytes);
+    if (staging_frame_peak_bytes > k_staging_trim_low_usage_threshold) {
+      staging_low_usage_frames = 0U;
+      staging_low_usage_resolves = 0U;
+      stats.staging_buffer_bytes = linear_staging_bytes;
+      return;
+    }
+
+    if (resolve_staging_bytes <= k_staging_trim_low_usage_threshold) {
+      ++staging_low_usage_resolves;
+    } else {
+      staging_low_usage_resolves = 0U;
+    }
+
+    if (linear_staging_buf != nil && linear_staging_bytes > k_staging_trim_capacity_threshold) {
+      const std::uint64_t effective_low_frames =
+          staging_low_usage_frames +
+          ((staging_frame_peak_bytes <= k_staging_trim_low_usage_threshold) ? 1ULL : 0ULL);
+      if (effective_low_frames >= k_staging_trim_idle_threshold ||
+          staging_low_usage_resolves >= k_staging_trim_idle_threshold) {
+        context->impl()->RetireAllocation(linear_staging_buf, linear_staging_last_used_fence);
+        linear_staging_buf = nil;
+        linear_staging_bytes = 0U;
+        linear_staging_last_used_fence = 0U;
+        staging_low_usage_frames = 0U;
+        staging_low_usage_resolves = 0U;
+        ++stats.staging_trims;
+      }
+    }
+    stats.staging_buffer_bytes = linear_staging_bytes;
+  }
+
   bool EnsureStagingBuffer(std::size_t needed_bytes) {
+    SyncStagingFrameWindow();
+    staging_frame_peak_bytes = std::max(staging_frame_peak_bytes, needed_bytes);
+    if (needed_bytes > k_staging_trim_low_usage_threshold) {
+      staging_low_usage_frames = 0U;
+      staging_low_usage_resolves = 0U;
+    }
     if (needed_bytes <= linear_staging_bytes && linear_staging_buf != nil) {
+      stats.staging_buffer_bytes = linear_staging_bytes;
       return true;
     }
     @autoreleasepool {
@@ -634,11 +709,13 @@ struct TextureCache::Impl {
       linear_staging_buf = [device newBufferWithLength:alloc_bytes options:opts];
       if (linear_staging_buf == nil) {
         linear_staging_bytes = 0U;
+        stats.staging_buffer_bytes = 0U;
         return false;
       }
       linear_staging_buf.label = @"Xello-TextureCache-UntileStaging";
       context->impl()->AddResidentAllocation(linear_staging_buf);
       linear_staging_bytes = alloc_bytes;
+      stats.staging_buffer_bytes = alloc_bytes;
       return true;
     }
   }
@@ -834,13 +911,18 @@ struct TextureCache::Impl {
     }
   }
 
-  std::size_t EvictToBudgetInternal(std::uint64_t target_bytes,
-                                    const TextureCacheKey* protect_key) {
+  std::size_t EvictToBudgetInternal(std::uint64_t target_bytes, const TextureCacheKey* protect_key,
+                                    bool reserve_one_slot = false) {
     std::size_t evicted = 0U;
     const std::uint64_t completed = context->CompletedFenceValue();
     const std::uint64_t submitted = context->LastSubmittedFenceValue();
+    const std::size_t max_entries =
+        reserve_one_slot ? ((config.max_cached_textures > 0U)
+                                ? static_cast<std::size_t>(config.max_cached_textures - 1U)
+                                : 0U)
+                         : static_cast<std::size_t>(config.max_cached_textures);
 
-    while (resident_bytes > target_bytes || textures.size() >= config.max_cached_textures) {
+    while (resident_bytes > target_bytes || textures.size() > max_entries) {
       auto candidate = textures.end();
       // Pass 1: prefer evicting entries already retired on the GPU timeline.
       for (auto it = textures.begin(); it != textures.end(); ++it) {
@@ -908,6 +990,9 @@ struct TextureCache::Impl {
       ++stats.lru_evictions;
     }
 
+    if (textures.empty()) {
+      resident_bytes = 0U;
+    }
     stats.cached_texture_count = textures.size();
     stats.resident_bytes = resident_bytes;
     return evicted;
@@ -915,7 +1000,11 @@ struct TextureCache::Impl {
 
   // Encodes GPU compute untile/decode for every mip level (and slice for Cube) on `comp_enc`.
   bool EncodeUploadEntry(CachedTextureEntry& entry, id<MTL4ComputeCommandEncoder> comp_enc,
-                         Metal4BarrierTracker* barrier_tracker) {
+                         Metal4BarrierTracker* barrier_tracker, bool is_reupload,
+                         std::size_t* out_staging_bytes) {
+    if (out_staging_bytes != nullptr) {
+      *out_staging_bytes = 0U;
+    }
     if (comp_enc == nil || entry.texture == nil || !context->HasGuestRamBuffer()) {
       return false;
     }
@@ -941,6 +1030,24 @@ struct TextureCache::Impl {
         EmitBarrierOnEncoder(comp_enc, ram_barriers[bi]);
       }
     }
+    if (is_reupload) {
+      // Prevent WAR hazards when rapid Bink YUY2/k_8 ring-buffer re-uploads overwrite an existing
+      // cached texture that was sampled by an earlier draw on the GPU timeline.
+      [comp_enc barrierAfterQueueStages:(MTLStageVertex | MTLStageFragment | MTLStageDispatch |
+                                         MTLStageBlit)
+                           beforeStages:(MTLStageDispatch | MTLStageBlit)
+                      visibilityOptions:MTL4VisibilityOptionNone];
+    }
+
+    const MTLTextureSwizzleChannels def_swz =
+        ComposeMtlSwizzle(fmt_info.default_swizzle, entry.default_swizzle_word);
+    const bool is_default_mtl_swizzle =
+        (def_swz.red == MTLTextureSwizzleRed && def_swz.green == MTLTextureSwizzleGreen &&
+         def_swz.blue == MTLTextureSwizzleBlue && def_swz.alpha == MTLTextureSwizzleAlpha);
+    const bool can_write_via_default_view =
+        (entry.host_type == (is_3d ? MTLTextureType3D : MTLTextureType2D)) &&
+        (entry.layout.mip_count == 1U) && (slice_count == 1U) && (entry.default_min_lod == 0.0F) &&
+        is_default_mtl_swizzle && (entry.default_view_id._impl != 0U);
 
     bool used_blit = false;
     bool staging_queue_war_emitted = false;
@@ -964,6 +1071,9 @@ struct TextureCache::Impl {
               static_cast<std::size_t>(dst_slice_bytes) * static_cast<std::size_t>(depth_count);
           if (!EnsureStagingBuffer(total_staging)) {
             return false;
+          }
+          if (out_staging_bytes != nullptr) {
+            *out_staging_bytes = std::max(*out_staging_bytes, total_staging);
           }
 
           if (!staging_queue_war_emitted) {
@@ -1074,19 +1184,22 @@ struct TextureCache::Impl {
           }
           std::memcpy(param_slice.cpu_ptr, &params, sizeof(params));
 
-          const std::uint32_t view_slot = context->impl()->AllocateTransientViewSlot();
-          if (view_slot == 0U || reusable_view_desc == nil) {
-            return false;
+          MTLResourceID write_id = entry.default_view_id;
+          if (!can_write_via_default_view) {
+            const std::uint32_t view_slot = context->impl()->AllocateTransientViewSlot();
+            if (view_slot == 0U || reusable_view_desc == nil) {
+              return false;
+            }
+            reusable_view_desc.pixelFormat = entry.host_format;
+            reusable_view_desc.textureType = is_3d ? MTLTextureType3D : MTLTextureType2D;
+            reusable_view_desc.levelRange = NSMakeRange(level, 1);
+            reusable_view_desc.sliceRange = NSMakeRange(slice, 1);
+            reusable_view_desc.swizzle = MTLTextureSwizzleChannelsDefault;
+            reusable_view_desc.minLOD = 0.0F;
+            write_id = [pool setTextureView:entry.texture
+                                 descriptor:reusable_view_desc
+                                    atIndex:view_slot];
           }
-          reusable_view_desc.pixelFormat = entry.host_format;
-          reusable_view_desc.textureType = is_3d ? MTLTextureType3D : MTLTextureType2D;
-          reusable_view_desc.levelRange = NSMakeRange(level, 1);
-          reusable_view_desc.sliceRange = NSMakeRange(slice, 1);
-          reusable_view_desc.swizzle = MTLTextureSwizzleChannelsDefault;
-          reusable_view_desc.minLOD = 0.0F;
-          const MTLResourceID write_id = [pool setTextureView:entry.texture
-                                                   descriptor:reusable_view_desc
-                                                      atIndex:view_slot];
 
           [comp_tbl setAddress:param_slice.gpu_address atIndex:0];
           [comp_tbl setAddress:guest_ram_addr atIndex:1];
@@ -1156,19 +1269,22 @@ struct TextureCache::Impl {
           }
           std::memcpy(param_slice.cpu_ptr, &params, sizeof(params));
 
-          const std::uint32_t view_slot = context->impl()->AllocateTransientViewSlot();
-          if (view_slot == 0U || reusable_view_desc == nil) {
-            return false;
+          MTLResourceID write_id = entry.default_view_id;
+          if (!can_write_via_default_view) {
+            const std::uint32_t view_slot = context->impl()->AllocateTransientViewSlot();
+            if (view_slot == 0U || reusable_view_desc == nil) {
+              return false;
+            }
+            reusable_view_desc.pixelFormat = entry.host_format;
+            reusable_view_desc.textureType = is_3d ? MTLTextureType3D : MTLTextureType2D;
+            reusable_view_desc.levelRange = NSMakeRange(level, 1);
+            reusable_view_desc.sliceRange = NSMakeRange(slice, 1);
+            reusable_view_desc.swizzle = MTLTextureSwizzleChannelsDefault;
+            reusable_view_desc.minLOD = 0.0F;
+            write_id = [pool setTextureView:entry.texture
+                                 descriptor:reusable_view_desc
+                                    atIndex:view_slot];
           }
-          reusable_view_desc.pixelFormat = entry.host_format;
-          reusable_view_desc.textureType = is_3d ? MTLTextureType3D : MTLTextureType2D;
-          reusable_view_desc.levelRange = NSMakeRange(level, 1);
-          reusable_view_desc.sliceRange = NSMakeRange(slice, 1);
-          reusable_view_desc.swizzle = MTLTextureSwizzleChannelsDefault;
-          reusable_view_desc.minLOD = 0.0F;
-          const MTLResourceID write_id = [pool setTextureView:entry.texture
-                                                   descriptor:reusable_view_desc
-                                                      atIndex:view_slot];
 
           [comp_tbl setAddress:param_slice.gpu_address atIndex:0];
           [comp_tbl setAddress:guest_ram_addr atIndex:1];
@@ -1229,7 +1345,7 @@ struct TextureCache::Impl {
     const bool is_1d = (key.dimension == TextureDimension::k1D);
 
     // Ensure space within the effective resident GPU texture cache LRU budget before allocating.
-    EvictToBudgetInternal(EffectiveMaxCacheBytes(), nullptr);
+    EvictToBudgetInternal(EffectiveMaxCacheBytes(), nullptr, /*reserve_one_slot=*/true);
 
     std::uint32_t view_slot = context->impl()->AllocatePersistentViewSlot();
     if (view_slot == 0U) {
@@ -1238,7 +1354,8 @@ struct TextureCache::Impl {
       view_slot = context->impl()->AllocatePersistentViewSlot();
     }
     if (view_slot == 0U) {
-      EvictToBudgetInternal(resident_bytes > 0U ? (resident_bytes - 1U) : 0U, nullptr);
+      EvictToBudgetInternal(resident_bytes > 0U ? (resident_bytes - 1U) : 0U, nullptr,
+                            /*reserve_one_slot=*/true);
       (void)context->DrainCompletedRetirements();
       view_slot = context->impl()->AllocatePersistentViewSlot();
     }
@@ -1345,10 +1462,14 @@ struct TextureCache::Impl {
       entry.last_used_seq = ++lru_seq;
       entry.last_used_fence = context->LastSubmittedFenceValue() + 1U;
 
-      resident_bytes += alloc_bytes;
       const auto [it, inserted] = textures.emplace(key, std::move(entry));
-      (void)inserted;
-      EvictToBudgetInternal(EffectiveMaxCacheBytes(), &key);
+      if (!inserted) {
+        context->impl()->RetireAllocation(tex, 0U);
+        context->impl()->RetirePersistentViewSlot(view_slot, 0U);
+        return &it->second;
+      }
+      resident_bytes += alloc_bytes;
+      EvictToBudgetInternal(EffectiveMaxCacheBytes(), &key, /*reserve_one_slot=*/false);
       stats.cached_texture_count = textures.size();
       stats.resident_bytes = resident_bytes;
       return &it->second;
@@ -1424,19 +1545,32 @@ bool TextureCache::Initialize(Metal4Context* context, xello::memory::Memory* mem
     impl_->context = context;
     impl_->memory = memory;
     impl_->config = config;
+    const std::uint32_t persistent_cap = context->impl()->PersistentViewSlotCapacity();
+    const std::uint32_t safe_persistent_cap = (persistent_cap > 64U)
+                                                  ? (persistent_cap - 64U)
+                                                  : std::max<std::uint32_t>(persistent_cap, 1U);
+    impl_->config.max_cached_textures =
+        std::clamp<std::uint32_t>(config.max_cached_textures, 1U, safe_persistent_cap);
     impl_->has_explicit_budget_override =
         (config.max_cache_bytes != TextureCacheConfig{}.max_cache_bytes);
     impl_->stats = TextureCacheStats{};
     impl_->resident_bytes = 0U;
     impl_->lru_seq = 0U;
     impl_->linear_staging_last_used_fence = 0U;
+    impl_->staging_observed_frame = 0U;
+    impl_->staging_frame_peak_bytes = 0U;
+    impl_->staging_low_usage_frames = 0U;
+    impl_->staging_low_usage_resolves = 0U;
     impl_->page_write_epochs.fill(0U);
     impl_->gpu_write_epochs.fill(0U);
-    impl_->textures.reserve(256U);
+    impl_->textures.reserve(std::min<std::size_t>(impl_->config.max_cached_textures, 4096U));
     impl_->samplers.reserve(32U);
     impl_->reusable_view_desc = [[MTLTextureViewDescriptor alloc] init];
 
-    // Expose typed CVar `gpu.clear_memory_page_state` (Phase 5 spec).
+    // Expose typed CVars `gpu.texture_cache_budget_mib` and `gpu.clear_memory_page_state`.
+    impl_->cvar_budget_mib = xello::base::CVarRegistry::Instance().Register<std::uint64_t>(
+        "gpu", "texture_cache_budget_mib", k_default_texture_cache_budget_mib,
+        "Resident GPU texture cache LRU budget in MiB (64-8192)");
     impl_->cvar_clear_page_state = xello::base::CVarRegistry::Instance().Register<bool>(
         "gpu", "clear_memory_page_state", config.clear_memory_page_state,
         "Force texture re-untile whenever guest 4 KiB pages are dirtied (bypass CRC32 skip)");
@@ -1549,6 +1683,10 @@ void TextureCache::Shutdown() {
     impl_->linear_staging_buf = nil;
     impl_->linear_staging_bytes = 0U;
     impl_->linear_staging_last_used_fence = 0U;
+    impl_->staging_observed_frame = 0U;
+    impl_->staging_frame_peak_bytes = 0U;
+    impl_->staging_low_usage_frames = 0U;
+    impl_->staging_low_usage_resolves = 0U;
     impl_->reusable_view_desc = nil;
     impl_->resident_bytes = 0U;
     impl_->untile_blocks_pso = nil;
@@ -1635,6 +1773,7 @@ TextureResolveResult TextureCache::ResolveTexture(const TextureFetchConstant& tf
     need_upload = true;
   }
 
+  std::size_t resolve_staging_bytes = 0U;
   if (need_upload) {
     id<MTL4CommandBuffer> cmd_buf = impl_->context->impl()->ActiveCommandBuffer();
     id<MTL4ComputeCommandEncoder> comp_enc = [cmd_buf computeCommandEncoder];
@@ -1644,7 +1783,8 @@ TextureResolveResult TextureCache::ResolveTexture(const TextureFetchConstant& tf
     if (barrier_tracker != nullptr) {
       barrier_tracker->BeginEncoder(EncoderDomain::kCompute);
     }
-    const bool ok = impl_->EncodeUploadEntry(*entry, comp_enc, barrier_tracker);
+    const bool ok = impl_->EncodeUploadEntry(*entry, comp_enc, barrier_tracker, res.cache_hit,
+                                             &resolve_staging_bytes);
     [comp_enc endEncoding];
     if (barrier_tracker != nullptr) {
       barrier_tracker->EndEncoder();
@@ -1663,9 +1803,11 @@ TextureResolveResult TextureCache::ResolveTexture(const TextureFetchConstant& tf
   entry->last_used_seq = ++impl_->lru_seq;
   entry->last_used_fence =
       (current_fence != 0U) ? current_fence : (impl_->context->LastSubmittedFenceValue() + 1U);
+  impl_->NoteStagingUsageAndMaybeTrim(resolve_staging_bytes);
   const std::uint64_t live_budget = impl_->EffectiveMaxCacheBytes();
-  if (impl_->resident_bytes > live_budget) {
-    (void)impl_->EvictToBudgetInternal(live_budget, &key);
+  if (impl_->resident_bytes > live_budget ||
+      impl_->textures.size() > impl_->config.max_cached_textures) {
+    (void)impl_->EvictToBudgetInternal(live_budget, &key, /*reserve_one_slot=*/false);
   }
 
   res.ok = true;
@@ -1687,7 +1829,8 @@ std::size_t TextureCache::EvictToBudget(std::uint64_t target_bytes) {
   if (!impl_->initialized) {
     return 0U;
   }
-  return impl_->EvictToBudgetInternal(target_bytes, nullptr);
+  impl_->NoteStagingUsageAndMaybeTrim(0U);
+  return impl_->EvictToBudgetInternal(target_bytes, nullptr, /*reserve_one_slot=*/false);
 }
 
 void TextureCache::ClearAll() {
@@ -1706,11 +1849,22 @@ void TextureCache::ClearAll() {
     impl_->context->impl()->RetirePersistentViewSlot(entry.persistent_view_slot,
                                                      entry.last_used_fence);
   }
+  if (impl_->linear_staging_buf != nil) {
+    impl_->context->impl()->RetireAllocation(impl_->linear_staging_buf,
+                                             impl_->linear_staging_last_used_fence);
+    impl_->linear_staging_buf = nil;
+    impl_->linear_staging_bytes = 0U;
+    impl_->linear_staging_last_used_fence = 0U;
+    impl_->staging_frame_peak_bytes = 0U;
+    impl_->staging_low_usage_frames = 0U;
+    impl_->staging_low_usage_resolves = 0U;
+  }
   (void)impl_->context->DrainCompletedRetirements();
   impl_->textures.clear();
   impl_->resident_bytes = 0U;
   impl_->stats.cached_texture_count = 0U;
   impl_->stats.resident_bytes = 0U;
+  impl_->stats.staging_buffer_bytes = 0U;
 }
 
 void TextureCache::SetClearMemoryPageState(bool enabled) noexcept {
@@ -1726,7 +1880,15 @@ std::uint64_t TextureCache::MaxCacheBytes() const noexcept {
   return impl_->EffectiveMaxCacheBytes();
 }
 
+std::uint32_t TextureCache::MaxCachedTextures() const noexcept {
+  return impl_->config.max_cached_textures;
+}
+
 std::uint64_t TextureCache::ResidentBytes() const noexcept { return impl_->resident_bytes; }
+
+std::size_t TextureCache::StagingBufferBytes() const noexcept {
+  return impl_->linear_staging_bytes;
+}
 
 TextureCacheStats TextureCache::Stats() const noexcept { return impl_->stats; }
 
@@ -1734,10 +1896,12 @@ void TextureCache::ResetStats() noexcept {
   const std::uint64_t cached = impl_->textures.size();
   const std::uint64_t samplers = impl_->samplers.size();
   const std::uint64_t res_bytes = impl_->resident_bytes;
+  const std::uint64_t stg_bytes = impl_->linear_staging_bytes;
   impl_->stats = TextureCacheStats{};
   impl_->stats.cached_texture_count = cached;
   impl_->stats.sampler_cache_count = samplers;
   impl_->stats.resident_bytes = res_bytes;
+  impl_->stats.staging_buffer_bytes = stg_bytes;
 }
 
 BoundTextureHandle ResolveTextureBindingInternal(TextureCache& cache,
@@ -1792,8 +1956,11 @@ BoundTextureHandle ResolveTextureBindingInternal(TextureCache& cache,
     need_upload = true;
   }
 
+  const bool was_cache_hit = (it != impl->textures.end());
+  std::size_t resolve_staging_bytes = 0U;
   if (need_upload) {
-    if (!impl->EncodeUploadEntry(*entry, compute_encoder, barrier_tracker)) {
+    if (!impl->EncodeUploadEntry(*entry, compute_encoder, barrier_tracker, was_cache_hit,
+                                 &resolve_staging_bytes)) {
       return out;
     }
     out.was_uploaded = true;
@@ -1808,9 +1975,11 @@ BoundTextureHandle ResolveTextureBindingInternal(TextureCache& cache,
   entry->last_used_seq = ++impl->lru_seq;
   entry->last_used_fence =
       (current_fence != 0U) ? current_fence : (impl->context->LastSubmittedFenceValue() + 1U);
+  impl->NoteStagingUsageAndMaybeTrim(resolve_staging_bytes);
   const std::uint64_t live_budget = impl->EffectiveMaxCacheBytes();
-  if (impl->resident_bytes > live_budget) {
-    (void)impl->EvictToBudgetInternal(live_budget, &key);
+  if (impl->resident_bytes > live_budget ||
+      impl->textures.size() > impl->config.max_cached_textures) {
+    (void)impl->EvictToBudgetInternal(live_budget, &key, /*reserve_one_slot=*/false);
   }
   return out;
 }
@@ -1834,11 +2003,12 @@ ResolvedFrontbufferTexture ResolveFrontbufferTextureInternal(TextureCache& cache
 
   const std::uint32_t swizzle_word = tfc.swizzle();
   auto it = impl->textures.find(key);
+  const bool was_cache_hit = (it != impl->textures.end());
   bool need_upload = false;
   bool crc_skipped = false;
   CachedTextureEntry* entry = nullptr;
 
-  if (it != impl->textures.end()) {
+  if (was_cache_hit) {
     entry = &it->second;
     ++impl->stats.cache_hits;
     need_upload = impl->ValidateEntryNeedsUpload(*entry, &crc_skipped);
@@ -1854,6 +2024,7 @@ ResolvedFrontbufferTexture ResolveFrontbufferTextureInternal(TextureCache& cache
     need_upload = true;
   }
 
+  std::size_t resolve_staging_bytes = 0U;
   if (need_upload) {
     id<MTL4ComputeCommandEncoder> comp_enc = [command_buffer computeCommandEncoder];
     if (comp_enc == nil) {
@@ -1863,7 +2034,8 @@ ResolvedFrontbufferTexture ResolveFrontbufferTextureInternal(TextureCache& cache
     if (barrier_tracker != nullptr) {
       barrier_tracker->BeginEncoder(EncoderDomain::kCompute);
     }
-    const bool ok = impl->EncodeUploadEntry(*entry, comp_enc, barrier_tracker);
+    const bool ok = impl->EncodeUploadEntry(*entry, comp_enc, barrier_tracker, was_cache_hit,
+                                            &resolve_staging_bytes);
     [comp_enc endEncoding];
     if (barrier_tracker != nullptr) {
       barrier_tracker->EndEncoder();
@@ -1906,6 +2078,12 @@ ResolvedFrontbufferTexture ResolveFrontbufferTextureInternal(TextureCache& cache
   entry->last_used_seq = ++impl->lru_seq;
   entry->last_used_fence =
       (current_fence != 0U) ? current_fence : (impl->context->LastSubmittedFenceValue() + 1U);
+  impl->NoteStagingUsageAndMaybeTrim(resolve_staging_bytes);
+  const std::uint64_t live_budget = impl->EffectiveMaxCacheBytes();
+  if (impl->resident_bytes > live_budget ||
+      impl->textures.size() > impl->config.max_cached_textures) {
+    (void)impl->EvictToBudgetInternal(live_budget, &key, /*reserve_one_slot=*/false);
+  }
 
   out.texture = resolved_tex;
   out.width = entry->key.width;

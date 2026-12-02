@@ -1,0 +1,91 @@
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Generic Xello Playtest Template: Runtime Multi-Disc Swap Probe (`action = "swap_disc"`)
+# Boots Disc 1 (`--title=<disc1>`), captures initial rendering state, hot-swaps `\Device\Cdrom0`
+# (`game:` / `d:`) to Disc 2 (`--playtest-disc2=<disc2>` via `{DISC2}` placeholder), pumps
+# post-swap frames + controller confirmation (`XN_SYS_CDROM`), and asserts clean rendering,
+# bounded UMA memory, and 0 audio underruns/crashes.
+
+name = "multi_disc_swap_probe"
+description = "Boots Disc 1, captures baseline state, executes runtime swap_disc to {DISC2}, pumps post-swap frames with START/A inputs, and verifies clean visuals and 0 underruns."
+default_max_ms = 30000
+sample_interval_ms = 4
+
+# Stage 1: Boot Disc 1 & capture pre-swap baseline
+[[steps]]
+action = "wait"
+label = "wait_disc1_boot"
+duration_ms = 11000
+wait_swaps = 45
+
+[[steps]]
+action = "capture"
+label = "disc1_initial"
+settle_non_black_swaps = 15
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_disc1_clean"
+expect_not_black = true
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "press"
+label = "press_start_disc1"
+button = "START"
+user_index = 0
+duration_ms = 140
+release_after_ms = 250
+
+# Stage 2: Runtime hot-swap \Device\Cdrom0 to Disc 2 (`--playtest-disc2=<path>`)
+[[steps]]
+action = "swap_disc"
+label = "swap_to_disc2"
+disc_path = "{DISC2}"
+duration_ms = 250
+wait_swaps = 2
+
+# Stage 3: Pump post-swap frames & confirm disc-change prompt if presented
+[[steps]]
+action = "wait"
+label = "pump_post_swap_frames"
+duration_ms = 8000
+wait_swaps = 45
+
+[[steps]]
+action = "press"
+label = "confirm_post_swap_a"
+button = "A"
+user_index = 0
+duration_ms = 140
+release_after_ms = 250
+
+[[steps]]
+action = "wait"
+label = "settle_post_swap"
+duration_ms = 5000
+wait_swaps = 25
+
+[[steps]]
+action = "capture"
+label = "disc2_post_swap"
+settle_non_black_swaps = 15
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_disc2_clean"
+expect_not_black = true
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "assert_perf"
+label = "verify_disc_swap_perf"
+max_audio_underruns = 0
+max_rss_mib = 3584.0

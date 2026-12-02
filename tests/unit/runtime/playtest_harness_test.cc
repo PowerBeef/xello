@@ -849,6 +849,16 @@ TEST_CASE("PlaytestScript rejects malformed scripts and loads built-in templates
   const auto t5 = PlaytestScript::LoadFromFile(template_dir / "menu_to_gameplay.playtest.toml");
   REQUIRE(t5.ok);
   CHECK(t5.script->steps.size() >= 25U);
+
+  const auto t6 =
+      PlaytestScript::LoadFromFile(template_dir / "soak_streaming_stability.playtest.toml");
+  REQUIRE(t6.ok);
+  CHECK(t6.script->steps.size() >= 20U);
+
+  const auto t7 =
+      PlaytestScript::LoadFromFile(template_dir / "multi_disc_swap_probe.playtest.toml");
+  REQUIRE(t7.ok);
+  CHECK(t7.script->steps.size() >= 8U);
 }
 
 // ============================================================================
@@ -4100,4 +4110,421 @@ forbid_geometry_explosion = true
   CHECK(json.find(R"("code": "geometry_explosion_suspect")") != std::string::npos);
 
   fs::remove_all(scratch_root, ec);
+}
+
+// ============================================================================
+// 13. Sprint #9 Track 5:
+//     PlaytestAction::kSwapDisc, Soak / Multi-Bink Templates & 7-Title Reference Specs
+// ============================================================================
+
+TEST_CASE("PlaytestAction::kSwapDisc parses TOML and resolves {DISC2} & sibling paths",
+          "[runtime][playtest][swap_disc][sprint9]") {
+  CHECK(static_cast<std::uint8_t>(PlaytestAction::kSwapDisc) == 8U);
+  CHECK(ToString(PlaytestAction::kSwapDisc) == "swap_disc");
+  CHECK(ParsePlaytestAction("swap_disc") == PlaytestAction::kSwapDisc);
+  CHECK(ParsePlaytestAction("SWAP_DISC") == PlaytestAction::kSwapDisc);
+
+  const auto parsed = PlaytestScript::LoadFromString(R"(
+name = "swap_disc_parse_check"
+default_max_ms = 12000
+
+[[steps]]
+action = "swap_disc"
+label = "insert_disc2"
+disc_path = "{DISC2}"
+duration_ms = 250
+wait_swaps = 4
+duration_frames = 2
+)");
+  REQUIRE(parsed.ok);
+  REQUIRE(parsed.script != nullptr);
+  REQUIRE(parsed.script->steps.size() == 1U);
+  CHECK(parsed.script->steps[0].action == PlaytestAction::kSwapDisc);
+  CHECK(parsed.script->steps[0].label == "insert_disc2");
+  CHECK(parsed.script->steps[0].disc_path == "{DISC2}");
+  CHECK(parsed.script->steps[0].duration_ms == 250U);
+  CHECK(parsed.script->steps[0].wait_swaps == 4U);
+  CHECK(parsed.script->steps[0].duration_frames == 2U);
+
+  // Reject malformed swap_disc steps.
+  CHECK_FALSE(PlaytestScript::LoadFromString("[[steps]]\naction = 'swap_disc'\n").ok);
+  CHECK_FALSE(
+      PlaytestScript::LoadFromString("[[steps]]\naction = 'swap_disc'\ndisc_path = ''\n").ok);
+  CHECK_FALSE(
+      PlaytestScript::LoadFromString("[[steps]]\naction = 'swap_disc'\ndisc_path = '   '\n").ok);
+  CHECK_FALSE(
+      PlaytestScript::LoadFromString("[[steps]]\naction = 'swap_disc'\ndisc_path = 42\n").ok);
+
+  // Verify {DISC2} placeholder, {DISC2}/subpath, sibling file/directory resolution, and absolute
+  // passthrough.
+  const fs::path title_iso = "/tmp/xello_corpus/forza4_disc1.iso";
+  const fs::path title_dir = "/tmp/xello_corpus/forza4_disc1_dir";
+  const fs::path title_dir_slash = "/tmp/xello_corpus/forza4_disc1_dir/";
+  const fs::path cli_disc2 = "/tmp/xello_corpus/forza4_disc2.iso";
+
+  CHECK(PlaytestHarness::ResolveDiscSwapPath("{DISC2}", title_iso, cli_disc2) == cli_disc2);
+  CHECK(PlaytestHarness::ResolveDiscSwapPath("  {disc2}  ", title_iso, cli_disc2) == cli_disc2);
+  CHECK(PlaytestHarness::ResolveDiscSwapPath("{DISC2}", title_iso, {}).empty());
+  CHECK(PlaytestHarness::ResolveDiscSwapPath("{DISC2}/content", title_iso,
+                                             "/tmp/xello_corpus/disc2_root") ==
+        fs::path("/tmp/xello_corpus/disc2_root/content"));
+  CHECK(PlaytestHarness::ResolveDiscSwapPath("forza4_disc2.iso", title_iso, {}) ==
+        fs::path("/tmp/xello_corpus/forza4_disc2.iso"));
+  CHECK(PlaytestHarness::ResolveDiscSwapPath("forza4_disc2_dir", title_dir, {}) ==
+        fs::path("/tmp/xello_corpus/forza4_disc2_dir"));
+  CHECK(PlaytestHarness::ResolveDiscSwapPath("forza4_disc2_dir", title_dir_slash, {}) ==
+        fs::path("/tmp/xello_corpus/forza4_disc2_dir"));
+  CHECK(PlaytestHarness::ResolveDiscSwapPath("/tmp/explicit/disc2.zar", title_iso, cli_disc2) ==
+        fs::path("/tmp/explicit/disc2.zar"));
+  CHECK(PlaytestHarness::ResolveDiscSwapPath("", title_iso, cli_disc2).empty());
+}
+
+TEST_CASE(
+    "PlaytestHarness executes live swap_disc during RunXexBuffer and reports missing-disc errors "
+    "cleanly",
+    "[runtime][playtest][swap_disc][e2e][sprint9]") {
+  const fs::path scratch_root = fs::temp_directory_path() / "xello_s9_swap_disc_e2e";
+  std::error_code ec;
+  fs::remove_all(scratch_root, ec);
+
+  const fs::path disc2_dir = scratch_root / "disc2_content";
+  const fs::path disc3_sibling_dir = scratch_root / "disc3_sibling";
+  fs::create_directories(disc2_dir, ec);
+  fs::create_directories(disc3_sibling_dir, ec);
+  {
+    std::ofstream f2(disc2_dir / "disc2_marker.bin", std::ios::binary);
+    f2.write("XELLO_DISC2", 11);
+    std::ofstream f3(disc3_sibling_dir / "disc3_marker.bin", std::ios::binary);
+    f3.write("XELLO_DISC3", 11);
+  }
+  const fs::path corrupt_pkg = scratch_root / "corrupt_disc.bin";
+  {
+    std::ofstream bad(corrupt_pkg, std::ios::binary);
+    bad.write("NOT_AN_XBOX_DISC", 16);
+  }
+
+  const std::vector<std::byte> guest_xex = BuildInteractivePlaytestGuestXex2();
+  EmulatorConfig emu_cfg{};
+  emu_cfg.gpu_backend = GpuBackendKind::kNull;
+  emu_cfg.audio_backend = AudioBackendKind::kNull;
+  emu_cfg.input_backend = InputBackendKind::kNull;
+  emu_cfg.enable_aot_cache = false;
+  emu_cfg.enable_vblank_thread = true;
+  emu_cfg.enable_audio_pump = false;
+
+  const std::string module_path = (scratch_root / "disc1_runner.xex").string();
+
+  // 1. Live {DISC2} + sibling swap_disc progression increments disc_swap_generation 0 -> 1 -> 2.
+  {
+    const auto script = PlaytestScript::LoadFromString(R"(
+name = "live_swap_disc_e2e"
+default_max_ms = 5000
+sample_interval_ms = 4
+
+[[steps]]
+action = "wait"
+label = "boot_disc1"
+duration_ms = 600
+wait_swaps = 2
+
+[[steps]]
+action = "capture"
+label = "disc1_frame"
+
+[[steps]]
+action = "swap_disc"
+label = "swap_to_disc2"
+disc_path = "{DISC2}"
+duration_ms = 600
+wait_swaps = 2
+
+[[steps]]
+action = "press"
+label = "confirm_disc2"
+button = "START"
+duration_ms = 60
+release_after_ms = 30
+
+[[steps]]
+action = "swap_disc"
+label = "swap_to_sibling_disc3"
+disc_path = "disc3_sibling"
+duration_ms = 600
+wait_swaps = 2
+
+[[steps]]
+action = "capture"
+label = "post_swap_frame"
+settle_non_black_swaps = 5
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "assert_perf"
+label = "post_swap_perf"
+max_audio_underruns = 0
+max_rss_mib = 3584.0
+)");
+    REQUIRE(script.ok);
+
+    PlaytestRunConfig run_cfg{};
+    run_cfg.output_dir = scratch_root / "run_ok";
+    run_cfg.disc2_path = disc2_dir;
+    run_cfg.max_ms = 5000U;
+    run_cfg.emit_auto_issues = false;
+
+    const PlaytestReport rep =
+        PlaytestHarness::RunXexBuffer(module_path, guest_xex, emu_cfg, *script.script, run_cfg);
+    INFO("summary=" << rep.summary);
+    REQUIRE(rep.boot.ok);
+    CHECK_FALSE(rep.boot.crashed);
+    CHECK(rep.passed);
+    CHECK(rep.error_count == 0U);
+    CHECK(rep.diagnostics.disc_swap_generation == 2U);
+    REQUIRE(rep.steps.size() == 7U);
+
+    CHECK(rep.steps[2].action == PlaytestAction::kSwapDisc);
+    CHECK(rep.steps[2].passed);
+    CHECK(rep.steps[2].detail.find("disc2_content") != std::string::npos);
+    CHECK(rep.steps[2].detail.find("disc_swap_gen=1") != std::string::npos);
+    CHECK(rep.steps[2].swaps_at_end >= rep.steps[2].swaps_at_start + 2U);
+
+    CHECK(rep.steps[4].action == PlaytestAction::kSwapDisc);
+    CHECK(rep.steps[4].passed);
+    CHECK(rep.steps[4].detail.find("disc3_sibling") != std::string::npos);
+    CHECK(rep.steps[4].detail.find("disc_swap_gen=2") != std::string::npos);
+    CHECK(rep.steps[4].swaps_at_end >= rep.steps[4].swaps_at_start + 2U);
+
+    const std::string json = PlaytestHarness::SerializeReportJson(rep);
+    CHECK(json.find(R"("disc_swap_generation": 2)") != std::string::npos);
+    CHECK(json.find(R"("action": "swap_disc")") != std::string::npos);
+  }
+
+  // 2. Clean failure when {DISC2} is requested without --playtest-disc2.
+  {
+    const auto missing_placeholder = PlaytestScript::LoadFromString(R"(
+name = "missing_disc2_placeholder"
+default_max_ms = 3000
+
+[[steps]]
+action = "wait"
+duration_ms = 400
+wait_swaps = 1
+
+[[steps]]
+action = "swap_disc"
+label = "missing_cli_disc2"
+disc_path = "{DISC2}"
+)");
+    REQUIRE(missing_placeholder.ok);
+
+    PlaytestRunConfig run_cfg{};
+    run_cfg.output_dir = scratch_root / "run_missing_flag";
+    run_cfg.max_ms = 3000U;
+    run_cfg.emit_auto_issues = false;
+
+    const PlaytestReport rep = PlaytestHarness::RunXexBuffer(module_path, guest_xex, emu_cfg,
+                                                             *missing_placeholder.script, run_cfg);
+    REQUIRE(rep.boot.ok);
+    CHECK_FALSE(rep.boot.crashed);
+    CHECK_FALSE(rep.passed);
+    CHECK(rep.diagnostics.disc_swap_generation == 0U);
+    REQUIRE(rep.steps.size() == 2U);
+    CHECK_FALSE(rep.steps[1].passed);
+    CHECK(rep.steps[1].detail.find("--playtest-disc2") != std::string::npos);
+    CHECK(HasIssueCategory(rep.issues, IssueCategory::kAssertionFailed));
+  }
+
+  // 3. Clean failure on missing sibling file and unrecognized package format.
+  {
+    const auto invalid_disc_script = PlaytestScript::LoadFromString(R"(
+name = "invalid_disc_paths"
+default_max_ms = 3000
+
+[[steps]]
+action = "wait"
+duration_ms = 400
+wait_swaps = 1
+
+[[steps]]
+action = "swap_disc"
+label = "nonexistent_disc"
+disc_path = "does_not_exist_disc2.iso"
+
+[[steps]]
+action = "swap_disc"
+label = "unrecognized_disc_format"
+disc_path = "corrupt_disc.bin"
+)");
+    REQUIRE(invalid_disc_script.ok);
+
+    PlaytestRunConfig run_cfg{};
+    run_cfg.output_dir = scratch_root / "run_bad_paths";
+    run_cfg.max_ms = 3000U;
+    run_cfg.emit_auto_issues = false;
+
+    const PlaytestReport rep = PlaytestHarness::RunXexBuffer(module_path, guest_xex, emu_cfg,
+                                                             *invalid_disc_script.script, run_cfg);
+    REQUIRE(rep.boot.ok);
+    CHECK_FALSE(rep.boot.crashed);
+    CHECK_FALSE(rep.passed);
+    CHECK(rep.diagnostics.disc_swap_generation == 0U);
+    REQUIRE(rep.steps.size() == 3U);
+    CHECK_FALSE(rep.steps[1].passed);
+    CHECK(rep.steps[1].detail.find("target disc path not found") != std::string::npos);
+    CHECK_FALSE(rep.steps[2].passed);
+    CHECK(rep.steps[2].detail.find("unsupported or unrecognized disc package format") !=
+          std::string::npos);
+    CHECK(rep.error_count == 2U);
+    CHECK(HasIssueCategory(rep.issues, IssueCategory::kAssertionFailed));
+  }
+
+  fs::remove_all(scratch_root, ec);
+}
+
+TEST_CASE(
+    "All shipped .playtest.toml templates and 7 real-hardware .reference.toml specs pass Sprint 9 "
+    "audits",
+    "[runtime][playtest][toml][refspec][sprint9]") {
+  const fs::path playtest_dir =
+      fs::path(__FILE__).parent_path().parent_path().parent_path() / "playtest";
+  const fs::path template_dir = playtest_dir / "templates";
+  const fs::path ref_dir = playtest_dir / "reference_specs";
+  REQUIRE(fs::is_directory(template_dir));
+  REQUIRE(fs::is_directory(ref_dir));
+
+  // 1. Audit extended_bink_and_menu.playtest.toml (RES-MULTI-BINK):
+  {
+    const auto ext =
+        PlaytestScript::LoadFromFile(template_dir / "extended_bink_and_menu.playtest.toml");
+    INFO("err=" << ext.error_message);
+    REQUIRE(ext.ok);
+    CHECK(ext.script->name == "extended_bink_and_menu");
+    CHECK(ext.script->default_max_ms >= 40000U);
+    std::size_t capture_count = 0U;
+    for (const PlaytestStep& st : ext.script->steps) {
+      if (st.action == PlaytestAction::kCapture) {
+        ++capture_count;
+        CHECK(st.settle_non_black_swaps == 20U);
+        CHECK(st.forbid_geometry_explosion == true);
+      } else if (st.action == PlaytestAction::kAssertVisual) {
+        CHECK(st.forbid_geometry_explosion == true);
+      }
+    }
+    CHECK(capture_count == 4U);
+  }
+
+  // 2. Audit soak_streaming_stability.playtest.toml (Sprint #9 <= 3.5 GiB RSS, 0 hitches, 0
+  //    underruns):
+  {
+    const auto soak =
+        PlaytestScript::LoadFromFile(template_dir / "soak_streaming_stability.playtest.toml");
+    INFO("err=" << soak.error_message);
+    REQUIRE(soak.ok);
+    CHECK(soak.script->name == "soak_streaming_stability");
+    CHECK(soak.script->default_max_ms == 60000U);
+    std::size_t capture_count = 0U;
+    std::size_t perf_count = 0U;
+    for (const PlaytestStep& st : soak.script->steps) {
+      if (st.action == PlaytestAction::kCapture) {
+        ++capture_count;
+        CHECK(st.settle_non_black_swaps == 15U);
+        CHECK(st.forbid_geometry_explosion == true);
+      } else if (st.action == PlaytestAction::kAssertPerf) {
+        ++perf_count;
+        REQUIRE(st.max_rss_mib.has_value());
+        CHECK(st.max_rss_mib.value_or(0.0) == Catch::Approx(3584.0));
+        CHECK(st.max_hitches_100ms == 0U);
+        CHECK(st.max_audio_underruns == 0U);
+      }
+    }
+    CHECK(capture_count >= 5U);
+    CHECK(perf_count >= 2U);
+  }
+
+  // 3. Audit multi_disc_swap_probe.playtest.toml:
+  {
+    const auto swap_tpl =
+        PlaytestScript::LoadFromFile(template_dir / "multi_disc_swap_probe.playtest.toml");
+    INFO("err=" << swap_tpl.error_message);
+    REQUIRE(swap_tpl.ok);
+    CHECK(swap_tpl.script->name == "multi_disc_swap_probe");
+    CHECK(swap_tpl.script->default_max_ms == 30000U);
+    bool saw_swap_disc = false;
+    bool saw_perf_gate = false;
+    for (const PlaytestStep& st : swap_tpl.script->steps) {
+      if (st.action == PlaytestAction::kSwapDisc) {
+        saw_swap_disc = true;
+        CHECK(st.disc_path == "{DISC2}");
+      } else if (st.action == PlaytestAction::kAssertPerf) {
+        saw_perf_gate = true;
+        CHECK(st.max_audio_underruns == 0U);
+        REQUIRE(st.max_rss_mib.has_value());
+        CHECK(st.max_rss_mib.value_or(0.0) == Catch::Approx(3584.0));
+      }
+    }
+    CHECK(saw_swap_disc);
+    CHECK(saw_perf_gate);
+  }
+
+  // 4. Audit all 7 real-hardware .reference.toml specs (Sprint #9 Ordered Step 4):
+  struct ExpectedRefTitle {
+    std::uint32_t title_id;
+    std::string_view hex_id;
+  };
+  constexpr std::array<ExpectedRefTitle, 7U> k_anchor_titles = {{
+      {.title_id = 0x394F07D4U, .hex_id = "394F07D4"},
+      {.title_id = 0x434307D4U, .hex_id = "434307D4"},
+      {.title_id = 0x43430840U, .hex_id = "43430840"},
+      {.title_id = 0x4D53082DU, .hex_id = "4D53082D"},
+      {.title_id = 0x4D530910U, .hex_id = "4D530910"},
+      {.title_id = 0x4D530919U, .hex_id = "4D530919"},
+      {.title_id = 0x545407F8U, .hex_id = "545407F8"},
+  }};
+
+  for (const auto& anchor : k_anchor_titles) {
+    const fs::path spec_path = ref_dir / (std::string(anchor.hex_id) + ".reference.toml");
+    INFO("spec=" << spec_path.string());
+    REQUIRE(fs::is_regular_file(spec_path));
+
+    std::ifstream raw_in(spec_path);
+    const std::string raw_text((std::istreambuf_iterator<char>(raw_in)),
+                               std::istreambuf_iterator<char>());
+    const std::string host_home_prefix = std::string("/Us") + "ers/";
+    CHECK(raw_text.find(host_home_prefix) == std::string::npos);
+
+    const ReferenceSpecLoadResult loaded = LoadReferenceSpecFromFile(spec_path);
+    INFO("err=" << loaded.error_message);
+    REQUIRE(loaded.ok);
+    const ReferenceSpec& spec = loaded.spec;
+
+    CHECK(spec.title_id == anchor.title_id);
+    CHECK_FALSE(spec.title_name.empty());
+    CHECK_FALSE(spec.engine.empty());
+    CHECK(spec.native_width >= 960U);
+    CHECK(spec.native_width <= 1280U);
+    CHECK(spec.native_height >= 540U);
+    CHECK(spec.native_height <= 720U);
+    CHECK(spec.native_fps >= 30.0);
+
+    // Sprint #9 Ordered Step 4 real-hardware perceptual thresholds:
+    CHECK(spec.min_structural_ssim >= 0.72);
+    CHECK(spec.max_color_hist_distance <= 0.22);
+    CHECK(spec.max_tile_seam_score <= 1.25);
+
+    const ReferenceCheckpoint* early_gp = spec.FindCheckpoint("early_gameplay");
+    REQUIRE(early_gp != nullptr);
+    CHECK_FALSE(early_gp->expected_menu_inputs.empty());
+    CHECK_FALSE(early_gp->local_reference_png.empty());
+    CHECK_FALSE(fs::path(early_gp->local_reference_png).is_absolute());
+    CHECK_FALSE(early_gp->visual_expectations.empty());
+    CHECK_FALSE(early_gp->known_emulation_glitches_to_watch.empty());
+
+    const ReferenceCheckpoint* heavy_lighting = spec.FindCheckpoint("heavy_lighting_stress");
+    REQUIRE(heavy_lighting != nullptr);
+    CHECK_FALSE(heavy_lighting->expected_menu_inputs.empty());
+    CHECK_FALSE(heavy_lighting->local_reference_png.empty());
+    CHECK_FALSE(fs::path(heavy_lighting->local_reference_png).is_absolute());
+    CHECK_FALSE(heavy_lighting->visual_expectations.empty());
+    CHECK_FALSE(heavy_lighting->known_emulation_glitches_to_watch.empty());
+  }
 }

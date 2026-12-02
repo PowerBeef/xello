@@ -1951,52 +1951,79 @@ ModuleFpcrPlan A64LowererBase::ComputeModuleFpcrPlan(const hir::HIRModule& modul
   }
 
   std::vector<bool> promoted_vmx_header(num_blocks, false);
-  std::vector<std::vector<bool>> in_loop_of(num_blocks);
+  std::vector<std::vector<std::uint32_t>> in_loop_members(num_blocks);
+  std::vector<std::uint32_t> loop_gen(num_blocks, 0U);
+  std::vector<std::uint32_t> loop_members;
+  std::vector<std::uint32_t> rev_stack;
+  std::uint32_t cur_loop_gen = 0U;
+
+  const auto block_in_promoted_loop = [&](std::uint32_t hdr, std::uint32_t blk) noexcept -> bool {
+    const auto& members = in_loop_members[hdr];
+    return std::ranges::binary_search(members, blk);
+  };
 
   for (std::uint32_t h = 0U; h < num_blocks; ++h) {
     if (!reachable[h] || back_edge_sources[h].empty()) {
       continue;
     }
 
-    std::vector<bool> in_loop(num_blocks, false);
-    in_loop[h] = true;
-    std::vector<std::uint32_t> rev_stack;
+    ++cur_loop_gen;
+    if (cur_loop_gen == 0U) {
+      std::ranges::fill(loop_gen, 0U);
+      cur_loop_gen = 1U;
+    }
+    loop_members.clear();
+    rev_stack.clear();
+
+    loop_gen[h] = cur_loop_gen;
+    loop_members.push_back(h);
     bool any_reachable_back = false;
+    bool hit_entry_outside_header = false;
     for (const std::uint32_t src : back_edge_sources[h]) {
       if (!reachable[src]) {
         continue;
       }
       any_reachable_back = true;
-      if (!in_loop[src]) {
-        in_loop[src] = true;
+      if (h != 0U && src == 0U) {
+        hit_entry_outside_header = true;
+        break;
+      }
+      if (loop_gen[src] != cur_loop_gen) {
+        loop_gen[src] = cur_loop_gen;
+        loop_members.push_back(src);
         rev_stack.push_back(src);
       }
     }
-    if (!any_reachable_back) {
+    if (!any_reachable_back || hit_entry_outside_header) {
       continue;
     }
 
-    while (!rev_stack.empty()) {
+    while (!rev_stack.empty() && !hit_entry_outside_header) {
       const std::uint32_t x = rev_stack.back();
       rev_stack.pop_back();
       for (const std::uint32_t p : in_preds[x]) {
-        if (reachable[p] && !in_loop[p]) {
-          in_loop[p] = true;
+        if (reachable[p] && loop_gen[p] != cur_loop_gen) {
+          if (h != 0U && p == 0U) {
+            hit_entry_outside_header = true;
+            break;
+          }
+          loop_gen[p] = cur_loop_gen;
+          loop_members.push_back(p);
           rev_stack.push_back(p);
         }
       }
     }
 
-    if (h != 0U && in_loop[0U]) {
+    if (hit_entry_outside_header) {
       continue;
     }
     bool reducible = true;
-    for (std::uint32_t x = 0U; x < num_blocks; ++x) {
-      if (!in_loop[x] || x == h) {
+    for (const std::uint32_t x : loop_members) {
+      if (x == h) {
         continue;
       }
       for (const std::uint32_t p : in_preds[x]) {
-        if (reachable[p] && !in_loop[p]) {
+        if (reachable[p] && loop_gen[p] != cur_loop_gen) {
           reducible = false;
           break;
         }
@@ -2011,9 +2038,9 @@ ModuleFpcrPlan A64LowererBase::ComputeModuleFpcrPlan(const hir::HIRModule& modul
 
     bool loop_uses_vmx = false;
     bool pure_vmx_cycles = true;
-    for (std::uint32_t x = 0U; x < num_blocks && pure_vmx_cycles; ++x) {
-      if (!in_loop[x]) {
-        continue;
+    for (const std::uint32_t x : loop_members) {
+      if (!pure_vmx_cycles) {
+        break;
       }
       FpcrMode cur = FpcrMode::kVmx;
       std::size_t site_cursor = 0U;
@@ -2030,7 +2057,7 @@ ModuleFpcrPlan A64LowererBase::ComputeModuleFpcrPlan(const hir::HIRModule& modul
         while (site_cursor < out_sites[x].size() &&
                out_sites[x][site_cursor].branch_instr == instr) {
           const OutSite& s = out_sites[x][site_cursor];
-          if (in_loop[s.dst_idx] && (cur != FpcrMode::kVmx || left_vmx_so_far)) {
+          if (loop_gen[s.dst_idx] == cur_loop_gen && (cur != FpcrMode::kVmx || left_vmx_so_far)) {
             pure_vmx_cycles = false;
             break;
           }
@@ -2042,7 +2069,7 @@ ModuleFpcrPlan A64LowererBase::ComputeModuleFpcrPlan(const hir::HIRModule& modul
       }
       while (pure_vmx_cycles && site_cursor < out_sites[x].size()) {
         const OutSite& s = out_sites[x][site_cursor];
-        if (in_loop[s.dst_idx] && (cur != FpcrMode::kVmx || left_vmx_so_far)) {
+        if (loop_gen[s.dst_idx] == cur_loop_gen && (cur != FpcrMode::kVmx || left_vmx_so_far)) {
           pure_vmx_cycles = false;
           break;
         }
@@ -2052,7 +2079,8 @@ ModuleFpcrPlan A64LowererBase::ComputeModuleFpcrPlan(const hir::HIRModule& modul
 
     if (loop_uses_vmx && pure_vmx_cycles) {
       promoted_vmx_header[h] = true;
-      in_loop_of[h] = std::move(in_loop);
+      std::ranges::sort(loop_members);
+      in_loop_members[h] = loop_members;
     }
   }
 
@@ -2101,7 +2129,7 @@ ModuleFpcrPlan A64LowererBase::ComputeModuleFpcrPlan(const hir::HIRModule& modul
     auto propagate_site = [&](const OutSite& s, FpcrMode raw_mode) {
       const std::uint32_t v = s.dst_idx;
       const FpcrMode eff_mode =
-          (promoted_vmx_header[v] && !in_loop_of[v][u]) ? FpcrMode::kVmx : raw_mode;
+          (promoted_vmx_header[v] && !block_in_promoted_loop(v, u)) ? FpcrMode::kVmx : raw_mode;
       const std::uint8_t next_state = meet_mode(entry_state[v], eff_mode);
       if (next_state != entry_state[v]) {
         entry_state[v] = next_state;
@@ -2149,7 +2177,7 @@ ModuleFpcrPlan A64LowererBase::ComputeModuleFpcrPlan(const hir::HIRModule& modul
 
     auto record_edge_transition = [&](const OutSite& s, FpcrMode raw_mode) {
       const std::uint32_t v = s.dst_idx;
-      if (!promoted_vmx_header[v] || in_loop_of[v][u] || raw_mode == FpcrMode::kVmx) {
+      if (!promoted_vmx_header[v] || block_in_promoted_loop(v, u) || raw_mode == FpcrMode::kVmx) {
         return;
       }
       if (s.branch_instr == nullptr) {

@@ -104,6 +104,8 @@ struct HostTierDefaults {
   std::uint32_t background_aot_threads = 2U;
   std::uint32_t mtl4_compiler_threads = 2U;
   std::uint64_t aot_hot_threshold = 64ULL;
+  // Scaled by host unified_memory_bytes (<16 GiB: 768, 16..23 GiB: 1536, 24..31 GiB: 2048,
+  // >=32 GiB: 3072 MiB) so 16 GiB Apple Silicon Macs sustain <= 3.5 GiB total process RSS.
   std::uint64_t texture_cache_budget_mib = 1536ULL;
   bool enable_rpres_12bit_recip = false;
   bool supports_neural_accelerators = false;

@@ -19,7 +19,8 @@ target_playable_count = 40
 total_titles = 50
 target_playable_ratio = 0.80
 v1_release_gate_active = true
-last_updated_sprint = 8
+# Sprint #9 paused mid-sprint checkpoint (NOT finished — 30-min soaks & 3D gameplay SSIM parity pending).
+last_updated_sprint = 9
 
 # ----------------------------------------------------------------------------
 # Family 1: Blam! Engine (Bungie / 343 Industries — 4 titles)
@@ -69,7 +70,7 @@ name = "Forza Motorsport 4"
 engine = "ForzaTech"
 genre = "racer"
 local_anchor = true
-status = "booting"
+status = "menus"
 stressors = ["4x_msaa_predicated_tiling", "dynamic_cubemaps", "readback_mode_fast", "60fps_lock", "multi_disc_dlc", "xma2_engine_loops"]
 
 [[titles]]
@@ -108,7 +109,7 @@ name = "Gears of War 2"
 engine = "Unreal Engine 3"
 genre = "shooter"
 local_anchor = true
-status = "booting"
+status = "menus"
 stressors = ["2x_msaa_predicated_tiling", "20e4_depth_alias", "7e3_hdr", "bink_fmv", "rtl_critical_section"]
 
 [[titles]]
@@ -174,7 +175,7 @@ name = "Midnight Club: Los Angeles"
 engine = "RAGE"
 genre = "racer"
 local_anchor = true
-status = "booting"
+status = "menus"
 stressors = ["open_world_streaming", "256b_linear_bink", "depth_as_color_rov", "dynamic_cubemaps", "memexport_decals"]
 
 [[titles]]
@@ -213,7 +214,7 @@ name = "Resident Evil 5"
 engine = "MT Framework 1.4"
 genre = "action_adventure"
 local_anchor = true
-status = "booting"
+status = "menus"
 stressors = ["7e3_hdr_bloom", "3d_lut_kijuju", "readback_mode_ch4", "dynamic_msaa", "memexport"]
 
 [[titles]]
@@ -261,7 +262,7 @@ name = "Diablo III: Reaper of Souls - UEE"
 engine = "Blizzard Console"
 genre = "rpg"
 local_anchor = true
-status = "menus"
+status = "in_game"
 stressors = ["sub_hd_1120x584", "atomic_account_dat", "dense_point_rect_mesh", "6_thread_sync", "multi_voice_xma2"]
 
 # ----------------------------------------------------------------------------

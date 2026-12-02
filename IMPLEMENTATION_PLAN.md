@@ -1218,7 +1218,7 @@ Closed **all 19 confirmed `1f2b258` external audit regressions** ([audit-sprint7
 
 #### Research Corpus Steering Anchors
 - **XAM Content / Profile / Storage Flows & Multi-Module DLL TLS:** [xenia-canary.md §5.2](docs/research/xenia-canary.md#L271-L276), [xbox360-ecosystem-survey.md §3 (P0-5, P0-6)](docs/research/xbox360-ecosystem-survey.md#L208-L210), and [xbox360-hardware-and-dev-docs.md §2.3](docs/research/xbox360-hardware-and-dev-docs.md#L127).
-- **Live 3D Scene Bring-Up & `1f2b258` Remediations:** [xbox360-d3d9-to-metal41.md §2.3–§2.7](docs/research/xbox360-d3d9-to-metal41.md#L120-L230), [ppc-to-arm64-translation.md §3](docs/research/ppc-to-arm64-translation.md#L225-L318), [REFERENCE_HANDBOOK.md §2 & §4.1](docs/REFERENCE_HANDBOOK.md#41-retail-8-disc-bring-up-status--priority-map-end-of-sprint-8-live-telemetry), and [docs/COMPATIBILITY_MATRIX.toml](docs/COMPATIBILITY_MATRIX.toml).
+- **Live 3D Scene Bring-Up & `1f2b258` Remediations:** [xbox360-d3d9-to-metal41.md §2.3–§2.7](docs/research/xbox360-d3d9-to-metal41.md#L120-L230), [ppc-to-arm64-translation.md §3](docs/research/ppc-to-arm64-translation.md#L225-L318), [REFERENCE_HANDBOOK.md §2 & §4.1](docs/REFERENCE_HANDBOOK.md#41-retail-8-disc-bring-up-status--priority-map-sprint-9-paused-checkpoint-telemetry--sprint-9-not-finished), and [docs/COMPATIBILITY_MATRIX.toml](docs/COMPATIBILITY_MATRIX.toml).
 
 #### Ordered Engineering Steps
 1. **`1f2b258` Full-Stack Stabilization (`S6-CPU-01..06`, `S6-GPU-01..04`, `S6-KRN-01..05`, `S6-NET-01`, `S6-APP-01..03`):**
@@ -1247,7 +1247,22 @@ Closed **all 19 confirmed `1f2b258` external audit regressions** ([audit-sprint7
 
 ---
 
-### Sprint #9 (NEXT / ACTIVE): Multi-Level Streaming, 16 GiB UMA Residency, Persistent Saves & Real-Hardware Parity
+### Sprint #9 (IN PROGRESS — PAUSED CHECKPOINT, NOT FINISHED): Multi-Level Streaming, 16 GiB UMA Residency, Persistent Saves & Real-Hardware Parity
+
+> **PAUSED CHECKPOINT NOTE (Sprint #9 NOT FINISHED):** Development is intentionally paused mid-sprint while host usage limits reset. All landed code, tests, and documentation below are verified clean (`628/628` Profile CTests, `7/7` `--verify-golden --gpu=metal4`, `62/62` `XelloAppTests`, `0` `clang-tidy` warnings, `11/11` `check_hygiene.sh`). **Sprint #9 is NOT complete yet** — see **Remaining Sprint #9 Items Upon Resume** below before advancing to Sprint #10.
+>
+> **Completed So Far in Sprint #9 Checkpoint:**
+> 1. **16 GiB UMA Residency, Zero-Retention View Pool, LRU & $O(B)$ CFG/FPCR Fixes (`RES-H4-BINK-LRU` RESOLVED):** Auto-tiered `gpu.texture_cache_budget_mib = 1536 MiB` on 16 GiB Macs, rebound fallback textures into retired `MTLTextureViewPool` slots, expanded `TextureCache` to 4,096 slots with Bink `YUY2`/`k_8` ring reuse + `>16 MiB` idle staging trim, added `EdramManagerConfig::max_private_resident_bytes = 384 MiB` byte-budget LRU, capped `ppc_cfg.cc` predecessor switch-recovery windows to 64 insns + move/erase (`Halo 4` peak `phys_footprint` **`4,556.4 MiB -> 1,002.9–1,025.4 MiB`**, `-77.5%`!), and eliminated the $O(L \cdot B)$ loop scan in `ComputeModuleFpcrPlan` (`src/cpu/a64/a64_emitter.cc`).
+> 2. **`RES-D3-BRIDGE` RESOLVED (`SQ_INTERPOLATOR_CNTL` `0x2182` Bitfield Fix):** Live retail *Diablo III* register telemetry (`0x00030007`, `0x0017001F` on 2× MSAA `kCentroidsAndCenters`) proved `registers.h` had swapped `[15:0]` (`param_shade`, `0=flat, 1=smooth`) and `[31:16]` (`sampling_pattern`, `0=centroid, 1=center`), turning MSAA centroid vertex-color interpolators into `[[flat]]`. Fixing the swap eliminated all sawtooth lantern/bridge facets on live Apple M6 Metal 4.1 (`0` TitleID hacks) and kept Suite 4 `hw_xenos_msaa_centroid` golden CRC `0x5241B8EE` passing `7/7`.
+> 3. **Warm-Cache Hitch Telemetry & Provoking-Vertex Wiring:** Added `PipelineCache` warm-lookup telemetry, `PA_SU_SC_MODE_CNTL::provoking_vtx_last` wiring on `kQuadList`/`kRectangleList` Mesh shaders, and `.xlaot` warm-cache tests (`Forza 4` warm run `hitches(>100ms) = 0`, `p50 = 20.98 ms`; *Diablo III* warm run `hitches(>100ms) = 1`, `p50 = 26.32 ms`).
+> 4. **Multi-Disc Runtime Swapping, `0x000B0000` Title Update VFS Overlays & Persistent Saves:** Implemented `OverlayDevice` + `VirtualFileSystem` TU overlays, live `Emulator::SwapDisc` + `XN_SYS_CDROM` + `XelloBridge` / SwiftUI **Swap Disc…** UI (`Forza 4` Disc 1 -> Disc 2 live swap verified `disc_swap_gen = 1`, `0` errors), and verified *Diablo III* end-to-end persistent save round-trip (`prefs.dat`, `d3save/account.dat`, hero save, and `profile.dat` survive relaunch, skipping `Adjust Gamma` into 3D Hero Creation & Main Menu).
+> 5. **Playtest Harness & Host Hygiene:** Added `kSwapDisc`, `>8`-swap scene-transition `flicker_spike` guard, `XELLO_SUPPRESS_SYSTEM_SETTINGS_UI` guard (preventing macOS Game Controllers System Settings popup during automated host-GPU tests), and verified all 7 local retail titles (`Forza 4`, *Diablo III*, *RE: Revelations 2*, *MCLA*, *Gears of War 2*, *RE5*, *Halo 4*) at **`687.7–1,224.0 MiB` peak RSS** (`<= 3.5 GiB` ceiling) with `0` unimplemented ordinals.
+>
+> **Remaining Sprint #9 Items Upon Resume (Required Before Closing Sprint #9):**
+> - **30-Minute Multi-Level / Multi-Race Soaks (`>= 6/7` Anchor Titles):** Run `soak_streaming_stability.playtest.toml` and `memorydetective` `analyzeMemoryFootprint` + `analyzeAnimationHitches` to certify `<= 3.5 GiB` sustained RSS and `0` warm hitches `> 100 ms`.
+> - **Real-Hardware 3D Gameplay Parity (`early_gameplay` / `heavy_lighting_stress`):** Advance anchor titles beyond menus into live 3D gameplay checkpoints and validate `ref_structural_ssim >= 0.72` & `ref_color_hist_distance <= 0.22` against real Xbox 360 reference keyframes.
+> - ***Halo 4* `0x8250A190` Remaining Cold `EmitModule` Latency & Full Menu Progression:** Profile the remaining `~3 s` cold `EmitModule` time on 688k-word functions (e.g. `xbyak_aarch64` `ready()` label resolution) and verify *Halo 4* reaches the 3D UNSC Infinity main menu.
+> - **Full Final Milestone Gate Sweep:** Run full Debug + ASan/UBSan + Release `ctest`, full `verify_milestone.sh --full --host-gpu`, and solo `mobilebuildmcp` `build_macos` + `test_macos` on the final Sprint #9 code.
 
 #### Goal
 Graduate titles from `In-Game` (first 3D scene) to **`Playable`** (multi-chapter / multi-race stability, persistent saves, multi-disc swaps, bounded 16 GiB UMA memory, and zero warm-cache stutter).

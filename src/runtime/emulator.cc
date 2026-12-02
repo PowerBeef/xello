@@ -42,9 +42,13 @@
 #include "xello/memory/module_info.h"
 #include "xello/net/mac_network_system.h"
 #include "xello/net/network_system.h"
+#include "xello/vfs/disc_image_device.h"
+#include "xello/vfs/host_path_device.h"
 #include "xello/vfs/module_info.h"
 #include "xello/vfs/stfs_container_device.h"
 #include "xello/vfs/virtual_file_system.h"
+#include "xello/vfs/xcontent_device.h"
+#include "xello/vfs/zarchive_device.h"
 
 #include <algorithm>
 #include <array>
@@ -57,6 +61,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
+#include <mach/mach.h>
 #include <pthread.h>
 #include <shared_mutex>
 #include <string>
@@ -522,13 +527,69 @@ std::array<std::uint8_t, 32> Emulator::DerivePatchedModuleSha256(
   return cpu::aot::ComputeSha256(payload);
 }
 
-Emulator::ScopedSharedLifecycleLock::ScopedSharedLifecycleLock(const Emulator& emu) {
-  if (emu.lifecycle_owner_thread_.load(std::memory_order_acquire) != std::this_thread::get_id()) {
-    lock_ = std::shared_lock<std::shared_mutex>(emu.lifecycle_mutex_);
+namespace {
+
+struct TlsSharedLifecycleSlot {
+  const Emulator* emu = nullptr;
+  std::uint32_t depth = 0U;
+};
+
+// Fixed zero-allocation per-thread table making SharedLifecycleLock / ScopedSharedLifecycleLock
+// strictly re-entrant without calling std::shared_mutex::lock_shared() twice on the same thread.
+constinit thread_local std::array<TlsSharedLifecycleSlot, 8> g_tls_shared_lifecycle_slots{};
+
+[[nodiscard]] bool TryIncrementExistingTlsSharedLock(const Emulator* emu) noexcept {
+  for (TlsSharedLifecycleSlot& slot : g_tls_shared_lifecycle_slots) {
+    if (slot.emu == emu && slot.depth > 0U) {
+      ++slot.depth;
+      return true;
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] bool RecordFirstTlsSharedLock(const Emulator* emu) noexcept {
+  for (TlsSharedLifecycleSlot& slot : g_tls_shared_lifecycle_slots) {
+    if (slot.depth == 0U) {
+      slot.emu = emu;
+      slot.depth = 1U;
+      return true;
+    }
+  }
+  return false;
+}
+
+void ReleaseTlsSharedLock(const Emulator* emu) noexcept {
+  for (TlsSharedLifecycleSlot& slot : g_tls_shared_lifecycle_slots) {
+    if (slot.emu == emu && slot.depth > 0U) {
+      --slot.depth;
+      if (slot.depth == 0U) {
+        slot.emu = nullptr;
+      }
+      return;
+    }
   }
 }
 
-Emulator::ScopedSharedLifecycleLock::~ScopedSharedLifecycleLock() = default;
+}  // namespace
+
+Emulator::ScopedSharedLifecycleLock::ScopedSharedLifecycleLock(const Emulator& emu) : emu_(&emu) {
+  if (emu.lifecycle_owner_thread_.load(std::memory_order_acquire) == std::this_thread::get_id()) {
+    return;
+  }
+  if (TryIncrementExistingTlsSharedLock(&emu)) {
+    counted_in_tls_ = true;
+    return;
+  }
+  lock_ = std::shared_lock<std::shared_mutex>(emu.lifecycle_mutex_);
+  counted_in_tls_ = RecordFirstTlsSharedLock(&emu);
+}
+
+Emulator::ScopedSharedLifecycleLock::~ScopedSharedLifecycleLock() {
+  if (counted_in_tls_ && emu_ != nullptr) {
+    ReleaseTlsSharedLock(emu_);
+  }
+}
 
 class Emulator::ExclusiveLifecycleLock {
  public:
@@ -548,17 +609,29 @@ class Emulator::ExclusiveLifecycleLock {
 
 class Emulator::SharedLifecycleLock {
  public:
-  explicit SharedLifecycleLock(const Emulator& emu) {
-    if (emu.lifecycle_owner_thread_.load(std::memory_order_acquire) != std::this_thread::get_id()) {
-      lock_ = std::shared_lock<std::shared_mutex>(emu.lifecycle_mutex_);
+  explicit SharedLifecycleLock(const Emulator& emu) : emu_(&emu) {
+    if (emu.lifecycle_owner_thread_.load(std::memory_order_acquire) == std::this_thread::get_id()) {
+      return;
+    }
+    if (TryIncrementExistingTlsSharedLock(&emu)) {
+      counted_in_tls_ = true;
+      return;
+    }
+    lock_ = std::shared_lock<std::shared_mutex>(emu.lifecycle_mutex_);
+    counted_in_tls_ = RecordFirstTlsSharedLock(&emu);
+  }
+  ~SharedLifecycleLock() {
+    if (counted_in_tls_ && emu_ != nullptr) {
+      ReleaseTlsSharedLock(emu_);
     }
   }
-  ~SharedLifecycleLock() = default;
   SharedLifecycleLock(const SharedLifecycleLock&) = delete;
   SharedLifecycleLock& operator=(const SharedLifecycleLock&) = delete;
 
  private:
+  const Emulator* emu_ = nullptr;
   std::shared_lock<std::shared_mutex> lock_;
+  bool counted_in_tls_ = false;
 };
 
 Emulator::Emulator() noexcept : host_telemetry_(base::QueryHostTelemetry()) {}
@@ -588,6 +661,10 @@ bool Emulator::InitializeLocked(const EmulatorConfig& config) {
   title_launched_.store(false, std::memory_order_release);
   dlc_packages_found_.store(0U, std::memory_order_release);
   resolve_calls_since_enqueue_.store(0U, std::memory_order_relaxed);
+  {
+    std::scoped_lock disc_lock(disc_state_mutex_);
+    active_disc_path_.clear();
+  }
   patcher_.Clear();
   telemetry_.Reset();
 
@@ -1188,6 +1265,17 @@ void Emulator::ShutdownLocked() {
 
   initialized_.store(false, std::memory_order_release);
 
+  const auto query_fp_mib = []() noexcept -> std::uint64_t {
+    task_vm_info_data_t vm_info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (::task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm_info),
+                    &count) == KERN_SUCCESS) {
+      return static_cast<std::uint64_t>(vm_info.phys_footprint) / (1024ULL * 1024ULL);
+    }
+    return 0ULL;
+  };
+  const std::uint64_t fp_entry = query_fp_mib();
+
   // Deterministic strict reverse-dependency teardown guaranteeing 0 UAFs and 0 leaked threads:
   // (1) Request title termination, stop timers, drain async I/O + XAM workers BEFORE joining
   //     guest threads (so overlapped I/O never touches guest stacks being unmapped), drain/join
@@ -1206,6 +1294,7 @@ void Emulator::ShutdownLocked() {
     // Re-drain in case a final in-flight DPC/task spawned a guest thread before shutdown completed.
     DrainAndJoinGuestThreads(*kernel_state_, exit_code);
   }
+  const std::uint64_t fp_after_threads = query_fp_mib();
 
   // (2) Shut down Audio and Graphics (draining AUHAL/XAudio2 pump & VBlank/DisplayLink/present
   //     callbacks) BEFORE KernelState and Memory are destroyed.
@@ -1216,6 +1305,7 @@ void Emulator::ShutdownLocked() {
     }
     audio_system_.reset();
   }
+  const std::uint64_t fp_after_audio = query_fp_mib();
 
   if (graphics_system_ != nullptr) {
     (void)graphics_system_->FlushShaderArchiveSync();
@@ -1226,6 +1316,7 @@ void Emulator::ShutdownLocked() {
     }
     graphics_system_.reset();
   }
+  const std::uint64_t fp_after_gfx = query_fp_mib();
 
   // (3) Shut down Tier-2 AOT cache (joins Efficiency-core worker & flushes .xlaot) and Tier-1
   //     A64Backend before KernelState and Memory are destroyed.
@@ -1241,10 +1332,12 @@ void Emulator::ShutdownLocked() {
     std::scoped_lock aot_lock(aot_session_mutex_);
     aot_cache_.Shutdown();
   }
+  const std::uint64_t fp_after_aot = query_fp_mib();
   if (a64_backend_ != nullptr) {
     a64_backend_->Shutdown();
     a64_backend_.reset();
   }
+  const std::uint64_t fp_after_a64 = query_fp_mib();
 
   // (4) Shut down Input and Network backends before KernelState and Memory.
   if (input_system_ != nullptr) {
@@ -1270,13 +1363,21 @@ void Emulator::ShutdownLocked() {
     kernel::xboxkrnl::ShutdownXboxkrnlExports(*kernel_state_);
     kernel_state_.reset();
   }
+  const std::uint64_t fp_after_kernel = query_fp_mib();
 
   vfs_.reset();
+  const std::uint64_t fp_after_vfs = query_fp_mib();
 
   if (memory_ != nullptr) {
     memory_->Shutdown();
     memory_.reset();
   }
+  const std::uint64_t fp_after_mem = query_fp_mib();
+  XELLO_LOG_INFO(base::LogCategory::kRuntime,
+                 "Emulator::Shutdown phys_footprint MiB: entry={} threads={} audio={} gfx={} "
+                 "aot={} a64={} kernel={} vfs={} mem={}",
+                 fp_entry, fp_after_threads, fp_after_audio, fp_after_gfx, fp_after_aot,
+                 fp_after_a64, fp_after_kernel, fp_after_vfs, fp_after_mem);
 
   {
     std::scoped_lock lock(presentation_mutex_);
@@ -1287,6 +1388,10 @@ void Emulator::ShutdownLocked() {
   presentation_sync_pending_.store(false, std::memory_order_release);
 
   patcher_.Clear();
+  {
+    std::scoped_lock disc_lock(disc_state_mutex_);
+    active_disc_path_.clear();
+  }
   dlc_packages_found_.store(0U, std::memory_order_release);
   title_launched_.store(false, std::memory_order_release);
 }
@@ -1423,8 +1528,12 @@ BootReport Emulator::LaunchTitle(const std::filesystem::path& path, std::uint32_
     if (is_direct_xex) {
       package_format = "xex2";
       if (path.has_parent_path() && vfs_->ResolvePath(R"(game:\)") == nullptr) {
-        (void)vfs_->AutoMountPackage(path.parent_path(), vfs::kCdromDevicePath,
-                                     /*host_dir_read_only=*/true);
+        const vfs::AutoMountResult parent_mount = vfs_->AutoMountPackage(
+            path.parent_path(), vfs::kCdromDevicePath, /*host_dir_read_only=*/true);
+        if (parent_mount.status == vfs::VfsStatus::kSuccess) {
+          std::scoped_lock disc_lock(disc_state_mutex_);
+          active_disc_path_ = path.parent_path().string();
+        }
       }
       primary_mod =
           kernel_state_->module_manager().LoadModuleFromHostFile(path, key_ring, &load_res);
@@ -1434,6 +1543,10 @@ BootReport Emulator::LaunchTitle(const std::filesystem::path& path, std::uint32_
       if (mount.status != vfs::VfsStatus::kSuccess || mount.device == nullptr) {
         report.stop_reason = "mount_failed:" + std::string(vfs::ToString(mount.status));
         return report;
+      }
+      {
+        std::scoped_lock disc_lock(disc_state_mutex_);
+        active_disc_path_ = path.string();
       }
       package_format = mount.format_name;
       const std::string xex_vfs_path = FindPrimaryXexVfsPath(*vfs_, mount.device);
@@ -1514,6 +1627,103 @@ BootReport Emulator::LaunchXexBuffer(std::string_view module_name,
   return ContinueTitleRelaunchLoop(std::move(report), launch_start, run_timeout_ms);
 }
 
+bool Emulator::SwapDisc(const std::filesystem::path& disc_path, std::string* error_out) {
+  XELLO_SIGNPOST_SCOPE(base::LogCategory::kRuntime, "emulator_swap_disc");
+  if (error_out != nullptr) {
+    error_out->clear();
+  }
+  if (disc_path.empty()) {
+    if (error_out != nullptr) {
+      *error_out = "empty_disc_path";
+    }
+    return false;
+  }
+
+  // Hold SharedLifecycleLock (NOT ExclusiveLifecycleLock, which would deadlock while
+  // ExecuteLoadedTitle holds SharedLifecycleLock during active gameplay).
+  SharedLifecycleLock lifecycle_lock(*this);
+  if (!initialized_.load(std::memory_order_acquire) ||
+      shutdown_requested_.load(std::memory_order_acquire)) {
+    if (error_out != nullptr) {
+      *error_out = "emulator_not_initialized";
+    }
+    return false;
+  }
+
+  const std::shared_ptr<vfs::VirtualFileSystem> vfs = vfs_shared();
+  if (vfs == nullptr) {
+    if (error_out != nullptr) {
+      *error_out = "vfs_unavailable";
+    }
+    return false;
+  }
+
+  std::error_code ec;
+  if (!fs::exists(disc_path, ec)) {
+    if (error_out != nullptr) {
+      *error_out = "disc_not_found:" + disc_path.string();
+    }
+    return false;
+  }
+
+  const vfs::PackageFormat format = vfs::DetectPackageFormat(disc_path);
+  std::unique_ptr<vfs::VfsDevice> new_dev;
+  switch (format) {
+    case vfs::PackageFormat::kHostDirectory:
+      new_dev = std::make_unique<vfs::HostPathDevice>(vfs::kCdromDevicePath, disc_path,
+                                                      /*read_only=*/true);
+      break;
+    case vfs::PackageFormat::kDiscImage:
+      new_dev = std::make_unique<vfs::DiscImageDevice>(vfs::kCdromDevicePath, disc_path);
+      break;
+    case vfs::PackageFormat::kZArchive:
+      new_dev = std::make_unique<vfs::DiscZArchiveDevice>(vfs::kCdromDevicePath, disc_path);
+      break;
+    case vfs::PackageFormat::kStfs:
+      new_dev = std::make_unique<vfs::StfsContainerDevice>(vfs::kCdromDevicePath, disc_path);
+      break;
+    case vfs::PackageFormat::kSvod:
+      new_dev = std::make_unique<vfs::XContentContainerDevice>(vfs::kCdromDevicePath, disc_path);
+      break;
+    case vfs::PackageFormat::kUnknown:
+      if (error_out != nullptr) {
+        *error_out = "invalid_disc_format:" + disc_path.string();
+      }
+      return false;
+  }
+
+  const vfs::VfsStatus swap_status = vfs->SwapDisc(std::move(new_dev));
+  if (swap_status != vfs::VfsStatus::kSuccess) {
+    if (error_out != nullptr) {
+      *error_out = "disc_swap_failed:" + std::string(vfs::ToString(swap_status));
+    }
+    return false;
+  }
+
+  const std::uint64_t generation = vfs->disc_swap_generation();
+  {
+    std::scoped_lock disc_lock(disc_state_mutex_);
+    active_disc_path_ = disc_path.string();
+  }
+  XELLO_LOG_INFO(base::LogCategory::kRuntime,
+                 "Swapped active disc to '{}' (format={}, generation={})", disc_path.string(),
+                 vfs::ToString(format), generation);
+  return true;
+}
+
+std::uint64_t Emulator::DiscSwapGeneration() const noexcept {
+  SharedLifecycleLock lifecycle_lock(*this);
+  if (!initialized_.load(std::memory_order_acquire) || vfs_ == nullptr) {
+    return 0U;
+  }
+  return vfs_->disc_swap_generation();
+}
+
+std::string Emulator::ActiveDiscPath() const {
+  std::scoped_lock disc_lock(disc_state_mutex_);
+  return active_disc_path_;
+}
+
 BootReport Emulator::ExecuteLoadedTitle(kernel::XexModule* primary_module, std::string title_path,
                                         std::string package_format, std::uint32_t run_timeout_ms) {
   const auto t_start = std::chrono::steady_clock::now();
@@ -1531,6 +1741,19 @@ BootReport Emulator::ExecuteLoadedTitle(kernel::XexModule* primary_module, std::
   kernel_state_->set_title_id(primary_module->title_id());
   kernel_state_->set_media_id(primary_module->media_id());
   UpdateLoadedImageKernelVariables(*primary_module);
+
+  if (primary_module->title_id() != 0U) {
+    if (kernel::xam::XamState* xam_state = kernel::xam::FindXamState(*kernel_state_);
+        xam_state != nullptr) {
+      const std::size_t tu_count =
+          xam_state->content_manager().MountInstalledTitleUpdates(primary_module->title_id());
+      if (tu_count > 0U) {
+        XELLO_LOG_INFO(base::LogCategory::kRuntime,
+                       "Mounted {} installed Title Update overlay(s) for {:08X}", tu_count,
+                       primary_module->title_id());
+      }
+    }
+  }
 
   // 1. Resolve all imports (including dependent guest DLLs) & patch thunks/variables cleanly.
   kernel::XexKeyRing key_ring;

@@ -111,6 +111,9 @@ int32_t xello_engine_pause(XelloEngine* engine);
 int32_t xello_engine_resume(XelloEngine* engine);
 int32_t xello_engine_reset(XelloEngine* engine);
 int32_t xello_engine_stop(XelloEngine* engine);
+int32_t xello_engine_swap_disc(XelloEngine* engine, const char* utf8_disc_path);
+uint64_t xello_engine_get_disc_swap_generation(const XelloEngine* engine);
+uint64_t xello_recommend_texture_cache_budget_mib(uint64_t unified_memory_bytes);
 XelloSessionState xello_engine_get_session_state(const XelloEngine* engine);
 int32_t xello_engine_get_runtime_snapshot(const XelloEngine* engine,
                                           XelloRuntimeSnapshot* out_snapshot);

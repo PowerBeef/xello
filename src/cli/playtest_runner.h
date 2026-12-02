@@ -23,6 +23,7 @@ struct PlaytestCliOptions {
   std::filesystem::path output_dir = std::filesystem::path(".local-baselines") / "playtest";
   bool output_dir_explicit = false;
   std::optional<std::filesystem::path> golden_dir;
+  std::optional<std::filesystem::path> disc2_path;
   std::optional<std::filesystem::path> report_json;
   std::uint32_t max_ms = 8000U;
   bool max_ms_explicit = false;

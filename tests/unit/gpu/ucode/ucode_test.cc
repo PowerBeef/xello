@@ -5481,14 +5481,14 @@ TEST_CASE("Sprint 3 Track 1: UCP, lod_bias/getBCF, BC-PWL, interpolator qualifie
     CHECK((masks.flat_mask & 1U) == 0U);
     CHECK(masks.centroid_mask == 0U);
 
-    // Explicit flat on interp0 & interp2 (param_shade = ~0x5 = 0xFFFA), 4x MSAA,
-    // sc_sample_cntl = 2 (kCentroidsAndCenters), sampling_pattern = ~0x3 (bits 0 & 1 centroid):
-    // bit 0 is flat (flat wins over centroid), bit 1 is centroid, bit 2 is flat.
+    // Explicit flat on interp0 & interp2 (param_shade [15:0] = ~0x5 = 0xFFFA), 4x MSAA,
+    // sc_sample_cntl = 2 (kCentroidsAndCenters), sampling_pattern [31:16] = ~0x3 (bits 0 & 1
+    // centroid): bit 0 is flat (flat wins over centroid), bit 1 is centroid, bit 2 is flat.
     regs.Write(Register::kRbSurfaceInfo, static_cast<std::uint32_t>(MsaaSamples::k4X) << 16U);
     SqContextMisc ctx_misc{};
     ctx_misc.set_sc_sample_cntl(2U);
     regs.Write(Register::kSqContextMisc, ctx_misc.raw);
-    regs.Write(Register::kSqInterpolatorCntl, (0xFFFAU << 16U) | 0xFFFCU);
+    regs.Write(Register::kSqInterpolatorCntl, (0xFFFCU << 16U) | 0xFFFAU);
     masks = ComputeInterpolatorQualifierMasks(regs);
     CHECK(masks.flat_mask == 0x0005U);
     CHECK(masks.centroid_mask == 0x0002U);
@@ -6784,6 +6784,173 @@ TEST_CASE("S7-GPU-01: CompileUcodeToMsl4 mesh shader emits 16-bit halfword XOR &
   CHECK(vs.msl_source.find("(c1.w + c2.w - c0.w) > 1e-6f") != std::string::npos);
   CHECK(vs.msl_source.find("pos.w <= 1e-6f") != std::string::npos);
   CHECK(vs.msl_source.find("d12 >= d02") == std::string::npos);
+}
+
+TEST_CASE(
+    "Sprint 9 Track 2 (RES-D3-BRIDGE): SQ_INTERPOLATOR_CNTL smooth-normal safety & "
+    "kQuadList/kRectangleList provoking-vertex consistency",
+    "[gpu][ucode][msl4][sprint9]") {
+  // 1. SQ_INTERPOLATOR_CNTL (0x2182) hardware bit layout & param_gen exclusion:
+  //    - [15:0]  param_shade      (0 = flat,     1 = smooth)
+  //    - [31:16] sampling_pattern (0 = centroid, 1 = center)
+  //    Retail Xbox 360 d3d9.lib initializes `param_shade` bits to 1 ONLY for active PS
+  //    interpolators 0..N-1 (leaving upper bits N..15 as 0), and clears individual
+  //    `sampling_pattern` bits to 0 for MSAA centroid interpolators (`0x00030007`, `0x0017001F`).
+  {
+    RegisterFile regs;
+    // Retail-style 3-interpolator smooth shader with MSAA centroid on slot 2:
+    //   param_shade [15:0] = 0x0007 (slots 0..2 smooth),
+    //   sampling_pattern [31:16] = 0x0003 (slots 0..1 center, slot 2 centroid).
+    regs.Write(Register::kRbSurfaceInfo, static_cast<std::uint32_t>(MsaaSamples::k2X) << 16U);
+    regs.Write(Register::kSqInterpolatorCntl, 0x00030007U);
+    // Enable param_gen (VPOS/VFACE) at interpolator slot 3 + sc_sample_cntl = 2 (mixed):
+    regs.Write(Register::kSqProgramCntl, 1U << 18U);
+    regs.Write(Register::kSqContextMisc, (3U << 8U) | (2U << 2U));
+
+    const InterpolatorQualifierMasks mq = ComputeInterpolatorQualifierMasks(regs);
+    // Slots 0..2 MUST all be smooth (NOT flat!), slot 3 (param_gen_pos) excluded, and slot 2
+    // MUST receive [[centroid_perspective]]!
+    CHECK((mq.flat_mask & 0x000FU) == 0x0000U);
+    CHECK((mq.centroid_mask & 0x000FU) == 0x0004U);
+
+    // Retail 5-interpolator shader (`0x0017001F`, slot 3 centroid, slots 0..4 smooth):
+    regs.Write(Register::kSqProgramCntl, 0U);
+    regs.Write(Register::kSqContextMisc, 2U << 2U);
+    regs.Write(Register::kSqInterpolatorCntl, 0x0017001FU);
+    const InterpolatorQualifierMasks mq5 = ComputeInterpolatorQualifierMasks(regs);
+    CHECK((mq5.flat_mask & 0x001FU) == 0x0000U);
+    CHECK((mq5.centroid_mask & 0x001FU) == 0x0008U);
+
+    // Explicitly mark slot 1 (face lighting) flat while keeping slot 0 (vertex normal) smooth, and
+    // enable PA_SU_SC_MODE_CNTL::provoking_vtx_last (bit 19 = 0x00080000U).
+    regs.Write(Register::kSqProgramCntl, 1U << 18U);
+    regs.Write(Register::kSqContextMisc, 3U << 8U);
+    regs.Write(Register::kSqInterpolatorCntl, 0x00070005U);
+    regs.Write(Register::kPaSuScModeCntl, 1U << 19U);
+    const InterpolatorQualifierMasks mq_mixed = ComputeInterpolatorQualifierMasks(regs);
+    CHECK((mq_mixed.flat_mask & 0x000FU) == 0x0002U);
+    const std::uint32_t packed_flags = PackD3D9StateFlags(regs, false);
+    CHECK((packed_flags & d3d9_flag_provoking_vtx_last) != 0U);
+    CHECK((((packed_flags >> d3d9_flat_interp_shift) & 0x000FU)) == 0x0002U);
+  }
+
+  // 2. Pixel shader emitting smooth normal (r0/interp0) + flat face color (r1/interp1) with
+  //    emit_all_interpolators = true and retail unmasked upper flat bits (0xFFFAU):
+  //    - interp0 MUST remain smooth (NO [[flat]])
+  //    - interp1 MUST emit [[flat]]
+  //    - interp2..interp15 (unused compatibility slots) and param_gen_pos MUST NOT emit [[flat]]!
+  {
+    UcodeProgramBuilder ps_b;
+    // Out color = r0 (smooth normal) + r1 (flat quad color).
+    const std::uint32_t alu0 = ps_b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 1U, 0U},
+    });
+    ps_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+        .alloc_size = 0U,
+    });
+    ps_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = alu0,
+        .count = 1U,
+    });
+    const auto ps_dwords = ps_b.Build();
+
+    EmitOptions ps_opts{};
+    ps_opts.emit_all_interpolators = true;
+    ps_opts.param_gen_enable = true;
+    ps_opts.param_gen_pos = 3U;
+    // Upper bits 2..15 set in raw ~param_shade, plus bit 1 explicitly flat, bit 0 smooth.
+    ps_opts.interpolator_flat_mask = 0xFFFAU;
+    ps_opts.interpolator_centroid_mask = 0xFFF8U;
+    const CompiledShader ps = CompileUcodeToMsl4(ps_dwords, ShaderType::kPixel, ps_opts);
+    REQUIRE(ps.ok);
+    CHECK(ps.ir_module.metadata.interpolator_mask == 0x0003U);
+    CHECK(ps.msl_source.find("float4 interp0 [[user(interp0)]];") != std::string::npos);
+    CHECK(ps.msl_source.find("float4 interp1 [[user(interp1), flat]];") != std::string::npos);
+    CHECK(ps.msl_source.find("float4 interp2 [[user(interp2)]];") != std::string::npos);
+    CHECK(ps.msl_source.find("float4 interp3 [[user(interp3)]];") != std::string::npos);
+    CHECK(ps.msl_source.find("interp0 [[user(interp0), flat]]") == std::string::npos);
+    CHECK(ps.msl_source.find("interp2 [[user(interp2), flat]]") == std::string::npos);
+    CHECK(ps.msl_source.find("interp3 [[user(interp3), flat]]") == std::string::npos);
+  }
+
+  // 3. Guest VS mesh shader (emit_mesh_callable_vs = true) exporting smooth normal (interp0) +
+  //    flat color (interp1) on kQuadList & kRectangleList:
+  //    - Both triangles of kQuadList share v0 ((0,1,2)+(0,2,3)) when !prov_last, and share v3
+  //      ((3,0,1)+(3,1,2)) when prov_last.
+  //    - All 3 kRectangleList diagonal conventions start both triangles at v2 when prov_last.
+  //    - xenos_mesh_apply_flat_provoking overwrites ONLY flat_mask bits while preserving smooth
+  //      per-corner vertex normals across all 4 quad corners.
+  {
+    UcodeProgramBuilder vs_b;
+    const std::uint32_t pos_s = vs_b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 62U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 0U, 0U},
+    });
+    const std::uint32_t interp_s = vs_b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {1U, 1U, 0U},
+    });
+    (void)vs_b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 1U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {2U, 2U, 0U},
+    });
+    vs_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kPosition,
+        .alloc_size = 0U,
+    });
+    vs_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec,
+        .address = pos_s,
+        .count = 1U,
+    });
+    vs_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+        .alloc_size = 0U,
+    });
+    vs_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = interp_s,
+        .count = 2U,
+    });
+    const auto vs_dwords = vs_b.Build();
+
+    EmitOptions vs_opts{};
+    vs_opts.emit_mesh_callable_vs = true;
+    vs_opts.emit_all_interpolators = true;
+    const CompiledShader vs = CompileUcodeToMsl4(vs_dwords, ShaderType::kVertex, vs_opts);
+    REQUIRE(vs.ok);
+    CHECK(vs.msl_source.find("xenos_mesh_apply_flat_provoking") != std::string::npos);
+    CHECK(vs.msl_source.find("tg_verts[prov_last ? 3u : 0u]") != std::string::npos);
+    CHECK(vs.msl_source.find("tg_verts[prov_last ? 2u : 0u]") != std::string::npos);
+    // kQuadList prov_last == true cyclic rotation: (3, 0, 1) + (3, 1, 2).
+    CHECK(vs.msl_source.find("m.set_index(0u, 3u);\n        m.set_index(1u, 0u);\n        "
+                             "m.set_index(2u, 1u);\n        m.set_index(3u, 3u);\n        "
+                             "m.set_index(4u, 1u);\n        m.set_index(5u, 2u);") !=
+          std::string::npos);
+    // kRectangleList diag == 2u prov_last == true rotation: (2, 0, 3) + (2, 3, 1).
+    CHECK(vs.msl_source.find("m.set_index(0u, 2u);\n          m.set_index(1u, 0u);\n          "
+                             "m.set_index(2u, 3u);\n          m.set_index(3u, 2u);\n          "
+                             "m.set_index(4u, 3u);\n          m.set_index(5u, 1u);") !=
+          std::string::npos);
+  }
 }
 
 }  // namespace xello::gpu::ucode

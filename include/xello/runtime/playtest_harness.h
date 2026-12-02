@@ -70,6 +70,7 @@ enum class PlaytestAction : std::uint8_t {
   kCapture = 5U,
   kAssertVisual = 6U,
   kAssertPerf = 7U,
+  kSwapDisc = 8U,
 };
 
 [[nodiscard]] std::string_view ToString(PlaytestAction action) noexcept;
@@ -126,6 +127,9 @@ struct PlaytestStep {
   std::uint32_t wait_swaps = 0U;
   std::uint32_t settle_non_black_swaps = 0U;
   std::optional<double> settle_min_non_black_ratio;
+
+  // Multi-disc runtime swap target (`{DISC2}` placeholder, sibling filename, or path).
+  std::string disc_path;
 
   // Capture & visual assertions.
   std::string golden_file;
@@ -267,7 +271,7 @@ struct ReferenceSpec {
   std::string hdr_edram_notes;
 
   double min_structural_ssim = 0.72;
-  double max_color_hist_distance = 0.25;
+  double max_color_hist_distance = 0.22;
   double max_tile_seam_score = 1.25;
   double max_fps_drop_pct = 15.0;
   bool allow_dynamic_sky_particles = true;
@@ -485,6 +489,7 @@ struct PlaytestDiagnostics {
   CompatibilityTier compatibility_tier = CompatibilityTier::kNone;
   std::uint64_t hle_calls_total = 0U;
   std::uint64_t unimplemented_ordinals_hit = 0U;
+  std::uint64_t disc_swap_generation = 0U;
   std::uint32_t active_thread_count = 0U;
   bool stalled = false;
   std::uint64_t stall_swap = 0U;
@@ -496,6 +501,7 @@ struct PlaytestDiagnostics {
 struct PlaytestRunConfig {
   std::filesystem::path output_dir = std::filesystem::path(".local-baselines") / "playtest";
   std::filesystem::path golden_dir;
+  std::filesystem::path disc2_path;
   std::optional<ReferenceSpec> reference_spec;
   std::uint32_t max_ms = 8000U;
   bool extend_until_draw_or_deadline = false;
@@ -614,6 +620,12 @@ class PlaytestHarness {
 
   [[nodiscard]] static CompatibilityTier ClassifyCompatibilityTier(
       const PlaytestReport& report) noexcept;
+
+  // Resolves a `swap_disc` step's `disc_path` (`{DISC2}` placeholder -> `disc2_path`, or relative
+  // sibling filename resolved against `title_path`'s parent directory).
+  [[nodiscard]] static std::filesystem::path ResolveDiscSwapPath(
+      std::string_view step_disc_path, const std::filesystem::path& title_path,
+      const std::filesystem::path& disc2_path);
 
   [[nodiscard]] static std::string SerializeReportJson(const PlaytestReport& report);
   [[nodiscard]] static bool WriteReportJson(const PlaytestReport& report,

@@ -1766,9 +1766,9 @@ TEST_CASE("Sprint 4 Track 4: Killed-pixel memexport suppression, retail const010
 
     RegisterFile& regs = gpu.command_processor()->register_file();
     ConfigureStandardPassState(regs, k_w, k_h);
-    // Flat-shade interp0 so vertex values (1, elem_index, payload, alpha) arrive exact with zero
-    // interpolation blur!
-    regs.Write(Register::kSqInterpolatorCntl, 0x00000001U);
+    // Flat-shade interp0 (param_shade [15:0] bit 0 = 0) so vertex values (1, elem_index, payload,
+    // alpha) arrive exact with zero interpolation blur!
+    regs.Write(Register::kSqInterpolatorCntl, 0xFFFFFFFEU);
 
     constexpr std::uint32_t k_me_phys = 0x00600000U;
     auto* me_words = reinterpret_cast<std::uint32_t*>(mem.TranslatePhysical(k_me_phys));
@@ -1867,7 +1867,7 @@ TEST_CASE("Sprint 4 Track 4: Killed-pixel memexport suppression, retail const010
     si_4x.set_surface_pitch(k_w);
     si_4x.set_msaa_samples(MsaaSamples::k4X);
     regs.Write(Register::kRbSurfaceInfo, si_4x.raw);
-    regs.Write(Register::kSqInterpolatorCntl, (1U << 16U));  // interp0 centroid on 4x MSAA
+    regs.Write(Register::kSqInterpolatorCntl, 0xFFFEFFFFU);  // interp0 centroid on 4x MSAA
     gpu.OnDraw(plain_draw);
     CHECK(gpu.pipeline_cache()->Stats().compiled_shaders == shaders_before_msaa);
 

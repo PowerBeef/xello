@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cstdio>
 #include <format>
+#include <mach/mach.h>
 #include <string>
 #include <unistd.h>
 #include <utility>
@@ -407,6 +408,7 @@ void* KernelState::ResolveAndCompileGuestFunction(std::uint32_t guest_addr) {
     end_addr = guest_addr + scan_span;
   }
 
+  const auto t_comp_start = std::chrono::steady_clock::now();
   cpu::hir::HIRBuilder initial_builder;
   cpu::ppc::PpcFrontendOptions opts{};
   opts.optimize = true;
@@ -474,6 +476,23 @@ void* KernelState::ResolveAndCompileGuestFunction(std::uint32_t guest_addr) {
       retry_builder.has_value() ? retry_builder->Module() : initial_builder.Module();
   const cpu::a64::A64CompileResult compiled =
       a64_backend_->CompileHIR(hir_module, guest_addr, module_name);
+  const double comp_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_comp_start)
+          .count();
+  if (comp_ms > 50.0) {
+    task_vm_info_data_t vm_info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    const std::uint64_t fp_mib =
+        (::task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm_info),
+                     &count) == KERN_SUCCESS)
+            ? (static_cast<std::uint64_t>(vm_info.phys_footprint) / (1024ULL * 1024ULL))
+            : 0ULL;
+    XELLO_LOG_WARN(base::LogCategory::kJit,
+                   "Slow guest compile 0x{:08X}..0x{:08X} ({:.1f} ms, blocks={}, values={}, "
+                   "code={} B, phys_footprint={} MiB)",
+                   guest_addr, end_addr, comp_ms, hir_module.BlockCount(), hir_module.ValueCount(),
+                   compiled.host_code_bytes, fp_mib);
+  }
   if (!compiled.ok) {
     XELLO_LOG_WARN(base::LogCategory::kKernel, "Lazy A64 compile failed at 0x{:08X}: {}",
                    guest_addr, compiled.error);

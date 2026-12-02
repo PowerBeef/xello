@@ -3,15 +3,21 @@
 
 #include "xello/cpu/aot/aot_cache_manager.h"
 
+#include "xello/base/bit_ops.h"
 #include "xello/base/cvar.h"
 #include "xello/base/logging.h"
 #include "xello/base/threading.h"
+#include "xello/cpu/a64/a64_exception_handler.h"
+#include "xello/cpu/a64/jit_code_writer.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <pthread/qos.h>
 #include <queue>
 #include <ranges>
+#include <sys/mman.h>
 #include <unordered_set>
 
 namespace xello::cpu::aot {
@@ -22,6 +28,34 @@ constexpr std::string_view k_cvar_aot_enabled = "cpu.aot_enabled";
 constexpr std::string_view k_cvar_aot_hot_threshold = "cpu.aot_hot_threshold";
 constexpr std::string_view k_cvar_aot_cache_dir = "cpu.aot_cache_dir";
 constexpr std::string_view k_cvar_aot_worker_threads = "cpu.aot_worker_threads";
+
+constexpr std::uint32_t k_arm64_bti_jc = 0xD50324DFU;
+constexpr std::uint32_t k_arm64_nop = 0xD503201FU;
+constexpr std::size_t k_veneer_words = 8U;  // 32 bytes (16-byte aligned).
+constexpr std::size_t k_promotion_arena_bytes = 8ULL * 1024ULL * 1024ULL;  // 8 MiB lazy MAP_JIT.
+
+void PatchPromoMov64(std::uint32_t* words, std::uint8_t reg_idx, std::uint64_t value) noexcept {
+  const std::uint32_t rd = static_cast<std::uint32_t>(reg_idx) & 0x1FU;
+  const auto imm0 = static_cast<std::uint32_t>((value >> 0U) & 0xFFFFU);
+  const auto imm1 = static_cast<std::uint32_t>((value >> 16U) & 0xFFFFU);
+  const auto imm2 = static_cast<std::uint32_t>((value >> 32U) & 0xFFFFU);
+  const auto imm3 = static_cast<std::uint32_t>((value >> 48U) & 0xFFFFU);
+  words[0] = 0xD2800000U | (imm0 << 5U) | rd;  // MOVZ Xd, #imm0, LSL #0
+  words[1] = 0xF2A00000U | (imm1 << 5U) | rd;  // MOVK Xd, #imm1, LSL #16
+  words[2] = 0xF2C00000U | (imm2 << 5U) | rd;  // MOVK Xd, #imm2, LSL #32
+  words[3] = 0xF2E00000U | (imm3 << 5U) | rd;  // MOVK Xd, #imm3, LSL #48
+}
+
+void EmitPromoResolveVeneer(std::uint32_t* words, std::uint32_t target_guest_addr,
+                            std::uintptr_t resolve_thunk_addr) noexcept {
+  const std::uint32_t lo16 = target_guest_addr & 0xFFFFU;
+  const std::uint32_t hi16 = (target_guest_addr >> 16U) & 0xFFFFU;
+  words[0] = k_arm64_bti_jc;
+  words[1] = 0x52800000U | (lo16 << 5U) | 16U;  // MOVZ W16, #lo16
+  words[2] = 0x72A00000U | (hi16 << 5U) | 16U;  // MOVK W16, #hi16, LSL #16
+  PatchPromoMov64(words + 3U, 17U, static_cast<std::uint64_t>(resolve_thunk_addr));
+  words[7] = 0xD61F0000U | (17U << 5U);  // BR X17 (tail into ResolveFunctionThunk)
+}
 
 }  // namespace
 
@@ -112,15 +146,26 @@ bool AotCacheManager::Initialize(a64::A64Backend* backend, const AotCacheConfig&
   compiler_.SetOptions(config_.compile_options);
   warm_cache_loaded_.store(false, std::memory_order_relaxed);
   warm_loaded_count_.store(0U, std::memory_order_relaxed);
+  active_promoted_count_.store(0U, std::memory_order_relaxed);
   bg_compiled_count_.store(0U, std::memory_order_relaxed);
   bg_failed_count_.store(0U, std::memory_order_relaxed);
+  background_promotions_.store(0ULL, std::memory_order_relaxed);
+  smc_promoted_invalidations_.store(0ULL, std::memory_order_relaxed);
   smc_discarded_compiles_.store(0U, std::memory_order_relaxed);
+  max_lookup_ns_.store(0ULL, std::memory_order_relaxed);
 
   {
     std::scoped_lock lock(archive_mutex_);
     staged_functions_.clear();
     archive_revision_ = 0U;
     archive_dirty_ = false;
+  }
+  {
+    std::scoped_lock lock(promotion_mutex_);
+    promoted_functions_.clear();
+    promoted_page_to_functions_.clear();
+    promoted_direct_callers_.clear();
+    promo_write_words_ = 0U;
   }
 
   // Subscribe to A64Backend SMC invalidations (including guest `icbi` via
@@ -195,6 +240,7 @@ void AotCacheManager::DeactivateLiveSession() {
     }
   }
 
+  RetirePromotionArena(/*reset_dispatch=*/true);
   loader_.DeactivateDispatchOnly(backend_ != nullptr ? &backend_->code_cache() : nullptr);
   warm_cache_loaded_.store(false, std::memory_order_release);
   {
@@ -228,6 +274,7 @@ void AotCacheManager::Shutdown() {
       }
     }
 
+    RetirePromotionArena(/*reset_dispatch=*/true);
     {
       std::scoped_lock lock(archive_mutex_);
       staged_functions_.clear();
@@ -240,6 +287,7 @@ void AotCacheManager::Shutdown() {
 
   // Always reclaim both active and any live-retired MAP_JIT arenas on Shutdown (after guest
   // threads have joined — S7-CPU-05.1).
+  UnmapAllPromotionArenas();
   loader_.Unload();
 }
 
@@ -273,6 +321,7 @@ AotLoadResult AotCacheManager::TryLoadWarmCache(const std::array<std::uint8_t, 3
     return result;
   }
 
+  RetirePromotionArena(/*reset_dispatch=*/true);
   const AotRuntimeSymbols symbols = AotRuntimeSymbols::FromBackend(*backend_);
   result = loader_.LoadArchive(archive, symbols, backend_->code_cache(),
                                &backend_->memory()->shadow_page_table(), &backend_->symbol_table());
@@ -294,11 +343,51 @@ AotLoadResult AotCacheManager::TryLoadWarmCache(const std::array<std::uint8_t, 3
   return result;
 }
 
+void AotCacheManager::RecordLookupLatencyNs(std::uint64_t elapsed_ns) const noexcept {
+  std::uint64_t prev = max_lookup_ns_.load(std::memory_order_relaxed);
+  while (elapsed_ns > prev &&
+         !max_lookup_ns_.compare_exchange_weak(prev, elapsed_ns, std::memory_order_relaxed,
+                                               std::memory_order_relaxed)) {
+  }
+}
+
 std::uint64_t AotCacheManager::RecordFunctionEntry(std::uint32_t guest_addr) noexcept {
   if (!initialized_ || !config_.enabled) {
     return 0ULL;
   }
-  return profiler_.RecordFunctionEntry(guest_addr);
+  const auto t0 = std::chrono::steady_clock::now();
+  const std::uint64_t count = profiler_.RecordFunctionEntry(guest_addr);
+  const auto elapsed_ns = static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0)
+          .count());
+  RecordLookupLatencyNs(elapsed_ns);
+  return count;
+}
+
+bool AotCacheManager::ContainsPromotedHostPc(std::uintptr_t host_pc) const noexcept {
+  const std::uintptr_t base = promo_arena_base_.load(std::memory_order_acquire);
+  const std::size_t size = promo_arena_bytes_.load(std::memory_order_acquire);
+  return base != 0U && size > 0U && host_pc >= base && host_pc < (base + size);
+}
+
+void* AotCacheManager::LookupEntry(std::uint32_t guest_addr) const noexcept {
+  if (!initialized_ || !config_.enabled || backend_ == nullptr || guest_addr == 0U) {
+    return nullptr;
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  void* const host_ptr = backend_->code_cache().LookupCompiledEntry(guest_addr);
+  void* aot_ptr = nullptr;
+  if (host_ptr != nullptr) {
+    const auto host_pc = reinterpret_cast<std::uintptr_t>(host_ptr);
+    if (ContainsPromotedHostPc(host_pc) || loader_.ContainsHostPc(host_pc)) {
+      aot_ptr = host_ptr;
+    }
+  }
+  const auto elapsed_ns = static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0)
+          .count());
+  RecordLookupLatencyNs(elapsed_ns);
+  return aot_ptr;
 }
 
 void AotCacheManager::RecordIndirectTarget(std::uint32_t site_addr, std::uint32_t target_addr) {
@@ -444,9 +533,11 @@ std::size_t AotCacheManager::InvalidateGuestRange(std::uint32_t guest_addr, std:
     return 0U;
   }
 
-  const std::size_t invalidated = loader_.InvalidateGuestRange(
+  const std::size_t invalidated_warm = loader_.InvalidateGuestRange(
       guest_addr, size, backend_->code_cache(), &backend_->memory()->shadow_page_table(),
       &backend_->symbol_table());
+  const std::size_t invalidated_promoted = InvalidatePromotedRange(guest_addr, size);
+  const std::size_t invalidated_live = std::max(invalidated_warm, invalidated_promoted);
 
   // Also evict invalidated functions from the staged persistent archive and allow re-profiling.
   const std::uint32_t first_page = guest_addr >> memory::guest_page_shift_4k;
@@ -515,7 +606,7 @@ std::size_t AotCacheManager::InvalidateGuestRange(std::uint32_t guest_addr, std:
       ++archive_revision_;
       archive_dirty_ = true;
     }
-    return std::max(invalidated, evicted_staged);
+    return std::max(invalidated_live, evicted_staged);
   }
 }
 
@@ -579,20 +670,464 @@ void AotCacheManager::StageCompiledFunction(AotCompiledFunction fn) {
   archive_dirty_ = true;
 }
 
+std::size_t AotCacheManager::retired_promotion_arena_count() const {
+  std::scoped_lock lock(promotion_mutex_);
+  return retired_promo_arenas_.size();
+}
+
+bool AotCacheManager::EnsurePromotionArenaLocked() {
+  if (promo_arena_ptr_ != nullptr && promo_arena_capacity_ > 0U) {
+    return true;
+  }
+  const std::size_t aligned_bytes =
+      base::AlignUp(k_promotion_arena_bytes, static_cast<std::size_t>(memory::host_page_size_16k));
+  void* mapped = ::mmap(nullptr, aligned_bytes, PROT_READ | PROT_WRITE | PROT_EXEC,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+  if (mapped == MAP_FAILED) {
+    XELLO_LOG_WARN(base::LogCategory::kJit,
+                   "AotCacheManager: mmap(MAP_JIT, {} bytes) failed for live promotion arena",
+                   aligned_bytes);
+    return false;
+  }
+  promo_arena_ptr_ = static_cast<std::uint8_t*>(mapped);
+  promo_arena_capacity_ = aligned_bytes;
+  promo_write_words_ = 0U;
+  (void)a64::A64ExceptionHandler::RegisterGuestCodeArena(promo_arena_ptr_, promo_arena_capacity_);
+  promo_arena_bytes_.store(promo_arena_capacity_, std::memory_order_release);
+  promo_arena_base_.store(reinterpret_cast<std::uintptr_t>(promo_arena_ptr_),
+                          std::memory_order_release);
+  return true;
+}
+
+std::size_t AotCacheManager::PromoteCompiledBatch(std::span<const AotCompiledFunction> functions,
+                                                  std::uint64_t expected_smc_generation) {
+  if (functions.empty() || backend_ == nullptr || !config_.enable_live_promotion ||
+      !a64::JitCodeWriter::IsSupported()) {
+    return 0U;
+  }
+  if (backend_->code_cache().smc_generation() != expected_smc_generation) {
+    return 0U;
+  }
+
+  // Deduplicate by guest_addr within the batch (last occurrence wins).
+  std::vector<const AotCompiledFunction*> unique_fns;
+  unique_fns.reserve(functions.size());
+  {
+    std::unordered_map<std::uint32_t, std::size_t> seen_idx;
+    seen_idx.reserve(functions.size());
+    for (const AotCompiledFunction& fn : functions) {
+      if (fn.guest_addr == 0U || fn.code_words.empty()) {
+        continue;
+      }
+      if (const auto it = seen_idx.find(fn.guest_addr); it != seen_idx.end()) {
+        unique_fns[it->second] = &fn;
+      } else {
+        seen_idx.emplace(fn.guest_addr, unique_fns.size());
+        unique_fns.push_back(&fn);
+      }
+    }
+  }
+  if (unique_fns.empty()) {
+    return 0U;
+  }
+
+  const AotRuntimeSymbols symbols = AotRuntimeSymbols::FromBackend(*backend_);
+
+  std::uint8_t* arena_base = nullptr;
+  std::size_t batch_word_start = 0U;
+  std::size_t total_words = 0U;
+  std::unordered_map<std::uint32_t, std::size_t> batch_word_offsets;
+  std::unordered_map<std::uint32_t, std::size_t> existing_promo_offsets;
+  std::unordered_map<std::uint32_t, std::size_t> veneer_word_offsets;
+
+  {
+    std::scoped_lock lock(promotion_mutex_);
+    if (!EnsurePromotionArenaLocked()) {
+      return 0U;
+    }
+    const std::size_t max_arena_words = promo_arena_capacity_ / sizeof(std::uint32_t);
+    batch_word_start = base::AlignUp(promo_write_words_, std::size_t{4});
+    if (batch_word_start >= max_arena_words) {
+      return 0U;
+    }
+
+    batch_word_offsets.reserve(unique_fns.size());
+    std::size_t cursor_words = batch_word_start;
+    for (const AotCompiledFunction* fn : unique_fns) {
+      const std::size_t aligned_words = base::AlignUp(fn->code_words.size(), std::size_t{4});
+      if (aligned_words > max_arena_words - cursor_words) {
+        return 0U;
+      }
+      batch_word_offsets.emplace(fn->guest_addr, cursor_words);
+      cursor_words += aligned_words;
+    }
+
+    for (const AotCompiledFunction* fn : unique_fns) {
+      for (const AotRelocation& reloc : fn->relocations) {
+        if (reloc.kind != AotRelocKind::kRelocDirectAotTarget) {
+          continue;
+        }
+        const auto target_addr = static_cast<std::uint32_t>(reloc.target);
+        if (batch_word_offsets.contains(target_addr) || veneer_word_offsets.contains(target_addr) ||
+            existing_promo_offsets.contains(target_addr)) {
+          continue;
+        }
+        if (const auto pit = promoted_functions_.find(target_addr);
+            pit != promoted_functions_.end() && pit->second.active) {
+          existing_promo_offsets.emplace(target_addr, pit->second.word_offset);
+          continue;
+        }
+        if (k_veneer_words > max_arena_words - cursor_words) {
+          return 0U;
+        }
+        veneer_word_offsets.emplace(target_addr, cursor_words);
+        cursor_words += k_veneer_words;
+      }
+    }
+
+    total_words = cursor_words - batch_word_start;
+    if (total_words == 0U) {
+      return 0U;
+    }
+    promo_write_words_ = cursor_words;
+    arena_base = promo_arena_ptr_;
+  }
+
+  // Stage and relocate the entire batch in plain heap RAM with ZERO locks held!
+  std::vector<std::uint32_t> batch_words(total_words, k_arm64_nop);
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> batch_caller_edges;
+
+  for (const AotCompiledFunction* fn : unique_fns) {
+    const std::size_t fn_arena_word = batch_word_offsets.at(fn->guest_addr);
+    const std::size_t fn_local_word = fn_arena_word - batch_word_start;
+    std::memcpy(batch_words.data() + fn_local_word, fn->code_words.data(),
+                fn->code_words.size() * sizeof(std::uint32_t));
+
+    for (const std::uint32_t summary_callee : fn->summary_callees) {
+      if (summary_callee != 0U && summary_callee != fn->guest_addr) {
+        batch_caller_edges.emplace_back(summary_callee, fn->guest_addr);
+      }
+    }
+
+    for (const AotRelocation& reloc : fn->relocations) {
+      if (reloc.kind == AotRelocKind::kRelocDirectAotTarget) {
+        if (reloc.code_word_offset >= fn->code_words.size()) {
+          return 0U;
+        }
+        const auto target_guest = static_cast<std::uint32_t>(reloc.target);
+        std::size_t target_arena_word = 0U;
+        if (const auto bit = batch_word_offsets.find(target_guest);
+            bit != batch_word_offsets.end()) {
+          target_arena_word = bit->second;
+          if (target_guest != fn->guest_addr) {
+            batch_caller_edges.emplace_back(target_guest, fn->guest_addr);
+          }
+        } else if (const auto eit = existing_promo_offsets.find(target_guest);
+                   eit != existing_promo_offsets.end()) {
+          target_arena_word = eit->second;
+          if (target_guest != fn->guest_addr) {
+            batch_caller_edges.emplace_back(target_guest, fn->guest_addr);
+          }
+        } else {
+          target_arena_word = veneer_word_offsets.at(target_guest);
+        }
+        const std::size_t site_arena_word = fn_arena_word + reloc.code_word_offset;
+        const std::int64_t delta = static_cast<std::int64_t>(target_arena_word) -
+                                   static_cast<std::int64_t>(site_arena_word);
+        constexpr std::int64_t k_max_rel26_words = 33554432LL;  // +/- 2^25 words (+/- 128 MiB)
+        if (delta < -k_max_rel26_words || delta >= k_max_rel26_words) {
+          return 0U;
+        }
+        const std::uint32_t opcode = (reloc.reg_index != 0U) ? 0x14000000U : 0x94000000U;
+        batch_words[fn_local_word + reloc.code_word_offset] =
+            opcode | (static_cast<std::uint32_t>(delta) & 0x03FFFFFFU);
+      } else {
+        if (fn->code_words.size() < 4U || reloc.code_word_offset > fn->code_words.size() - 4U ||
+            reloc.reg_index >= 31U || reloc.reg_index == 18U) {
+          return 0U;
+        }
+        std::uintptr_t target_ptr = 0U;
+        if (reloc.kind == AotRelocKind::kRelocCallExtern) {
+          target_ptr = reinterpret_cast<std::uintptr_t>(symbols.guest_to_host_thunk);
+        } else if (reloc.kind == AotRelocKind::kRelocResolveThunk) {
+          target_ptr = reinterpret_cast<std::uintptr_t>(symbols.resolve_function_thunk);
+        } else {
+          if (reloc.target >= static_cast<std::uint64_t>(AotHelperId::kCount)) {
+            return 0U;
+          }
+          target_ptr = symbols.ResolveHelper(static_cast<AotHelperId>(reloc.target));
+        }
+        PatchPromoMov64(batch_words.data() + fn_local_word + reloc.code_word_offset,
+                        reloc.reg_index, static_cast<std::uint64_t>(target_ptr));
+      }
+    }
+  }
+
+  const auto resolve_thunk_addr = reinterpret_cast<std::uintptr_t>(symbols.resolve_function_thunk);
+  for (const auto& [target_guest, veneer_arena_word] : veneer_word_offsets) {
+    EmitPromoResolveVeneer(batch_words.data() + (veneer_arena_word - batch_word_start),
+                           target_guest, resolve_thunk_addr);
+  }
+
+  // Binary safety gate: audit EVERY relocated ARM64 instruction before MAP_JIT commit.
+  if (!a64::AuditArm64Instructions(batch_words).IsClean()) {
+    return 0U;
+  }
+
+  // Single batched MAP_JIT commit + single coalesced sys_icache_invalidate on QOS_CLASS_UTILITY!
+  void* const batch_dst = arena_base + (batch_word_start * sizeof(std::uint32_t));
+  const std::size_t batch_bytes = total_words * sizeof(std::uint32_t);
+  const std::array<a64::JitCodeWriter::WriteSpan, 1> spans = {{
+      {.dst = batch_dst, .src = batch_words.data(), .bytes = batch_bytes},
+  }};
+  if (!a64::JitCodeWriter::WriteSpans(spans, /*flush_icache=*/true, batch_dst, batch_bytes)) {
+    return 0U;
+  }
+
+  // Publish live-promoted entries atomically through TryRegisterGuestEntry (linearizable SMC
+  // fence).
+  std::size_t promoted_count = 0U;
+  {
+    std::scoped_lock lock(promotion_mutex_);
+    if (promo_arena_ptr_ != arena_base || backend_ == nullptr) {
+      return 0U;
+    }
+    memory::ShadowPageTable* shadow_table =
+        backend_->memory() != nullptr ? &backend_->memory()->shadow_page_table() : nullptr;
+
+    for (const auto& [callee, caller] : batch_caller_edges) {
+      promoted_direct_callers_[callee].push_back(caller);
+    }
+
+    for (const AotCompiledFunction* fn : unique_fns) {
+      const std::size_t fn_arena_word = batch_word_offsets.at(fn->guest_addr);
+      void* const fn_host_code = arena_base + (fn_arena_word * sizeof(std::uint32_t));
+      const std::size_t fn_code_bytes = fn->code_words.size() * sizeof(std::uint32_t);
+      const std::uint32_t eff_guest_size = fn->guest_size > 0U ? fn->guest_size : 4U;
+
+      if (!backend_->code_cache().TryRegisterGuestEntry(fn->guest_addr, eff_guest_size,
+                                                        fn_host_code, expected_smc_generation,
+                                                        shadow_table)) {
+        break;
+      }
+
+      std::vector<std::uint32_t> pages = fn->covered_guest_pages;
+      const std::uint32_t first_page = fn->guest_addr >> memory::guest_page_shift_4k;
+      const std::uint64_t end_addr = std::min<std::uint64_t>(
+          static_cast<std::uint64_t>(fn->guest_addr) + static_cast<std::uint64_t>(eff_guest_size),
+          0x1'0000'0000ULL);
+      const auto last_page =
+          static_cast<std::uint32_t>((end_addr - 1ULL) >> memory::guest_page_shift_4k);
+      for (std::uint32_t p = first_page; p <= last_page; ++p) {
+        pages.push_back(p);
+      }
+      std::ranges::sort(pages);
+      const auto [u_first, u_last] = std::ranges::unique(pages);
+      pages.erase(u_first, u_last);
+
+      for (const std::uint32_t p : pages) {
+        promoted_page_to_functions_[p].push_back(fn->guest_addr);
+        if (shadow_table != nullptr) {
+          shadow_table->MarkTranslatedCode(p << memory::guest_page_shift_4k,
+                                           memory::guest_page_size_4k);
+        }
+      }
+
+      bool replaced_active = false;
+      if (const auto prev_it = promoted_functions_.find(fn->guest_addr);
+          prev_it != promoted_functions_.end() && prev_it->second.active) {
+        replaced_active = true;
+      }
+      promoted_functions_.insert_or_assign(fn->guest_addr, PromotedFunctionInfo{
+                                                               .guest_addr = fn->guest_addr,
+                                                               .guest_size = eff_guest_size,
+                                                               .host_code = fn_host_code,
+                                                               .host_code_bytes = fn_code_bytes,
+                                                               .word_offset = fn_arena_word,
+                                                               .covered_pages = std::move(pages),
+                                                               .active = true,
+                                                           });
+      if (!replaced_active) {
+        active_promoted_count_.fetch_add(1U, std::memory_order_relaxed);
+      }
+
+      backend_->symbol_table().Register(a64::JitSymbolEntry{
+          .host_pc_start = reinterpret_cast<std::uintptr_t>(fn_host_code),
+          .host_pc_end = reinterpret_cast<std::uintptr_t>(fn_host_code) + fn_code_bytes,
+          .guest_addr = fn->guest_addr,
+          .guest_size = eff_guest_size,
+          .block_hash = fn->block_hash,
+          .module_name = "aot_promoted",
+      });
+      ++promoted_count;
+    }
+  }
+
+  if (promoted_count > 0U) {
+    background_promotions_.fetch_add(promoted_count, std::memory_order_relaxed);
+  }
+  return promoted_count;
+}
+
+std::size_t AotCacheManager::InvalidatePromotedRange(std::uint32_t guest_addr, std::uint32_t size) {
+  if (size == 0U || backend_ == nullptr ||
+      promo_arena_base_.load(std::memory_order_acquire) == 0U) {
+    return 0U;
+  }
+
+  const std::uint32_t first_page = guest_addr >> memory::guest_page_shift_4k;
+  const std::uint64_t end_addr =
+      std::min<std::uint64_t>(static_cast<std::uint64_t>(guest_addr) + size, 0x1'0000'0000ULL);
+  const auto last_page =
+      static_cast<std::uint32_t>((end_addr - 1ULL) >> memory::guest_page_shift_4k);
+
+  std::scoped_lock lock(promotion_mutex_);
+  if (promo_arena_ptr_ == nullptr) {
+    return 0U;
+  }
+
+  std::unordered_set<std::uint32_t> affected_addrs;
+  std::queue<std::uint32_t> worklist;
+
+  for (std::uint32_t p = first_page; p <= last_page; ++p) {
+    const auto it = promoted_page_to_functions_.find(p);
+    if (it == promoted_page_to_functions_.end()) {
+      continue;
+    }
+    for (const std::uint32_t fn_addr : it->second) {
+      if (affected_addrs.insert(fn_addr).second) {
+        worklist.push(fn_addr);
+      }
+    }
+    promoted_page_to_functions_.erase(it);
+  }
+
+  while (!worklist.empty()) {
+    const std::uint32_t callee = worklist.front();
+    worklist.pop();
+    const auto cit = promoted_direct_callers_.find(callee);
+    if (cit == promoted_direct_callers_.end()) {
+      continue;
+    }
+    for (const std::uint32_t caller : cit->second) {
+      if (affected_addrs.insert(caller).second) {
+        worklist.push(caller);
+      }
+    }
+    promoted_direct_callers_.erase(cit);
+  }
+
+  std::size_t invalidated_count = 0U;
+  memory::ShadowPageTable* shadow_table =
+      backend_->memory() != nullptr ? &backend_->memory()->shadow_page_table() : nullptr;
+
+  for (const std::uint32_t fn_addr : affected_addrs) {
+    const auto fit = promoted_functions_.find(fn_addr);
+    if (fit == promoted_functions_.end() || !fit->second.active) {
+      continue;
+    }
+    fit->second.active = false;
+    ++invalidated_count;
+    active_promoted_count_.fetch_sub(1U, std::memory_order_relaxed);
+
+    if (fit->second.host_code != nullptr && fit->second.host_code_bytes > 0U) {
+      const auto fn_begin = reinterpret_cast<std::uintptr_t>(fit->second.host_code);
+      const auto fn_end = fn_begin + fit->second.host_code_bytes;
+      (void)backend_->code_cache().ResetHostRangeToResolve(fn_begin, fn_end);
+    }
+    (void)backend_->symbol_table().InvalidateGuestRange(fn_addr, fit->second.guest_size);
+  }
+
+  if (shadow_table != nullptr && invalidated_count > 0U) {
+    const std::uint32_t aligned_base = first_page << memory::guest_page_shift_4k;
+    const std::uint32_t aligned_size = (last_page - first_page + 1U) << memory::guest_page_shift_4k;
+    shadow_table->ClearTranslatedCode(aligned_base, aligned_size);
+  }
+
+  if (invalidated_count > 0U) {
+    smc_promoted_invalidations_.fetch_add(invalidated_count, std::memory_order_relaxed);
+  }
+  return invalidated_count;
+}
+
+void AotCacheManager::RetirePromotionArena(bool reset_dispatch) {
+  std::uint8_t* old_base = nullptr;
+  std::size_t old_size = 0U;
+  {
+    std::scoped_lock lock(promotion_mutex_);
+    promoted_functions_.clear();
+    promoted_page_to_functions_.clear();
+    promoted_direct_callers_.clear();
+    active_promoted_count_.store(0U, std::memory_order_relaxed);
+    old_base = promo_arena_ptr_;
+    old_size = promo_arena_capacity_;
+    if (old_base != nullptr && old_size > 0U) {
+      retired_promo_arenas_.push_back(RetiredPromotionArena{.base = old_base, .size = old_size});
+    }
+    promo_arena_ptr_ = nullptr;
+    promo_arena_capacity_ = 0U;
+    promo_write_words_ = 0U;
+    promo_arena_base_.store(0U, std::memory_order_release);
+    promo_arena_bytes_.store(0U, std::memory_order_release);
+  }
+  if (reset_dispatch && old_base != nullptr && old_size > 0U && backend_ != nullptr &&
+      backend_->code_cache().IsInitialized()) {
+    const auto host_begin = reinterpret_cast<std::uintptr_t>(old_base);
+    const auto host_end = host_begin + old_size;
+    (void)backend_->code_cache().ResetHostRangeToResolve(host_begin, host_end);
+  }
+}
+
+void AotCacheManager::UnmapAllPromotionArenas() {
+  std::uint8_t* old_base = nullptr;
+  std::size_t old_size = 0U;
+  std::vector<RetiredPromotionArena> to_unmap;
+  {
+    std::scoped_lock lock(promotion_mutex_);
+    promoted_functions_.clear();
+    promoted_page_to_functions_.clear();
+    promoted_direct_callers_.clear();
+    active_promoted_count_.store(0U, std::memory_order_relaxed);
+    old_base = promo_arena_ptr_;
+    old_size = promo_arena_capacity_;
+    promo_arena_ptr_ = nullptr;
+    promo_arena_capacity_ = 0U;
+    promo_write_words_ = 0U;
+    promo_arena_base_.store(0U, std::memory_order_release);
+    promo_arena_bytes_.store(0U, std::memory_order_release);
+    to_unmap.swap(retired_promo_arenas_);
+  }
+  if (old_base != nullptr && old_size > 0U) {
+    a64::A64ExceptionHandler::UnregisterGuestCodeArena(old_base);
+    ::munmap(old_base, old_size);
+  }
+  for (const RetiredPromotionArena& retired : to_unmap) {
+    if (retired.base != nullptr && retired.size > 0U) {
+      a64::A64ExceptionHandler::UnregisterGuestCodeArena(retired.base);
+      ::munmap(retired.base, retired.size);
+    }
+  }
+}
+
 AotCacheStats AotCacheManager::Stats() const {
   AotCacheStats stats{};
   stats.initialized = initialized_;
   stats.enabled = config_.enabled;
   stats.warm_cache_loaded = warm_cache_loaded_.load(std::memory_order_acquire);
   stats.warm_loaded_functions = warm_loaded_count_.load(std::memory_order_acquire);
-  stats.active_aot_functions = loader_.active_function_count();
+  stats.active_aot_functions =
+      loader_.active_function_count() + active_promoted_count_.load(std::memory_order_relaxed);
   stats.background_compiled_functions = bg_compiled_count_.load(std::memory_order_relaxed);
   stats.background_compile_failures = bg_failed_count_.load(std::memory_order_relaxed);
+  stats.background_promotions = background_promotions_.load(std::memory_order_relaxed);
   stats.warm_boot_wx_toggles = loader_.warm_boot_wx_toggles();
   stats.gameplay_wx_toggles = loader_.gameplay_wx_toggles();
-  stats.smc_invalidations = loader_.smc_invalidations();
+  stats.smc_invalidations =
+      loader_.smc_invalidations() + smc_promoted_invalidations_.load(std::memory_order_relaxed);
   stats.smc_discarded_compiles = smc_discarded_compiles_.load(std::memory_order_relaxed);
   stats.warm_load_ms = loader_.last_warm_load_ms();
+  stats.max_lookup_us =
+      static_cast<double>(max_lookup_ns_.load(std::memory_order_relaxed)) * 1.0e-3;
   stats.worker_qos_class = worker_qos_class_.load(std::memory_order_acquire);
   stats.active_cache_path = active_cache_path_;
 
@@ -653,34 +1188,50 @@ void AotCacheManager::WorkerLoop() {
             worker_compiler.CompileGuestFunctionBatch(*backend_->memory(), inputs).results);
       }
 
+      std::vector<AotCompiledFunction> compiled_batch;
+      compiled_batch.reserve(batch_jobs.size());
       for (std::size_t i = 0U; i < batch_jobs.size(); ++i) {
         auto& res = results[i];
         const auto& job = batch_jobs[i];
         if (res.ok) {
-          bool staged = false;
-          {
-            std::scoped_lock lock(archive_mutex_);
-            if (backend_->code_cache().smc_generation() == smc_gen_before) {
-              const std::uint32_t addr = res.function.guest_addr;
-              const bool was_present = staged_functions_.contains(addr);
-              staged_functions_.insert_or_assign(addr, std::move(res.function));
-              if (was_present) {
-                InvalidateStagedSummaryDependentsLocked(addr);
-              }
-              ++archive_revision_;
-              archive_dirty_ = true;
-              staged = true;
-            }
-          }
-          if (staged) {
-            bg_compiled_count_.fetch_add(1U, std::memory_order_relaxed);
-          } else {
-            profiler_.ClearCompiledMark(job.guest_addr);
-            smc_discarded_compiles_.fetch_add(1U, std::memory_order_relaxed);
-          }
+          compiled_batch.push_back(std::move(res.function));
         } else {
           profiler_.ClearCompiledMark(job.guest_addr);
           bg_failed_count_.fetch_add(1U, std::memory_order_relaxed);
+        }
+      }
+
+      if (!compiled_batch.empty()) {
+        // 1. Live-promote the entire compiled batch into the dedicated MAP_JIT promotion arena in
+        //    ONE JitCodeWriter::WriteSpans transaction on QOS_CLASS_UTILITY (zero P-core stall).
+        (void)PromoteCompiledBatch(compiled_batch, smc_gen_before);
+
+        // 2. Stage unrelocated functions into the persistent .xlaot archive in ONE archive_mutex_
+        //    critical section (re-verifying smc_generation == smc_gen_before).
+        bool staged = false;
+        {
+          std::scoped_lock lock(archive_mutex_);
+          if (backend_->code_cache().smc_generation() == smc_gen_before) {
+            for (auto& fn : compiled_batch) {
+              const std::uint32_t addr = fn.guest_addr;
+              const bool was_present = staged_functions_.contains(addr);
+              staged_functions_.insert_or_assign(addr, std::move(fn));
+              if (was_present) {
+                InvalidateStagedSummaryDependentsLocked(addr);
+              }
+            }
+            ++archive_revision_;
+            archive_dirty_ = true;
+            staged = true;
+          }
+        }
+        if (staged) {
+          bg_compiled_count_.fetch_add(compiled_batch.size(), std::memory_order_relaxed);
+        } else {
+          for (const auto& fn : compiled_batch) {
+            profiler_.ClearCompiledMark(fn.guest_addr);
+          }
+          smc_discarded_compiles_.fetch_add(compiled_batch.size(), std::memory_order_relaxed);
         }
       }
     }

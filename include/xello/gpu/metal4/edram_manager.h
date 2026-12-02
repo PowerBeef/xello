@@ -53,6 +53,7 @@ struct EdramManagerConfig {
   bool prefer_memoryless_transient = true;
   bool force_tier_b_telemetry = false;
   std::uint32_t max_cached_surfaces = 64U;
+  std::uint64_t max_private_resident_bytes = 384ULL * 1024ULL * 1024ULL;
 };
 
 // Render pass configuration evaluated once per Xenos render-pass boundary.
@@ -171,6 +172,9 @@ struct EdramManagerStats {
   std::uint64_t private_color_allocations = 0U;
   std::uint64_t private_depth_allocations = 0U;
   std::uint64_t private_resident_bytes = 0U;
+  std::uint64_t surface_evictions = 0U;
+  std::uint64_t staging_buffer_bytes = 0U;
+  std::uint64_t staging_trims = 0U;
   std::uint64_t tile_resolves_dispatched = 0U;
   std::uint64_t depth_resolves_dispatched = 0U;
   std::uint64_t depth_uploads_dispatched = 0U;
@@ -182,6 +186,8 @@ struct EdramManagerStats {
 
   [[nodiscard]] constexpr bool operator==(const EdramManagerStats&) const noexcept = default;
 };
+
+using EdramStats = EdramManagerStats;
 
 // 10 MiB Xenos eDRAM Tier-A Native TBDR Engine:
 // - Owns 2,048-tile EdramTileTracker (logging Tier-B ROV escalation candidates for Phase 7).
@@ -228,6 +234,8 @@ class EdramManager {
 
   // Returns metadata for the most recently prepared render pass.
   [[nodiscard]] EdramActivePassInfo ActivePassInfo() const noexcept;
+  [[nodiscard]] bool HasActiveColorAttachment(std::uint32_t rt_index) const noexcept;
+  [[nodiscard]] bool HasActiveDepthAttachment() const noexcept;
 
   // Resets tile ownership for cleared/resolved tiles so subsequent passes stay on Tier-A TBDR.
   void ClearSurface(const EdramSurfaceDesc& surface) noexcept;
@@ -278,10 +286,12 @@ class EdramManager {
                                                 MsaaSamples msaa_samples,
                                                 bool force_tier_a = false) const noexcept;
 
-  // Direct ownership tracker & memoryless footprint accessors.
+  // Direct ownership tracker & residency footprint accessors.
   [[nodiscard]] EdramTileTracker& tile_tracker() noexcept;
   [[nodiscard]] const EdramTileTracker& tile_tracker() const noexcept;
   [[nodiscard]] std::uint64_t MemorylessResidentBytes() const noexcept;
+  [[nodiscard]] std::uint64_t PrivateResidentBytes() const noexcept;
+  [[nodiscard]] std::uint64_t StagingBufferBytes() const noexcept;
   [[nodiscard]] EdramManagerStats Stats() const noexcept;
   void ResetStats() noexcept;
 

@@ -29,6 +29,8 @@ constexpr std::uint32_t k_min_edram_dim = 1U;
 constexpr std::uint32_t k_max_edram_dim = 4096U;
 constexpr std::uint32_t k_depth_staging_pitch_align = 64U;
 constexpr std::uint32_t k_color_staging_row_align = 256U;
+constexpr std::size_t k_edram_staging_trim_threshold_bytes = 32ULL * 1024ULL * 1024ULL;
+constexpr std::uint64_t k_edram_staging_idle_frames = 120ULL;
 
 // Xenos R500 PA_SU Setup Unit measures depth slope on its 1/16-pixel subpixel grid.
 constexpr float k_xenos_poly_offset_slope_scale = 1.0F / 16.0F;
@@ -714,10 +716,19 @@ struct EdramManager::Impl {
   id<MTLBuffer> depth_staging_buf = nil;
   id<MTLBuffer> stencil_staging_buf = nil;
   std::size_t depth_staging_pixels = 0U;
+  std::size_t depth_staging_bytes = 0U;
   std::uint64_t depth_staging_last_used_fence = 0U;
+  std::uint64_t depth_staging_last_used_frame = 0U;
   id<MTLBuffer> color_staging_buf = nil;
   std::size_t color_staging_bytes = 0U;
   std::uint64_t color_staging_last_used_fence = 0U;
+  std::uint64_t color_staging_last_used_frame = 0U;
+
+  [[nodiscard]] std::uint64_t CurrentContextFrame() const noexcept {
+    return (context != nullptr && context->impl() != nullptr)
+               ? context->impl()->stat_frames_begun.load(std::memory_order_relaxed)
+               : 0U;
+  }
 
   [[nodiscard]] EdramTierPolicy& ActiveTierPolicy() noexcept {
     return (rov_engine != nullptr) ? rov_engine->tier_policy() : own_tier_policy;
@@ -766,6 +777,7 @@ struct EdramManager::Impl {
   }
 
   bool EnsureColorStagingBuffer(std::size_t bytes) {
+    color_staging_last_used_frame = CurrentContextFrame();
     if (bytes <= color_staging_bytes && color_staging_buf != nil) {
       return true;
     }
@@ -782,11 +794,14 @@ struct EdramManager::Impl {
       color_staging_buf = [device newBufferWithLength:alloc_bytes options:opts];
       if (color_staging_buf == nil) {
         color_staging_bytes = 0U;
+        UpdateMemoryStats();
         return false;
       }
       color_staging_buf.label = @"Xello-eDRAM-TierSyncColorStaging";
       context->impl()->AddResidentAllocation(color_staging_buf);
-      color_staging_bytes = alloc_bytes;
+      color_staging_bytes = std::max<std::size_t>(
+          alloc_bytes, static_cast<std::size_t>(color_staging_buf.allocatedSize));
+      UpdateMemoryStats();
       return true;
     }
   }
@@ -1316,7 +1331,7 @@ struct EdramManager::Impl {
     return unpacked_any;
   }
 
-  void RecomputeResidentBytesLocked() noexcept {
+  void UpdateMemoryStats() noexcept {
     std::uint64_t memless_bytes = 0U;
     std::uint64_t priv_bytes = 0U;
     for (const auto& [key, surf] : surface_cache) {
@@ -1329,16 +1344,75 @@ struct EdramManager::Impl {
     }
     stats.memoryless_resident_bytes = memless_bytes;
     stats.private_resident_bytes = priv_bytes;
+    stats.staging_buffer_bytes = static_cast<std::uint64_t>(depth_staging_bytes) +
+                                 static_cast<std::uint64_t>(color_staging_bytes);
   }
 
-  void EvictSurfacesIfNeeded() {
+  void TrimIdleStagingBuffers() {
+    if (context == nullptr || context->impl() == nullptr) {
+      return;
+    }
+    const std::uint64_t cur_frame = CurrentContextFrame();
+    bool trimmed_any = false;
+
+    if ((depth_staging_buf != nil || stencil_staging_buf != nil) &&
+        depth_staging_bytes > k_edram_staging_trim_threshold_bytes &&
+        cur_frame >= depth_staging_last_used_frame + k_edram_staging_idle_frames) {
+      if (depth_staging_buf != nil) {
+        context->impl()->RetireAllocation(depth_staging_buf, depth_staging_last_used_fence);
+        depth_staging_buf = nil;
+      }
+      if (stencil_staging_buf != nil) {
+        context->impl()->RetireAllocation(stencil_staging_buf, depth_staging_last_used_fence);
+        stencil_staging_buf = nil;
+      }
+      depth_staging_pixels = 0U;
+      depth_staging_bytes = 0U;
+      depth_staging_last_used_fence = 0U;
+      depth_staging_last_used_frame = 0U;
+      ++stats.staging_trims;
+      trimmed_any = true;
+    }
+
+    if (color_staging_buf != nil && color_staging_bytes > k_edram_staging_trim_threshold_bytes &&
+        cur_frame >= color_staging_last_used_frame + k_edram_staging_idle_frames) {
+      context->impl()->RetireAllocation(color_staging_buf, color_staging_last_used_fence);
+      color_staging_buf = nil;
+      color_staging_bytes = 0U;
+      color_staging_last_used_fence = 0U;
+      color_staging_last_used_frame = 0U;
+      ++stats.staging_trims;
+      trimmed_any = true;
+    }
+
+    if (trimmed_any) {
+      UpdateMemoryStats();
+    }
+  }
+
+  void EvictSurfacesIfNeeded(bool reserve_one_slot = false) {
+    TrimIdleStagingBuffers();
+    UpdateMemoryStats();
+
     const std::uint32_t cap = std::max<std::uint32_t>(config.max_cached_surfaces, 8U);
+    const std::size_t count_limit =
+        reserve_one_slot ? static_cast<std::size_t>(cap - 1U) : static_cast<std::size_t>(cap);
     const std::uint64_t submitted = context->LastSubmittedFenceValue();
-    while (surface_cache.size() >= cap) {
+
+    while (stats.private_resident_bytes > config.max_private_resident_bytes ||
+           surface_cache.size() > count_limit) {
+      const bool over_byte_budget =
+          (stats.private_resident_bytes > config.max_private_resident_bytes);
+      const bool over_count_cap = (surface_cache.size() > count_limit);
+
       auto oldest = surface_cache.end();
       for (auto it = surface_cache.begin(); it != surface_cache.end(); ++it) {
         if (it->second.last_used_fence > submitted) {
           // Still referenced by the current uncommitted frame; never evict mid-frame.
+          continue;
+        }
+        if (over_byte_budget && !over_count_cap && it->second.memoryless) {
+          // Memoryless transient surfaces consume 0 private UMA bytes.
           continue;
         }
         bool in_use = (it->second.texture == active_depth_texture);
@@ -1351,22 +1425,40 @@ struct EdramManager::Impl {
         if (in_use) {
           continue;
         }
-        if (oldest == surface_cache.end() ||
-            it->second.last_used_seq < oldest->second.last_used_seq) {
+        if (oldest == surface_cache.end()) {
+          oldest = it;
+          continue;
+        }
+        if (over_byte_budget && oldest->second.memoryless && !it->second.memoryless) {
+          oldest = it;
+          continue;
+        }
+        if (over_byte_budget && !oldest->second.memoryless && it->second.memoryless) {
+          continue;
+        }
+        if (it->second.last_used_seq < oldest->second.last_used_seq) {
           oldest = it;
         }
       }
       if (oldest == surface_cache.end()) {
         break;
       }
+      id<MTLTexture> evicted_tex = oldest->second.texture;
       const std::uint64_t retire_fence = oldest->second.last_used_fence;
-      if (!oldest->second.memoryless && oldest->second.texture != nil) {
-        context->impl()->RetireAllocation(oldest->second.texture, retire_fence);
+      if (!oldest->second.memoryless && evicted_tex != nil) {
+        context->impl()->RetireAllocation(evicted_tex, retire_fence);
       }
       if (oldest->second.stencil_view != nil) {
         context->impl()->RetireAllocation(oldest->second.stencil_view, retire_fence);
       }
+      if (evicted_tex != nil) {
+        std::erase_if(live_tier_a_surfaces, [&](const LiveTierASurfaceRecord& rec) noexcept {
+          return rec.texture == evicted_tex;
+        });
+      }
       surface_cache.erase(oldest);
+      ++stats.surface_evictions;
+      UpdateMemoryStats();
     }
   }
 
@@ -1393,7 +1485,7 @@ struct EdramManager::Impl {
       return &it->second;
     }
 
-    EvictSurfacesIfNeeded();
+    EvictSurfacesIfNeeded(/*reserve_one_slot=*/true);
 
     @autoreleasepool {
       id<MTLDevice> device = context->impl()->device;
@@ -1471,8 +1563,17 @@ struct EdramManager::Impl {
           .is_depth = is_depth,
       };
       const auto [ins_it, inserted] = surface_cache.emplace(key, std::move(entry));
-      (void)inserted;
-      RecomputeResidentBytesLocked();
+      if (!inserted) {
+        if (!memoryless) {
+          context->impl()->RetireAllocation(tex, 0U);
+          if (stencil_view != nil) {
+            context->impl()->RetireAllocation(stencil_view, 0U);
+          }
+        }
+        return &ins_it->second;
+      }
+      UpdateMemoryStats();
+      EvictSurfacesIfNeeded(/*reserve_one_slot=*/false);
       return &ins_it->second;
     }
   }
@@ -1562,6 +1663,7 @@ struct EdramManager::Impl {
   }
 
   bool EnsureDepthStagingBuffers(std::size_t pixel_count) {
+    depth_staging_last_used_frame = CurrentContextFrame();
     if (pixel_count <= depth_staging_pixels && depth_staging_buf != nil &&
         stencil_staging_buf != nil) {
       return true;
@@ -1587,6 +1689,8 @@ struct EdramManager::Impl {
         depth_staging_buf = nil;
         stencil_staging_buf = nil;
         depth_staging_pixels = 0U;
+        depth_staging_bytes = 0U;
+        UpdateMemoryStats();
         return false;
       }
       depth_staging_buf.label = @"Xello-eDRAM-DepthStaging";
@@ -1594,6 +1698,11 @@ struct EdramManager::Impl {
       context->impl()->AddResidentAllocation(depth_staging_buf);
       context->impl()->AddResidentAllocation(stencil_staging_buf);
       depth_staging_pixels = alloc_pixels;
+      depth_staging_bytes =
+          std::max<std::size_t>(alloc_pixels * (sizeof(float) + 1U),
+                                static_cast<std::size_t>(depth_staging_buf.allocatedSize +
+                                                         stencil_staging_buf.allocatedSize));
+      UpdateMemoryStats();
       return true;
     }
   }
@@ -1733,10 +1842,13 @@ void EdramManager::Shutdown() {
     impl_->depth_staging_buf = nil;
     impl_->stencil_staging_buf = nil;
     impl_->depth_staging_pixels = 0U;
+    impl_->depth_staging_bytes = 0U;
     impl_->depth_staging_last_used_fence = 0U;
+    impl_->depth_staging_last_used_frame = 0U;
     impl_->color_staging_buf = nil;
     impl_->color_staging_bytes = 0U;
     impl_->color_staging_last_used_fence = 0U;
+    impl_->color_staging_last_used_frame = 0U;
     impl_->render_pass_desc = nil;
     impl_->render_pass_descs.fill(nil);
     impl_->depth_resolve_1x_pso = nil;
@@ -2207,6 +2319,10 @@ bool EdramManager::PrepareRenderPass(const EdramRenderPassRequest& request,
     }
   }
 
+  // Enforce private surface byte-budget LRU & idle staging trim after binding active attachments
+  // so retired surfaces from prior frames are evicted even on 100% cache-hit or Tier-B passes.
+  impl_->EvictSurfacesIfNeeded(/*reserve_one_slot=*/false);
+
   const EdramTierPolicyStats pstats = policy.Stats();
   impl_->stats.tracker = pstats.tracker;
   impl_->stats.tier_a_passes = pstats.tier_a_passes;
@@ -2243,6 +2359,14 @@ bool EdramManager::PrepareRenderPass(const EdramRenderPassRequest& request,
 }
 
 EdramActivePassInfo EdramManager::ActivePassInfo() const noexcept { return impl_->active_pass; }
+
+bool EdramManager::HasActiveColorAttachment(std::uint32_t rt_index) const noexcept {
+  return rt_index < 4U && impl_->active_color_textures[rt_index] != nil;
+}
+
+bool EdramManager::HasActiveDepthAttachment() const noexcept {
+  return impl_->active_depth_texture != nil;
+}
 
 void EdramManager::ClearSurface(const EdramSurfaceDesc& surface) noexcept {
   impl_->ActiveTierPolicy().NotifyClearSurface(surface);
@@ -2884,6 +3008,14 @@ std::uint64_t EdramManager::MemorylessResidentBytes() const noexcept {
   return impl_->stats.memoryless_resident_bytes;
 }
 
+std::uint64_t EdramManager::PrivateResidentBytes() const noexcept {
+  return impl_->stats.private_resident_bytes;
+}
+
+std::uint64_t EdramManager::StagingBufferBytes() const noexcept {
+  return impl_->stats.staging_buffer_bytes;
+}
+
 EdramManagerStats EdramManager::Stats() const noexcept {
   EdramManagerStats out = impl_->stats;
   const EdramTierPolicyStats pstats = impl_->ActiveTierPolicy().Stats();
@@ -2898,9 +3030,11 @@ EdramManagerStats EdramManager::Stats() const noexcept {
 void EdramManager::ResetStats() noexcept {
   const std::uint64_t memless_bytes = impl_->stats.memoryless_resident_bytes;
   const std::uint64_t priv_bytes = impl_->stats.private_resident_bytes;
+  const std::uint64_t stg_bytes = impl_->stats.staging_buffer_bytes;
   impl_->stats = EdramManagerStats{};
   impl_->stats.memoryless_resident_bytes = memless_bytes;
   impl_->stats.private_resident_bytes = priv_bytes;
+  impl_->stats.staging_buffer_bytes = stg_bytes;
   impl_->stats.tracker = impl_->ActiveTierPolicy().tile_tracker().stats();
 }
 

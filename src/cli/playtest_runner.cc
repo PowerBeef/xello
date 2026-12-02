@@ -150,6 +150,9 @@ void PrintPlaytestSummary(std::string_view label, const xello::runtime::Playtest
             << " (unimpl_hits=" << rep.diagnostics.unimplemented_ordinals_hit << ")"
             << " | active_threads=" << rep.diagnostics.active_thread_count
             << " | timeline=" << rep.diagnostics.swap_timeline.size() << " pts";
+  if (rep.diagnostics.disc_swap_generation > 0U) {
+    std::cout << " | disc_swap_gen=" << rep.diagnostics.disc_swap_generation;
+  }
   if (rep.diagnostics.stalled) {
     std::cout << " | STALLED@swap=" << rep.diagnostics.stall_swap << " (since " << std::fixed
               << std::setprecision(1) << rep.diagnostics.stall_since_ms << " ms)";
@@ -337,6 +340,9 @@ int RunPlaytestStage(const PlaytestCliOptions& options) {
     run_cfg.require_live_metal4 = (emu_cfg.gpu_backend == xello::runtime::GpuBackendKind::kMetal4);
     if (options.golden_dir.has_value()) {
       run_cfg.golden_dir = *options.golden_dir;
+    }
+    if (options.disc2_path.has_value()) {
+      run_cfg.disc2_path = *options.disc2_path;
     }
     if (ref_spec.has_value()) {
       run_cfg.reference_spec = *ref_spec;

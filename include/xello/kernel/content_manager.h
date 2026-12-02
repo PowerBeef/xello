@@ -154,6 +154,12 @@ class ContentManager {
   [[nodiscard]] std::vector<ContentPackageInfo> GetDiscoveredDlcPackages(
       std::uint32_t title_id = 0U) const;
 
+  // Scans <content_root>/0000000000000000/<TITLE_ID_HEX>/000B0000/ (both STFS CON/LIVE/PIRS
+  // packages with content_type == 0x000B0000 and extracted host directories, plus matching
+  // registered DLC search packages) and mounts them onto `vfs_` as Title Update overlays + update:.
+  // Returns the number of mounted Title Update overlay layers.
+  std::size_t MountInstalledTitleUpdates(std::uint32_t title_id);
+
   // Subscribes to VirtualFileSystem::SwapDisc so disc swaps broadcast XNotify storage/disc events.
   void AttachDiscSwapNotifications(vfs::VirtualFileSystem* vfs);
   void DetachDiscSwapNotifications();
@@ -183,6 +189,12 @@ class ContentManager {
                                             const ContentPackageInfo& info, std::uint32_t flags,
                                             std::uint32_t* out_disposition);
 
+  [[nodiscard]] std::uint32_t OpenContent(std::uint32_t user_index, std::uint64_t user_xuid,
+                                          std::uint32_t title_id, std::string_view root_name,
+                                          const ContentPackageInfo& info,
+                                          std::uint32_t flags = content_flag_open_existing,
+                                          std::uint32_t* out_disposition = nullptr);
+
   [[nodiscard]] std::uint32_t CloseContent(std::string_view root_name);
   [[nodiscard]] std::uint32_t FlushContent(std::string_view root_name);
   [[nodiscard]] std::uint32_t DeleteContent(std::uint64_t user_xuid, std::uint32_t title_id,
@@ -206,6 +218,10 @@ class ContentManager {
                                                             std::uint32_t device_id,
                                                             bool include_common = true) const;
 
+  [[nodiscard]] std::vector<ContentPackageInfo> EnumerateContent(
+      std::uint64_t user_xuid, std::uint32_t title_id, std::uint32_t content_type = 0U,
+      std::uint32_t device_id = storage_device_id_any, bool include_common = true) const;
+
   [[nodiscard]] bool IsPackageOpen(std::string_view root_name) const;
   [[nodiscard]] std::size_t OpenPackageCount() const noexcept;
 
@@ -213,8 +229,7 @@ class ContentManager {
 
  private:
   struct DiscCallbackState {
-    std::mutex mutex;
-    ContentManager* owner = nullptr;
+    std::atomic<ContentManager*> owner{nullptr};
   };
 
   struct OpenPackage {
@@ -280,6 +295,7 @@ class ContentManager {
   bool content_root_mounted_ = false;
   bool cache_root_mounted_ = false;
   bool scratch_root_mounted_ = false;
+  std::size_t mounted_tu_overlays_ = 0U;
   std::unordered_map<std::string, OpenPackage> open_packages_;
   std::vector<ContentPackageInfo> dlc_packages_;
   mutable bool disc_content_scanned_ = false;

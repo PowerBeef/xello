@@ -25,8 +25,8 @@ hdr_edram_notes = """Rockstar Advanced Game Engine (RAGE — Rockstar San Diego)
 - Relies on GPU memexport vertex/stream-out buffers for open-world particles, tire/road decals, and foliage/visibility culling, plus multi-stream XMA2 licensed radio and dynamic engine audio."""
 
 [perceptual_thresholds]
-min_structural_ssim = 0.68
-max_color_hist_distance = 0.26
+min_structural_ssim = 0.72
+max_color_hist_distance = 0.22
 max_tile_seam_score = 1.20
 max_fps_drop_pct = 15.0
 allow_dynamic_sky_particles = true
@@ -84,12 +84,12 @@ known_emulation_glitches_to_watch = "Flickering world buildings or disappearing 
 id = "early_gameplay"
 expected_menu_inputs = "Hold RT (accelerate) down Sunset Strip weaving past traffic -> press BACK/SELECT briefly or pan RS to verify HUD & GPS zoom transition"
 local_reference_png = ".local-baselines/playtest/545407F8/reference/early_gameplay.png"
-visual_expectations = "Bottom-left circular LA street radar minimap with glowing route spline, bottom-right sleek curved tachometer/speedometer + blue nitrous bar, subtle radial speed motion blur at high velocity without smearing UI, crisp glowing tail-light ribbons, and ~30 fps pacing."
-known_emulation_glitches_to_watch = "Corrupted or pitch-black speedometer/minimap HUD overlays, smeared full-screen motion blur failing to clear previous frame buffer, missing tire smoke / spark particles (memexport stream-out failure), or severe hang during GPS 3D satellite zoom-out."
+visual_expectations = "Native 1280x720 2x MSAA Xbox 360 street view (strictly sharp 720p, never PS3 960x720 QAA or patched 60 fps) with bottom-left circular LA street radar minimap and glowing route spline, bottom-right sleek curved tachometer/speedometer + blue nitrous bar, Z-fight-free PA_SU_POLY_OFFSET road markings, subtle radial speed motion blur without smearing UI, and ~30 fps pacing."
+known_emulation_glitches_to_watch = "Corrupted or pitch-black speedometer/minimap HUD overlays, road-stripe decal Z-fighting (ROV slope-scaled polygon-offset bug), smeared full-screen motion blur failing to clear previous frame buffer, missing tire smoke / spark particles (memexport stream-out failure), or stall during GPS 3D satellite zoom-out."
 
 [[checkpoints]]
 id = "heavy_lighting_stress"
 expected_menu_inputs = "Race at night through neon-drenched Sunset Strip / Downtown LA traffic -> trigger nitrous (X) and brake/drift (LT/RB) under wet streetlamps and oncoming headlights"
 local_reference_png = ".local-baselines/playtest/545407F8/reference/heavy_lighting_stress.png"
-visual_expectations = "Vivid 7e3 HDR neon billboards, sweeping headlight cones, crimson brake-light streaks, and intense blue nitrous exhaust flames reflecting accurately across metallic car paint and asphalt without square NaN clipping or neon color-channel corruption."
-known_emulation_glitches_to_watch = "Red/green chromatic explosion across glossy night-time car paint reflections, spreading black NaN boxes over neon signs and headlight flares, severe 80x16 eDRAM tile seams when Tier-B ROV escalation fails on depth-as-color night bloom, or multi-stream XMA2 radio + engine audio desync."
+visual_expectations = "Vivid Xenos 7e3 FP10 HDR neon billboards, sweeping headlight cones, crimson brake-light streaks, and intense blue nitrous exhaust flames reflecting accurately across dynamic cube-map metallic car paint and wet asphalt (preserving sRGB 1..12 night shadow toe, zero square NaN clipping, and <= 3.5 GiB open-world UMA residency)."
+known_emulation_glitches_to_watch = "Red/green chromatic explosion across glossy night-time car paint reflections (tfetchCube / barrier hazard), spreading black NaN boxes over neon signs and headlight flares, severe 80x16 eDRAM tile seams when Tier-B ROV escalation fails on depth-as-color night bloom, >100 ms open-world streaming hitches, or multi-stream XMA2 radio + engine audio desync."

@@ -34,7 +34,7 @@ struct TextureCacheConfig {
   // Hard resident GPU cache cap (default 1.5 GiB within Apple Silicon 16 GiB UMA budget).
   std::uint64_t max_cache_bytes = 1536ULL * 1024ULL * 1024ULL;
   // Maximum concurrent cached texture entries (bounded by persistent MTLTextureViewPool slots).
-  std::uint32_t max_cached_textures = 1024U;
+  std::uint32_t max_cached_textures = 4096U;
   // Optional override for CVar `gpu.clear_memory_page_state` (false = use CRC32 skip optimization).
   bool clear_memory_page_state = false;
   // Reconstruct normal-map Z channel in CTX1 decode when requested by profile/tests.
@@ -58,6 +58,8 @@ struct TextureCacheStats {
   std::uint64_t cached_texture_count = 0U;
   std::uint64_t sampler_cache_count = 0U;
   std::uint64_t resident_bytes = 0U;
+  std::uint64_t staging_buffer_bytes = 0U;
+  std::uint64_t staging_trims = 0U;
   std::uint64_t validate_calls = 0U;
   double total_validate_ms = 0.0;
   double avg_validate_us = 0.0;
@@ -143,7 +145,9 @@ class TextureCache {
   [[nodiscard]] bool ClearMemoryPageState() const noexcept;
 
   [[nodiscard]] std::uint64_t MaxCacheBytes() const noexcept;
+  [[nodiscard]] std::uint32_t MaxCachedTextures() const noexcept;
   [[nodiscard]] std::uint64_t ResidentBytes() const noexcept;
+  [[nodiscard]] std::size_t StagingBufferBytes() const noexcept;
   [[nodiscard]] TextureCacheStats Stats() const noexcept;
   void ResetStats() noexcept;
 

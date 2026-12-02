@@ -172,6 +172,13 @@ class Emulator {
                                            std::span<const std::byte> xex_bytes,
                                            std::uint32_t run_timeout_ms = 0U);
 
+  // Hot-swaps the read-only game disc mounted at \Device\Cdrom0 (`game:` / `d:`) at runtime under
+  // SharedLifecycleLock (safe while ExecuteLoadedTitle is actively running).
+  [[nodiscard]] bool SwapDisc(const std::filesystem::path& disc_path,
+                              std::string* error_out = nullptr);
+  [[nodiscard]] std::uint64_t DiscSwapGeneration() const noexcept;
+  [[nodiscard]] std::string ActiveDiscPath() const;
+
   [[nodiscard]] TelemetrySnapshot CaptureTelemetry() const noexcept;
 
   // Re-entrant shared lifecycle read lock that serializes external observers (e.g. PlaytestHarness
@@ -186,7 +193,9 @@ class Emulator {
     ScopedSharedLifecycleLock& operator=(const ScopedSharedLifecycleLock&) = delete;
 
    private:
+    const Emulator* emu_ = nullptr;
     std::shared_lock<std::shared_mutex> lock_;
+    bool counted_in_tls_ = false;
   };
 
   struct SubsystemSnapshot {
@@ -332,6 +341,9 @@ class Emulator {
   float max_edr_headroom_ = 1.0F;
   void* attached_metal_layer_ = nullptr;
   PostProfileAppliedCallback post_profile_applied_callback_;
+
+  mutable std::mutex disc_state_mutex_;
+  std::string active_disc_path_;
 
   Patcher patcher_;
   TelemetryCollector telemetry_;

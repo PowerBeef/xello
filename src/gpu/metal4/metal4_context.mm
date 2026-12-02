@@ -245,6 +245,34 @@ void Metal4Context::Impl::FreePersistentViewSlot(std::uint32_t slot) {
   RetirePersistentViewSlot(slot, 0U);
 }
 
+std::uint32_t Metal4Context::Impl::PersistentViewSlotCapacity() const noexcept {
+  std::scoped_lock lock(view_pool_mutex);
+  return (persistent_view_limit > persistent_view_base)
+             ? (persistent_view_limit - persistent_view_base)
+             : 0U;
+}
+
+std::uint32_t Metal4Context::Impl::ActivePersistentViewSlotCount() const noexcept {
+  std::scoped_lock lock(view_pool_mutex);
+  if (persistent_view_next <= persistent_view_base) {
+    return 0U;
+  }
+  const std::uint32_t allocated = persistent_view_next - persistent_view_base;
+  const auto free_recycled = static_cast<std::uint32_t>(persistent_view_free_list.size());
+  return (allocated > free_recycled) ? (allocated - free_recycled) : 0U;
+}
+
+std::uint32_t Metal4Context::Impl::FreePersistentViewSlotCount() const noexcept {
+  std::scoped_lock lock(view_pool_mutex);
+  if (persistent_view_limit <= persistent_view_base) {
+    return 0U;
+  }
+  const std::uint32_t unbumped = (persistent_view_limit > persistent_view_next)
+                                     ? (persistent_view_limit - persistent_view_next)
+                                     : 0U;
+  return unbumped + static_cast<std::uint32_t>(persistent_view_free_list.size());
+}
+
 void Metal4Context::Impl::RetirePersistentViewSlot(std::uint32_t slot,
                                                    std::uint64_t last_used_fence) {
   if (slot < persistent_view_base || slot >= persistent_view_limit) {
@@ -255,6 +283,9 @@ void Metal4Context::Impl::RetirePersistentViewSlot(std::uint32_t slot,
   if (!initialized ||
       (!active && (retire_fence == 0U || retire_fence <= CompletedFenceValueFast()))) {
     std::scoped_lock lock(view_pool_mutex);
+    if (texture_view_pool != nil && fallback_texture != nil) {
+      (void)[texture_view_pool setTextureView:fallback_texture atIndex:slot];
+    }
     persistent_view_free_list.push_back(slot);
     return;
   }
@@ -433,6 +464,10 @@ std::size_t Metal4Context::Impl::DrainDeferredRetirements(std::uint64_t complete
     for (const auto& entry : ready) {
       if (entry.persistent_view_slot >= persistent_view_base &&
           entry.persistent_view_slot < persistent_view_limit) {
+        if (texture_view_pool != nil && fallback_texture != nil) {
+          (void)[texture_view_pool setTextureView:fallback_texture
+                                          atIndex:entry.persistent_view_slot];
+        }
         persistent_view_free_list.push_back(entry.persistent_view_slot);
       }
     }
@@ -675,13 +710,10 @@ bool Metal4Context::Initialize(xello::memory::Memory* memory, const Metal4Contex
 
     // Partition view pool:
     //   slot 0: immutable fallback texture
-    //   large pools (>= 8192): 4095 persistent slots + remaining split across 3 transient frames
-    //                          (at default 16,384: 4,096 transient slots per frame!)
-    //   small pools (< 8192):  half persistent + half split across 3 transient frames
+    //   half+1 persistent slots (8,192 at default 16,384) + remaining split across 3 transient
+    //   frames (2,730 transient slots per frame at default 16,384).
     const std::uint32_t usable_slots = pool_capacity - 1U;
-    const std::uint32_t persistent_count = (pool_capacity >= 8192U)
-                                               ? std::min<std::uint32_t>(usable_slots / 4U, 4095U)
-                                               : std::max<std::uint32_t>(usable_slots / 2U, 64U);
+    const std::uint32_t persistent_count = std::max<std::uint32_t>((usable_slots + 1U) / 2U, 64U);
     impl_->persistent_view_base = 1U;
     impl_->persistent_view_limit = std::min(pool_capacity, 1U + persistent_count);
     impl_->persistent_view_next = impl_->persistent_view_base;
@@ -1179,6 +1211,18 @@ std::uint32_t Metal4Context::TextureViewPoolCapacity() const noexcept {
   return impl_->texture_view_pool_capacity;
 }
 
+std::uint32_t Metal4Context::PersistentViewSlotCapacity() const noexcept {
+  return impl_->PersistentViewSlotCapacity();
+}
+
+std::uint32_t Metal4Context::ActivePersistentViewSlotCount() const noexcept {
+  return impl_->ActivePersistentViewSlotCount();
+}
+
+std::uint32_t Metal4Context::FreePersistentViewSlotCount() const noexcept {
+  return impl_->FreePersistentViewSlotCount();
+}
+
 std::uint64_t Metal4Context::TextureViewPoolBaseResourceId() const noexcept {
   return impl_->texture_view_pool_base_id._impl;
 }
@@ -1218,6 +1262,9 @@ Metal4ContextStats Metal4Context::Stats() const noexcept {
           impl_->stat_deferred_retirements_queued.load(std::memory_order_acquire),
       .deferred_retirements_completed =
           impl_->stat_deferred_retirements_completed.load(std::memory_order_acquire),
+      .active_persistent_view_slots = impl_->ActivePersistentViewSlotCount(),
+      .free_persistent_view_slots = impl_->FreePersistentViewSlotCount(),
+      .pending_deferred_retirements = PendingRetirementCount(),
   };
 }
 

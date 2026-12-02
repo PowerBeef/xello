@@ -2787,10 +2787,10 @@ TEST_CASE("Sprint 3 Track 1: SQ_TEX_0..5 bitfields, PA_CL_UCP_0..5, SQ_INTERPOLA
     CHECK(planes[5].w == Catch::Approx(2.0F));
     CHECK(regs.GetUserClipPlane(6U).x == 0.0F);
 
-    regs.Write(Register::kSqInterpolatorCntl, 0x00010001U);
+    regs.Write(Register::kSqInterpolatorCntl, 0x00030007U);
     const SqInterpolatorCntl ic = regs.sq_interpolator_cntl();
-    CHECK(ic.sampling_pattern() == 0x0001U);
-    CHECK(ic.param_shade() == 0x0001U);
+    CHECK(ic.param_shade() == 0x0007U);
+    CHECK(ic.sampling_pattern() == 0x0003U);
   }
 
   SECTION("PM4_COND_EXEC 4-word Xenos command_id, PM4_DRAW_INDX_BIN/2_BIN & 64-dword VdSwap IB") {

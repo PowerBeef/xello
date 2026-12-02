@@ -2237,6 +2237,7 @@ TEST_CASE("S7-CPU-05.1 & S7-CPU-05.2: DeactivateLiveSession, worker CVar, re-sta
   // 2. [S7-CPU-05.1 & S7-APP-01.1]: `cpu.aot_worker_threads` CVar, DeactivateLiveSession()
   //    unlinking dispatch while retaining retired MAP_JIT arenas until Shutdown(), and re-stage
   //    dependent summary_callees invalidation!
+  xello::base::CVarRegistry::Instance().ResetForTesting();
   RegisterAotCVars();
   auto& reg = xello::base::CVarRegistry::Instance();
   REQUIRE(reg.Find("cpu.aot_worker_threads").has_value());

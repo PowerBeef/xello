@@ -1,15 +1,19 @@
 // Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
+#include "primitives/prim_mesh_types.h"
 #include "xello/base/cvar.h"
+#include "xello/gpu/metal4/mesh_pipeline.h"
 #include "xello/gpu/metal4/metal4_context.h"
 #include "xello/gpu/metal4/pipeline_cache.h"
 #include "xello/gpu/ucode/msl4_emitter.h"
 #include "xello/gpu/ucode/ucode.h"
 #include "xello/gpu/ucode/ucode_decoder.h"
+#include "xello/memory/memory.h"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <pthread/qos.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -906,6 +910,286 @@ TEST_CASE("Sprint 7: PipelineCache concurrent MTL4Compiler & FlushTitleArchiveAs
 
   cache.Shutdown();
   ctx.Shutdown();
+}
+
+TEST_CASE("Sprint 9 Track 2: PipelineCache hitch telemetry & provoking-vertex flag contracts",
+          "[gpu][metal4][sprint9][hitch]") {
+  PipelineCache uninit_cache;
+  CHECK(uninit_cache.LastSpecializationWorkerQosClass() == 0U);
+  const PipelineCacheStats init_stats = uninit_cache.Stats();
+  CHECK(init_stats.archive_binary_hits == 0U);
+  CHECK(init_stats.max_get_or_create_ms == 0.0);
+  CHECK(init_stats.hitches_gt_100ms == 0U);
+  CHECK(init_stats.async_specializations_completed == 0U);
+
+  RectQuadMeshDrawRequest req{};
+  CHECK_FALSE(req.provoking_vtx_last);
+  CHECK(shaders::k_prim_flag_provoking_vtx_last == (1U << 10U));
+
+  if (!RequireLiveMetal4Device()) {
+    SKIP("Metal GPU device unavailable in sandboxed environment.");
+  }
+
+  ScopedShaderCacheCVarReset cvar_guard;
+  ScopedTempDir tmp("xello_s9_warm_hitch");
+  REQUIRE(std::filesystem::is_directory(tmp.path));
+
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+
+  Metal4Context ctx;
+  REQUIRE(ctx.Initialize(&mem));
+
+  constexpr std::uint32_t k_title_id = 0x434307D4U;  // Resident Evil 5
+  constexpr int k_warm_pairs = 8;
+
+  std::vector<std::vector<std::uint32_t>> vs_ucodes;
+  std::vector<std::vector<std::uint32_t>> ps_ucodes;
+  for (int i = 0; i < k_warm_pairs + 8; ++i) {
+    vs_ucodes.push_back(BuildVariantVertexShaderUcode(200 + i));
+    ps_ucodes.push_back(BuildVariantPixelShaderUcode(200 + i));
+  }
+
+  // 1. Cold harvest + verify QOS_CLASS_UTILITY background specialization worker + archive flush.
+  {
+    PipelineCache cold_cache;
+    REQUIRE(cold_cache.Initialize(&ctx));
+    REQUIRE(cold_cache.OpenTitleArchive(k_title_id, tmp.path));
+
+    for (int i = 0; i < k_warm_pairs; ++i) {
+      const auto vs = cold_cache.GetOrCompileShader(vs_ucodes[static_cast<std::size_t>(i)],
+                                                    ShaderType::kVertex);
+      const auto ps =
+          cold_cache.GetOrCompileShader(ps_ucodes[static_cast<std::size_t>(i)], ShaderType::kPixel);
+      REQUIRE(vs.ok);
+      REQUIRE(ps.ok);
+
+      RenderPipelineKey key{};
+      key.vs_hash = vs.ucode_hash;
+      key.ps_hash = ps.ucode_hash;
+      key.attachments[0].blend_enabled = true;
+      key.attachments[0].src_rgb = BlendFactor::kSrcAlpha;
+      key.attachments[0].dst_rgb = BlendFactor::kOneMinusSrcAlpha;
+      const auto pso = cold_cache.GetOrCreateRenderPipeline(key);
+      REQUIRE(pso.ok);
+      CHECK(pso.specialization_scheduled);
+    }
+
+    cold_cache.WaitForPendingSpecializations();
+    const PipelineCacheStats cold_stats = cold_cache.Stats();
+    CHECK(cold_stats.async_specializations_completed == static_cast<std::uint64_t>(k_warm_pairs));
+    CHECK(cold_cache.LastSpecializationWorkerQosClass() ==
+          static_cast<std::uint32_t>(QOS_CLASS_UTILITY));
+
+    if (std::getenv("MTL_SHADER_VALIDATION") == nullptr) {
+      REQUIRE(cold_cache.FlushTitleArchiveSync());
+    }
+    cold_cache.Shutdown();
+  }
+
+  // 2. Warm reload + concurrent warm PSO lookup stress while E-core specialization & async archive
+  //    flushes execute in parallel -> assert 0 hitches > 100 ms!
+  const char* shader_val_env = std::getenv("MTL_SHADER_VALIDATION");
+  const bool shader_validation_on =
+      (shader_val_env != nullptr && std::strcmp(shader_val_env, "1") == 0);
+  const char* debug_layer_env = std::getenv("MTL_DEBUG_LAYER");
+  const char* capture_env = std::getenv("METAL_CAPTURE_ENABLED");
+  const bool validation_slowdown =
+      shader_validation_on ||
+      (debug_layer_env != nullptr && std::strcmp(debug_layer_env, "1") == 0) ||
+      (capture_env != nullptr && std::strcmp(capture_env, "1") == 0);
+
+  {
+    PipelineCache warm_cache;
+    REQUIRE(warm_cache.Initialize(&ctx));
+    REQUIRE(warm_cache.OpenTitleArchive(k_title_id, tmp.path));
+
+    std::vector<RenderPipelineKey> warm_keys;
+    warm_keys.reserve(k_warm_pairs);
+    for (int i = 0; i < k_warm_pairs; ++i) {
+      const auto vs = warm_cache.GetOrCompileShader(vs_ucodes[static_cast<std::size_t>(i)],
+                                                    ShaderType::kVertex);
+      const auto ps =
+          warm_cache.GetOrCompileShader(ps_ucodes[static_cast<std::size_t>(i)], ShaderType::kPixel);
+      REQUIRE(vs.ok);
+      REQUIRE(ps.ok);
+
+      RenderPipelineKey key{};
+      key.vs_hash = vs.ucode_hash;
+      key.ps_hash = ps.ucode_hash;
+      key.attachments[0].blend_enabled = true;
+      key.attachments[0].src_rgb = BlendFactor::kSrcAlpha;
+      key.attachments[0].dst_rgb = BlendFactor::kOneMinusSrcAlpha;
+      // Retail d3d9.lib upper ~param_shade bits set (0xFFFEU) while active PS slot 0 is smooth!
+      key.interpolator_flat_mask = 0xFFFEU;
+      const auto pso = warm_cache.GetOrCreateRenderPipeline(key);
+      REQUIRE(pso.ok);
+      warm_keys.push_back(key);
+    }
+    warm_cache.WaitForPendingSpecializations();
+
+    if (!shader_validation_on) {
+      CHECK(warm_cache.Stats().archive_binary_hits >= static_cast<std::uint64_t>(k_warm_pairs));
+    }
+
+    // Prime one warm GuestMeshPipeline as well.
+    RenderPipelineKey mesh_key = warm_keys[0];
+    mesh_key.attachments[0].blend_enabled = false;
+    REQUIRE(warm_cache.GetOrCreateGuestMeshPipeline(mesh_key).ok);
+
+    // Pre-compile shader libraries for background cold PSO workers, then reset stats so latency
+    // tracking measures pure warm render-thread lookups during concurrent background E-core work!
+    std::vector<RenderPipelineKey> bg_cold_keys;
+    for (int i = k_warm_pairs; i < k_warm_pairs + 8; ++i) {
+      const auto vs = warm_cache.GetOrCompileShader(vs_ucodes[static_cast<std::size_t>(i)],
+                                                    ShaderType::kVertex);
+      const auto ps =
+          warm_cache.GetOrCompileShader(ps_ucodes[static_cast<std::size_t>(i)], ShaderType::kPixel);
+      REQUIRE(vs.ok);
+      REQUIRE(ps.ok);
+      RenderPipelineKey ckey{};
+      ckey.vs_hash = vs.ucode_hash;
+      ckey.ps_hash = ps.ucode_hash;
+      ckey.attachments[0].blend_enabled = true;
+      ckey.attachments[0].src_rgb = BlendFactor::kOne;
+      ckey.attachments[0].dst_rgb = BlendFactor::kOne;
+      bg_cold_keys.push_back(ckey);
+    }
+
+    warm_cache.ResetStats();
+
+    std::atomic<bool> bg_done{false};
+    std::thread bg_worker([&]() {
+      for (const auto& ckey : bg_cold_keys) {
+        (void)warm_cache.GetOrCreateRenderPipeline(ckey);
+        (void)warm_cache.FlushTitleArchiveAsync();
+      }
+      bg_done.store(true, std::memory_order_release);
+    });
+
+    double max_render_warm_lookup_ms = 0.0;
+    std::uint64_t warm_iterations = 0U;
+    while (!bg_done.load(std::memory_order_acquire) || warm_iterations < 2000U) {
+      const RenderPipelineKey& k =
+          warm_keys[static_cast<std::size_t>(warm_iterations) % warm_keys.size()];
+      const auto t0 = std::chrono::steady_clock::now();
+      const auto res = warm_cache.GetOrCreateRenderPipeline(k);
+      const auto mesh_res = warm_cache.GetOrCreateGuestMeshPipeline(mesh_key);
+      const auto t1 = std::chrono::steady_clock::now();
+      REQUIRE(res.ok);
+      REQUIRE(res.cache_hit);
+      REQUIRE(mesh_res.ok);
+      REQUIRE(mesh_res.cache_hit);
+      const double call_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+      max_render_warm_lookup_ms = std::max(max_render_warm_lookup_ms, call_ms);
+      ++warm_iterations;
+    }
+
+    bg_worker.join();
+    warm_cache.WaitForPendingSpecializations();
+    warm_cache.WaitForPendingArchiveFlushes();
+
+    const PipelineCacheStats stress_stats = warm_cache.Stats();
+    if (!validation_slowdown) {
+      CHECK(max_render_warm_lookup_ms < 100.0);
+      CHECK(stress_stats.hitches_gt_100ms == 0U);
+      CHECK(stress_stats.max_get_or_create_ms < 100.0);
+    }
+    CHECK(stress_stats.cache_hits >= warm_iterations * 2U);
+    warm_cache.Shutdown();
+  }
+
+  // 3. Live GPU RES-D3-BRIDGE kQuadList provoking-vertex [[flat]] + smooth normal interpolation:
+  //    Verify zero diagonal seam across both triangles of a kQuadList quad for BOTH default v0
+  //    provoking vertex and PA_SU_SC_MODE_CNTL::provoking_vtx_last = true (v3), while smooth
+  //    normal/gradient interpolator (interp1) interpolates continuously across the quad!
+  @autoreleasepool {
+    MeshPipelineManager mesh_mgr;
+    REQUIRE(mesh_mgr.Initialize(&ctx));
+
+    NSString* ps_src = @"#include <metal_stdlib>\n"
+                        "using namespace metal;\n"
+                        "struct StageIn {\n"
+                        "  float4 position [[position]];\n"
+                        "  float4 flat_col [[user(interp0), flat]];\n"
+                        "  float4 smooth_nrm [[user(interp1)]];\n"
+                        "};\n"
+                        "fragment float4 quad_flat_smooth_ps(StageIn in [[stage_in]]) {\n"
+                        "  return float4(in.flat_col.x, in.smooth_nrm.x, in.smooth_nrm.y, 1.0f);\n"
+                        "}\n";
+    NSError* comp_err = nil;
+    MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+    opts.languageVersion = MTLLanguageVersion4_1;
+    id<MTLDevice> mtl_dev = MTLCreateSystemDefaultDevice();
+    REQUIRE(mtl_dev != nil);
+    id<MTLLibrary> guest_ps_lib = [mtl_dev newLibraryWithSource:ps_src
+                                                        options:opts
+                                                          error:&comp_err];
+    REQUIRE(guest_ps_lib != nil);
+
+    // Write 4 quad vertices into guest physical RAM at 0x00100000 (stride = 48 B: pos, flat, nrm):
+    //   v0=(-1, +1) TL: flat=0.25, smooth=(0, 0)
+    //   v1=(+1, +1) TR: flat=0.50, smooth=(1, 0)
+    //   v2=(+1, -1) BR: flat=0.75, smooth=(1, 1)
+    //   v3=(-1, -1) BL: flat=1.00, smooth=(0, 1)
+    constexpr std::uint32_t k_vb_phys = 0x00100000U;
+    const std::array<float, 48U> quad_verts = {
+        -1.0F, +1.0F, 0.5F, 1.0F, 0.25F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F,  // v0
+        +1.0F, +1.0F, 0.5F, 1.0F, 0.50F, 0.0F, 0.0F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F,  // v1
+        +1.0F, -1.0F, 0.5F, 1.0F, 0.75F, 0.0F, 0.0F, 1.0F, 1.0F, 1.0F, 0.0F, 1.0F,  // v2
+        -1.0F, -1.0F, 0.5F, 1.0F, 1.00F, 0.0F, 0.0F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F,  // v3
+    };
+    std::memcpy(mem.physical_ram_backing_rw() + k_vb_phys, quad_verts.data(),
+                quad_verts.size() * sizeof(float));
+
+    for (const bool prov_last : {false, true}) {
+      RectQuadMeshDrawRequest qreq{};
+      qreq.primitive_type = PrimitiveType::kQuadList;
+      qreq.vertex_base_bytes = k_vb_phys;
+      qreq.vertex_stride_bytes = 48U;
+      qreq.vertex_endian = Endian::kNone;
+      qreq.indexed = false;
+      qreq.index_count = 4U;
+      qreq.provoking_vtx_last = prov_last;
+      qreq.pos_offset_bytes = 0U;
+      qreq.color_offset_bytes = 16U;
+      qreq.uv_offset_bytes = 32U;
+      qreq.has_color_attr = true;
+      qreq.has_uv_attr = true;
+      qreq.target.guest_ps_hash = prov_last ? 0x9902ULL : 0x9901ULL;
+      qreq.target.guest_ps_library = (__bridge void*)guest_ps_lib;
+      qreq.target.guest_ps_entry_name = "quad_flat_smooth_ps";
+
+      std::vector<std::uint8_t> rgba;
+      REQUIRE(mesh_mgr.RenderRectQuadToRgba8(qreq, 16U, 16U, rgba));
+      REQUIRE(rgba.size() == 16U * 16U * 4U);
+
+      const auto px = [&](std::uint32_t x, std::uint32_t y) {
+        const std::size_t off = (static_cast<std::size_t>(y) * 16U + x) * 4U;
+        return std::array<std::uint8_t, 4U>{rgba[off], rgba[off + 1U], rgba[off + 2U],
+                                            rgba[off + 3U]};
+      };
+
+      // Sample opposite sides of the quad diagonal: upper-right (12, 3) vs lower-left (3, 12).
+      const auto ur = px(12U, 3U);
+      const auto ll = px(3U, 12U);
+      const int expected_flat_r = prov_last ? 255 : 64;
+      // ZERO diagonal seam: both triangles MUST share the exact same [[flat]] R value!
+      CHECK(std::abs(static_cast<int>(ur[0]) - expected_flat_r) <= 2);
+      CHECK(std::abs(static_cast<int>(ll[0]) - expected_flat_r) <= 2);
+      CHECK(ur[0] == ll[0]);
+      // Meanwhile, smooth normal/UV channels (G=x, B=y) MUST interpolate smoothly across the quad!
+      CHECK(ur[1] > 170U);
+      CHECK(ll[1] < 85U);
+      CHECK(ur[2] < 85U);
+      CHECK(ll[2] > 170U);
+    }
+
+    mesh_mgr.Shutdown();
+  }
+
+  ctx.Shutdown();
+  mem.Shutdown();
 }
 
 }  // namespace xello::gpu::metal4

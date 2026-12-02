@@ -292,6 +292,7 @@ void PrintUsage() {
       << "             [--playtest-script=<path.toml>] "
          "[--playtest-ref-spec=<path.reference.toml>]\n"
       << "             [--playtest-out=<dir>] [--playtest-golden-dir=<dir>]\n"
+      << "             [--playtest-disc2=<path>]\n"
       << "             [--playtest-max-ms=8000] [--playtest-gpu=metal4|null]\n"
       << "             [--playtest-swap-checkpoints=45,95,145,220,300]\n"
       << "             [--playtest-ab-tier-a] [--playtest-capture-gputrace-on-error]\n"
@@ -6956,6 +6957,7 @@ int RunCli(int argc, char* argv[]) {
   std::optional<fs::path> playtest_ref_spec;
   std::optional<fs::path> playtest_out;
   std::optional<fs::path> playtest_golden_dir;
+  std::optional<fs::path> playtest_disc2;
   std::uint32_t playtest_max_ms = 8000U;
   bool playtest_max_ms_explicit = false;
   std::string playtest_gpu_arg = "metal4";
@@ -7122,6 +7124,8 @@ int RunCli(int argc, char* argv[]) {
       playtest_out = fs::path(val);
     } else if (take_value(i, arg, "--playtest-golden-dir", &val)) {
       playtest_golden_dir = fs::path(val);
+    } else if (take_value(i, arg, "--playtest-disc2", &val)) {
+      playtest_disc2 = fs::path(val);
     } else if (take_value(i, arg, "--playtest-max-ms", &val)) {
       try {
         playtest_max_ms = static_cast<std::uint32_t>(std::stoul(val));
@@ -7336,6 +7340,7 @@ int RunCli(int argc, char* argv[]) {
       pt_opts.output_dir_explicit = true;
     }
     pt_opts.golden_dir = std::move(playtest_golden_dir);
+    pt_opts.disc2_path = std::move(playtest_disc2);
     pt_opts.report_json = std::move(report_json);
     pt_opts.max_ms = timeout_ms_opt.value_or(playtest_max_ms);
     pt_opts.max_ms_explicit = timeout_ms_opt.has_value() || playtest_max_ms_explicit;
