@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "xello/cpu/a64/jit_code_writer.h"
 #include "xello/memory/dirty_tracker.h"
 
 #include <atomic>
@@ -30,21 +31,21 @@ struct A64CodeCacheConfig {
 };
 
 // Re-entrant RAII guard for Apple Silicon MAP_JIT W^X write-enable / icache-flush / execute-enable.
-// Ensures pthread_jit_write_protect_np(0) -> emit -> sys_icache_invalidate -> (1) with zero
-// W^X EXC_BAD_ACCESS faults.
+// Delegates 100% of W^X transitions and icache invalidation through
+// JitCodeWriter::ScopedWriteSession with zero W^X EXC_BAD_ACCESS faults.
 class ScopedJitWriteLock {
  public:
-  ScopedJitWriteLock() noexcept;
-  ~ScopedJitWriteLock() noexcept;
+  ScopedJitWriteLock() noexcept = default;
+  ~ScopedJitWriteLock() noexcept = default;
 
   ScopedJitWriteLock(const ScopedJitWriteLock&) = delete;
   ScopedJitWriteLock& operator=(const ScopedJitWriteLock&) = delete;
   ScopedJitWriteLock(ScopedJitWriteLock&&) = delete;
   ScopedJitWriteLock& operator=(ScopedJitWriteLock&&) = delete;
 
-  // Registers a range to invalidate via sys_icache_invalidate before switching back to execute.
-  // When nested inside an outer ScopedJitWriteLock batch window (CPU-OPT-14), contiguous ranges
-  // are coalesced and flushed in a single sys_icache_invalidate on outermost scope exit.
+  // Registers a range to invalidate via JitCodeWriter::FlushICache before switching back to
+  // execute. When nested inside an outer ScopedJitWriteLock batch window (CPU-OPT-14), contiguous
+  // ranges are coalesced and flushed in a single sys_icache_invalidate on outermost scope exit.
   void RegisterFlushRange(void* start, std::size_t bytes) noexcept;
 
   // Immediately flushes a specific code range.
@@ -55,9 +56,7 @@ class ScopedJitWriteLock {
   [[nodiscard]] static std::uint64_t ICacheFlushCount() noexcept;
 
  private:
-  void* flush_start_ = nullptr;
-  std::size_t flush_bytes_ = 0U;
-  bool active_ = false;
+  JitCodeWriter::ScopedWriteSession session_;
 };
 
 // Summary produced by the binary code-cache instruction auditor.

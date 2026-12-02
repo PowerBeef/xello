@@ -1041,3 +1041,162 @@ TEST_CASE(
   CHECK(xello::gpu::metal4::GetMetalFxCVarSettings().target_fps == 60);
   CHECK(xello_engine_get_resolution_scale(engine) == 2U);
 }
+
+TEST_CASE(
+    "P2-6: Per-title PatchUserOverrideStore, Patcher query/apply, and C99 XelloBridge patch APIs",
+    "[runtime][patcher][bridge][p26]") {
+  using namespace xello::memory;
+  using namespace xello::runtime;
+
+  ScopedTempDir root("p26_patches");
+  const std::filesystem::path patches_dir = root.path() / "patches";
+  const std::filesystem::path overrides_dir = root.path() / "patch_overrides";
+  std::filesystem::create_directories(patches_dir);
+
+  constexpr std::uint32_t k_title_id = 0x584D0042U;
+  constexpr std::string_view k_patch_text = R"(
+    title_name = "Synthetic Patch Toggle Test"
+    title_id = "584D0042"
+    hash = ["AABBCCDD11223344"]
+
+    [[patch]]
+    name = "60 FPS Frame Interval"
+    desc = "Raises frame cap to 60 FPS."
+    author = "Xello Contributors"
+    is_enabled = false
+
+    [[patch.be32]]
+    address = 0x82000100
+    value = 0x60000000
+
+    [[patch]]
+    name = "Quoted \"Special\" Default-On Patch"
+    desc = "Enabled by default to verify opt-out override."
+    author = "Xello QA"
+    is_enabled = true
+
+    [[patch.be32]]
+    address = 0x82000104
+    value = 0x4E800020
+  )";
+
+  const std::filesystem::path bundled_file = patches_dir / "584D0042 - Synthetic.patch.toml";
+  {
+    std::ofstream out(bundled_file, std::ios::out | std::ios::binary | std::ios::trunc);
+    out.write(k_patch_text.data(), static_cast<std::streamsize>(k_patch_text.size()));
+  }
+
+  // 1. Default query with no overrides preserves bundled default_enabled verbatim.
+  const auto initial_meta = Patcher::QueryTitlePatches(patches_dir, overrides_dir, k_title_id);
+  REQUIRE(initial_meta.size() == 2U);
+  CHECK(initial_meta[0].name == "60 FPS Frame Interval");
+  CHECK(initial_meta[0].desc == "Raises frame cap to 60 FPS.");
+  CHECK(initial_meta[0].author == "Xello Contributors");
+  CHECK(initial_meta[0].source_file == "584D0042 - Synthetic.patch.toml");
+  CHECK(initial_meta[0].entry_count == 1U);
+  CHECK_FALSE(initial_meta[0].default_enabled);
+  CHECK_FALSE(initial_meta[0].is_enabled);
+  CHECK_FALSE(initial_meta[0].has_user_override);
+
+  CHECK(initial_meta[1].name == "Quoted \"Special\" Default-On Patch");
+  CHECK(initial_meta[1].default_enabled);
+  CHECK(initial_meta[1].is_enabled);
+  CHECK_FALSE(initial_meta[1].has_user_override);
+
+  // 2. Toggle both patches via C99 XelloBridge API and verify persistence + non-mutation of disk!
+  REQUIRE(xello_patches_set_enabled(overrides_dir.c_str(), k_title_id, "60 FPS Frame Interval",
+                                    true) == 0);
+  REQUIRE(xello_patches_set_enabled(overrides_dir.c_str(), k_title_id,
+                                    "Quoted \"Special\" Default-On Patch", false) == 0);
+
+  // Bundled patch file on disk MUST remain byte-for-byte identical.
+  {
+    std::ifstream in(bundled_file, std::ios::in | std::ios::binary);
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    CHECK(ss.str() == k_patch_text);
+  }
+
+  // Verify count-query and bounded struct copy via C99 xello_patches_list_for_title.
+  std::uint32_t total_count = 0U;
+  REQUIRE(xello_patches_list_for_title(patches_dir.c_str(), overrides_dir.c_str(), k_title_id,
+                                       nullptr, 0U, &total_count) == 0);
+  CHECK(total_count == 2U);
+
+  std::array<XelloTitlePatchInfo, 2> bridge_items{};
+  std::uint32_t copied_count = 0U;
+  REQUIRE(xello_patches_list_for_title(patches_dir.c_str(), overrides_dir.c_str(), k_title_id,
+                                       bridge_items.data(), 2U, &copied_count) == 0);
+  REQUIRE(copied_count == 2U);
+  CHECK(std::string_view(bridge_items[0].name) == "60 FPS Frame Interval");
+  CHECK(std::string_view(bridge_items[0].source_file) == "584D0042 - Synthetic.patch.toml");
+  CHECK(bridge_items[0].entry_count == 1U);
+  CHECK_FALSE(bridge_items[0].default_enabled);
+  CHECK(bridge_items[0].is_enabled);
+  CHECK(bridge_items[0].has_user_override);
+
+  CHECK(std::string_view(bridge_items[1].name) == "Quoted \"Special\" Default-On Patch");
+  CHECK(bridge_items[1].default_enabled);
+  CHECK_FALSE(bridge_items[1].is_enabled);
+  CHECK(bridge_items[1].has_user_override);
+
+  // 3. Apply LoadDirectoryWithOverrides onto real Memory and verify effective overrides take hold!
+  Memory memory;
+  REQUIRE(memory.Initialize());
+  REQUIRE(memory.AllocateAt(0x82000000U, 0x4000U, PageAccess::kExecuteReadWrite));
+  memory.Write<std::uint32_t>(0x82000100U, 0x11111111U);
+  memory.Write<std::uint32_t>(0x82000104U, 0x22222222U);
+
+  Patcher patcher;
+  const auto load_res = patcher.LoadDirectoryWithOverrides(patches_dir, overrides_dir);
+  REQUIRE(load_res.ok);
+  const auto apply_res = patcher.ApplyPatchesForTitle(memory, k_title_id, "AABBCCDD11223344");
+  CHECK(apply_res.errors.empty());
+  CHECK(apply_res.patches_evaluated == 2U);
+  CHECK(apply_res.patches_applied == 1U);
+  CHECK(apply_res.patches_skipped_disabled == 1U);
+  CHECK(memory.Read<std::uint32_t>(0x82000100U) == 0x60000000U);  // Overridden ON
+  CHECK(memory.Read<std::uint32_t>(0x82000104U) == 0x22222222U);  // Overridden OFF
+
+  // 4. Reset overrides via C99 bridge and verify return to exact bundled defaults.
+  REQUIRE(xello_patches_reset_overrides(overrides_dir.c_str(), k_title_id) == 0);
+  CHECK_FALSE(
+      std::filesystem::exists(PatchUserOverrideStore::OverrideFilePath(overrides_dir, k_title_id)));
+  CHECK(patcher.ApplyUserOverrides(overrides_dir) == 0U);
+
+  const auto reset_meta = Patcher::QueryTitlePatches(patches_dir, overrides_dir, k_title_id);
+  REQUIRE(reset_meta.size() == 2U);
+  CHECK_FALSE(reset_meta[0].is_enabled);
+  CHECK_FALSE(reset_meta[0].has_user_override);
+  CHECK(reset_meta[1].is_enabled);
+  CHECK_FALSE(reset_meta[1].has_user_override);
+
+  // 5. Engine setter, null/zero guards, and live repo patches/example_homebrew.patch.toml check.
+  XelloEngine* eng = xello_engine_create();
+  REQUIRE(eng != nullptr);
+  CHECK(xello_engine_set_patch_overrides_dir(eng, overrides_dir.c_str()) == 0);
+  CHECK(xello_engine_set_patch_overrides_dir(eng, nullptr) == 0);
+  xello_engine_destroy(eng);
+
+  CHECK(xello_engine_set_patch_overrides_dir(nullptr, overrides_dir.c_str()) == -1);
+  CHECK(xello_patches_list_for_title(nullptr, nullptr, k_title_id, nullptr, 0U, &total_count) ==
+        -1);
+  CHECK(xello_patches_list_for_title(patches_dir.c_str(), nullptr, 0U, nullptr, 0U, &total_count) ==
+        -1);
+  CHECK(xello_patches_list_for_title(patches_dir.c_str(), nullptr, k_title_id, nullptr, 1U,
+                                     &total_count) == -1);
+  CHECK(xello_patches_set_enabled(nullptr, k_title_id, "x", true) == -1);
+  CHECK(xello_patches_set_enabled(overrides_dir.c_str(), 0U, "x", true) == -1);
+  CHECK(xello_patches_set_enabled(overrides_dir.c_str(), k_title_id, "", true) == -1);
+  CHECK(xello_patches_reset_overrides(nullptr, k_title_id) == -1);
+  CHECK(xello_patches_reset_overrides(overrides_dir.c_str(), 0U) == -1);
+
+  const std::filesystem::path repo_root = LocateRepositoryRoot();
+  REQUIRE(!repo_root.empty());
+  const auto bundled_example =
+      Patcher::QueryTitlePatches(repo_root / "patches", overrides_dir, 0x584D0001U);
+  REQUIRE(bundled_example.size() == 1U);
+  CHECK_FALSE(bundled_example[0].default_enabled);
+  CHECK_FALSE(bundled_example[0].is_enabled);
+  CHECK_FALSE(bundled_example[0].has_user_override);
+}

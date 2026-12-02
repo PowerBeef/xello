@@ -35,8 +35,14 @@ nonisolated enum AccessibilityID {
   }
 
   static let libraryInspector = "library.inspector"
+  static let libraryInspectorPatches = "library.inspector.patches"
+  static let libraryInspectorPatchesResetButton = "library.inspector.patches.resetButton"
   static let libraryTomlEditor = "library.tomlEditor"
   static let libraryXexPicker = "library.xexPicker"
+
+  static func libraryInspectorPatchToggle(name: String) -> String {
+    "library.inspector.patch.\(name)"
+  }
   static let viewportPerfHud = "viewport.perfHud"
   static let settingsFrameInterpToggle = "settings.frameInterpToggle"
   static let settingsTargetFpsPicker = "settings.targetFpsPicker"

@@ -3420,12 +3420,12 @@ TEST_CASE("P0-11 RtlUnwind walks PPC stack frames, invokes .pdata handler, and r
   //   - Image base: 0x82100000, image size: 0x3000 (.text at RVA 0x1000, .pdata at RVA 0x2000)
   //   - Function 0 at 0x82101010..0x82101050 (prolog = 4 insns, has_exception_handler = true)
   //     with [0x82101008] = HLE unwind handler thunk, [0x8210100C] = 0x1337BEEFU handler data.
-  constexpr std::uint32_t kImageBase = 0x82100000U;
-  constexpr std::uint32_t kImageSize = 0x3000U;
-  constexpr std::uint32_t kFnBegin = kImageBase + 0x1010U;
-  constexpr std::uint32_t kFnControlPc = kFnBegin + 0x18U;
-  constexpr std::uint32_t kTargetResumeIp = kImageBase + 0x1100U;
-  constexpr std::uint32_t kHandlerData = 0x1337BEEFU;
+  constexpr std::uint32_t k_image_base = 0x82100000U;
+  constexpr std::uint32_t k_image_size = 0x3000U;
+  constexpr std::uint32_t k_fn_begin = k_image_base + 0x1010U;
+  constexpr std::uint32_t k_fn_control_pc = k_fn_begin + 0x18U;
+  constexpr std::uint32_t k_target_resume_ip = k_image_base + 0x1100U;
+  constexpr std::uint32_t k_handler_data = 0x1337BEEFU;
 
   // Register a test HLE handler thunk so RtlUnwind dispatches directly into it and we can inspect
   // EXCEPTION_RECORD, EstablisherFrame, CONTEXT, and DISPATCHER_CONTEXT.
@@ -3445,8 +3445,14 @@ TEST_CASE("P0-11 RtlUnwind walks PPC stack frames, invokes .pdata handler, and r
     std::uint32_t* control_pc = nullptr;
   };
   static UnwindTestCapture* g_capture = nullptr;
-  UnwindTestCapture cap{&unwind_handler_calls, &seen_exc_flags,  &seen_establisher_frame,
-                        &seen_handler_data,    &seen_image_base, &seen_control_pc};
+  UnwindTestCapture cap{
+      .calls = &unwind_handler_calls,
+      .exc_flags = &seen_exc_flags,
+      .establisher = &seen_establisher_frame,
+      .handler_data = &seen_handler_data,
+      .image_base = &seen_image_base,
+      .control_pc = &seen_control_pc,
+  };
   g_capture = &cap;
 
   const std::uint32_t handler_thunk = fx.ks.hle_dispatcher().RegisterHandler(
@@ -3477,8 +3483,9 @@ TEST_CASE("P0-11 RtlUnwind walks PPC stack frames, invokes .pdata handler, and r
     buf[off + 3U] = static_cast<std::byte>(v & 0xFFU);
   };
   auto write_le16 = [](std::vector<std::byte>& buf, std::size_t off, std::uint16_t v) {
-    buf[off + 0U] = static_cast<std::byte>(v & 0xFFU);
-    buf[off + 1U] = static_cast<std::byte>((v >> 8U) & 0xFFU);
+    const auto u = static_cast<std::uint32_t>(v);
+    buf[off + 0U] = static_cast<std::byte>(u & 0xFFU);
+    buf[off + 1U] = static_cast<std::byte>((u >> 8U) & 0xFFU);
   };
   auto write_le32 = [](std::vector<std::byte>& buf, std::size_t off, std::uint32_t v) {
     buf[off + 0U] = static_cast<std::byte>(v & 0xFFU);
@@ -3487,8 +3494,8 @@ TEST_CASE("P0-11 RtlUnwind walks PPC stack frames, invokes .pdata handler, and r
     buf[off + 3U] = static_cast<std::byte>((v >> 24U) & 0xFFU);
   };
 
-  // Build minimal PE32 image (size = kImageSize).
-  std::vector<std::byte> pe(kImageSize, std::byte{0});
+  // Build minimal PE32 image (size = k_image_size).
+  std::vector<std::byte> pe(k_image_size, std::byte{0});
   pe[0] = std::byte{'M'};
   pe[1] = std::byte{'Z'};
   write_le32(pe, 0x3CU, 0x80U);  // e_lfanew
@@ -3498,11 +3505,11 @@ TEST_CASE("P0-11 RtlUnwind walks PPC stack frames, invokes .pdata handler, and r
   write_le16(pe, 0x86U, 2U);       // NumberOfSections = 2 (.text, .pdata)
   write_le16(pe, 0x94U, 0xE0U);    // SizeOfOptionalHeader
   // Optional header at 0x98:
-  write_le16(pe, 0x98U, 0x010BU);             // PE32 magic
-  write_le32(pe, 0x98U + 0x10U, 0x1010U);     // AddressOfEntryPoint
-  write_le32(pe, 0x98U + 0x1CU, kImageBase);  // ImageBase
-  write_le32(pe, 0x98U + 0x38U, kImageSize);  // SizeOfImage
-  write_le32(pe, 0x98U + 0x5CU, 16U);         // NumberOfRvaAndSizes
+  write_le16(pe, 0x98U, 0x010BU);               // PE32 magic
+  write_le32(pe, 0x98U + 0x10U, 0x1010U);       // AddressOfEntryPoint
+  write_le32(pe, 0x98U + 0x1CU, k_image_base);  // ImageBase
+  write_le32(pe, 0x98U + 0x38U, k_image_size);  // SizeOfImage
+  write_le32(pe, 0x98U + 0x5CU, 16U);           // NumberOfRvaAndSizes
   // Exception directory (index 3 -> +0x60 + 3*8 = +0x78):
   write_le32(pe, 0x98U + 0x78U, 0x2000U);  // .pdata RVA
   write_le32(pe, 0x98U + 0x7CU, 8U);       // 1 entry = 8 bytes
@@ -3521,11 +3528,11 @@ TEST_CASE("P0-11 RtlUnwind walks PPC stack frames, invokes .pdata handler, and r
   write_le32(pe, 0x1A0U + 0x14U, 0x2000U);
   write_le32(pe, 0x1A0U + 0x24U, 0x40000040U);
 
-  // Place SEH handler address & data at [kFnBegin - 8] and [kFnBegin - 4], and PPC64 prolog at
-  // kFnBegin saving r30 at caller_sp - 16 (`std r30, -16(r1)`) and r31 at caller_sp - 8
+  // Place SEH handler address & data at [k_fn_begin - 8] and [k_fn_begin - 4], and PPC64 prolog at
+  // k_fn_begin saving r30 at caller_sp - 16 (`std r30, -16(r1)`) and r31 at caller_sp - 8
   // (`std r31, -8(r1)`) plus `stdu r1, -0x40(r1)` + `nop`.
   write_be32(pe, 0x1008U, handler_thunk);
-  write_be32(pe, 0x100CU, kHandlerData);
+  write_be32(pe, 0x100CU, k_handler_data);
   // std r30, -16(r1): op=62, rs=30, ra=1, ds=-16 (0xFFF0), xo=0
   write_be32(pe, 0x1010U, (62U << 26U) | (30U << 21U) | (1U << 16U) | 0xFFF0U);
   // std r31, -8(r1): op=62, rs=31, ra=1, ds=-8 (0xFFF8), xo=0
@@ -3535,39 +3542,39 @@ TEST_CASE("P0-11 RtlUnwind walks PPC stack frames, invokes .pdata handler, and r
   write_be32(pe, 0x101CU, 0x60000000U);  // nop
 
   // .pdata entry at RVA 0x2000 (big-endian begin_address + packed unwind word):
-  write_be32(pe, 0x2000U, kFnBegin);
+  write_be32(pe, 0x2000U, k_fn_begin);
   // prolog_len=4, func_len=16, is_32bit=1, has_exception_handler=1
   const std::uint32_t pdata_word = 4U | (16U << 8U) | (1U << 30U) | (1U << 31U);
   write_be32(pe, 0x2004U, pdata_word);
 
   // Wrap PE inside a minimal unencrypted, uncompressed XEX2 container.
-  constexpr std::uint32_t kDataOffset = 0x400U;
-  constexpr std::uint32_t kSecOffset = 0x100U;
-  std::vector<std::byte> xex(kDataOffset + pe.size(), std::byte{0});
+  constexpr std::uint32_t k_data_offset = 0x400U;
+  constexpr std::uint32_t k_sec_offset = 0x100U;
+  std::vector<std::byte> xex(k_data_offset + pe.size(), std::byte{0});
   xex[0] = std::byte{'X'};
   xex[1] = std::byte{'E'};
   xex[2] = std::byte{'X'};
   xex[3] = std::byte{'2'};
-  write_be32(xex, 0x04U, 0x00000001U);  // title module
-  write_be32(xex, 0x08U, kDataOffset);  // pe_data_offset
-  write_be32(xex, 0x10U, kSecOffset);   // security_info_offset
-  write_be32(xex, 0x14U, 3U);           // 3 optional headers: ImageBase, EntryPoint, BaseFileFormat
-  // Opt 0: kImageBaseAddress (0x00010201) -> inline value kImageBase
+  write_be32(xex, 0x04U, 0x00000001U);    // title module
+  write_be32(xex, 0x08U, k_data_offset);  // pe_data_offset
+  write_be32(xex, 0x10U, k_sec_offset);   // security_info_offset
+  write_be32(xex, 0x14U, 3U);  // 3 optional headers: ImageBase, EntryPoint, BaseFileFormat
+  // Opt 0: kImageBaseAddress (0x00010201) -> inline value k_image_base
   write_be32(xex, 0x18U, static_cast<std::uint32_t>(Xex2OptHeaderKey::kImageBaseAddress));
-  write_be32(xex, 0x1CU, kImageBase);
-  // Opt 1: kEntryPoint (0x00010100) -> inline value kFnBegin
+  write_be32(xex, 0x1CU, k_image_base);
+  // Opt 1: kEntryPoint (0x00010100) -> inline value k_fn_begin
   write_be32(xex, 0x20U, static_cast<std::uint32_t>(Xex2OptHeaderKey::kEntryPoint));
-  write_be32(xex, 0x24U, kFnBegin);
+  write_be32(xex, 0x24U, k_fn_begin);
   // Opt 2: kBaseFileFormat (0x000003FF) -> offset 0x40
   write_be32(xex, 0x28U, static_cast<std::uint32_t>(Xex2OptHeaderKey::kBaseFileFormat));
   write_be32(xex, 0x2CU, 0x40U);
   // BaseFileFormat descriptor at 0x40: size=8, enc=0 (none), comp=0 (none)
   write_be32(xex, 0x40U, 8U);
   write_be32(xex, 0x44U, 0U);
-  // Security info at 0x100: header_size=0x184, image_size=kImageSize
-  write_be32(xex, kSecOffset + 0x00U, 0x184U);
-  write_be32(xex, kSecOffset + 0x04U, kImageSize);
-  std::memcpy(xex.data() + kDataOffset, pe.data(), pe.size());
+  // Security info at 0x100: header_size=0x184, image_size=k_image_size
+  write_be32(xex, k_sec_offset + 0x00U, 0x184U);
+  write_be32(xex, k_sec_offset + 0x04U, k_image_size);
+  std::memcpy(xex.data() + k_data_offset, pe.data(), pe.size());
 
   XexLoadResult load_res{};
   XexModule* mod =
@@ -3590,13 +3597,13 @@ TEST_CASE("P0-11 RtlUnwind walks PPC stack frames, invokes .pdata handler, and r
   fx.mem.Write<std::uint32_t>(frame2_sp, 0U);
   fx.mem.Write<std::uint64_t>(frame1_sp - 16U, 0xCAFEBABE11223344ULL);  // saved r30
   fx.mem.Write<std::uint64_t>(frame1_sp - 8U, 0xDEADBEEF55667788ULL);   // saved r31
-  fx.mem.Write<std::uint32_t>(frame1_sp + 8U, kTargetResumeIp);
+  fx.mem.Write<std::uint32_t>(frame1_sp + 8U, k_target_resume_ip);
   fx.mem.ZeroGuest(exc_rec_va, 0x50U);
   fx.mem.Write<std::uint32_t>(exc_rec_va + 0x00U, 0xE06D7363U);  // MSVC C++ EH code
 
-  auto ctx = fx.MakeCtx({frame1_sp, kTargetResumeIp, exc_rec_va, 0x42424242U});
+  auto ctx = fx.MakeCtx({frame1_sp, k_target_resume_ip, exc_rec_va, 0x42424242U});
   ctx.r[1] = frame0_sp;
-  ctx.lr = kFnControlPc;
+  ctx.lr = k_fn_control_pc;
   ctx.r[30] = 0x1111111111111111ULL;
   ctx.r[31] = 0x2222222222222222ULL;
 
@@ -3607,11 +3614,11 @@ TEST_CASE("P0-11 RtlUnwind walks PPC stack frames, invokes .pdata handler, and r
   CHECK((seen_exc_flags & 0x00000002U) != 0U);  // EXCEPTION_UNWINDING
   CHECK((seen_exc_flags & 0x00000020U) != 0U);  // EXCEPTION_TARGET_UNWIND
   CHECK(seen_establisher_frame == frame0_sp);
-  CHECK(seen_control_pc == kFnControlPc);
-  CHECK(seen_handler_data == kHandlerData);
-  CHECK(seen_image_base == kImageBase);
+  CHECK(seen_control_pc == k_fn_control_pc);
+  CHECK(seen_handler_data == k_handler_data);
+  CHECK(seen_image_base == k_image_base);
   CHECK(ctx.r[1] == frame1_sp);
-  CHECK(ctx.lr == kTargetResumeIp);
+  CHECK(ctx.lr == k_target_resume_ip);
   CHECK(ctx.r[3] == 0x42424242ULL);
   CHECK(ctx.r[30] == 0xCAFEBABE11223344ULL);
   CHECK(ctx.r[31] == 0xDEADBEEF55667788ULL);
@@ -4661,4 +4668,88 @@ TEST_CASE(
   }
 
   (void)fx.mem.Deallocate(code_va);
+}
+
+TEST_CASE("xboxkrnl lock-free KeEnterCriticalRegion, SpinLock contention, and CS re-init wakeup",
+          "[kernel][xboxkrnl][sync]") {
+  XboxkrnlFixture fx;
+
+  // 1. Live XHostThread KeEnterCriticalRegion / KeLeaveCriticalRegion nested depth without touching
+  //    global sync_mutex fallback.
+  std::atomic<std::int32_t> nested_depth{-1};
+  std::atomic<std::int32_t> after_one_leave{-1};
+  std::atomic<std::int32_t> final_depth{-1};
+  auto cr_thread = MakeObject<XHostThread>(
+      &fx.ks, "test-fast-crit-region", [&](XHostThread& self) -> std::uint32_t {
+        auto ctx = fx.MakeCtx({});
+        KeEnterCriticalRegion(fx.ks, ctx);
+        KeEnterCriticalRegion(fx.ks, ctx);
+        nested_depth.store(self.kernel_apc_disable_count(), std::memory_order_release);
+        KeLeaveCriticalRegion(fx.ks, ctx);
+        after_one_leave.store(self.kernel_apc_disable_count(), std::memory_order_release);
+        KeLeaveCriticalRegion(fx.ks, ctx);
+        final_depth.store(self.kernel_apc_disable_count(), std::memory_order_release);
+        return 0U;
+      });
+  REQUIRE(cr_thread->Create(/*register_in_kernel=*/true));
+  cr_thread->Join();
+  CHECK(nested_depth.load(std::memory_order_acquire) == 2);
+  CHECK(after_one_leave.load(std::memory_order_acquire) == 1);
+  CHECK(final_depth.load(std::memory_order_acquire) == 0);
+
+  // 2. Contended 4-thread KeAcquireSpinLockAtRaisedIrql / KeReleaseSpinLockFromRaisedIrql directly
+  //    on guest RAM.
+  const std::uint32_t spin_va = fx.scratch + 0x400U;
+  fx.mem.Write<std::uint32_t>(spin_va, 0U);
+  std::uint64_t spin_protected = 0ULL;
+  std::vector<std::thread> spin_threads;
+  spin_threads.reserve(4U);
+  for (int t = 0; t < 4; ++t) {
+    spin_threads.emplace_back([&]() {
+      auto tctx = fx.MakeCtx({spin_va});
+      for (int i = 0; i < 2000; ++i) {
+        tctx.r[3] = spin_va;
+        KeAcquireSpinLockAtRaisedIrql(fx.ks, tctx);
+        ++spin_protected;
+        tctx.r[3] = spin_va;
+        KeReleaseSpinLockFromRaisedIrql(fx.ks, tctx);
+      }
+    });
+  }
+  for (auto& thr : spin_threads) {
+    thr.join();
+  }
+  CHECK(spin_protected == 8000ULL);
+  CHECK(fx.mem.Read<std::uint32_t>(spin_va) == 0U);
+
+  // 3. RtlInitializeCriticalSection on a previously contended CS wakes any active waiter cleanly
+  //    via generation bump and lets it acquire the freshly re-initialized CS.
+  const std::uint32_t reinit_cs_va = fx.scratch + 0x440U;
+  auto ctx = fx.MakeCtx({reinit_cs_va});
+  RtlInitializeCriticalSection(fx.ks, ctx);
+  ctx = fx.MakeCtx({reinit_cs_va});
+  RtlEnterCriticalSection(fx.ks, ctx);
+
+  std::atomic<bool> waiter_acquired{false};
+  std::thread waiter([&]() {
+    auto wctx = fx.MakeCtx({reinit_cs_va});
+    RtlEnterCriticalSection(fx.ks, wctx);
+    waiter_acquired.store(static_cast<std::uint32_t>(wctx.r[3]) == x_status_success,
+                          std::memory_order_release);
+    wctx = fx.MakeCtx({reinit_cs_va});
+    RtlLeaveCriticalSection(fx.ks, wctx);
+  });
+  for (int spin = 0; spin < 500; ++spin) {
+    if (static_cast<std::int32_t>(fx.mem.Read<std::uint32_t>(
+            reinit_cs_va + offsetof(GuestRtlCriticalSection, lock_count))) == 1) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  ctx = fx.MakeCtx({reinit_cs_va});
+  RtlInitializeCriticalSection(fx.ks, ctx);
+  waiter.join();
+  CHECK(waiter_acquired.load(std::memory_order_acquire));
+  CHECK(static_cast<std::int32_t>(fx.mem.Read<std::uint32_t>(
+            reinit_cs_va + offsetof(GuestRtlCriticalSection, lock_count))) == -1);
 }

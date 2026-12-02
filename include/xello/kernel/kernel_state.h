@@ -27,8 +27,8 @@
 #include <unordered_set>
 #include <vector>
 
-// Strict subsystem boundary: xello-kernel NEVER includes Metal, CoreAudio, or GameController
-// headers — it holds only forward-declared abstract subsystem interfaces.
+// Strict subsystem boundary: xello-kernel NEVER includes Metal, CoreAudio, GameController, or
+// Network.framework headers — it holds only forward-declared abstract subsystem interfaces.
 namespace xello::cpu::a64 {
 class A64Backend;
 }  // namespace xello::cpu::a64
@@ -45,6 +45,10 @@ namespace xello::hid {
 class IInputSystem;
 }  // namespace xello::hid
 
+namespace xello::net {
+class INetworkSystem;
+}  // namespace xello::net
+
 namespace xello::kernel {
 
 class XNotifyListener;
@@ -56,6 +60,7 @@ struct KernelConfig {
   gpu::IGraphicsSystem* graphics_system = nullptr;
   apu::IAudioSystem* audio_system = nullptr;
   hid::IInputSystem* input_system = nullptr;
+  net::INetworkSystem* network_system = nullptr;
 
   // Dedicated O(1) TLSF guest kernel heap size (allocated below 0x82000000 in < 0xA0000000 VA).
   std::uint32_t kernel_heap_size = 16U * 1024U * 1024U;
@@ -131,12 +136,16 @@ class KernelState {
   [[nodiscard]] gpu::IGraphicsSystem* graphics_system() const noexcept { return graphics_system_; }
   [[nodiscard]] apu::IAudioSystem* audio_system() const noexcept { return audio_system_; }
   [[nodiscard]] hid::IInputSystem* input_system() const noexcept { return input_system_; }
+  [[nodiscard]] net::INetworkSystem* network_system() const noexcept { return network_system_; }
 
   void SetGraphicsSystem(gpu::IGraphicsSystem* graphics_system) noexcept {
     graphics_system_ = graphics_system;
   }
   void SetAudioSystem(apu::IAudioSystem* audio_system) noexcept { audio_system_ = audio_system; }
   void SetInputSystem(hid::IInputSystem* input_system) noexcept { input_system_ = input_system; }
+  void SetNetworkSystem(net::INetworkSystem* network_system) noexcept {
+    network_system_ = network_system;
+  }
   void AttachA64Backend(cpu::a64::A64Backend* backend, bool install_resolve_callback = true);
 
   // Guest kernel heap allocation helpers (backed by deterministic O(1) TLSF GuestAllocator).
@@ -248,6 +257,7 @@ class KernelState {
   gpu::IGraphicsSystem* graphics_system_ = nullptr;
   apu::IAudioSystem* audio_system_ = nullptr;
   hid::IInputSystem* input_system_ = nullptr;
+  net::INetworkSystem* network_system_ = nullptr;
   bool installed_resolve_callback_ = false;
 
   WaitCoordinator wait_coordinator_;

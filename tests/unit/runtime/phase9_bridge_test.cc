@@ -1414,7 +1414,10 @@ TEST_CASE("Audit BUG-16: Lazy xello_engine_create, cache-clear IDLE guard & RUNN
   fs::create_directories(aot_dir);
   fs::create_directories(shader_dir);
   const fs::path sentinel_aot = aot_dir / "active.xlaot";
-  const fs::path sentinel_shader = shader_dir / "584D00A1_apple11.mtl4archive";
+  // Use a non-active TitleID for the shader-cache sentinel so live Metal 4
+  // PipelineCache corrupt-archive quarantine on the launching title (584D00A1 /
+  // 584D00B2) does not remove this synthetic file before the IDLE-guard checks.
+  const fs::path sentinel_shader = shader_dir / "584D00FF_apple11.mtl4archive";
   WriteTextFile(sentinel_aot, "live_aot");
   WriteTextFile(sentinel_shader, "live_shader");
 

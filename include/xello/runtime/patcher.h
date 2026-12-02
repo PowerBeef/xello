@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <variant>
 #include <vector>
 
@@ -42,8 +43,42 @@ struct PatchEntry {
   std::string name;
   std::string desc;
   std::string author;
+  bool default_enabled = false;
   bool is_enabled = false;
+  bool has_user_override = false;
   std::vector<PatchDataEntry> entries;
+};
+
+struct TitlePatchMetadata {
+  std::string name;
+  std::string desc;
+  std::string author;
+  std::string source_file;
+  std::uint32_t entry_count = 0U;
+  bool default_enabled = false;
+  bool is_enabled = false;
+  bool has_user_override = false;
+};
+
+// Persists per-title user patch toggle overrides under
+// `<overrides_dir>/<TITLE_ID>.patch_overrides.toml` without ever mutating bundled
+// `patches/*.patch.toml` files on disk.
+class PatchUserOverrideStore {
+ public:
+  using OverrideMap = std::unordered_map<std::string, bool>;
+
+  [[nodiscard]] static std::filesystem::path OverrideFilePath(
+      const std::filesystem::path& overrides_dir, std::uint32_t title_id);
+
+  [[nodiscard]] static OverrideMap LoadOverrides(const std::filesystem::path& overrides_dir,
+                                                 std::uint32_t title_id);
+
+  [[nodiscard]] static bool SetPatchEnabled(const std::filesystem::path& overrides_dir,
+                                            std::uint32_t title_id, std::string_view patch_name,
+                                            bool enabled);
+
+  [[nodiscard]] static bool ResetOverrides(const std::filesystem::path& overrides_dir,
+                                           std::uint32_t title_id);
 };
 
 struct PatchFile {
@@ -94,9 +129,24 @@ class Patcher {
   PatchLoadResult LoadFile(const std::filesystem::path& path);
   PatchLoadResult LoadString(std::string_view toml_text, std::string source_name = "<memory>");
   PatchDirectoryLoadResult LoadDirectory(const std::filesystem::path& patches_dir);
+  PatchDirectoryLoadResult LoadDirectoryWithOverrides(const std::filesystem::path& patches_dir,
+                                                      const std::filesystem::path& overrides_dir);
+
+  // Applies user patch enable/disable overrides from
+  // `<overrides_dir>/<TITLE_ID>.patch_overrides.toml` onto currently loaded patches (resetting any
+  // non-overridden patch back to `default_enabled`). Returns the number of patch entries modified
+  // by user overrides.
+  std::size_t ApplyUserOverrides(const std::filesystem::path& overrides_dir);
 
   PatchApplyResult ApplyPatchesForTitle(xello::memory::Memory& memory, std::uint32_t title_id,
                                         std::string_view module_hash = {});
+
+  // Discovers all patches targeting `title_id` under `patches_dir`, merging effective state from
+  // `overrides_dir` while preserving bundled `default_enabled` metadata. When `module_hash` is
+  // empty, returns all patches matching `title_id` regardless of optional hash pinning.
+  [[nodiscard]] static std::vector<TitlePatchMetadata> QueryTitlePatches(
+      const std::filesystem::path& patches_dir, const std::filesystem::path& overrides_dir,
+      std::uint32_t title_id, std::string_view module_hash = {});
 
   void Clear();
 

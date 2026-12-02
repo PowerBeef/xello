@@ -18,6 +18,8 @@ struct GameInspectorView: View {
   @State private var saveConfirmation: String?
   @State private var discoveredExecutables: [PackageExecutableEntry] = []
   @State private var selectedXexRelativePath = ""
+  @State private var titlePatches: [TitlePatchInfo] = []
+  @State private var patchStatusMessage: String?
 
   // Scoped quick override pickers synchronized to TOML source
   @State private var quickEdramMode = "inherit"
@@ -34,6 +36,18 @@ struct GameInspectorView: View {
         metadataSection
         Divider()
         compatibilityNotesSection
+        Divider()
+        GameInspectorPatchesSection(
+          titleIDHex: game.titleIDHex,
+          patches: titlePatches,
+          statusMessage: patchStatusMessage,
+          onToggle: { patch, enabled in
+            togglePatch(patch, enabled: enabled)
+          },
+          onReset: {
+            resetPatchOverrides()
+          }
+        )
         Divider()
         quickOverridesSection
         Divider()
@@ -329,7 +343,9 @@ struct GameInspectorView: View {
       }
     }
   }
+}
 
+extension GameInspectorView {
   private func loadProfileState() {
     let loaded = ProfileTomlService.loadProfile(
       titleID: game.titleID,
@@ -352,6 +368,28 @@ struct GameInspectorView: View {
     quickEdrEnabled = parsed.hdrEdr
     quickProtectZero = parsed.protectZero
     quickForceStereo = parsed.forceStereo
+    titlePatches = session.loadTitlePatches(forTitleID: game.titleID)
+    patchStatusMessage = nil
+  }
+
+  private func togglePatch(_ patch: TitlePatchInfo, enabled: Bool) {
+    guard session.setTitlePatchEnabled(titleID: game.titleID, patchName: patch.name, enabled: enabled)
+    else {
+      patchStatusMessage = "Could not save patch override for \(patch.name)."
+      return
+    }
+    titlePatches = session.loadTitlePatches(forTitleID: game.titleID)
+    let stateLabel = enabled ? "Enabled" : "Disabled"
+    patchStatusMessage = "\(stateLabel) \"\(patch.name)\" for next launch."
+  }
+
+  private func resetPatchOverrides() {
+    guard session.resetTitlePatchOverrides(forTitleID: game.titleID) else {
+      patchStatusMessage = "Could not reset patch overrides for \(game.titleIDHex)."
+      return
+    }
+    titlePatches = session.loadTitlePatches(forTitleID: game.titleID)
+    patchStatusMessage = "Restored default patch states for \(game.titleIDHex)."
   }
 
   private func applyQuickOverridesToToml() {
@@ -399,5 +437,153 @@ struct GameInspectorView: View {
     loadProfileState()
     saveConfirmation = "Restored default compatibility profile."
     session.rescanLibrary()
+  }
+}
+
+private struct GameInspectorPatchesSection: View {
+  let titleIDHex: String
+  let patches: [TitlePatchInfo]
+  let statusMessage: String?
+  let onToggle: (TitlePatchInfo, Bool) -> Void
+  let onReset: () -> Void
+
+  @Environment(\.colorScheme) private var colorScheme
+  @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+  private var overrideCount: Int {
+    patches.filter(\.hasUserOverride).count
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+      HStack(alignment: .firstTextBaseline) {
+        Text("Load-Time Patches")
+          .font(.headline)
+        Spacer()
+        if overrideCount > 0 {
+          Text("\(overrideCount) Overridden")
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(DesignTokens.statusInfo(for: colorScheme))
+            .padding(.horizontal, DesignTokens.Spacing.sm)
+            .padding(.vertical, 2)
+            .background(
+              Capsule()
+                .fill(DesignTokens.statusInfo(for: colorScheme).opacity(0.14))
+            )
+        }
+      }
+
+      if patches.isEmpty {
+        Text(
+          "No community patches loaded for \(titleIDHex) — running unpatched hardware-accurate defaults."
+        )
+        .font(.callout)
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+      } else {
+        Text("Applies on next launch; bundled patch files are never modified.")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+          ForEach(patches) { patch in
+            patchRow(patch)
+          }
+        }
+
+        if let statusMessage {
+          Label(statusMessage, systemImage: "checkmark.circle.fill")
+            .font(.caption)
+            .foregroundStyle(DesignTokens.statusSuccess(for: colorScheme))
+            .fixedSize(horizontal: false, vertical: true)
+        }
+
+        Button("Reset Patch Overrides") {
+          onReset()
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .disabled(overrideCount == 0)
+        .accessibilityIdentifier(AccessibilityID.libraryInspectorPatchesResetButton)
+      }
+    }
+    .accessibilityIdentifier(AccessibilityID.libraryInspectorPatches)
+  }
+
+  private func patchRow(_ patch: TitlePatchInfo) -> some View {
+    VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+      patchRowHeader(patch)
+      patchRowMetadata(patch)
+    }
+    .padding(DesignTokens.Spacing.sm)
+    .background(
+      RoundedRectangle(cornerRadius: DesignTokens.Radius.sm, style: .continuous)
+        .fill(DesignTokens.surfaceElevated(for: colorScheme))
+    )
+    .overlay(
+      RoundedRectangle(cornerRadius: DesignTokens.Radius.sm, style: .continuous)
+        .strokeBorder(
+          patch.hasUserOverride
+            ? DesignTokens.statusInfo(for: colorScheme).opacity(0.45)
+            : DesignTokens.borderSubtle(for: colorScheme, contrast: colorSchemeContrast),
+          lineWidth: patch.hasUserOverride ? 1.0 : 0.75
+        )
+    )
+  }
+
+  private func patchRowHeader(_ patch: TitlePatchInfo) -> some View {
+    HStack(alignment: .center, spacing: DesignTokens.Spacing.sm) {
+      VStack(alignment: .leading, spacing: 2) {
+        HStack(spacing: DesignTokens.Spacing.xs) {
+          Text(patch.name)
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(.primary)
+            .fixedSize(horizontal: false, vertical: true)
+          if patch.hasUserOverride {
+            Text("Override")
+              .font(.caption2.weight(.semibold))
+              .foregroundStyle(DesignTokens.statusInfo(for: colorScheme))
+              .padding(.horizontal, 6)
+              .padding(.vertical, 1)
+              .background(
+                Capsule()
+                  .fill(DesignTokens.statusInfo(for: colorScheme).opacity(0.14))
+              )
+          }
+        }
+        if !patch.desc.isEmpty {
+          Text(patch.desc)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+      Spacer(minLength: DesignTokens.Spacing.sm)
+      Toggle(
+        patch.name,
+        isOn: Binding(
+          get: { patch.isEnabled },
+          set: { onToggle(patch, $0) }
+        )
+      )
+      .labelsHidden()
+      .toggleStyle(.switch)
+      .controlSize(.small)
+      .accessibilityLabel("Enable patch \(patch.name)")
+      .accessibilityIdentifier(AccessibilityID.libraryInspectorPatchToggle(name: patch.name))
+    }
+  }
+
+  private func patchRowMetadata(_ patch: TitlePatchInfo) -> some View {
+    HStack(spacing: DesignTokens.Spacing.sm) {
+      if !patch.author.isEmpty {
+        Text("By \(patch.author)")
+      }
+      Text(patch.entryCount == 1 ? "1 entry" : "\(patch.entryCount) entries")
+        .monospacedDigit()
+      Text("Default: \(patch.defaultEnabled ? "On" : "Off")")
+    }
+    .font(.caption2)
+    .foregroundStyle(.secondary)
   }
 }

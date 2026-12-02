@@ -29,5 +29,6 @@ add_subdirectory(gpu/ucode)
 add_subdirectory(gpu/metal4)
 add_subdirectory(apu)
 add_subdirectory(hid)
+add_subdirectory(net)
 
 catch_discover_tests(xello-tests)

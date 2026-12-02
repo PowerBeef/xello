@@ -4,6 +4,7 @@
 #ifndef XELLO_BRIDGE_XELLO_BRIDGE_TYPES_H_
 #define XELLO_BRIDGE_XELLO_BRIDGE_TYPES_H_
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -213,6 +214,18 @@ typedef struct XelloRuntimeSnapshot {
   char active_title_name[128];
   char last_error[256];
 } XelloRuntimeSnapshot;
+
+typedef struct XelloTitlePatchInfo {
+  char name[128];
+  char desc[256];
+  char author[64];
+  char source_file[128];
+  uint32_t entry_count;
+  bool default_enabled;
+  bool is_enabled;
+  bool has_user_override;
+  uint8_t reserved;
+} XelloTitlePatchInfo;
 
 typedef void (*XelloStateChangeCallback)(XelloSessionState new_state, void* user_data);
 

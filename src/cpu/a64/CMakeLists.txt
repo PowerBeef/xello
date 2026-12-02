@@ -14,6 +14,7 @@ xello_add_library(xello-cpu-a64
     a64_seq_fpu.cc
     a64_seq_mem.cc
     a64_seq_vec.cc
+    jit_code_writer.cc
     jit_symbol_table.cc
     module_info.cc
   HEADERS
@@ -23,6 +24,7 @@ xello_add_library(xello-cpu-a64
     ${PROJECT_SOURCE_DIR}/include/xello/cpu/a64/a64_emitter.h
     ${PROJECT_SOURCE_DIR}/include/xello/cpu/a64/a64_exception_handler.h
     ${PROJECT_SOURCE_DIR}/include/xello/cpu/a64/a64_reservation.h
+    ${PROJECT_SOURCE_DIR}/include/xello/cpu/a64/jit_code_writer.h
     ${PROJECT_SOURCE_DIR}/include/xello/cpu/a64/jit_symbol_table.h
     ${PROJECT_SOURCE_DIR}/include/xello/cpu/a64/module_info.h
   PUBLIC_DEPS

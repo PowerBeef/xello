@@ -8,6 +8,7 @@
 #include "xello/runtime/title_profile.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <charconv>
 #include <cmath>
@@ -17,11 +18,14 @@
 #include <optional>
 #include <sstream>
 #include <toml++/toml.hpp>
+#include <unistd.h>
 #include <utility>
 
 namespace xello::runtime {
 
 namespace {
+
+std::atomic<std::uint64_t> g_override_write_seq{0ULL};
 
 std::string_view TrimAscii(std::string_view text) noexcept {
   while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front())) != 0) {
@@ -529,8 +533,10 @@ PatchLoadResult Patcher::LoadString(std::string_view toml_text, std::string sour
           result.error_message = "Patch field 'is_enabled' must be a boolean";
           return result;
         }
-        patch.is_enabled = bval->get();
+        patch.default_enabled = bval->get();
+        patch.is_enabled = patch.default_enabled;
       }
+      patch.has_user_override = false;
 
       const bool parsed_ok = ParseTypedDataArray(*patch_table, "be8", PatchValueType::kBe8,
                                                  patch.entries, result.error_message) &&
@@ -595,6 +601,227 @@ PatchDirectoryLoadResult Patcher::LoadDirectory(const std::filesystem::path& pat
 
   result.ok = (result.files_failed == 0U);
   return result;
+}
+
+std::filesystem::path PatchUserOverrideStore::OverrideFilePath(
+    const std::filesystem::path& overrides_dir, std::uint32_t title_id) {
+  if (overrides_dir.empty() || title_id == 0U) {
+    return {};
+  }
+  return overrides_dir / (TitleProfile::FormatTitleId(title_id) + ".patch_overrides.toml");
+}
+
+PatchUserOverrideStore::OverrideMap PatchUserOverrideStore::LoadOverrides(
+    const std::filesystem::path& overrides_dir, std::uint32_t title_id) {
+  OverrideMap overrides;
+  if (overrides_dir.empty() || title_id == 0U) {
+    return overrides;
+  }
+
+  std::error_code ec;
+  const std::string upper_hex = TitleProfile::FormatTitleId(title_id);
+  std::filesystem::path candidate = overrides_dir / (upper_hex + ".patch_overrides.toml");
+  if (!std::filesystem::exists(candidate, ec) || ec) {
+    ec.clear();
+    const std::filesystem::path lower_candidate =
+        overrides_dir / (ToLowerAscii(upper_hex) + ".patch_overrides.toml");
+    if (!std::filesystem::exists(lower_candidate, ec) || ec) {
+      return overrides;
+    }
+    candidate = lower_candidate;
+  }
+
+  std::ifstream in(candidate, std::ios::in | std::ios::binary);
+  if (!in.is_open()) {
+    return overrides;
+  }
+  std::ostringstream ss;
+  ss << in.rdbuf();
+
+  toml::table root;
+  try {
+    root = toml::parse(ss.str());
+  } catch (const toml::parse_error&) {
+    return overrides;
+  }
+
+  if (const auto* overrides_node = root.get("overrides")) {
+    if (const auto* overrides_tbl = overrides_node->as_table()) {
+      for (const auto& [key, val] : *overrides_tbl) {
+        if (const auto* bval = val.as_boolean()) {
+          overrides.emplace(std::string(key.str()), bval->get());
+        }
+      }
+    }
+  }
+  return overrides;
+}
+
+bool PatchUserOverrideStore::SetPatchEnabled(const std::filesystem::path& overrides_dir,
+                                             std::uint32_t title_id, std::string_view patch_name,
+                                             bool enabled) {
+  if (overrides_dir.empty() || title_id == 0U || patch_name.empty()) {
+    return false;
+  }
+
+  std::error_code ec;
+  (void)std::filesystem::create_directories(overrides_dir, ec);
+  if (ec) {
+    return false;
+  }
+
+  OverrideMap overrides = LoadOverrides(overrides_dir, title_id);
+  overrides[std::string(patch_name)] = enabled;
+
+  const std::string hex = TitleProfile::FormatTitleId(title_id);
+  toml::table overrides_tbl;
+  for (const auto& [name, state] : overrides) {
+    overrides_tbl.insert_or_assign(name, state);
+  }
+
+  toml::table root;
+  root.insert_or_assign("title_id", hex);
+  root.insert_or_assign("overrides", std::move(overrides_tbl));
+
+  std::ostringstream rendered;
+  rendered << "# User load-time patch overrides for " << hex
+           << " (bundled patches/*.patch.toml are never modified)\n";
+  rendered << root << "\n";
+  const std::string payload = rendered.str();
+
+  const std::filesystem::path final_path = OverrideFilePath(overrides_dir, title_id);
+  const std::uint64_t seq = g_override_write_seq.fetch_add(1ULL, std::memory_order_relaxed);
+  const std::filesystem::path tmp_path =
+      overrides_dir /
+      (hex + ".patch_overrides.toml.tmp." + std::to_string(::getpid()) + "." + std::to_string(seq));
+
+  {
+    std::ofstream out(tmp_path, std::ios::out | std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) {
+      return false;
+    }
+    out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    out.flush();
+    if (!out.good()) {
+      (void)std::filesystem::remove(tmp_path, ec);
+      return false;
+    }
+  }
+
+  std::filesystem::rename(tmp_path, final_path, ec);
+  if (ec) {
+    (void)std::filesystem::remove(tmp_path, ec);
+    return false;
+  }
+  return true;
+}
+
+bool PatchUserOverrideStore::ResetOverrides(const std::filesystem::path& overrides_dir,
+                                            std::uint32_t title_id) {
+  if (overrides_dir.empty() || title_id == 0U) {
+    return false;
+  }
+
+  const std::string upper_hex = TitleProfile::FormatTitleId(title_id);
+  const std::filesystem::path upper_path = overrides_dir / (upper_hex + ".patch_overrides.toml");
+  const std::filesystem::path lower_path =
+      overrides_dir / (ToLowerAscii(upper_hex) + ".patch_overrides.toml");
+
+  std::error_code ec;
+  (void)std::filesystem::remove(upper_path, ec);
+  if (ec) {
+    return false;
+  }
+  if (lower_path != upper_path) {
+    ec.clear();
+    (void)std::filesystem::remove(lower_path, ec);
+    if (ec) {
+      return false;
+    }
+  }
+  return true;
+}
+
+PatchDirectoryLoadResult Patcher::LoadDirectoryWithOverrides(
+    const std::filesystem::path& patches_dir, const std::filesystem::path& overrides_dir) {
+  PatchDirectoryLoadResult result = LoadDirectory(patches_dir);
+  (void)ApplyUserOverrides(overrides_dir);
+  return result;
+}
+
+std::size_t Patcher::ApplyUserOverrides(const std::filesystem::path& overrides_dir) {
+  for (auto& patch_file : patch_files_) {
+    for (auto& patch : patch_file.patches) {
+      patch.is_enabled = patch.default_enabled;
+      patch.has_user_override = false;
+    }
+  }
+
+  if (overrides_dir.empty() || patch_files_.empty()) {
+    return 0U;
+  }
+
+  std::unordered_map<std::uint32_t, PatchUserOverrideStore::OverrideMap> cache;
+  std::size_t overridden_count = 0U;
+  for (auto& patch_file : patch_files_) {
+    if (patch_file.title_id == 0U) {
+      continue;
+    }
+    auto it = cache.find(patch_file.title_id);
+    if (it == cache.end()) {
+      it = cache
+               .emplace(patch_file.title_id,
+                        PatchUserOverrideStore::LoadOverrides(overrides_dir, patch_file.title_id))
+               .first;
+    }
+    const auto& title_overrides = it->second;
+    if (title_overrides.empty()) {
+      continue;
+    }
+    for (auto& patch : patch_file.patches) {
+      if (const auto ov_it = title_overrides.find(patch.name); ov_it != title_overrides.end()) {
+        patch.is_enabled = ov_it->second;
+        patch.has_user_override = true;
+        ++overridden_count;
+      }
+    }
+  }
+  return overridden_count;
+}
+
+std::vector<TitlePatchMetadata> Patcher::QueryTitlePatches(
+    const std::filesystem::path& patches_dir, const std::filesystem::path& overrides_dir,
+    std::uint32_t title_id, std::string_view module_hash) {
+  std::vector<TitlePatchMetadata> items;
+  if (patches_dir.empty() || title_id == 0U) {
+    return items;
+  }
+
+  Patcher local_patcher;
+  (void)local_patcher.LoadDirectoryWithOverrides(patches_dir, overrides_dir);
+
+  for (const auto& patch_file : local_patcher.patch_files()) {
+    const bool matches = module_hash.empty() ? (patch_file.title_id == title_id)
+                                             : patch_file.MatchesTitle(title_id, module_hash);
+    if (!matches) {
+      continue;
+    }
+
+    const std::string source_file = patch_file.source_path.filename().string();
+    for (const auto& patch : patch_file.patches) {
+      items.push_back(TitlePatchMetadata{
+          .name = patch.name,
+          .desc = patch.desc,
+          .author = patch.author,
+          .source_file = source_file,
+          .entry_count = static_cast<std::uint32_t>(patch.entries.size()),
+          .default_enabled = patch.default_enabled,
+          .is_enabled = patch.is_enabled,
+          .has_user_override = patch.has_user_override,
+      });
+    }
+  }
+  return items;
 }
 
 PatchApplyResult Patcher::ApplyPatchesForTitle(xello::memory::Memory& memory,

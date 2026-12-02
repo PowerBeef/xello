@@ -838,7 +838,7 @@ TEST_CASE(
   const std::uint32_t timeout_va = fx.scratch + 0x900U;
   fx.mem.Write<std::uint64_t>(timeout_va, static_cast<std::uint64_t>(-2'500'000LL));
 
-  constexpr int kIterations = 150;
+  constexpr int k_iterations = 150;
   std::atomic<int> kernel_apcs_delivered{0};
   std::atomic<int> timeouts_seen{0};
   std::atomic<bool> responder_ready{false};
@@ -846,7 +846,7 @@ TEST_CASE(
   auto responder = MakeObject<XHostThread>(
       &fx.ks, "p24-pulse-responder", [&](XHostThread& /*self*/) -> std::uint32_t {
         responder_ready.store(true, std::memory_order_release);
-        for (int i = 0; i < kIterations; ++i) {
+        for (int i = 0; i < k_iterations; ++i) {
           if (req_ev->Wait(2'000'000'000ULL, /*alertable=*/false) != x_status_wait_0) {
             return 1U;
           }
@@ -863,7 +863,7 @@ TEST_CASE(
 
   auto requester = MakeObject<XHostThread>(
       &fx.ks, "p24-signal-and-waiter", [&](XHostThread& self) -> std::uint32_t {
-        for (int i = 0; i < kIterations; ++i) {
+        for (int i = 0; i < k_iterations; ++i) {
           // Queue a kernel APC right before SignalAndWait to force WaitMultipleLocked to unlock
           // WaitCoordinator::mutex() while the woken responder calls NtPulseEvent(ack_h)!
           self.EnqueueHostApc(
@@ -888,7 +888,7 @@ TEST_CASE(
   responder->Join();
 
   CHECK(timeouts_seen.load() == 0);
-  CHECK(kernel_apcs_delivered.load() == kIterations);
+  CHECK(kernel_apcs_delivered.load() == k_iterations);
 
   CHECK(fx.ks.object_table().RemoveHandle(req_h) == x_status_success);
   CHECK(fx.ks.object_table().RemoveHandle(ack_h) == x_status_success);
@@ -1038,9 +1038,9 @@ TEST_CASE(
   const std::uint32_t off_va = fx.scratch + 0x1B0U;
   const std::uint32_t read_buf_va = fx.scratch + 0x200U;
 
-  constexpr std::string_view kPath = R"(\Device\Krn03\stream.bin)";
-  (void)WriteGuestString(fx.mem, path_str_va, kPath, 64U);
-  fx.mem.Write<std::uint16_t>(ansi_va + 0U, static_cast<std::uint16_t>(kPath.size()));
+  constexpr std::string_view k_path = R"(\Device\Krn03\stream.bin)";
+  (void)WriteGuestString(fx.mem, path_str_va, k_path, 64U);
+  fx.mem.Write<std::uint16_t>(ansi_va + 0U, static_cast<std::uint16_t>(k_path.size()));
   fx.mem.Write<std::uint16_t>(ansi_va + 2U, 64U);
   fx.mem.Write<std::uint32_t>(ansi_va + 4U, path_str_va);
   fx.mem.Write<std::uint32_t>(oa_va + 0U, 0U);
@@ -1050,7 +1050,7 @@ TEST_CASE(
   auto ctx = fx.MakeCtx({out_fh_va, 0x80000000U, oa_va, iosb_va, 0U, 0x80U, 7U, 1U, 0U});
   NtCreateFile(fx.ks, ctx);
   REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
-  const std::uint32_t fh = fx.mem.Read<std::uint32_t>(out_fh_va);
+  const auto fh = fx.mem.Read<std::uint32_t>(out_fh_va);
   auto xfile = fx.ks.object_table().LookupObject<XFile>(fh);
   REQUIRE(xfile != nullptr);
   CHECK_FALSE(xfile->is_sync());
@@ -1059,7 +1059,7 @@ TEST_CASE(
   ctx = fx.MakeCtx({out_port_va, 0U, 0U, 0U});
   NtCreateIoCompletion(fx.ks, ctx);
   REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
-  const std::uint32_t port_h = fx.mem.Read<std::uint32_t>(out_port_va);
+  const auto port_h = fx.mem.Read<std::uint32_t>(out_port_va);
 
   fx.mem.Write<std::uint32_t>(comp_info_va + 0U, port_h);
   fx.mem.Write<std::uint32_t>(comp_info_va + 4U, 0xABCD1234U);  // CompletionKey
@@ -1070,7 +1070,7 @@ TEST_CASE(
   ctx = fx.MakeCtx({out_ev_va, 0U, 0U, 0U});
   NtCreateEvent(fx.ks, ctx);
   REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
-  const std::uint32_t ev_h = fx.mem.Read<std::uint32_t>(out_ev_va);
+  const auto ev_h = fx.mem.Read<std::uint32_t>(out_ev_va);
   auto ev_obj = fx.ks.object_table().LookupObject<XEvent>(ev_h);
   REQUIRE(ev_obj != nullptr);
 
@@ -1211,7 +1211,7 @@ TEST_CASE(
         KeInitializeApc(fx.ks, ctx);
         ctx = fx.MakeCtx({special_struct_va, 0U, 0U, 0U});
         KeInsertQueueApc(fx.ks, ctx);
-        CHECK(self.DeliverPendingApcs(/*deliver_user_apcs=*/true) == 0U);
+        CHECK(self.DeliverPendingApcs(/*include_user_apcs=*/true) == 0U);
         CHECK(fx.mem.Read<std::uint32_t>(out_va + 0U) == 0U);
 
         // 2. LeaveGuardedRegion, EnterCriticalRegion: Special Kernel APC (apc_mode=0, routine=0)
@@ -1245,7 +1245,7 @@ TEST_CASE(
         KeInsertQueueApc(fx.ks, ctx);
 
         KeLeaveCriticalRegion(fx.ks, ctx);
-        (void)self.DeliverPendingApcs(/*deliver_user_apcs=*/true);
+        (void)self.DeliverPendingApcs(/*include_user_apcs=*/true);
         return 0U;
       });
   REQUIRE(worker->Create(/*register_in_kernel=*/true));
@@ -1256,4 +1256,360 @@ TEST_CASE(
   CHECK(fx.mem.Read<std::uint32_t>(out_va + 8U) == 0U);  // apc2 never executed!
   CHECK(fx.mem.Read<std::uint8_t>(apc2_struct_va + offsetof(GuestKeApc, enqueued)) == 0U);
   (void)fx.mem.Deallocate(code_va);
+}
+
+TEST_CASE(
+    "Sprint 6 Track 3: Lock-free RtlCriticalSection guest invariants, zero-init, unaligned "
+    "fallback, and selective waiter cancellation",
+    "[kernel][hardening][sync][sprint6]") {
+  SyncHardeningFixture fx;
+  const std::uint32_t main_tid = XObject::CurrentWaiterThreadId();
+
+  // 1. Exact NT/Xenon guest-visible field invariants across init -> enter -> recursive -> leave.
+  const std::uint32_t cs_va = fx.scratch + 0xC00U;
+  auto ctx = fx.MakeCtx({cs_va});
+  RtlInitializeCriticalSection(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(fx.mem.Read<std::uint8_t>(cs_va + offsetof(GuestDispatcherHeader, type)) == 1U);
+  CHECK(fx.mem.Read<std::uint8_t>(cs_va + offsetof(GuestDispatcherHeader, size)) == 4U);
+  CHECK(static_cast<std::int32_t>(fx.mem.Read<std::uint32_t>(
+            cs_va + offsetof(GuestRtlCriticalSection, lock_count))) == -1);
+  CHECK(static_cast<std::int32_t>(fx.mem.Read<std::uint32_t>(
+            cs_va + offsetof(GuestRtlCriticalSection, recursion_count))) == 0);
+  CHECK(fx.mem.Read<std::uint32_t>(cs_va + offsetof(GuestRtlCriticalSection, owning_thread)) == 0U);
+
+  ctx = fx.MakeCtx({cs_va});
+  RtlEnterCriticalSection(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(static_cast<std::int32_t>(fx.mem.Read<std::uint32_t>(
+            cs_va + offsetof(GuestRtlCriticalSection, lock_count))) == 0);
+  CHECK(static_cast<std::int32_t>(fx.mem.Read<std::uint32_t>(
+            cs_va + offsetof(GuestRtlCriticalSection, recursion_count))) == 1);
+  CHECK(fx.mem.Read<std::uint32_t>(cs_va + offsetof(GuestRtlCriticalSection, owning_thread)) ==
+        main_tid);
+
+  // Recursive Enter + Recursive TryEnter.
+  ctx = fx.MakeCtx({cs_va});
+  RtlEnterCriticalSection(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(static_cast<std::int32_t>(fx.mem.Read<std::uint32_t>(
+            cs_va + offsetof(GuestRtlCriticalSection, lock_count))) == 1);
+  CHECK(static_cast<std::int32_t>(fx.mem.Read<std::uint32_t>(
+            cs_va + offsetof(GuestRtlCriticalSection, recursion_count))) == 2);
+
+  ctx = fx.MakeCtx({cs_va});
+  RtlTryEnterCriticalSection(fx.ks, ctx);
+  CHECK(ctx.r[3] == 1ULL);
+  CHECK(static_cast<std::int32_t>(fx.mem.Read<std::uint32_t>(
+            cs_va + offsetof(GuestRtlCriticalSection, lock_count))) == 2);
+  CHECK(static_cast<std::int32_t>(fx.mem.Read<std::uint32_t>(
+            cs_va + offsetof(GuestRtlCriticalSection, recursion_count))) == 3);
+
+  // Non-owner RtlLeaveCriticalSection and RtlTryEnterCriticalSection from another thread must not
+  // disturb ownership or guest fields.
+  std::atomic<bool> other_try_failed{false};
+  std::thread non_owner([&]() {
+    auto octx = fx.MakeCtx({cs_va});
+    RtlTryEnterCriticalSection(fx.ks, octx);
+    other_try_failed.store(octx.r[3] == 0ULL, std::memory_order_release);
+    octx = fx.MakeCtx({cs_va});
+    RtlLeaveCriticalSection(fx.ks, octx);
+  });
+  non_owner.join();
+  CHECK(other_try_failed.load(std::memory_order_acquire));
+  CHECK(fx.mem.Read<std::uint32_t>(cs_va + offsetof(GuestRtlCriticalSection, owning_thread)) ==
+        main_tid);
+  CHECK(static_cast<std::int32_t>(fx.mem.Read<std::uint32_t>(
+            cs_va + offsetof(GuestRtlCriticalSection, recursion_count))) == 3);
+
+  // Unwind all 3 levels cleanly back to lock_count == -1.
+  for (int rem = 2; rem >= 0; --rem) {
+    ctx = fx.MakeCtx({cs_va});
+    RtlLeaveCriticalSection(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    CHECK(static_cast<std::int32_t>(fx.mem.Read<std::uint32_t>(
+              cs_va + offsetof(GuestRtlCriticalSection, lock_count))) == (rem == 0 ? -1 : rem - 1));
+    CHECK(static_cast<std::int32_t>(fx.mem.Read<std::uint32_t>(
+              cs_va + offsetof(GuestRtlCriticalSection, recursion_count))) == rem);
+    CHECK(fx.mem.Read<std::uint32_t>(cs_va + offsetof(GuestRtlCriticalSection, owning_thread)) ==
+          (rem == 0 ? 0U : main_tid));
+  }
+
+  // 2. Zero-filled uninitialized guest RTL_CRITICAL_SECTION (never called RtlInitialize*):
+  //    both RtlEnterCriticalSection and RtlTryEnterCriticalSection must auto-init safely without
+  //    racing or breaking mutual exclusion.
+  const std::uint32_t zero_cs_va = fx.scratch + 0xC40U;
+  fx.mem.ZeroGuest(zero_cs_va, sizeof(GuestRtlCriticalSection));
+  std::uint64_t zero_cs_counter = 0ULL;
+  std::vector<std::thread> zero_threads;
+  zero_threads.reserve(4U);
+  for (int t = 0; t < 4; ++t) {
+    zero_threads.emplace_back([&, t]() {
+      for (int i = 0; i < 200; ++i) {
+        auto tctx = fx.MakeCtx({zero_cs_va});
+        if (((i + t) % 2) == 0) {
+          RtlTryEnterCriticalSection(fx.ks, tctx);
+          if (tctx.r[3] == 0ULL) {
+            tctx = fx.MakeCtx({zero_cs_va});
+            RtlEnterCriticalSection(fx.ks, tctx);
+          }
+        } else {
+          RtlEnterCriticalSection(fx.ks, tctx);
+        }
+        ++zero_cs_counter;
+        tctx = fx.MakeCtx({zero_cs_va});
+        RtlLeaveCriticalSection(fx.ks, tctx);
+      }
+    });
+  }
+  for (auto& thr : zero_threads) {
+    thr.join();
+  }
+  CHECK(zero_cs_counter == 800ULL);
+  CHECK(static_cast<std::int32_t>(fx.mem.Read<std::uint32_t>(
+            zero_cs_va + offsetof(GuestRtlCriticalSection, lock_count))) == -1);
+  CHECK(fx.mem.Read<std::uint32_t>(zero_cs_va + offsetof(GuestRtlCriticalSection, owning_thread)) ==
+        0U);
+
+  // 3. Statically-initialized struct with lock_count == -1 and header.type == 0.
+  const std::uint32_t static_cs_va = fx.scratch + 0xC80U;
+  fx.mem.ZeroGuest(static_cs_va, sizeof(GuestRtlCriticalSection));
+  fx.mem.Write<std::uint32_t>(static_cs_va + offsetof(GuestRtlCriticalSection, lock_count),
+                              0xFFFFFFFFU);
+  ctx = fx.MakeCtx({static_cs_va});
+  RtlEnterCriticalSection(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(fx.mem.Read<std::uint8_t>(static_cs_va + offsetof(GuestDispatcherHeader, type)) == 1U);
+  CHECK(fx.mem.Read<std::uint32_t>(static_cs_va +
+                                   offsetof(GuestRtlCriticalSection, owning_thread)) == main_tid);
+  ctx = fx.MakeCtx({static_cs_va});
+  RtlLeaveCriticalSection(fx.ks, ctx);
+  CHECK(static_cast<std::int32_t>(fx.mem.Read<std::uint32_t>(
+            static_cs_va + offsetof(GuestRtlCriticalSection, lock_count))) == -1);
+
+  // 4. Unaligned cs_ptr falls back cleanly to locked host path without UB.
+  const std::uint32_t unaligned_cs_va = fx.scratch + 0xCC2U;
+  ctx = fx.MakeCtx({unaligned_cs_va});
+  RtlInitializeCriticalSection(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  std::uint64_t unaligned_sum = 0ULL;
+  std::thread unaligned_worker([&]() {
+    for (int i = 0; i < 200; ++i) {
+      auto wctx = fx.MakeCtx({unaligned_cs_va});
+      RtlEnterCriticalSection(fx.ks, wctx);
+      ++unaligned_sum;
+      wctx = fx.MakeCtx({unaligned_cs_va});
+      RtlLeaveCriticalSection(fx.ks, wctx);
+    }
+  });
+  for (int i = 0; i < 200; ++i) {
+    ctx = fx.MakeCtx({unaligned_cs_va});
+    RtlEnterCriticalSection(fx.ks, ctx);
+    ++unaligned_sum;
+    ctx = fx.MakeCtx({unaligned_cs_va});
+    RtlLeaveCriticalSection(fx.ks, ctx);
+  }
+  unaligned_worker.join();
+  CHECK(unaligned_sum == 400ULL);
+  CHECK(static_cast<std::int32_t>(fx.mem.Read<std::uint32_t>(
+            unaligned_cs_va + offsetof(GuestRtlCriticalSection, lock_count))) == -1);
+
+  // 5. Selective single-thread termination while two waiters block on the same CS:
+  //    terminating waiter #1 must return STATUS_CANCELLED and decrement lock_count without leaving
+  //    an orphan wakeup token or starving waiter #2!
+  const std::uint32_t cancel_cs_va = fx.scratch + 0xD00U;
+  ctx = fx.MakeCtx({cancel_cs_va});
+  RtlInitializeCriticalSection(fx.ks, ctx);
+  ctx = fx.MakeCtx({cancel_cs_va});
+  RtlEnterCriticalSection(fx.ks, ctx);  // Main holds CS (lock_count == 0).
+
+  std::atomic<std::uint64_t> w1_status{0ULL};
+  std::atomic<std::uint64_t> w2_status{0xDEADULL};
+  std::atomic<bool> w2_saw_clean_fields{false};
+
+  auto w1 = MakeObject<XHostThread>(&fx.ks, "cs-cancel-w1", [&](XHostThread& /*self*/) {
+    auto wctx = fx.MakeCtx({cancel_cs_va});
+    RtlEnterCriticalSection(fx.ks, wctx);
+    w1_status.store(wctx.r[3], std::memory_order_release);
+    return 0U;
+  });
+  auto w2 = MakeObject<XHostThread>(&fx.ks, "cs-cancel-w2", [&](XHostThread& self) {
+    auto wctx = fx.MakeCtx({cancel_cs_va});
+    RtlEnterCriticalSection(fx.ks, wctx);
+    w2_status.store(wctx.r[3], std::memory_order_release);
+    if (static_cast<std::uint32_t>(wctx.r[3]) == x_status_success) {
+      const auto lc = static_cast<std::int32_t>(
+          fx.mem.Read<std::uint32_t>(cancel_cs_va + offsetof(GuestRtlCriticalSection, lock_count)));
+      const auto rec = static_cast<std::int32_t>(fx.mem.Read<std::uint32_t>(
+          cancel_cs_va + offsetof(GuestRtlCriticalSection, recursion_count)));
+      const auto own = fx.mem.Read<std::uint32_t>(cancel_cs_va +
+                                                  offsetof(GuestRtlCriticalSection, owning_thread));
+      w2_saw_clean_fields.store(lc == 0 && rec == 1 && own == self.thread_id(),
+                                std::memory_order_release);
+      wctx = fx.MakeCtx({cancel_cs_va});
+      RtlLeaveCriticalSection(fx.ks, wctx);
+    }
+    return 0U;
+  });
+  REQUIRE(w1->Create(/*register_in_kernel=*/true));
+  REQUIRE(w2->Create(/*register_in_kernel=*/true));
+
+  // Wait until both waiters have incremented lock_count to 2 (1 owner + 2 waiters => 2).
+  for (int spin = 0; spin < 500; ++spin) {
+    const auto lc = static_cast<std::int32_t>(
+        fx.mem.Read<std::uint32_t>(cancel_cs_va + offsetof(GuestRtlCriticalSection, lock_count)));
+    if (lc == 2) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  CHECK(static_cast<std::int32_t>(fx.mem.Read<std::uint32_t>(
+            cancel_cs_va + offsetof(GuestRtlCriticalSection, lock_count))) == 2);
+
+  // Terminate ONLY w1 -> w1 wakes with STATUS_CANCELLED and lock_count drops cleanly to 1.
+  w1->Terminate(0U);
+  w1->Join();
+  CHECK(w1_status.load(std::memory_order_acquire) == SignExtendStatus(x_status_cancelled));
+  CHECK(static_cast<std::int32_t>(fx.mem.Read<std::uint32_t>(
+            cancel_cs_va + offsetof(GuestRtlCriticalSection, lock_count))) == 1);
+
+  // Main leaves -> w2 wakes cleanly, observes exact guest fields, and releases back to -1.
+  ctx = fx.MakeCtx({cancel_cs_va});
+  RtlLeaveCriticalSection(fx.ks, ctx);
+  w2->Join();
+  CHECK(static_cast<std::uint32_t>(w2_status.load(std::memory_order_acquire)) == x_status_success);
+  CHECK(w2_saw_clean_fields.load(std::memory_order_acquire));
+  CHECK(static_cast<std::int32_t>(fx.mem.Read<std::uint32_t>(
+            cancel_cs_va + offsetof(GuestRtlCriticalSection, lock_count))) == -1);
+  CHECK(fx.mem.Read<std::uint32_t>(cancel_cs_va +
+                                   offsetof(GuestRtlCriticalSection, owning_thread)) == 0U);
+}
+
+TEST_CASE(
+    "Sprint 6 Track 3: 6-thread high-contention recursive + TryEnter stress & >1M uncontended "
+    "throughput",
+    "[kernel][hardening][sync][sprint6]") {
+  SyncHardeningFixture fx;
+
+  // 1. 6-thread high-contention + recursive + TryEnter mutual exclusion stress test.
+  const std::uint32_t cs_va = fx.scratch + 0xD40U;
+  auto init_ctx = fx.MakeCtx({cs_va});
+  RtlInitializeCriticalSection(fx.ks, init_ctx);
+  REQUIRE(static_cast<std::uint32_t>(init_ctx.r[3]) == x_status_success);
+
+  constexpr int thread_count = 6;
+  constexpr int iters_per_thread = 4000;
+  std::uint64_t protected_total = 0ULL;
+  std::uint32_t active_inside = 0U;
+  std::atomic<std::uint32_t> invariant_violations{0U};
+  std::atomic<bool> go{false};
+
+  std::vector<std::thread> workers;
+  workers.reserve(thread_count);
+  for (int t = 0; t < thread_count; ++t) {
+    workers.emplace_back([&, t]() {
+      const std::uint32_t self_id = XObject::CurrentWaiterThreadId();
+      auto ctx = fx.MakeCtx({cs_va});
+      while (!go.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      for (int i = 0; i < iters_per_thread; ++i) {
+        const int depth = 1 + ((i + t) % 3);  // 1..3 recursive nesting levels
+        bool entered = false;
+        if (((i + t) % 4) == 0) {
+          ctx.r[3] = cs_va;
+          RtlTryEnterCriticalSection(fx.ks, ctx);
+          entered = (ctx.r[3] == 1ULL);
+        }
+        if (!entered) {
+          ctx.r[3] = cs_va;
+          RtlEnterCriticalSection(fx.ks, ctx);
+          if (static_cast<std::uint32_t>(ctx.r[3]) != x_status_success) {
+            invariant_violations.fetch_add(1U, std::memory_order_relaxed);
+            break;
+          }
+        }
+
+        // Recursive re-entry via mix of Enter and TryEnter.
+        for (int d = 1; d < depth; ++d) {
+          ctx.r[3] = cs_va;
+          if ((d % 2) == 0) {
+            RtlTryEnterCriticalSection(fx.ks, ctx);
+            if (ctx.r[3] != 1ULL) {
+              invariant_violations.fetch_add(1U, std::memory_order_relaxed);
+            }
+          } else {
+            RtlEnterCriticalSection(fx.ks, ctx);
+            if (static_cast<std::uint32_t>(ctx.r[3]) != x_status_success) {
+              invariant_violations.fetch_add(1U, std::memory_order_relaxed);
+            }
+          }
+        }
+
+        // Verify strict mutual exclusion and exact guest-visible fields while holding CS.
+        if (active_inside != 0U) {
+          invariant_violations.fetch_add(1U, std::memory_order_relaxed);
+        }
+        active_inside = self_id;
+        protected_total += static_cast<std::uint64_t>(depth);
+
+        const auto own =
+            fx.mem.Read<std::uint32_t>(cs_va + offsetof(GuestRtlCriticalSection, owning_thread));
+        const auto rec = static_cast<std::int32_t>(
+            fx.mem.Read<std::uint32_t>(cs_va + offsetof(GuestRtlCriticalSection, recursion_count)));
+        const auto lc = static_cast<std::int32_t>(
+            fx.mem.Read<std::uint32_t>(cs_va + offsetof(GuestRtlCriticalSection, lock_count)));
+        if (own != self_id || rec != depth || lc < (depth - 1)) {
+          invariant_violations.fetch_add(1U, std::memory_order_relaxed);
+        }
+
+        active_inside = 0U;
+        for (int d = 0; d < depth; ++d) {
+          ctx.r[3] = cs_va;
+          RtlLeaveCriticalSection(fx.ks, ctx);
+        }
+      }
+    });
+  }
+
+  go.store(true, std::memory_order_release);
+  for (auto& w : workers) {
+    w.join();
+  }
+
+  // Exact sum of depths across all 6 threads (depth cycles 1,2,3 every 3 iterations):
+  std::uint64_t expected_total = 0ULL;
+  for (int t = 0; t < thread_count; ++t) {
+    for (int i = 0; i < iters_per_thread; ++i) {
+      expected_total += static_cast<std::uint64_t>(1 + ((i + t) % 3));
+    }
+  }
+  CHECK(invariant_violations.load() == 0U);
+  CHECK(protected_total == expected_total);
+  CHECK(static_cast<std::int32_t>(fx.mem.Read<std::uint32_t>(
+            cs_va + offsetof(GuestRtlCriticalSection, lock_count))) == -1);
+  CHECK(static_cast<std::int32_t>(fx.mem.Read<std::uint32_t>(
+            cs_va + offsetof(GuestRtlCriticalSection, recursion_count))) == 0);
+  CHECK(fx.mem.Read<std::uint32_t>(cs_va + offsetof(GuestRtlCriticalSection, owning_thread)) == 0U);
+
+  // 2. Uncontended throughput regression test: > 1,000,000 enter+leave pairs cleanly under both
+  //    Debug and ASan (models Gears of War 2 Startup_int.xxx deserialization hot loop).
+  constexpr std::uint32_t throughput_pairs = 1'000'000U;
+  auto fast_ctx = fx.MakeCtx({cs_va});
+  const auto t0 = std::chrono::steady_clock::now();
+  for (std::uint32_t i = 0U; i < throughput_pairs; ++i) {
+    fast_ctx.r[3] = cs_va;
+    RtlEnterCriticalSection(fx.ks, fast_ctx);
+    fast_ctx.r[3] = cs_va;
+    RtlLeaveCriticalSection(fx.ks, fast_ctx);
+  }
+  const auto elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+          .count();
+  CHECK(static_cast<std::uint32_t>(fast_ctx.r[3]) == x_status_success);
+  CHECK(static_cast<std::int32_t>(fx.mem.Read<std::uint32_t>(
+            cs_va + offsetof(GuestRtlCriticalSection, lock_count))) == -1);
+  CHECK(fx.mem.Read<std::uint32_t>(cs_va + offsetof(GuestRtlCriticalSection, owning_thread)) == 0U);
+  // Lock-free fast path finishes 1M enter+leave pairs well within 5s even under unoptimized ASan.
+  CHECK(elapsed_ms < 5000);
 }

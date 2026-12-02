@@ -97,6 +97,57 @@ void SetCurrentIrql(KernelState& ks, const cpu::ppc::PPCContext& ctx, std::uint3
   state->host_thread_irql[XObject::CurrentWaiterThreadId()] = irql_byte;
 }
 
+[[nodiscard]] constexpr std::uint32_t EncodeBeI32(std::int32_t value) noexcept {
+  return base::ByteSwap(static_cast<std::uint32_t>(value));
+}
+
+[[nodiscard]] constexpr std::int32_t DecodeBeI32(std::uint32_t raw_be) noexcept {
+  return static_cast<std::int32_t>(base::ByteSwap(raw_be));
+}
+
+[[nodiscard]] constexpr std::uint32_t EncodeBeU32(std::uint32_t value) noexcept {
+  return base::ByteSwap(value);
+}
+
+inline constexpr std::uint32_t k_be_unlocked_lock_count = 0xFFFFFFFFU;  // BE(-1)
+inline constexpr std::uint32_t k_be_one = 0x01000000U;                  // BE(1)
+
+static_assert(EncodeBeI32(-1) == k_be_unlocked_lock_count);
+static_assert(EncodeBeI32(1) == k_be_one);
+static_assert(offsetof(GuestRtlCriticalSection, header) == 0x00U);
+static_assert(offsetof(GuestRtlCriticalSection, lock_count) == 0x10U);
+static_assert(offsetof(GuestRtlCriticalSection, recursion_count) == 0x14U);
+static_assert(offsetof(GuestRtlCriticalSection, owning_thread) == 0x18U);
+static_assert(std::atomic_ref<std::uint32_t>::required_alignment <= 4U);
+static_assert(std::atomic_ref<std::uint32_t>::is_always_lock_free);
+
+// Atomically adds `delta` to a big-endian 32-bit signed word in guest RAM and returns the NEW
+// host-endian signed value. Uses unsigned addition to avoid signed overflow UB.
+[[nodiscard]] std::int32_t AtomicAddBeI32(std::atomic_ref<std::uint32_t> word, std::int32_t delta,
+                                          std::memory_order order) noexcept {
+  std::uint32_t expected_be = word.load(std::memory_order_relaxed);
+  while (true) {
+    const std::uint32_t next_host = base::ByteSwap(expected_be) + static_cast<std::uint32_t>(delta);
+    const std::uint32_t desired_be = base::ByteSwap(next_host);
+    if (word.compare_exchange_weak(expected_be, desired_be, order, std::memory_order_relaxed)) {
+      return static_cast<std::int32_t>(next_host);
+    }
+  }
+}
+
+[[nodiscard]] std::shared_ptr<CriticalSectionHostState> FindExistingCriticalSection(
+    KernelState& ks, std::uint32_t cs_ptr) {
+  const auto state = GetXboxkrnlState(ks);
+  if (state->critical_section_entry_count.load(std::memory_order_acquire) == 0U) {
+    return nullptr;
+  }
+  std::scoped_lock lock(state->sync_mutex);
+  if (const auto it = state->critical_sections.find(cs_ptr); it != state->critical_sections.end()) {
+    return it->second;
+  }
+  return nullptr;
+}
+
 [[nodiscard]] std::shared_ptr<CriticalSectionHostState> GetOrCreateCriticalSection(
     KernelState& ks, std::uint32_t cs_ptr) {
   const auto state = GetXboxkrnlState(ks);
@@ -104,23 +155,9 @@ void SetCurrentIrql(KernelState& ks, const cpu::ppc::PPCContext& ctx, std::uint3
   auto& entry = state->critical_sections[cs_ptr];
   if (!entry) {
     entry = std::make_shared<CriticalSectionHostState>();
+    state->critical_section_entry_count.fetch_add(1U, std::memory_order_release);
   }
   return entry;
-}
-
-void SyncGuestCriticalSectionFields(memory::Memory* mem, std::uint32_t cs_ptr,
-                                    const CriticalSectionHostState& cs) {
-  if (mem == nullptr || !mem->IsInitialized() || cs_ptr == 0U) {
-    return;
-  }
-  const std::int32_t lock_count =
-      (cs.owner_thread_id == 0U) ? -1 : (cs.recursion_count - 1 + cs.waiter_count);
-  mem->Write<std::uint32_t>(cs_ptr + offsetof(GuestRtlCriticalSection, lock_count),
-                            static_cast<std::uint32_t>(lock_count));
-  mem->Write<std::uint32_t>(cs_ptr + offsetof(GuestRtlCriticalSection, recursion_count),
-                            static_cast<std::uint32_t>(cs.recursion_count));
-  mem->Write<std::uint32_t>(cs_ptr + offsetof(GuestRtlCriticalSection, owning_thread),
-                            cs.owner_thread_id);
 }
 
 [[nodiscard]] bool IsWaitStopping(const KernelState& ks) noexcept {
@@ -148,6 +185,93 @@ void SyncGuestCriticalSectionFields(memory::Memory* mem, std::uint32_t cs_ptr,
          mem->shadow_page_table().LoadAddress(static_cast<std::uint32_t>(end)).IsAllocated();
 }
 
+[[nodiscard]] bool IsGuestRangeWritable(const memory::Memory* mem, std::uint32_t addr,
+                                        std::size_t size) noexcept {
+  if (mem == nullptr || !mem->IsInitialized() || addr == 0U || size == 0U) {
+    return false;
+  }
+  const std::uint64_t end_excl =
+      static_cast<std::uint64_t>(addr) + static_cast<std::uint64_t>(size);
+  if (end_excl > 0x100000000ULL) {
+    return false;
+  }
+  if (memory::Memory::OverlapsMmioWindow(addr, size)) {
+    return false;
+  }
+  const auto end_incl = static_cast<std::uint32_t>(end_excl - 1ULL);
+  const auto first = mem->shadow_page_table().LoadAddress(addr);
+  if (!first.IsAllocated() || !first.IsReadable() || !first.IsWritable()) {
+    return false;
+  }
+  if ((addr ^ end_incl) >= memory::guest_page_size_4k) {
+    const auto last = mem->shadow_page_table().LoadAddress(end_incl);
+    if (!last.IsAllocated() || !last.IsReadable() || !last.IsWritable()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+struct FastGuestCsView {
+  std::uint8_t* base = nullptr;
+
+  [[nodiscard]] std::atomic_ref<std::uint8_t> HeaderType() const noexcept {
+    return std::atomic_ref<std::uint8_t>(base[0]);
+  }
+  [[nodiscard]] std::atomic_ref<std::uint8_t> HeaderAbsolute() const noexcept {
+    return std::atomic_ref<std::uint8_t>(base[1]);
+  }
+  [[nodiscard]] std::atomic_ref<std::uint8_t> HeaderSize() const noexcept {
+    return std::atomic_ref<std::uint8_t>(base[2]);
+  }
+  [[nodiscard]] std::atomic_ref<std::uint8_t> HeaderInserted() const noexcept {
+    return std::atomic_ref<std::uint8_t>(base[3]);
+  }
+  [[nodiscard]] std::atomic_ref<std::uint32_t> LockCount() const noexcept {
+    return std::atomic_ref<std::uint32_t>(
+        *reinterpret_cast<std::uint32_t*>(base + offsetof(GuestRtlCriticalSection, lock_count)));
+  }
+  [[nodiscard]] std::atomic_ref<std::uint32_t> RecursionCount() const noexcept {
+    return std::atomic_ref<std::uint32_t>(*reinterpret_cast<std::uint32_t*>(
+        base + offsetof(GuestRtlCriticalSection, recursion_count)));
+  }
+  [[nodiscard]] std::atomic_ref<std::uint32_t> OwningThread() const noexcept {
+    return std::atomic_ref<std::uint32_t>(
+        *reinterpret_cast<std::uint32_t*>(base + offsetof(GuestRtlCriticalSection, owning_thread)));
+  }
+};
+
+[[nodiscard]] bool TryGetFastGuestCs(memory::Memory* mem, std::uint32_t cs_ptr,
+                                     FastGuestCsView* out_view) noexcept {
+  if ((cs_ptr & 3U) != 0U || !IsGuestRangeWritable(mem, cs_ptr, sizeof(GuestRtlCriticalSection))) {
+    return false;
+  }
+  const std::uint64_t end_excl =
+      static_cast<std::uint64_t>(cs_ptr) + sizeof(GuestRtlCriticalSection);
+  if (cs_ptr < memory::physical_mirror_4k_base && end_excl > memory::physical_mirror_4k_base) {
+    return false;
+  }
+  out_view->base = mem->TranslateVirtual(cs_ptr);
+  return true;
+}
+
+void SyncGuestCriticalSectionFallbackFields(memory::Memory* mem, std::uint32_t cs_ptr,
+                                            const CriticalSectionHostState& cs) {
+  if (!IsGuestRangeWritable(mem, cs_ptr, sizeof(GuestRtlCriticalSection))) {
+    return;
+  }
+  const std::int32_t lock_count =
+      (cs.fallback_owner_thread_id == 0U)
+          ? -1
+          : (cs.fallback_recursion_count - 1 + cs.fallback_waiter_count);
+  mem->Write<std::uint32_t>(cs_ptr + offsetof(GuestRtlCriticalSection, lock_count),
+                            static_cast<std::uint32_t>(lock_count));
+  mem->Write<std::uint32_t>(cs_ptr + offsetof(GuestRtlCriticalSection, recursion_count),
+                            static_cast<std::uint32_t>(cs.fallback_recursion_count));
+  mem->Write<std::uint32_t>(cs_ptr + offsetof(GuestRtlCriticalSection, owning_thread),
+                            cs.fallback_owner_thread_id);
+}
+
 [[nodiscard]] std::shared_ptr<RwLockHostState> GetOrCreateRwLock(KernelState& ks,
                                                                  std::uint32_t lock_ptr) {
   const auto state = GetXboxkrnlState(ks);
@@ -171,17 +295,24 @@ void SyncGuestRwLockWord(memory::Memory* mem, std::uint32_t lock_ptr, const RwLo
 
 void AcquireGuestSpinLock(KernelState& ks, std::uint32_t lock_ptr) {
   memory::Memory* mem = ks.memory();
-  if (!IsGuestRangeAllocated(mem, lock_ptr, sizeof(std::uint32_t)) || (lock_ptr & 3U) != 0U) {
+  if ((lock_ptr & 3U) != 0U || !IsGuestRangeWritable(mem, lock_ptr, sizeof(std::uint32_t))) {
     return;
   }
   auto* host_word = reinterpret_cast<std::uint32_t*>(mem->TranslateVirtual(lock_ptr));
   std::atomic_ref<std::uint32_t> atomic_word(*host_word);
   const std::uint32_t token = base::ByteSwap(XObject::CurrentWaiterThreadId() | 1U);
-  while (!IsWaitStopping(ks)) {
-    std::uint32_t expected = 0U;
-    if (atomic_word.compare_exchange_weak(expected, token, std::memory_order_acquire,
+  std::uint32_t expected = 0U;
+  if (atomic_word.compare_exchange_strong(expected, token, std::memory_order_acquire,
                                           std::memory_order_relaxed)) {
-      return;
+    return;
+  }
+  while (!IsWaitStopping(ks)) {
+    if (atomic_word.load(std::memory_order_relaxed) == 0U) {
+      expected = 0U;
+      if (atomic_word.compare_exchange_weak(expected, token, std::memory_order_acquire,
+                                            std::memory_order_relaxed)) {
+        return;
+      }
     }
     std::this_thread::yield();
   }
@@ -189,7 +320,7 @@ void AcquireGuestSpinLock(KernelState& ks, std::uint32_t lock_ptr) {
 
 void ReleaseGuestSpinLock(KernelState& ks, std::uint32_t lock_ptr) {
   memory::Memory* mem = ks.memory();
-  if (!IsGuestRangeAllocated(mem, lock_ptr, sizeof(std::uint32_t)) || (lock_ptr & 3U) != 0U) {
+  if ((lock_ptr & 3U) != 0U || !IsGuestRangeWritable(mem, lock_ptr, sizeof(std::uint32_t))) {
     return;
   }
   auto* host_word = reinterpret_cast<std::uint32_t*>(mem->TranslateVirtual(lock_ptr));
@@ -198,7 +329,7 @@ void ReleaseGuestSpinLock(KernelState& ks, std::uint32_t lock_ptr) {
 
 [[nodiscard]] bool TryAcquireGuestSpinLock(KernelState& ks, std::uint32_t lock_ptr) {
   memory::Memory* mem = ks.memory();
-  if (!IsGuestRangeAllocated(mem, lock_ptr, sizeof(std::uint32_t)) || (lock_ptr & 3U) != 0U) {
+  if ((lock_ptr & 3U) != 0U || !IsGuestRangeWritable(mem, lock_ptr, sizeof(std::uint32_t))) {
     return false;
   }
   auto* host_word = reinterpret_cast<std::uint32_t*>(mem->TranslateVirtual(lock_ptr));
@@ -1676,6 +1807,8 @@ void KeInsertQueueDpc(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 void KeEnterCriticalRegion(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   if (XThread* cur = XThread::GetCurrentThread(); cur != nullptr) {
     cur->EnterCriticalRegion();
+    ReturnU32(ctx, 0U);
+    return;
   }
   const auto state = GetXboxkrnlState(ks);
   std::scoped_lock lock(state->sync_mutex);
@@ -1684,20 +1817,19 @@ void KeEnterCriticalRegion(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 }
 
 void KeLeaveCriticalRegion(KernelState& ks, cpu::ppc::PPCContext& ctx) {
-  XThread* cur = XThread::GetCurrentThread();
-  if (cur != nullptr) {
+  if (XThread* cur = XThread::GetCurrentThread(); cur != nullptr) {
     cur->LeaveCriticalRegion();
-  }
-  {
-    const auto state = GetXboxkrnlState(ks);
-    std::scoped_lock lock(state->sync_mutex);
-    auto& depth = state->thread_critical_region_depth[XObject::CurrentWaiterThreadId()];
-    if (depth > 0U) {
-      --depth;
+    if (!cur->AreNormalKernelApcsDisabled()) {
+      (void)cur->DeliverPendingApcs(/*include_user_apcs=*/false);
     }
+    ReturnU32(ctx, 0U);
+    return;
   }
-  if (cur != nullptr && !cur->AreSpecialKernelApcsDisabled()) {
-    (void)cur->DeliverPendingApcs(/*include_user_apcs=*/false);
+  const auto state = GetXboxkrnlState(ks);
+  std::scoped_lock lock(state->sync_mutex);
+  auto& depth = state->thread_critical_region_depth[XObject::CurrentWaiterThreadId()];
+  if (depth > 0U) {
+    --depth;
   }
   ReturnU32(ctx, 0U);
 }
@@ -1710,22 +1842,47 @@ void RtlInitializeCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
 
-  GuestRtlCriticalSection guest_cs{};
-  guest_cs.header.type = k_dispatcher_sync_event;
-  guest_cs.header.size = 4U;
-  guest_cs.header.signal_state = 0;
-  guest_cs.lock_count = -1;
-  guest_cs.recursion_count = 0;
-  guest_cs.owning_thread = 0U;
-  mem->CopyToGuest(cs_ptr, &guest_cs, sizeof(guest_cs));
+  const auto write_init_fields = [&](memory::Memory* m) {
+    if (FastGuestCsView view{}; TryGetFastGuestCs(m, cs_ptr, &view)) {
+      m->ZeroGuest(cs_ptr + 4U, 12U);
+      view.HeaderAbsolute().store(0U, std::memory_order_relaxed);
+      view.HeaderInserted().store(0U, std::memory_order_relaxed);
+      view.HeaderSize().store(4U, std::memory_order_relaxed);
+      view.HeaderType().store(k_dispatcher_sync_event, std::memory_order_relaxed);
+      view.RecursionCount().store(0U, std::memory_order_relaxed);
+      view.OwningThread().store(0U, std::memory_order_relaxed);
+      view.LockCount().store(k_be_unlocked_lock_count, std::memory_order_release);
+      return;
+    }
+    if (IsGuestRangeWritable(m, cs_ptr, sizeof(GuestRtlCriticalSection))) {
+      GuestRtlCriticalSection guest_cs{};
+      guest_cs.header.type = k_dispatcher_sync_event;
+      guest_cs.header.size = 4U;
+      guest_cs.header.signal_state = 0;
+      guest_cs.lock_count = -1;
+      guest_cs.recursion_count = 0;
+      guest_cs.owning_thread = 0U;
+      m->CopyToGuest(cs_ptr, &guest_cs, sizeof(guest_cs));
+    }
+  };
 
-  const auto host_cs = GetOrCreateCriticalSection(ks, cs_ptr);
-  WaitCoordinator& coord = ks.wait_coordinator();
-  std::scoped_lock lock(coord.mutex());
-  host_cs->owner_thread_id = 0U;
-  host_cs->recursion_count = 0;
-  host_cs->waiter_count = 0;
-  coord.NotifyAllLocked();
+  if (const auto existing = FindExistingCriticalSection(ks, cs_ptr); existing != nullptr) {
+    WaitCoordinator& coord = ks.wait_coordinator();
+    std::scoped_lock lock(coord.mutex());
+    const bool had_waiters = (existing->waiter_count > 0) || (existing->fallback_waiter_count > 0);
+    existing->waiter_count = 0;
+    existing->released_for_waiter = false;
+    ++existing->generation;
+    existing->fallback_owner_thread_id = 0U;
+    existing->fallback_recursion_count = 0;
+    existing->fallback_waiter_count = 0;
+    write_init_fields(mem);
+    if (had_waiters) {
+      coord.NotifyAllLocked();
+    }
+  } else {
+    write_init_fields(mem);
+  }
   ReturnStatus(ctx, x_status_success);
 }
 
@@ -1740,34 +1897,163 @@ void RtlEnterCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
 
-  const auto host_cs = GetOrCreateCriticalSection(ks, cs_ptr);
   const std::uint32_t caller_id = XObject::CurrentWaiterThreadId();
+  if (FastGuestCsView view{}; TryGetFastGuestCs(ks.memory(), cs_ptr, &view)) {
+    const std::uint32_t caller_be = EncodeBeU32(caller_id);
+
+    // 1. Lock-free recursive enter (0 mutexes): caller_id already owns this critical section.
+    if (view.OwningThread().load(std::memory_order_relaxed) == caller_be) {
+      (void)AtomicAddBeI32(view.LockCount(), 1, std::memory_order_relaxed);
+      const std::int32_t rec = DecodeBeI32(view.RecursionCount().load(std::memory_order_relaxed));
+      view.RecursionCount().store(EncodeBeI32(rec + 1), std::memory_order_relaxed);
+      ReturnStatus(ctx, x_status_success);
+      return;
+    }
+
+    // 2. Lock-free uncontended acquire fast path: CAS lock_count -1 -> 0 (0 mutexes).
+    if (view.HeaderType().load(std::memory_order_relaxed) != 0U) {
+      std::uint32_t expected_unlocked = k_be_unlocked_lock_count;
+      if (view.LockCount().compare_exchange_strong(expected_unlocked, 0U, std::memory_order_acquire,
+                                                   std::memory_order_relaxed)) {
+        view.RecursionCount().store(k_be_one, std::memory_order_relaxed);
+        view.OwningThread().store(caller_be, std::memory_order_release);
+        ReturnStatus(ctx, x_status_success);
+        return;
+      }
+    } else {
+      std::uint32_t expected_unlocked = k_be_unlocked_lock_count;
+      if (view.LockCount().load(std::memory_order_relaxed) == expected_unlocked) {
+        view.HeaderSize().store(4U, std::memory_order_relaxed);
+        view.HeaderType().store(k_dispatcher_sync_event, std::memory_order_release);
+        if (view.LockCount().compare_exchange_strong(
+                expected_unlocked, 0U, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+          view.RecursionCount().store(k_be_one, std::memory_order_relaxed);
+          view.OwningThread().store(caller_be, std::memory_order_release);
+          ReturnStatus(ctx, x_status_success);
+          return;
+        }
+      }
+    }
+
+    // 3. Contended / uninitialized slow path synchronized via WaitCoordinator.
+    const auto host_cs = GetOrCreateCriticalSection(ks, cs_ptr);
+    WaitCoordinator& coord = ks.wait_coordinator();
+    std::unique_lock lock(coord.mutex());
+    while (true) {
+      // Load lock_count (acquire) BEFORE header_type (acquire) so any fast-path CAS that
+      // published header_type != 0 before transitioning lock_count -1 -> 0 is observed.
+      const std::uint32_t cur_lc = view.LockCount().load(std::memory_order_acquire);
+      if (cur_lc == 0U && view.HeaderType().load(std::memory_order_acquire) == 0U &&
+          view.RecursionCount().load(std::memory_order_relaxed) == 0U &&
+          view.OwningThread().load(std::memory_order_relaxed) == 0U && host_cs->waiter_count == 0 &&
+          !host_cs->released_for_waiter) {
+        if (IsWaitStopping(ks)) {
+          ReturnStatus(ctx, x_status_cancelled);
+          return;
+        }
+        view.HeaderSize().store(4U, std::memory_order_relaxed);
+        view.HeaderType().store(k_dispatcher_sync_event, std::memory_order_release);
+        view.RecursionCount().store(k_be_one, std::memory_order_relaxed);
+        view.OwningThread().store(caller_be, std::memory_order_release);
+        ReturnStatus(ctx, x_status_success);
+        return;
+      }
+
+      if (IsWaitStopping(ks)) {
+        ReturnStatus(ctx, x_status_cancelled);
+        return;
+      }
+
+      if (view.HeaderType().load(std::memory_order_relaxed) == 0U) {
+        view.HeaderSize().store(4U, std::memory_order_relaxed);
+        view.HeaderType().store(k_dispatcher_sync_event, std::memory_order_release);
+      }
+
+      const std::int32_t new_lc = AtomicAddBeI32(view.LockCount(), 1, std::memory_order_acq_rel);
+      if (new_lc <= 0) {
+        if (new_lc < 0) {
+          view.LockCount().store(0U, std::memory_order_release);
+        }
+        view.RecursionCount().store(k_be_one, std::memory_order_relaxed);
+        view.OwningThread().store(caller_be, std::memory_order_release);
+        ReturnStatus(ctx, x_status_success);
+        return;
+      }
+
+      if (host_cs->released_for_waiter) {
+        host_cs->released_for_waiter = false;
+        view.RecursionCount().store(k_be_one, std::memory_order_relaxed);
+        view.OwningThread().store(caller_be, std::memory_order_release);
+        ReturnStatus(ctx, x_status_success);
+        return;
+      }
+
+      ++host_cs->waiter_count;
+      const std::uint64_t my_gen = host_cs->generation;
+      coord.cv().wait(lock, [&]() noexcept {
+        return host_cs->released_for_waiter || host_cs->generation != my_gen || IsWaitStopping(ks);
+      });
+
+      if (host_cs->generation != my_gen) {
+        if (IsWaitStopping(ks)) {
+          ReturnStatus(ctx, x_status_cancelled);
+          return;
+        }
+        continue;
+      }
+
+      if (IsWaitStopping(ks)) {
+        --host_cs->waiter_count;
+        (void)AtomicAddBeI32(view.LockCount(), -1, std::memory_order_acq_rel);
+        if (host_cs->released_for_waiter) {
+          if (host_cs->waiter_count == 0) {
+            host_cs->released_for_waiter = false;
+          } else {
+            coord.NotifyAllLocked();
+          }
+        }
+        ReturnStatus(ctx, x_status_cancelled);
+        return;
+      }
+
+      host_cs->released_for_waiter = false;
+      --host_cs->waiter_count;
+      view.RecursionCount().store(k_be_one, std::memory_order_relaxed);
+      view.OwningThread().store(caller_be, std::memory_order_release);
+      ReturnStatus(ctx, x_status_success);
+      return;
+    }
+  }
+
+  // Fallback locked path for unaligned or non-direct-RW guest pointers.
+  const auto host_cs = GetOrCreateCriticalSection(ks, cs_ptr);
   WaitCoordinator& coord = ks.wait_coordinator();
 
   std::unique_lock lock(coord.mutex());
-  if (host_cs->owner_thread_id == caller_id) {
-    ++host_cs->recursion_count;
-    SyncGuestCriticalSectionFields(ks.memory(), cs_ptr, *host_cs);
+  if (host_cs->fallback_owner_thread_id == caller_id) {
+    ++host_cs->fallback_recursion_count;
+    SyncGuestCriticalSectionFallbackFields(ks.memory(), cs_ptr, *host_cs);
     ReturnStatus(ctx, x_status_success);
     return;
   }
 
-  if (host_cs->owner_thread_id != 0U) {
-    ++host_cs->waiter_count;
-    SyncGuestCriticalSectionFields(ks.memory(), cs_ptr, *host_cs);
-    coord.cv().wait(
-        lock, [&]() noexcept { return host_cs->owner_thread_id == 0U || IsWaitStopping(ks); });
-    --host_cs->waiter_count;
+  if (host_cs->fallback_owner_thread_id != 0U) {
+    ++host_cs->fallback_waiter_count;
+    SyncGuestCriticalSectionFallbackFields(ks.memory(), cs_ptr, *host_cs);
+    coord.cv().wait(lock, [&]() noexcept {
+      return host_cs->fallback_owner_thread_id == 0U || IsWaitStopping(ks);
+    });
+    --host_cs->fallback_waiter_count;
     if (IsWaitStopping(ks)) {
-      SyncGuestCriticalSectionFields(ks.memory(), cs_ptr, *host_cs);
+      SyncGuestCriticalSectionFallbackFields(ks.memory(), cs_ptr, *host_cs);
       ReturnStatus(ctx, x_status_cancelled);
       return;
     }
   }
 
-  host_cs->owner_thread_id = caller_id;
-  host_cs->recursion_count = 1;
-  SyncGuestCriticalSectionFields(ks.memory(), cs_ptr, *host_cs);
+  host_cs->fallback_owner_thread_id = caller_id;
+  host_cs->fallback_recursion_count = 1;
+  SyncGuestCriticalSectionFallbackFields(ks.memory(), cs_ptr, *host_cs);
   ReturnStatus(ctx, x_status_success);
 }
 
@@ -1778,21 +2064,84 @@ void RtlTryEnterCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
 
-  const auto host_cs = GetOrCreateCriticalSection(ks, cs_ptr);
   const std::uint32_t caller_id = XObject::CurrentWaiterThreadId();
+  if (FastGuestCsView view{}; TryGetFastGuestCs(ks.memory(), cs_ptr, &view)) {
+    const std::uint32_t caller_be = EncodeBeU32(caller_id);
+
+    // 1. Lock-free recursive try-enter (0 mutexes).
+    if (view.OwningThread().load(std::memory_order_relaxed) == caller_be) {
+      (void)AtomicAddBeI32(view.LockCount(), 1, std::memory_order_relaxed);
+      const std::int32_t rec = DecodeBeI32(view.RecursionCount().load(std::memory_order_relaxed));
+      view.RecursionCount().store(EncodeBeI32(rec + 1), std::memory_order_relaxed);
+      ReturnBool(ctx, true);
+      return;
+    }
+
+    // 2. Lock-free uncontended try-enter: CAS lock_count -1 -> 0 (0 mutexes).
+    if (view.HeaderType().load(std::memory_order_relaxed) != 0U) {
+      std::uint32_t expected_unlocked = k_be_unlocked_lock_count;
+      if (view.LockCount().compare_exchange_strong(expected_unlocked, 0U, std::memory_order_acquire,
+                                                   std::memory_order_relaxed)) {
+        view.RecursionCount().store(k_be_one, std::memory_order_relaxed);
+        view.OwningThread().store(caller_be, std::memory_order_release);
+        ReturnBool(ctx, true);
+        return;
+      }
+      ReturnBool(ctx, false);
+      return;
+    }
+
+    std::uint32_t cur_lc = view.LockCount().load(std::memory_order_acquire);
+    if (cur_lc == k_be_unlocked_lock_count) {
+      view.HeaderSize().store(4U, std::memory_order_relaxed);
+      view.HeaderType().store(k_dispatcher_sync_event, std::memory_order_release);
+      if (view.LockCount().compare_exchange_strong(cur_lc, 0U, std::memory_order_acq_rel,
+                                                   std::memory_order_relaxed)) {
+        view.RecursionCount().store(k_be_one, std::memory_order_relaxed);
+        view.OwningThread().store(caller_be, std::memory_order_release);
+        ReturnBool(ctx, true);
+        return;
+      }
+    }
+
+    // 3. Zero-filled uninitialized struct check under WaitCoordinator::mutex().
+    if (cur_lc == 0U && view.HeaderType().load(std::memory_order_acquire) == 0U) {
+      const auto host_cs = GetOrCreateCriticalSection(ks, cs_ptr);
+      WaitCoordinator& coord = ks.wait_coordinator();
+      std::scoped_lock lock(coord.mutex());
+      if (view.LockCount().load(std::memory_order_acquire) == 0U &&
+          view.HeaderType().load(std::memory_order_acquire) == 0U &&
+          view.RecursionCount().load(std::memory_order_relaxed) == 0U &&
+          view.OwningThread().load(std::memory_order_relaxed) == 0U && host_cs->waiter_count == 0 &&
+          !host_cs->released_for_waiter) {
+        view.HeaderSize().store(4U, std::memory_order_relaxed);
+        view.HeaderType().store(k_dispatcher_sync_event, std::memory_order_release);
+        view.RecursionCount().store(k_be_one, std::memory_order_relaxed);
+        view.OwningThread().store(caller_be, std::memory_order_release);
+        ReturnBool(ctx, true);
+        return;
+      }
+    }
+
+    ReturnBool(ctx, false);
+    return;
+  }
+
+  // Fallback locked path for unaligned or non-direct-RW guest pointers.
+  const auto host_cs = GetOrCreateCriticalSection(ks, cs_ptr);
   WaitCoordinator& coord = ks.wait_coordinator();
 
   std::scoped_lock lock(coord.mutex());
-  if (host_cs->owner_thread_id == 0U) {
-    host_cs->owner_thread_id = caller_id;
-    host_cs->recursion_count = 1;
-    SyncGuestCriticalSectionFields(ks.memory(), cs_ptr, *host_cs);
+  if (host_cs->fallback_owner_thread_id == 0U) {
+    host_cs->fallback_owner_thread_id = caller_id;
+    host_cs->fallback_recursion_count = 1;
+    SyncGuestCriticalSectionFallbackFields(ks.memory(), cs_ptr, *host_cs);
     ReturnBool(ctx, true);
     return;
   }
-  if (host_cs->owner_thread_id == caller_id) {
-    ++host_cs->recursion_count;
-    SyncGuestCriticalSectionFields(ks.memory(), cs_ptr, *host_cs);
+  if (host_cs->fallback_owner_thread_id == caller_id) {
+    ++host_cs->fallback_recursion_count;
+    SyncGuestCriticalSectionFallbackFields(ks.memory(), cs_ptr, *host_cs);
     ReturnBool(ctx, true);
     return;
   }
@@ -1806,19 +2155,67 @@ void RtlLeaveCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
 
-  const auto host_cs = GetOrCreateCriticalSection(ks, cs_ptr);
   const std::uint32_t caller_id = XObject::CurrentWaiterThreadId();
+  if (FastGuestCsView view{}; TryGetFastGuestCs(ks.memory(), cs_ptr, &view)) {
+    const std::uint32_t caller_be = EncodeBeU32(caller_id);
+    if (view.OwningThread().load(std::memory_order_relaxed) != caller_be) {
+      ReturnStatus(ctx, x_status_success);
+      return;
+    }
+
+    const std::int32_t rec = DecodeBeI32(view.RecursionCount().load(std::memory_order_relaxed));
+    if (rec > 1) {
+      // Lock-free recursive leave: caller still owns the critical section (0 mutexes).
+      view.RecursionCount().store(EncodeBeI32(rec - 1), std::memory_order_relaxed);
+      (void)AtomicAddBeI32(view.LockCount(), -1, std::memory_order_relaxed);
+      ReturnStatus(ctx, x_status_success);
+      return;
+    }
+    if (rec <= 0) {
+      ReturnStatus(ctx, x_status_success);
+      return;
+    }
+
+    // Lock-free uncontended final leave: clear ownership, then CAS lock_count 0 -> -1 (0 mutexes,
+    // 0 WaitCoordinator notifications when uncontended!).
+    view.RecursionCount().store(0U, std::memory_order_relaxed);
+    view.OwningThread().store(0U, std::memory_order_relaxed);
+    std::uint32_t expected_zero = 0U;
+    if (view.LockCount().compare_exchange_strong(expected_zero, k_be_unlocked_lock_count,
+                                                 std::memory_order_release,
+                                                 std::memory_order_relaxed)) {
+      ReturnStatus(ctx, x_status_success);
+      return;
+    }
+
+    // Contended final leave: decrement lock_count and wake sleepers ONLY if waiters remain.
+    const auto host_cs = GetOrCreateCriticalSection(ks, cs_ptr);
+    WaitCoordinator& coord = ks.wait_coordinator();
+    std::scoped_lock lock(coord.mutex());
+    (void)AtomicAddBeI32(view.LockCount(), -1, std::memory_order_acq_rel);
+    if (host_cs->waiter_count > 0) {
+      host_cs->released_for_waiter = true;
+      coord.NotifyAllLocked();
+    }
+    ReturnStatus(ctx, x_status_success);
+    return;
+  }
+
+  // Fallback locked path for unaligned or non-direct-RW guest pointers.
+  const auto host_cs = GetOrCreateCriticalSection(ks, cs_ptr);
   WaitCoordinator& coord = ks.wait_coordinator();
 
   {
     std::scoped_lock lock(coord.mutex());
-    if (host_cs->owner_thread_id == caller_id && host_cs->recursion_count > 0) {
-      --host_cs->recursion_count;
-      if (host_cs->recursion_count == 0) {
-        host_cs->owner_thread_id = 0U;
-        coord.NotifyAllLocked();
+    if (host_cs->fallback_owner_thread_id == caller_id && host_cs->fallback_recursion_count > 0) {
+      --host_cs->fallback_recursion_count;
+      if (host_cs->fallback_recursion_count == 0) {
+        host_cs->fallback_owner_thread_id = 0U;
+        if (host_cs->fallback_waiter_count > 0) {
+          coord.NotifyAllLocked();
+        }
       }
-      SyncGuestCriticalSectionFields(ks.memory(), cs_ptr, *host_cs);
+      SyncGuestCriticalSectionFallbackFields(ks.memory(), cs_ptr, *host_cs);
     }
   }
   ReturnStatus(ctx, x_status_success);

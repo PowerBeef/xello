@@ -409,7 +409,7 @@ nonisolated struct XelloEngineHandle: ~Copyable {
 
   // MARK: - Helpers
 
-  private static func extractCString<T>(from tuple: T) -> String {
+  static func extractCString<T>(from tuple: T) -> String {
     withUnsafeBytes(of: tuple) { buffer in
       if buffer.contains(0), let base = buffer.baseAddress {
         return String(cString: base.assumingMemoryBound(to: CChar.self))
@@ -423,7 +423,7 @@ nonisolated struct XelloEngineHandle: ~Copyable {
     }
   }
 
-  private static func withOptionalCString<Result>(
+  static func withOptionalCString<Result>(
     _ string: String?,
     body: (UnsafePointer<CChar>?) -> Result
   ) -> Result {
@@ -431,6 +431,11 @@ nonisolated struct XelloEngineHandle: ~Copyable {
       return body(nil)
     }
     return string.withCString { body($0) }
+  }
+
+  @discardableResult
+  func setPatchOverridesDir(_ dir: String?) -> Bool {
+    Self.withOptionalCString(dir) { xello_engine_set_patch_overrides_dir(rawPointer, $0) == 0 }
   }
 }
 

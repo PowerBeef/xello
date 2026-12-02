@@ -7,6 +7,7 @@
 #include "xello/cpu/a64/a64_emitter.h"
 #include "xello/cpu/a64/a64_exception_handler.h"
 #include "xello/cpu/a64/a64_reservation.h"
+#include "xello/cpu/a64/jit_code_writer.h"
 #include "xello/cpu/hir/hir_builder.h"
 #include "xello/cpu/hir/hir_module.h"
 #include "xello/cpu/hir/hir_pass.h"
@@ -2327,4 +2328,116 @@ TEST_CASE("Sprint 5 Wave 2: CPU-NEW-01..04 dynamic BLR O(1) stack, icbi, LSE in-
     CHECK(observed_w_width == 8U);
     CHECK(observed_w_val == 0xFEDCBA9876543210ULL);
   }
+}
+
+TEST_CASE("P2-6: Centralized JitCodeWriter W^X batching, patching, icache flush, and execution",
+          "[cpu][a64][hardening][p26]") {
+  using namespace xello::cpu::a64;
+
+  REQUIRE(JitCodeWriter::IsSupported());
+  CHECK_FALSE(JitCodeWriter::IsAllowlistCompiled());
+
+  // Defensive null / zero-size guards.
+  std::uint32_t dummy_word = 0xD503201FU;
+  CHECK_FALSE(JitCodeWriter::WriteBytes(nullptr, &dummy_word, sizeof(dummy_word)));
+  CHECK_FALSE(JitCodeWriter::WriteBytes(&dummy_word, nullptr, sizeof(dummy_word)));
+  CHECK_FALSE(JitCodeWriter::WriteBytes(&dummy_word, &dummy_word, 0U));
+  CHECK_FALSE(JitCodeWriter::WriteInstruction(nullptr, dummy_word));
+  CHECK(JitCodeWriter::WriteWithRawCallback(nullptr, nullptr) == -1);
+
+  constexpr std::size_t k_arena_bytes = 16384U;
+  void* raw_arena = ::mmap(nullptr, k_arena_bytes, PROT_READ | PROT_WRITE | PROT_EXEC,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+  REQUIRE(raw_arena != MAP_FAILED);
+  struct ArenaGuard {
+    void* ptr = nullptr;
+    std::size_t len = 0U;
+    ~ArenaGuard() {
+      if (ptr != nullptr && ptr != MAP_FAILED) {
+        ::munmap(ptr, len);
+      }
+    }
+  } arena_guard{raw_arena, k_arena_bytes};
+
+  JitCodeWriter::EnsureExecuteMode();
+  auto* code_base = static_cast<std::uint8_t*>(raw_arena);
+
+  // 1. WriteBytes: movz x0, #42; ret -> execute natively in MAP_JIT.
+  constexpr std::array<std::uint32_t, 2> k_fn_ret42 = {
+      0xD2800000U | (42U << 5U),  // movz x0, #42
+      0xD65F03C0U,                // ret
+  };
+  const std::uint64_t wx_before_bytes = JitCodeWriter::WxToggleCount();
+  const std::uint64_t ic_before_bytes = JitCodeWriter::ICacheFlushCount();
+  REQUIRE(JitCodeWriter::WriteBytes(code_base, k_fn_ret42.data(),
+                                    k_fn_ret42.size() * sizeof(std::uint32_t)));
+  CHECK(JitCodeWriter::WxToggleCount() - wx_before_bytes == 1ULL);
+  CHECK(JitCodeWriter::ICacheFlushCount() - ic_before_bytes == 1ULL);
+
+  using RetU64Fn = std::uint64_t (*)();
+  auto fn0 = reinterpret_cast<RetU64Fn>(code_base);
+  CHECK(fn0() == 42ULL);
+
+  // 2. WriteInstruction: patch movz x0, #42 -> movz x0, #1337 and verify live icache coherency!
+  const std::uint64_t wx_before_ins = JitCodeWriter::WxToggleCount();
+  const std::uint64_t ic_before_ins = JitCodeWriter::ICacheFlushCount();
+  REQUIRE(JitCodeWriter::WriteInstruction(reinterpret_cast<std::uint32_t*>(code_base),
+                                          0xD2800000U | (1337U << 5U), /*flush_icache=*/true));
+  CHECK(JitCodeWriter::WxToggleCount() - wx_before_ins == 1ULL);
+  CHECK(JitCodeWriter::ICacheFlushCount() - ic_before_ins == 1ULL);
+  CHECK(fn0() == 1337ULL);
+
+  // 3. Nested ScopedWriteSession batches multiple contiguous WriteBytes + WriteInstruction +
+  //    WriteWithCallback operations into EXACTLY 1 W^X transition and 1 coalesced icache flush!
+  auto* fn1_ptr = code_base + 16U;
+  auto* fn2_ptr = code_base + 32U;
+  auto* fn3_ptr = code_base + 48U;
+  constexpr std::array<std::uint32_t, 2> k_fn_ret7 = {
+      0xD2800000U | (7U << 5U),
+      0xD65F03C0U,
+  };
+  constexpr std::array<std::uint32_t, 2> k_fn_ret9 = {
+      0xD2800000U | (9U << 5U),
+      0xD65F03C0U,
+  };
+
+  const std::uint64_t wx_before_nested = JitCodeWriter::WxToggleCount();
+  const std::uint64_t ic_before_nested = JitCodeWriter::ICacheFlushCount();
+  {
+    JitCodeWriter::ScopedWriteSession outer_session;
+    REQUIRE(outer_session.active());
+    {
+      JitCodeWriter::ScopedWriteSession inner_session;
+      REQUIRE(inner_session.active());
+      REQUIRE(JitCodeWriter::WriteBytes(fn1_ptr, k_fn_ret7.data(),
+                                        k_fn_ret7.size() * sizeof(std::uint32_t),
+                                        /*flush_icache=*/true));
+      REQUIRE(JitCodeWriter::WriteBytes(fn2_ptr, k_fn_ret9.data(),
+                                        k_fn_ret9.size() * sizeof(std::uint32_t),
+                                        /*flush_icache=*/true));
+    }
+    // Still inside outer_session -> no icache flush yet and still only 1 W^X transition!
+    CHECK(JitCodeWriter::WxToggleCount() - wx_before_nested == 1ULL);
+    CHECK(JitCodeWriter::ICacheFlushCount() - ic_before_nested == 0ULL);
+
+    const int cb_rc = JitCodeWriter::WriteWithCallback(
+        [fn3_ptr]() noexcept -> int {
+          auto* words = reinterpret_cast<std::uint32_t*>(fn3_ptr);
+          words[0] = 0xD2800000U | (2026U << 5U);
+          words[1] = 0xD65F03C0U;
+          return 77;
+        },
+        fn3_ptr, 8U);
+    CHECK(cb_rc == 77);
+  }
+  CHECK(JitCodeWriter::WxToggleCount() - wx_before_nested == 1ULL);
+  CHECK(JitCodeWriter::ICacheFlushCount() - ic_before_nested == 1ULL);
+  CHECK(reinterpret_cast<RetU64Fn>(fn1_ptr)() == 7ULL);
+  CHECK(reinterpret_cast<RetU64Fn>(fn2_ptr)() == 9ULL);
+  CHECK(reinterpret_cast<RetU64Fn>(fn3_ptr)() == 2026ULL);
+
+  // 4. Direct FlushICache bumps telemetry counter cleanly.
+  const std::uint64_t ic_before_direct = JitCodeWriter::ICacheFlushCount();
+  JitCodeWriter::FlushICache(code_base, 64U);
+  CHECK(JitCodeWriter::ICacheFlushCount() - ic_before_direct == 1ULL);
 }

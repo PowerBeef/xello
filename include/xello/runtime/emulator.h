@@ -46,6 +46,10 @@ namespace xello::hid {
 class IInputSystem;
 }  // namespace xello::hid
 
+namespace xello::net {
+class INetworkSystem;
+}  // namespace xello::net
+
 namespace xello::kernel {
 class KernelState;
 class XexModule;
@@ -68,10 +72,16 @@ enum class InputBackendKind : std::uint8_t {
   kGameController = 1U,
 };
 
+enum class NetworkBackendKind : std::uint8_t {
+  kNull = 0U,
+  kMac = 1U,
+};
+
 struct EmulatorConfig {
   GpuBackendKind gpu_backend = GpuBackendKind::kNull;
   AudioBackendKind audio_backend = AudioBackendKind::kNull;
   InputBackendKind input_backend = InputBackendKind::kNull;
+  NetworkBackendKind network_backend = NetworkBackendKind::kNull;
   std::filesystem::path profiles_dir;
   std::filesystem::path patches_dir;
   std::filesystem::path dlc_dir;
@@ -90,6 +100,7 @@ struct EmulatorConfig {
   std::function<std::unique_ptr<xello::gpu::IGraphicsSystem>()> graphics_factory;
   std::function<std::unique_ptr<xello::apu::IAudioSystem>()> audio_factory;
   std::function<std::unique_ptr<xello::hid::IInputSystem>()> input_factory;
+  std::function<std::unique_ptr<xello::net::INetworkSystem>()> network_factory;
 };
 
 struct UnimplementedOrdinalStat {
@@ -183,6 +194,7 @@ class Emulator {
     std::shared_ptr<xello::gpu::IGraphicsSystem> graphics_system;
     std::shared_ptr<xello::apu::IAudioSystem> audio_system;
     std::shared_ptr<xello::hid::IInputSystem> input_system;
+    std::shared_ptr<xello::net::INetworkSystem> network_system;
     std::shared_ptr<xello::kernel::KernelState> kernel_state;
   };
 
@@ -195,6 +207,7 @@ class Emulator {
       const noexcept;
   [[nodiscard]] std::shared_ptr<xello::apu::IAudioSystem> audio_system_shared() const noexcept;
   [[nodiscard]] std::shared_ptr<xello::hid::IInputSystem> input_system_shared() const noexcept;
+  [[nodiscard]] std::shared_ptr<xello::net::INetworkSystem> network_system_shared() const noexcept;
 
   // Owned subsystem accessors (valid while IsInitialized() is true; prefer
   // ScopedSharedLifecycleLock or AcquireSubsystemSnapshot() when observing from an external thread
@@ -210,6 +223,7 @@ class Emulator {
   [[nodiscard]] xello::gpu::IGraphicsSystem* graphics_system() const noexcept;
   [[nodiscard]] xello::apu::IAudioSystem* audio_system() const noexcept;
   [[nodiscard]] xello::hid::IInputSystem* input_system() const noexcept;
+  [[nodiscard]] xello::net::INetworkSystem* network_system() const noexcept;
   [[nodiscard]] Patcher& patcher() noexcept { return patcher_; }
   [[nodiscard]] const Patcher& patcher() const noexcept { return patcher_; }
   [[nodiscard]] TelemetryCollector& telemetry() noexcept { return telemetry_; }
@@ -279,6 +293,7 @@ class Emulator {
   std::shared_ptr<xello::gpu::IGraphicsSystem> graphics_system_;
   std::shared_ptr<xello::apu::IAudioSystem> audio_system_;
   std::shared_ptr<xello::hid::IInputSystem> input_system_;
+  std::shared_ptr<xello::net::INetworkSystem> network_system_;
   std::shared_ptr<xello::kernel::KernelState> kernel_state_;
 
   std::atomic<std::uint64_t> resolve_calls_since_enqueue_{0U};

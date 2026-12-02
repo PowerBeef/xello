@@ -8,6 +8,7 @@
 #include "xello/base/logging.h"
 #include "xello/cpu/a64/a64_exception_handler.h"
 #include "xello/cpu/a64/a64_reservation.h"
+#include "xello/cpu/a64/jit_code_writer.h"
 #include "xello/cpu/hir/hir_types.h"
 #include "xello/cpu/ppc/ppc_fpscr.h"
 #include "xello/memory/memory.h"
@@ -19,7 +20,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <pthread.h>
 #include <queue>
 #include <sys/mman.h>
 #include <unordered_set>
@@ -241,8 +241,8 @@ AotLoadResult AotLoader::LoadArchive(const AotArchive& archive, const AotRuntime
     result.error = "A64CodeCache is not initialized";
     return result;
   }
-  if (::pthread_jit_write_protect_supported_np() != 1) {
-    result.error = "Apple Silicon pthread_jit_write_protect_np is required for MAP_JIT AOT";
+  if (!a64::JitCodeWriter::IsSupported()) {
+    result.error = "Apple Silicon MAP_JIT W^X write protection is required for AOT";
     return result;
   }
   if (archive.functions.empty()) {
@@ -400,11 +400,12 @@ AotLoadResult AotLoader::LoadArchive(const AotArchive& archive, const AotRuntime
     return result;
   }
 
-  // 5. SINGLE-SHOT W^X WINDOW via ScopedJitWriteLock (maintains TLS depth + icache flush):
-  {
-    a64::ScopedJitWriteLock wx_lock;
-    std::memcpy(new_arena, staged_words.data(), total_code_bytes);
-    wx_lock.RegisterFlushRange(new_arena, total_code_bytes);
+  // 5. SINGLE-SHOT W^X WINDOW via JitCodeWriter (maintains TLS depth + icache flush):
+  if (!a64::JitCodeWriter::WriteBytes(new_arena, staged_words.data(), total_code_bytes,
+                                      /*flush_icache=*/true)) {
+    ::munmap(new_arena, aligned_arena_bytes);
+    result.error = "JitCodeWriter::WriteBytes failed for Tier-2 AOT arena";
+    return result;
   }
 
   // Swap out any previous arena cleanly (resets indirection slots + unregisters old arena first).

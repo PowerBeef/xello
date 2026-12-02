@@ -165,6 +165,7 @@ targets:
       - sdk: Accelerate.framework
       - sdk: GameController.framework
       - sdk: CoreHaptics.framework
+      - sdk: Network.framework
       - sdk: UniformTypeIdentifiers.framework
 
   XelloAppTests:

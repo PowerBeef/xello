@@ -40,9 +40,18 @@ struct PoolAllocationRecord {
 struct CriticalSectionHostState {
   // All fields guarded by KernelState::wait_coordinator().mutex() so Shutdown() and
   // RequestTitleTermination() wake blocked waiters cleanly.
-  std::uint32_t owner_thread_id = 0U;
-  std::int32_t recursion_count = 0;
+  //
+  // Contended wait/handoff state paired with the lock-free guest-RAM fast path on aligned RW
+  // GuestRtlCriticalSection structs:
   std::int32_t waiter_count = 0;
+  bool released_for_waiter = false;
+  std::uint64_t generation = 0U;
+
+  // Legacy locked fallback state used strictly when cs_ptr is unaligned or not backed by direct
+  // writable guest RAM.
+  std::uint32_t fallback_owner_thread_id = 0U;
+  std::int32_t fallback_recursion_count = 0;
+  std::int32_t fallback_waiter_count = 0;
 };
 
 struct RwLockHostState {
@@ -126,6 +135,7 @@ struct XboxkrnlState {
 
   // Threading, critical sections, RW locks, host-thread TLS/IRQL fallback.
   std::mutex sync_mutex;
+  std::atomic<std::uint32_t> critical_section_entry_count{0U};
   std::unordered_map<std::uint32_t, std::shared_ptr<CriticalSectionHostState>> critical_sections;
   std::unordered_map<std::uint32_t, std::shared_ptr<RwLockHostState>> rw_locks;
   std::unordered_map<std::uint32_t, std::int32_t> thread_priority_class;

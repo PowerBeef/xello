@@ -44,6 +44,7 @@ xello_add_library(xello-kernel
     xello::gpu-common
     xello::apu
     xello::hid
+    xello::net
   PRIVATE_DEPS
     mspack::mspack
 )

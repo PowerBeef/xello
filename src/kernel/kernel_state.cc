@@ -66,6 +66,7 @@ bool KernelState::Initialize(const KernelConfig& config) {
   graphics_system_ = config.graphics_system;
   audio_system_ = config.audio_system;
   input_system_ = config.input_system;
+  network_system_ = config.network_system;
   executable_module_ = nullptr;
   {
     std::scoped_lock tls_lock(module_tls_mutex_);
@@ -304,6 +305,7 @@ void KernelState::Shutdown() {
   graphics_system_ = nullptr;
   audio_system_ = nullptr;
   input_system_ = nullptr;
+  network_system_ = nullptr;
 
   initialized_.store(false, std::memory_order_release);
   shutting_down_.store(false, std::memory_order_release);

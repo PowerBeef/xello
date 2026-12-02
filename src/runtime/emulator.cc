@@ -38,6 +38,8 @@
 #include "xello/kernel/xex_module.h"
 #include "xello/kernel/xthread.h"
 #include "xello/memory/module_info.h"
+#include "xello/net/mac_network_system.h"
+#include "xello/net/network_system.h"
 #include "xello/vfs/module_info.h"
 #include "xello/vfs/stfs_container_device.h"
 #include "xello/vfs/virtual_file_system.h"
@@ -245,6 +247,7 @@ bool Emulator::InitializeLocked(const EmulatorConfig& config) {
   gpu::metal4::RegisterEdramModeCVar();
   gpu::metal4::RegisterReadbackModeCVar();
   kernel::xam::RegisterXamLicenseMaskCVar();
+  net::RegisterNetworkCVars();
   (void)ApplyHostTierDefaults(base::CVarRegistry::Instance(),
                               RecommendHostTierDefaults(&base::CVarRegistry::Instance()));
 
@@ -379,6 +382,20 @@ bool Emulator::InitializeLocked(const EmulatorConfig& config) {
     return false;
   }
 
+  if (config_.network_factory) {
+    network_system_ = config_.network_factory();
+  } else if (config_.network_backend == NetworkBackendKind::kMac) {
+    net::MacNetworkConfig mac_net_cfg{};
+    network_system_ = std::make_unique<net::MacNetworkSystem>(mac_net_cfg);
+  } else {
+    network_system_ = std::make_unique<net::NullNetworkSystem>();
+  }
+  if (network_system_ == nullptr || !network_system_->Initialize()) {
+    XELLO_LOG_ERROR(base::LogCategory::kRuntime, "Emulator failed to initialize INetworkSystem");
+    ShutdownLocked();
+    return false;
+  }
+
   // 5. Initialize KernelState (attaches HleThunkDispatcher + lazy ResolveAndCompileGuestFunction).
   kernel_state_ = std::make_shared<kernel::KernelState>();
   kernel::KernelConfig kcfg{};
@@ -388,6 +405,7 @@ bool Emulator::InitializeLocked(const EmulatorConfig& config) {
   kcfg.graphics_system = graphics_system_.get();
   kcfg.audio_system = audio_system_.get();
   kcfg.input_system = input_system_.get();
+  kcfg.network_system = network_system_.get();
   kcfg.register_default_metadata = true;
   kcfg.install_default_resolve_callback = true;
   if (!kernel_state_->Initialize(kcfg)) {
@@ -490,6 +508,7 @@ bool Emulator::ResetForTitleRelaunchLocked(std::vector<std::uint8_t> preserved_l
   if (kernel_state_ != nullptr) {
     kernel_state_->AttachA64Backend(nullptr, /*install_resolve_callback=*/false);
     kernel_state_->SetInputSystem(nullptr);
+    kernel_state_->SetNetworkSystem(nullptr);
   }
   if (a64_backend_ != nullptr && a64_backend_->IsInitialized()) {
     a64_backend_->SetResolveCallback({});
@@ -587,6 +606,7 @@ bool Emulator::ResetForTitleRelaunchLocked(std::vector<std::uint8_t> preserved_l
   kcfg.graphics_system = graphics_system_.get();
   kcfg.audio_system = audio_system_.get();
   kcfg.input_system = input_system_.get();
+  kcfg.network_system = network_system_.get();
   kcfg.register_default_metadata = true;
   kcfg.install_default_resolve_callback = true;
   if (!kernel_state_->Initialize(kcfg)) {
@@ -806,8 +826,8 @@ void Emulator::ShutdownLocked() {
   const bool has_any_subsystem = initialized_.load(std::memory_order_acquire) ||
                                  kernel_state_ != nullptr || audio_system_ != nullptr ||
                                  graphics_system_ != nullptr || input_system_ != nullptr ||
-                                 aot_cache_.IsInitialized() || a64_backend_ != nullptr ||
-                                 vfs_ != nullptr || memory_ != nullptr;
+                                 network_system_ != nullptr || aot_cache_.IsInitialized() ||
+                                 a64_backend_ != nullptr || vfs_ != nullptr || memory_ != nullptr;
   if (!has_any_subsystem) {
     return;
   }
@@ -867,13 +887,21 @@ void Emulator::ShutdownLocked() {
     a64_backend_.reset();
   }
 
-  // (4) Shut down Input backend before KernelState and Memory.
+  // (4) Shut down Input and Network backends before KernelState and Memory.
   if (input_system_ != nullptr) {
     input_system_->Shutdown();
     if (kernel_state_ != nullptr) {
       kernel_state_->SetInputSystem(nullptr);
     }
     input_system_.reset();
+  }
+
+  if (network_system_ != nullptr) {
+    network_system_->Shutdown();
+    if (kernel_state_ != nullptr) {
+      kernel_state_->SetNetworkSystem(nullptr);
+    }
+    network_system_.reset();
   }
 
   // (5) Tear down XAM -> KernelState -> xboxkrnl -> VFS -> Memory last.
@@ -1467,6 +1495,7 @@ Emulator::SubsystemSnapshot Emulator::AcquireSubsystemSnapshot() const noexcept 
       .graphics_system = graphics_system_,
       .audio_system = audio_system_,
       .input_system = input_system_,
+      .network_system = network_system_,
       .kernel_state = kernel_state_,
   };
 }
@@ -1506,6 +1535,11 @@ std::shared_ptr<xello::hid::IInputSystem> Emulator::input_system_shared() const 
   return input_system_;
 }
 
+std::shared_ptr<xello::net::INetworkSystem> Emulator::network_system_shared() const noexcept {
+  SharedLifecycleLock lifecycle_lock(*this);
+  return network_system_;
+}
+
 xello::memory::Memory* Emulator::memory() const noexcept {
   SharedLifecycleLock lifecycle_lock(*this);
   return memory_.get();
@@ -1539,6 +1573,11 @@ xello::apu::IAudioSystem* Emulator::audio_system() const noexcept {
 xello::hid::IInputSystem* Emulator::input_system() const noexcept {
   SharedLifecycleLock lifecycle_lock(*this);
   return input_system_.get();
+}
+
+xello::net::INetworkSystem* Emulator::network_system() const noexcept {
+  SharedLifecycleLock lifecycle_lock(*this);
+  return network_system_.get();
 }
 
 std::size_t Emulator::InvalidateGuestCodeRange(std::uint32_t guest_addr, std::uint32_t size) {

@@ -28,7 +28,9 @@
 #include "xello/kernel/xex_module.h"
 #include "xello/kernel/xthread.h"
 #include "xello/memory/memory.h"
+#include "xello/net/network_system.h"
 #include "xello/runtime/emulator.h"
+#include "xello/runtime/patcher.h"
 #include "xello/runtime/playtest_harness.h"
 #include "xello/runtime/telemetry.h"
 #include "xello/runtime/title_profile.h"
@@ -281,6 +283,7 @@ struct XelloEngine {
   std::string last_xex_relative_path;
   std::string last_profiles_dir;
   std::string last_patches_dir;
+  std::string patch_overrides_dir;
   std::string active_title_name;
   std::string last_error;
   std::uint32_t active_title_id = 0U;
@@ -412,6 +415,7 @@ void EnsureBridgeAndCoreCVarsRegistered() {
   RegisterResolutionScaleCVar();
   (void)xello::apu::RegisterApuCVars();
   xello::hid::EnsureHidCVarsRegistered();
+  xello::net::RegisterNetworkCVars();
   (void)xello::kernel::xam::QueryLicenseMaskCVar();
 
   if (!reg.Find("gpu.clear_memory_page_state").has_value()) {
@@ -1603,6 +1607,7 @@ void RunTitleSession(XelloEngine* engine) {
   std::string xex_relative_path;
   fs::path profiles_dir;
   fs::path patches_dir;
+  fs::path patch_overrides_dir;
   bool enable_aot_cache = true;
   {
     std::scoped_lock lock(engine->meta_mutex);
@@ -1610,6 +1615,7 @@ void RunTitleSession(XelloEngine* engine) {
     xex_relative_path = engine->last_xex_relative_path;
     profiles_dir = engine->last_profiles_dir;
     patches_dir = engine->last_patches_dir;
+    patch_overrides_dir = engine->patch_overrides_dir;
     enable_aot_cache = engine->aot_cache_enabled;
   }
 
@@ -1675,6 +1681,11 @@ void RunTitleSession(XelloEngine* engine) {
     }
     TransitionSessionState(engine, XELLO_SESSION_FAULTED);
     return;
+  }
+
+  // Apply per-title user patch toggle overrides BEFORE LaunchTitle / ApplyPatchesForTitle.
+  if (!patch_overrides_dir.empty()) {
+    (void)next_emu->patcher().ApplyUserOverrides(patch_overrides_dir);
   }
 
   if (engine->stop_requested.load(std::memory_order_acquire)) {
@@ -3523,6 +3534,75 @@ int32_t xello_engine_write_profile_toml(const char* profiles_dir, uint32_t title
     return -1;
   }
   return 0;
+}
+
+int32_t xello_engine_set_patch_overrides_dir(XelloEngine* engine, const char* overrides_dir) {
+  if (engine == nullptr) {
+    return -1;
+  }
+  std::scoped_lock meta_lock(engine->meta_mutex);
+  engine->patch_overrides_dir = (overrides_dir != nullptr) ? std::string(overrides_dir) : "";
+  return 0;
+}
+
+int32_t xello_patches_list_for_title(const char* patches_dir, const char* overrides_dir,
+                                     uint32_t title_id, XelloTitlePatchInfo* out_items,
+                                     uint32_t capacity, uint32_t* out_count) {
+  if (out_count != nullptr) {
+    *out_count = 0U;
+  }
+  if (patches_dir == nullptr || patches_dir[0] == '\0' || title_id == 0U || out_count == nullptr) {
+    return -1;
+  }
+  if (capacity > 0U && out_items == nullptr) {
+    return -1;
+  }
+
+  const fs::path overrides_path =
+      (overrides_dir != nullptr && overrides_dir[0] != '\0') ? fs::path(overrides_dir) : fs::path{};
+  const std::vector<xello::runtime::TitlePatchMetadata> patches =
+      xello::runtime::Patcher::QueryTitlePatches(fs::path(patches_dir), overrides_path, title_id);
+
+  if (capacity == 0U && out_items == nullptr) {
+    *out_count = static_cast<uint32_t>(patches.size());
+    return 0;
+  }
+
+  const std::size_t to_copy = std::min<std::size_t>(patches.size(), capacity);
+  for (std::size_t i = 0U; i < to_copy; ++i) {
+    std::memset(&out_items[i], 0, sizeof(out_items[i]));
+    CopyCStringBounded(out_items[i].name, sizeof(out_items[i].name), patches[i].name);
+    CopyCStringBounded(out_items[i].desc, sizeof(out_items[i].desc), patches[i].desc);
+    CopyCStringBounded(out_items[i].author, sizeof(out_items[i].author), patches[i].author);
+    CopyCStringBounded(out_items[i].source_file, sizeof(out_items[i].source_file),
+                       patches[i].source_file);
+    out_items[i].entry_count = patches[i].entry_count;
+    out_items[i].default_enabled = patches[i].default_enabled;
+    out_items[i].is_enabled = patches[i].is_enabled;
+    out_items[i].has_user_override = patches[i].has_user_override;
+  }
+  *out_count = static_cast<uint32_t>(to_copy);
+  return 0;
+}
+
+int32_t xello_patches_set_enabled(const char* overrides_dir, uint32_t title_id,
+                                  const char* patch_name, bool enabled) {
+  if (overrides_dir == nullptr || overrides_dir[0] == '\0' || title_id == 0U ||
+      patch_name == nullptr || patch_name[0] == '\0') {
+    return -1;
+  }
+  const bool ok = xello::runtime::PatchUserOverrideStore::SetPatchEnabled(
+      fs::path(overrides_dir), title_id, patch_name, enabled);
+  return ok ? 0 : -1;
+}
+
+int32_t xello_patches_reset_overrides(const char* overrides_dir, uint32_t title_id) {
+  if (overrides_dir == nullptr || overrides_dir[0] == '\0' || title_id == 0U) {
+    return -1;
+  }
+  const bool ok =
+      xello::runtime::PatchUserOverrideStore::ResetOverrides(fs::path(overrides_dir), title_id);
+  return ok ? 0 : -1;
 }
 
 int32_t xello_engine_copy_frame_times(const XelloEngine* engine, double* out_ms_ring,

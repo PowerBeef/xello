@@ -1,0 +1,111 @@
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Real Xbox 360 Hardware Graphics Reference Manifest for Gears of War 2 (Unreal Engine 3).
+# Strictly clean-room metadata + verified real Xbox 360 sources (Xbox 360 exclusive; excludes
+# Xbox One / Series X|S backwards compatibility enhancements and Xenia emulator footage).
+# Local reference keyframes extracted by developers live ONLY under:
+#   .local-baselines/playtest/4D53082D/reference/<checkpoint_id>.png  (strictly .gitignore'd)
+
+[title]
+title_id = "4D53082D"
+name = "Gears of War 2"
+engine = "Unreal Engine 3"
+publisher = "Microsoft Game Studios"
+release_year = 2008
+
+[hardware_spec]
+native_width = 1280
+native_height = 720
+aa_mode = "2x MSAA (selective/patchy hardware coverage inside 10 MiB predicated eDRAM; deferred/post-process edges rely on shader filtering)"
+target_fps = 30
+vsync_behavior = "30 fps cap with v-sync enabled under normal load; disengages v-sync with visible screen tearing during heavy alpha smoke, multi-light combat, or rapid camera sweeps"
+hdr_edram_notes = """Unreal Engine 3.5 (Epic Games / Microsoft Game Studios) on ATI Xenos 10 MiB eDRAM:
+- Native 1280x720 framebuffer with 2x MSAA predicated tiling inside 10 MiB eDRAM, 7e3 FP10 HDR tone-mapping/bloom, and 20e4 (D24FS8) reversed-Z floating-point depth resolves.
+- Heavy use of kRectangleList deferred/post-process quads for shadow-map projection, volumetric light shafts, screen-space ambient occlusion, and Crimson Omen damage overlays (Metal 4 Object+Mesh shaders), plus depth-as-color eDRAM aliasing (gpu.edram_mode = "auto").
+- Uses GPU memexport for particle/vertex streams, multi-threaded UE3 package deserialization (Startup_int.xxx via async overlapped NtReadFile + VdBlockUntilGUIIdle), Bink FMV logos (MGSLogo.bik / EpicLogo.bik), and multi-voice XMA2 audio.
+- Original retail Xbox 360 hardware exclusive (never released on PC or remastered; exclude Xbox One / Series X|S BC resolution/FPS Boost modes and Xenia)."""
+
+[perceptual_thresholds]
+min_structural_ssim = 0.72
+max_color_hist_distance = 0.24
+max_tile_seam_score = 1.25
+max_fps_drop_pct = 15.0
+allow_dynamic_sky_particles = true
+
+[[sources]]
+kind = "hardware_longplay"
+url = "https://www.speedrun.com/Gears_of_War_2"
+channel_or_site = "Speedrun.com (Xbox 360 Exclusive — filter: Platform = Xbox 360)"
+verified_hardware = "Xbox 360"
+notes = "Gears of War 2 is an original Xbox 360 hardware exclusive. Verified unedited retail Xbox 360 console runs provide authentic 720p 30 fps reference capture (strictly filter to Xbox 360 hardware to exclude Xbox One / Series X|S backwards compatibility enhancements and Xenia)."
+
+[[sources]]
+kind = "hardware_longplay"
+url = "https://www.trueachievements.com/game/Gears-of-War-2/screenshots"
+channel_or_site = "TrueAchievements (Xbox 360 Screenshot Gallery)"
+verified_hardware = "Xbox 360"
+notes = "Original Xbox 360 capture gallery verifying native 1280x720 UE3 color grading, Jacinto Medical Center corridor lighting, Landown assault convoy scale, and weapon/Crimson Omen HUD layout."
+
+[[sources]]
+kind = "hardware_longplay"
+url = "https://www.trueachievements.com/game/Gears-of-War-2/walkthrough"
+channel_or_site = "TrueAchievements (Xbox 360 Walkthrough)"
+verified_hardware = "Xbox 360"
+notes = "Retail Xbox 360 campaign progression reference covering Act I: Tip of the Spear (Chapter 1 Welcome to Delta at Jacinto Medical Center, hospital Locust ambush, and the Assault on Landown)."
+
+[[sources]]
+kind = "hardware_longplay"
+url = "https://www.mobygames.com/game/xbox360/gears-of-war-2/"
+channel_or_site = "MobyGames (Xbox 360 Database)"
+verified_hardware = "Xbox 360"
+notes = "Platform-segregated Xbox 360 retail metadata and hardware screenshot archive for Gears of War 2 (2008)."
+
+[[sources]]
+kind = "technical_analysis"
+url = "https://www.eurogamer.net/articles/digital-foundry-vs-gears-of-war-3"
+channel_or_site = "Digital Foundry / Eurogamer"
+verified_hardware = "Xbox 360"
+notes = "Digital Foundry Xbox 360 Unreal Engine 3 comparison documenting Gears of War 2's native 1280x720 framebuffer, selective/patchy 2x MSAA inside 10 MiB eDRAM, 30 fps v-sync cap with load-induced tearing, and UE3 lighting/ambient-occlusion pipeline."
+
+[[sources]]
+kind = "technical_analysis"
+url = "https://www.eurogamer.net/gears-of-war-2-review"
+channel_or_site = "Eurogamer (Original 2008 Retail Xbox 360 Review)"
+verified_hardware = "Xbox 360"
+notes = "Contemporary 2008 retail Xbox 360 review covering Gears of War 2's UE3.5 visual upgrades (ambient occlusion, volumetric light shafts, destructible stone cover, and large-scale Locust swarms)."
+
+[[checkpoints]]
+id = "title_screen"
+expected_menu_inputs = "Boot disc -> wait past Microsoft Game Studios (MGSLogo.bik), Epic Games (EpicLogo.bik), and Unreal Engine 3 intro logos -> settle on Press Start title screen"
+local_reference_png = ".local-baselines/playtest/4D53082D/reference/title_screen.png"
+visual_expectations = "High-contrast desaturated slate/ash backdrop with crimson COG Crimson Omen emblem, crisp weathered white-and-red 'GEARS OF WAR 2' logotype, clean centered 'PRESS START' prompt, pure black letterbox/vignette floor without grey PWL pedestal wash, and smooth Bink-to-3D transition."
+known_emulation_glitches_to_watch = "Diagonal chroma shear on 720p Bink intro movies (256 B linear k_8 pitch mismatch), milky grey blacks from PWL gamma pedestal error, missing crimson omen emblem from kRectangleList/alpha-blend mismatch, 80x16 eDRAM tile seams, or XMA2 title theme crackle."
+
+[[checkpoints]]
+id = "main_menu"
+expected_menu_inputs = "Press START -> dismiss storage device prompt (A) if shown -> settle on Campaign / Multiplayer / Horde / Training Grounds / War Journal / Options main menu"
+local_reference_png = ".local-baselines/playtest/4D53082D/reference/main_menu.png"
+visual_expectations = "Atmospheric animated UE3 background behind crisp left-aligned sans-serif menu stack ('CAMPAIGN', 'MULTIPLAYER', 'TRAINING GROUNDS', 'WAR JOURNAL', 'OPTIONS'), bold crimson highlight selection bar, legible Xbox 360 button footer icons, and responsive DPAD navigation at ~30 fps."
+known_emulation_glitches_to_watch = "Missing or corrupted 3D menu backdrop geometry, opaque black boxes around menu typography from broken alpha blending, deadlocked startup package deserialization (Startup_int.xxx critical section / async I/O stall), or inverted depth-of-field blur from 20e4 depth-aliasing mismatch."
+
+[[checkpoints]]
+id = "opening_scene"
+expected_menu_inputs = "From main_menu -> A (Campaign) -> A (Start New Campaign) -> A (Normal/Casual) -> proceed into Act I: Tip of the Spear, Chapter 1: Welcome to Delta (Jacinto Medical Center)"
+local_reference_png = ".local-baselines/playtest/4D53082D/reference/opening_scene.png"
+visual_expectations = "Gritty desaturated stone-and-steel Jacinto Medical Center hall with cool overcast skylight shafts cutting through ruined windows, detailed Marcus Fenix / Dominic Santiago / Benjamin Carmine COG armor normal maps and specular highlights, soft UE3 ambient occlusion in corners, and accurate warm-amber emergency lights."
+known_emulation_glitches_to_watch = "Infamous UE3 black tiling / blocky self-shadowing acne on armor and walls from MSAA sample-position or 20e4 depth precision errors, broken character LOD mip selection (MSR[SF]=0 32-bit CR0 bug), missing volumetric light shafts (kRectangleList/depth-as-color), or spiky deformed character meshes."
+
+[[checkpoints]]
+id = "early_gameplay"
+expected_menu_inputs = "Move forward (LS up) through Jacinto Medical Center -> take cover (A) during initial Locust assault -> aim Lancer (LT) and fire (RT) with active reload (RB)"
+local_reference_png = ".local-baselines/playtest/4D53082D/reference/early_gameplay.png"
+visual_expectations = "Over-the-shoulder third-person framing with top-right Lancer weapon silhouette, ammo counter, and active-reload timing bar cleanly aligned; crisp 2x MSAA architectural cover edges; grounded soft character/weapon shadows; clean shell casings and stone-chip debris; and steady ~30 fps pacing."
+known_emulation_glitches_to_watch = "Missing or offset active-reload HUD bar and targeting reticle (viewport/scissor or kRectangleList mismatch), inverted Z-culling hiding Marcus's Lancer behind cover, flickering shadow cascades across hospital floors, missing bullet-impact decals/smoke (memexport), or XMA2 gunfire/dialogue dropout."
+
+[[checkpoints]]
+id = "heavy_lighting_stress"
+expected_menu_inputs = "Advance into Act I Assault on Landown exterior Derrick convoy / locust battleground -> pan RS across sunlit ash plumes, explosion bloom, and dense Locust wave fire"
+local_reference_png = ".local-baselines/playtest/4D53082D/reference/heavy_lighting_stress.png"
+visual_expectations = "Dramatic 7e3 HDR sun shafts piercing dense volumetric ash/smoke clouds, bright orange-white explosion and muzzle-flash bloom with smooth roll-off (zero black/magenta NaN blocks), intact distant Landown terrain without far-plane Z-fighting, readable armored silhouettes in shadow, and ~26-30 fps pacing matching real Xbox 360 hardware."
+known_emulation_glitches_to_watch = "Spreading black or magenta NaN squares across HDR explosion bloom (7e3 clamp/math-mode bug), full-screen whiteout from broken eye-adaptation tone-mapping, severe 80x16 eDRAM tile-seam striping when Tier-B ROV escalation fails on depth-as-color post-process passes, or Z-fighting on distant cliffs from 20e4 depth precision loss."

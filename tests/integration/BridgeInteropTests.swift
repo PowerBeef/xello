@@ -429,3 +429,147 @@ nonisolated final class BridgeInteropTests: XCTestCase {
     XCTAssertEqual(session.sessionState, .idle)
   }
 }
+
+nonisolated extension BridgeInteropTests {
+  private static let samplePatchToml = """
+    title_name = "Synthetic Homebrew Patch Suite"
+    title_id = "584D0001"
+    hash = ["0123456789ABCDEF"]
+
+    [[patch]]
+    name = "60 FPS Uncap"
+    desc = "Raises frame interval target from 30 to 60."
+    author = "Xello Contributors"
+    is_enabled = false
+
+    [[patch.be32]]
+    address = 0x82001000
+    value = 0x60000000
+
+    [[patch]]
+    name = "Default On Fix"
+    desc = "Starts enabled in bundled manifest."
+    author = "Xello QA"
+    is_enabled = true
+
+    [[patch.be16]]
+    address = 0x82001004
+    value = 0x003C
+    """
+
+  private struct SyntheticPatchFixture {
+    let root: URL
+    let patchesDir: URL
+    let overridesDir: URL
+    let patchFileURL: URL
+    let titleID: UInt32 = 0x584D_0001
+
+    func list() -> [TitlePatchInfo] {
+      XelloEngineHandle.listTitlePatches(
+        patchesDir: patchesDir.path,
+        overridesDir: overridesDir.path,
+        titleID: titleID
+      )
+    }
+  }
+
+  private func makeSyntheticPatchFixture() throws -> SyntheticPatchFixture {
+    let tempRoot = FileManager.default.temporaryDirectory
+      .appendingPathComponent("xello-s6-patches-\(UUID().uuidString)", isDirectory: true)
+    let patchesDir = tempRoot.appendingPathComponent("patches", isDirectory: true)
+    let overridesDir = tempRoot.appendingPathComponent("patch_overrides", isDirectory: true)
+    try FileManager.default.createDirectory(at: patchesDir, withIntermediateDirectories: true)
+    let patchFileURL = patchesDir.appendingPathComponent("584D0001 - Synthetic Test.patch.toml")
+    try Self.samplePatchToml.write(to: patchFileURL, atomically: true, encoding: .utf8)
+    return SyntheticPatchFixture(
+      root: tempRoot,
+      patchesDir: patchesDir,
+      overridesDir: overridesDir,
+      patchFileURL: patchFileURL
+    )
+  }
+
+  func testSprint6TitlePatchListTogglePersistAndReset() throws {
+    let fx = try makeSyntheticPatchFixture()
+    defer { try? FileManager.default.removeItem(at: fx.root) }
+    let originalBytes = try Data(contentsOf: fx.patchFileURL)
+
+    var rawCount: UInt32 = 0
+    let status = fx.patchesDir.path.withCString { patchesPtr in
+      fx.overridesDir.path.withCString { overridesPtr in
+        xello_patches_list_for_title(patchesPtr, overridesPtr, fx.titleID, nil, 0, &rawCount)
+      }
+    }
+    XCTAssertEqual(status, 0)
+    XCTAssertEqual(rawCount, 2)
+    assertDefaultTitlePatches(fx.list())
+
+    XCTAssertTrue(
+      XelloEngineHandle.setTitlePatchEnabled(
+        overridesDir: fx.overridesDir.path, titleID: fx.titleID, patchName: "60 FPS Uncap", enabled: true
+      )
+    )
+    XCTAssertTrue(
+      XelloEngineHandle.setTitlePatchEnabled(
+        overridesDir: fx.overridesDir.path, titleID: fx.titleID, patchName: "Default On Fix", enabled: false
+      )
+    )
+    assertOverriddenTitlePatches(fx.list())
+    XCTAssertEqual(try Data(contentsOf: fx.patchFileURL), originalBytes)
+
+    XCTAssertTrue(
+      XelloEngineHandle.resetTitlePatchOverrides(overridesDir: fx.overridesDir.path, titleID: fx.titleID)
+    )
+    assertDefaultTitlePatches(fx.list())
+  }
+
+  private func assertDefaultTitlePatches(_ items: [TitlePatchInfo]) {
+    XCTAssertEqual(items.count, 2)
+    guard items.count == 2 else { return }
+    XCTAssertEqual(items[0].name, "60 FPS Uncap")
+    XCTAssertEqual(items[0].author, "Xello Contributors")
+    XCTAssertEqual(items[0].sourceFile, "584D0001 - Synthetic Test.patch.toml")
+    XCTAssertEqual(items[0].entryCount, 1)
+    XCTAssertFalse(items[0].defaultEnabled)
+    XCTAssertFalse(items[0].isEnabled)
+    XCTAssertFalse(items[0].hasUserOverride)
+    XCTAssertTrue(items[1].defaultEnabled)
+    XCTAssertTrue(items[1].isEnabled)
+    XCTAssertFalse(items[1].hasUserOverride)
+  }
+
+  private func assertOverriddenTitlePatches(_ items: [TitlePatchInfo]) {
+    XCTAssertEqual(items.count, 2)
+    guard items.count == 2 else { return }
+    XCTAssertFalse(items[0].defaultEnabled)
+    XCTAssertTrue(items[0].isEnabled)
+    XCTAssertTrue(items[0].hasUserOverride)
+    XCTAssertTrue(items[1].defaultEnabled)
+    XCTAssertFalse(items[1].isEnabled)
+    XCTAssertTrue(items[1].hasUserOverride)
+  }
+
+  func testSprint6PatchBridgeGuardsAndAccessibilityIdentifiers() throws {
+    let engine = try XCTUnwrap(xello_engine_create())
+    defer { xello_engine_destroy(engine) }
+    let tmpDir = FileManager.default.temporaryDirectory.path
+    XCTAssertEqual(tmpDir.withCString { xello_engine_set_patch_overrides_dir(engine, $0) }, 0)
+    XCTAssertEqual(xello_engine_set_patch_overrides_dir(engine, nil), 0)
+    XCTAssertNotEqual(xello_engine_set_patch_overrides_dir(nil, nil), 0)
+
+    var rawCount: UInt32 = 0
+    XCTAssertNotEqual(xello_patches_list_for_title(nil, nil, 0x584D_0001, nil, 0, &rawCount), 0)
+    XCTAssertNotEqual(xello_patches_set_enabled(nil, 0x584D_0001, "60 FPS Uncap", true), 0)
+    XCTAssertNotEqual(xello_patches_reset_overrides(nil, 0x584D_0001), 0)
+
+    XCTAssertEqual(AccessibilityID.libraryInspectorPatches, "library.inspector.patches")
+    XCTAssertEqual(
+      AccessibilityID.libraryInspectorPatchesResetButton,
+      "library.inspector.patches.resetButton"
+    )
+    XCTAssertEqual(
+      AccessibilityID.libraryInspectorPatchToggle(name: "60 FPS Uncap"),
+      "library.inspector.patch.60 FPS Uncap"
+    )
+  }
+}

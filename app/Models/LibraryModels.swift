@@ -33,6 +33,18 @@ nonisolated struct PackageExecutableEntry: Identifiable, Equatable, Hashable, Se
   }
 }
 
+nonisolated struct TitlePatchInfo: Identifiable, Equatable, Hashable, Sendable {
+  var id: String { "\(sourceFile)::\(name)" }
+  let name: String
+  let desc: String
+  let author: String
+  let sourceFile: String
+  let entryCount: UInt32
+  let defaultEnabled: Bool
+  let isEnabled: Bool
+  let hasUserOverride: Bool
+}
+
 nonisolated struct LibraryGameItem: Identifiable, Equatable, Hashable, Sendable {
   let id: String
   let titleID: UInt32

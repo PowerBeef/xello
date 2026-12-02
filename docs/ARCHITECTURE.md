@@ -10,7 +10,7 @@
 > - [AGENTS.md](../AGENTS.md) — Canonical agent operational handbook, locked-in ADRs, MCP/sandbox routing matrix, coding standards, and DoD/Git/Swarm rules.
 > - [REFERENCE_HANDBOOK.md](REFERENCE_HANDBOOK.md) — Permanent master engineering handbook, 26 verified Apple M6 / macOS 27.2.1 / Metal 4.1 / Xenon / Xenos field notes, `P0`/`P1`/`P2` + `D3D9-GAP` + `CPU-OPT` status, and playtest workflow.
 > - [docs/research/README.md](research/README.md) — Master index to all **8 clean-room research dossiers** ([xenia-canary.md](research/xenia-canary.md) · [rexglue-sdk.md](research/rexglue-sdk.md) · [apple-macos27-metal41.md](research/apple-macos27-metal41.md) · [antigravity-apple-tooling.md](research/antigravity-apple-tooling.md) · [xbox360-ecosystem-survey.md](research/xbox360-ecosystem-survey.md) · [xbox360-hardware-and-dev-docs.md](research/xbox360-hardware-and-dev-docs.md) · [ppc-to-arm64-translation.md](research/ppc-to-arm64-translation.md) · [xbox360-d3d9-to-metal41.md](research/xbox360-d3d9-to-metal41.md)).
-> - [IMPLEMENTATION_PLAN.md](../IMPLEMENTATION_PLAN.md) — End-to-end roadmap (Phases 0–9, Sprints #1–#6, and Post-Sprint #6 horizon) aligned 1:1 with this architecture.
+> - [IMPLEMENTATION_PLAN.md](../IMPLEMENTATION_PLAN.md) — End-to-end roadmap (Phases 0–9, Sprints #1–#6 complete, and Phase II Sprints #7–#12 Road to ≥ 80% Playable Commercial Library → v1.0 Public Release) aligned 1:1 with this architecture.
 > - [audit-sprint5-5b79c46.md](audits/audit-sprint5-5b79c46.md) — Line-by-line counter-verification and closure of all `25/25` `5b79c46` external audit findings.
 
 ---
@@ -67,16 +67,16 @@ Verified directly from `MacOSX27.2.sdk` headers, Xello **forbids** use of the fo
 Xello splits its build into two cleanly decoupled layers so C++23 engine engineers get sub-second Ninja/`ctest` iteration while macOS UI, Metal 4.1 shader compilation, Instruments profiling, and Developer ID archiving remain native Xcode targets:
 
 1. **C++23 Emulation Core (CMake `4.5.1` + Ninja `1.13.2` + `ccache`):**
-   - Builds **15 static C++23 libraries** plus headless CLI `xello-cli` and unit test runner `xello-tests`, with all third-party dependencies tracked as **pinned Git submodules under `third_party/`** (deterministic commits, isolated from strict `-Wall -Wextra -Werror` warning flags on `xello-*` targets, guaranteeing **100% offline builds** inside the terminal sandbox after initial clone).
+   - Builds **16 static C++23 libraries** (including `xello-net` for clean-room System Link networking) plus headless CLI `xello-cli` and unit test runner `xello-tests`, with all third-party dependencies tracked as **pinned Git submodules under `third_party/`** (deterministic commits, isolated from strict `-Wall -Wextra -Werror` warning flags on `xello-*` targets, guaranteeing **100% offline builds** inside the terminal sandbox after initial clone).
    - Pins `CMAKE_CXX_COMPILER` to Xcode 27.2's Apple Clang `21.0.0` (`/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang++`) across `Debug`, `Profile` (`-O2 -g -fno-omit-frame-pointer`, `dwarf-with-dsym`), and `Release` (`-O3 -flto=thin`, `dwarf-with-dsym`) presets.
    - Mirrors ReXGlue SDK's clean `EXPORT_NAME` target aliasing: every library `xello-<mod>` automatically exposes a namespaced CMake alias (`xello::base`, `xello::memory`, etc.) and strict `target_include_directories` boundaries (`#pragma once`, `<xello/...>` public headers).
 2. **Native macOS 27 App & Shader Bundle (XcodeGen `2.49.0` -> `Xello.xcodeproj`):**
    - Declarative `project.yml` generates `Xello.xcodeproj` (zero `.pbxproj` merge conflicts) containing:
-     - **`XelloApp`:** Swift 6.4.2 + SwiftUI macOS 27 Liquid Glass app target (`com.xello.emulator`), linked against `xello-bridge` and its transitive static core archive (`libxello_core.a` merging the 15 `xello-*` libs + permissive static submodules) via a pre-build CMake/Ninja phase tracked by explicit `.xcfilelist` inputs/outputs, plus **embedded LGPL-2.1 `.dylib`s** (`libmspack`, minimal XMA/XMA2-only `ffmpeg-xma`) under `Xello.app/Contents/Frameworks/` (`@rpath`, signed for Hardened Runtime Library Validation).
+     - **`XelloApp`:** Swift 6.4.2 + SwiftUI macOS 27 Liquid Glass app target (`com.xello.emulator`), linked against `xello-bridge` and its transitive static core archive (`libxello_core.a` merging the 16 `xello-*` libs + permissive static submodules) via a pre-build CMake/Ninja phase tracked by explicit `.xcfilelist` inputs/outputs, plus **embedded LGPL-2.1 `.dylib`s** (`libmspack`, minimal XMA/XMA2-only `ffmpeg-xma`) under `Xello.app/Contents/Frameworks/` (`@rpath`, signed for Hardened Runtime Library Validation).
      - **`XelloShaders.metallib`:** Static Metal 4.1 `.metal` kernels (Tier-A/Tier-B eDRAM tile resolve, 32×32 texture untiling, `CTX1`/`DXT3A` compute decoders, Object+Mesh primitive expanders, EDR/HDR presentation tone-mapping) compiled cleanly through Xcode's Metal Toolchain Cryptex.
-     - **`Xello.entitlements`:** Minimal Hardened Runtime entitlements (`com.apple.security.cs.allow-jit = true`, `com.apple.security.app-sandbox = false`, Library Validation retained). Whenever Hardened Runtime Library Validation is active, `Xello.app` and embedded `Contents/Frameworks/*.dylib`s MUST share the **same Team ID** (local **Apple Development** cert during Phases 0–8; **Developer ID Application + `--timestamp`** in Phase 9); pure ad-hoc (`-`) signing is strictly a fallback for local non-Hardened-Runtime `Debug` builds (or Phase 0 before embedded `.dylib`s) when no Apple Development cert is configured.
+     - **`Xello.entitlements`:** Minimal Hardened Runtime entitlements (`com.apple.security.cs.allow-jit = true`, `com.apple.security.app-sandbox = false`, Library Validation retained). Whenever Hardened Runtime Library Validation is active, `Xello.app` and embedded `Contents/Frameworks/*.dylib`s MUST share the **same Team ID** (local **Apple Development** cert during development; **Developer ID Application + `--timestamp`** at v1.0 release); pure ad-hoc (`-`) signing is strictly a fallback for local non-Hardened-Runtime `Debug` builds when no Apple Development cert is configured.
 
-### 2.2 Complete 15-Module Acyclic Dependency DAG
+### 2.2 Complete 16-Module Acyclic Dependency DAG
 
 ```mermaid
 flowchart TD
@@ -91,8 +91,9 @@ flowchart TD
     GPU_M4["xello-gpu-metal4 (Native Metal 4.1 IGraphicsSystem)"]
     APU["xello-apu (C++23 AUHAL, XMA2, IAudioSystem)"]
     HID["xello-hid (GameController, IInputSystem)"]
+    NET["xello-net (INetworkSystem, Bonjour System Link)"]
     CPU_AOT["xello-cpu-aot (Tier-2 Background AOT Cache)"]
-    CPU_A64["xello-cpu-a64 (Tier-1 ARM64 MAP_JIT Backend)"]
+    CPU_A64["xello-cpu-a64 (Tier-1 ARM64 MAP_JIT Backend + JitCodeWriter)"]
     CPU_HIR["xello-cpu-hir (SSA HIR + Opt Passes)"]
     CPU_PPC["xello-cpu-ppc (Xenon PPC64/VMX128 Frontend)"]
     GPU_UCODE["xello-gpu-ucode (UCODE -> SSA IR -> MSL 4.1)"]
@@ -111,6 +112,7 @@ flowchart TD
     RUNTIME --> GPU_M4
     RUNTIME --> APU
     RUNTIME --> HID
+    RUNTIME --> NET
     RUNTIME --> CPU_AOT
 
     CPU_AOT --> CPU_A64
@@ -127,6 +129,7 @@ flowchart TD
     KERNEL --> GPU_COMMON
     KERNEL --> APU
     KERNEL --> HID
+    KERNEL --> NET
     KERNEL --> MEM
 
     GPU_M4 --> GPU_UCODE
@@ -137,6 +140,7 @@ flowchart TD
     GPU_COMMON --> MEM
 
     APU --> MEM
+    NET --> BASE
     VFS --> BASE
     GPU_COMMON --> BASE
     HID --> BASE
@@ -722,7 +726,7 @@ The Xbox 360 APU outputs **48 kHz 6-channel (5.1) float PCM** in **256-sample (~
   - Supports multi-module loading (`.xex` + game DLLs) and numeric **ordinal dynamic linking** (`ExportResolver`) patching guest thunk slots directly to HLE C++ dispatch entries (`xboxkrnl.exe`, `xam.xex`, `xbdm.xex`).
 - **HLE OS Modules:**
   - **`xboxkrnl.exe`:** Memory (`NtAllocateVirtualMemory`, `NtFreeVirtualMemory`, `MmAllocatePhysicalMemoryEx`, `MmFreePhysicalMemory`, `MmGetPhysicalAddress`, `MmQueryStatistics`, `NtAllocateEncryptedMemory`), Threading/Sync (`ExCreateThread`, `KeWaitForSingleObject`/`MultipleObjects`, `KeDelayExecutionThread`, `KeSetAffinityThread`, `KeInsertQueueApc`, `KeInsertQueueDpc`, spinlocks), Video (`VdInitializeEngines`, `VdInitializeRingBuffer`, `VdSwap`, `VdGetCurrentDisplayMode`), XConfig (`ExGetXConfigSetting`), Crypto (`XeCrypt*`), NT File I/O (`NtCreateFile`/`ReadFile`/`WriteFile`), Audio (`XAudioRegisterRenderDriverClient`).
-  - **`xam.xex`:** `ProfileManager` (up to 4 local profiles, XUIDs, gamerpics, GPD settings, achievements with macOS 27 notification toasts), `ContentManager` (save games, DLC, title updates, XBLA licenses), `XNet*` Winsock/system-link stubs, and native macOS modal/keyboard dialog bridges. Core HLE `xboxkrnl`/`xam` remains **100% clean-room** and boots titles with zero proprietary firmware required, while supporting optional read-only mounting of user-supplied system assets (e.g., `XenonSCLatin.xtt` system font, `FFFE07DF*` avatar/UI PIRS/STFS packages, or opt-in `dash.xex` bring-up testing) without ever requiring or shipping them.
+  - **`xam.xex` & `xello-net`:** `ProfileManager` (up to 4 local profiles, XUIDs, gamerpics, GPD settings, achievements with macOS 27 notification toasts), `ContentManager` (save games, DLC, title updates, XBLA licenses), **42 `NetDll_*` / `XNet*` retail ordinals** (incl. `@26` `NetDll_inet_addr`) routed cleanly through pure C++23 **`INetworkSystem`** (`xello-net` → `MacNetworkSystem` using `Network.framework` + Bonjour `_xello-syslink._udp` System Link LAN discovery, virtual `10.36.x.y` `XnAddr`/`XnKey` registry, QoS, opt-in REST, and `SystemLinkLoopbackBus`), and native macOS modal/keyboard dialog bridges. Core HLE `xboxkrnl`/`xam` remains **100% clean-room** and boots titles with zero proprietary firmware required, while supporting optional read-only mounting of user-supplied system assets (e.g., `XenonSCLatin.xtt` system font, `FFFE07DF*` avatar/UI PIRS/STFS packages, or opt-in `dash.xex` bring-up testing) without ever requiring or shipping them.
   - **`xbdm.xex`:** Xbox Debug Monitor telemetry stubs preventing devkit-instrumented titles from crashing.
 - **Threading, Guest `KPCR`/`KTHREAD`, Fibers, APC/DPC & Sync Objects:**
   - Each guest `XThread` maps **1:1 to a native POSIX/Mach thread** pinned to `QOS_CLASS_USER_INTERACTIVE`.

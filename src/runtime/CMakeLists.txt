@@ -28,4 +28,5 @@ xello_add_library(xello-runtime
     xello::gpu-metal4
     xello::apu
     xello::hid
+    xello::net
 )

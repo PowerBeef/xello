@@ -203,6 +203,7 @@ deprecated_tokens = [
     "import MLXLMCommon",
 ]
 dep_hits: list[str] = []
+jit_wx_re = re.compile(r"\bpthread_jit_write_protect_np\b")
 code_files = walk_files(
     ["include", "src", "app", "shaders"],
     exts={".h", ".hpp", ".c", ".cc", ".cpp", ".mm", ".swift", ".metal"},
@@ -210,6 +211,7 @@ code_files = walk_files(
 for fp in code_files:
     rel = fp.relative_to(repo_root).as_posix()
     stripped = strip_c_comments(fp.read_text(encoding="utf-8", errors="replace"))
+    check_jit_wx = rel.startswith(("include/", "src/")) and rel != "src/cpu/a64/jit_code_writer.cc"
     for idx, line in enumerate(stripped.splitlines(), start=1):
         # Also ignore comment lines inside embedded R"MSL(...)MSL" shader string literals.
         if line.lstrip().startswith("//"):
@@ -217,10 +219,15 @@ for fp in code_files:
         for tok in deprecated_tokens:
             if tok in line:
                 dep_hits.append(f"{rel}:{idx}: forbidden token '{tok}'")
+        if check_jit_wx and jit_wx_re.search(line):
+            dep_hits.append(
+                f"{rel}:{idx}: direct 'pthread_jit_write_protect_np' forbidden outside "
+                "src/cpu/a64/jit_code_writer.cc (use xello::cpu::a64::JitCodeWriter)"
+            )
 if dep_hits:
-    fail(3, "Zero deprecated macOS 27 APIs & swift-mlx", dep_hits)
+    fail(3, "Zero deprecated macOS 27 APIs, swift-mlx & raw JIT W^X", dep_hits)
 else:
-    ok(3, "Zero deprecated macOS 27 APIs & swift-mlx", f"{len(code_files)} files clean")
+    ok(3, "Zero deprecated macOS 27 APIs, swift-mlx & raw JIT W^X", f"{len(code_files)} files clean")
 
 # ---------------------------------------------------------------------------
 # [04/11] Zero hardcoded /Users/ (code + docs) or games/SystemUpdate asset paths

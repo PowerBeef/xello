@@ -28,6 +28,7 @@ final class EmulatorSession {
   let bundledProfilesDir: String?
   let bundledPatchesDir: String?
   let userProfilesDir: String
+  let userPatchOverridesDir: String
 
   // MARK: - Emulation Session & Strict Overlay Mount State
   var sessionState: SessionState = .idle
@@ -165,12 +166,14 @@ final class EmulatorSession {
     bundledProfilesDir: String? = XelloStoragePaths.resolveBundledProfilesDirectory(),
     bundledPatchesDir: String? = XelloStoragePaths.resolveBundledPatchesDirectory(),
     userProfilesDir: String = XelloStoragePaths.userProfilesDirectory.path,
+    userPatchOverridesDir: String = XelloStoragePaths.userPatchOverridesDirectory.path,
     autoStartTelemetry: Bool = true
   ) {
     self.preferences = preferences
     self.bundledProfilesDir = bundledProfilesDir
     self.bundledPatchesDir = bundledPatchesDir
     self.userProfilesDir = userProfilesDir
+    self.userPatchOverridesDir = userPatchOverridesDir
 
     switch probeResult {
     case .success(let caps):
@@ -290,6 +293,7 @@ final class EmulatorSession {
       handle.setRumbleEnabled(preferences.rumbleEnabled, isRuntimeOverride: isRuntime)
       handle.setAotCacheEnabled(preferences.aotCacheEnabled, isRuntimeOverride: isRuntime)
       handle.setShaderCacheEnabled(preferences.shaderCacheEnabled, isRuntimeOverride: isRuntime)
+      handle.setPatchOverridesDir(userPatchOverridesDir)
     }
   }
 }

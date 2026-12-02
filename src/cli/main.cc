@@ -39,6 +39,7 @@
 #include "xello/kernel/xex_headers.h"
 #include "xello/kernel/xex_module.h"
 #include "xello/memory/memory.h"
+#include "xello/net/network_system.h"
 #include "xello/runtime/emulator.h"
 #include "xello/runtime/title_profile.h"
 #include "xello/vfs/disc_image_device.h"
@@ -6918,6 +6919,7 @@ int RunCli(int argc, char* argv[]) {
   xello::gpu::metal4::RegisterMetalFxCVars();
   (void)xello::apu::RegisterApuCVars();
   xello::hid::EnsureHidCVarsRegistered();
+  xello::net::RegisterNetworkCVars();
   (void)xello::runtime::ApplyHostTierDefaults(cvars, xello::runtime::RecommendHostTierDefaults());
 
   // Load config/default.config.toml (if present), then environment variables (XELLO_*).

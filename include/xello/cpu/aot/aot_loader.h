@@ -60,10 +60,9 @@ struct AotLoadResult {
 //
 // Security contract:
 //  - NEVER calls mmap(PROT_EXEC) on .xlaot cache files and NEVER dlopen()s unsigned binaries.
-//  - Allocates a single anonymous MAP_JIT arena (<= 128 MiB), toggles pthread_jit_write_protect_np
-//    EXACTLY ONCE to copy & relocate the audited ARM64 image, flushes icache, flips write-protect
-//    back to execute PERMANENTLY (gameplay_wx_toggles == 0), and publishes entries atomically into
-//    A64CodeCache's indirection table.
+//  - Allocates a single anonymous MAP_JIT arena (<= 128 MiB), writes & flushes the relocated
+//    audited ARM64 image in a single JitCodeWriter W^X shot (gameplay_wx_toggles == 0), and
+//    publishes entries atomically into A64CodeCache's indirection table.
 //  - 4 KiB SMC invalidation clears ONLY affected functions back to Tier-1 JIT resolve_thunk_
 //    without ever toggling MAP_JIT permissions.
 class AotLoader {

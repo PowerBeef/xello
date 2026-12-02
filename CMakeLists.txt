@@ -291,9 +291,10 @@ add_subdirectory(src/gpu/ucode)     # 9.  xello-gpu-ucode
 add_subdirectory(src/gpu/metal4)    # 10. xello-gpu-metal4
 add_subdirectory(src/apu)           # 11. xello-apu
 add_subdirectory(src/hid)           # 12. xello-hid
-add_subdirectory(src/kernel)        # 13. xello-kernel
-add_subdirectory(src/runtime)       # 14. xello-runtime
-add_subdirectory(src/bridge)        # 15. xello-bridge
+add_subdirectory(src/net)           # 13. xello-net
+add_subdirectory(src/kernel)        # 14. xello-kernel
+add_subdirectory(src/runtime)       # 15. xello-runtime
+add_subdirectory(src/bridge)        # 16. xello-bridge
 
 # ==============================================================================
 # Headless CLI & Automated CTest Unit Test Suite

@@ -4,6 +4,7 @@
 import AppKit
 import Foundation
 import UniformTypeIdentifiers
+import XelloBridge
 
 extension EmulatorSession {
   // MARK: - Live Settings Mutators (HIGH-2: All Settings Wired to XelloBridge)
@@ -340,5 +341,102 @@ extension EmulatorSession {
       }
     }
     return bundledProfilesDir ?? userProfilesDir
+  }
+
+  // MARK: - Per-Title Load-Time Patch Overrides
+
+  func loadTitlePatches(forTitleID titleID: UInt32) -> [TitlePatchInfo] {
+    XelloEngineHandle.listTitlePatches(
+      patchesDir: bundledPatchesDir,
+      overridesDir: userPatchOverridesDir,
+      titleID: titleID
+    )
+  }
+
+  @discardableResult
+  func setTitlePatchEnabled(titleID: UInt32, patchName: String, enabled: Bool) -> Bool {
+    XelloEngineHandle.setTitlePatchEnabled(
+      overridesDir: userPatchOverridesDir,
+      titleID: titleID,
+      patchName: patchName,
+      enabled: enabled
+    )
+  }
+
+  @discardableResult
+  func resetTitlePatchOverrides(forTitleID titleID: UInt32) -> Bool {
+    XelloEngineHandle.resetTitlePatchOverrides(
+      overridesDir: userPatchOverridesDir,
+      titleID: titleID
+    )
+  }
+}
+
+nonisolated extension XelloEngineHandle {
+  static func listTitlePatches(
+    patchesDir: String?,
+    overridesDir: String?,
+    titleID: UInt32,
+    maxItems: Int = 128
+  ) -> [TitlePatchInfo] {
+    guard let patchesDir, !patchesDir.isEmpty, titleID != 0, maxItems > 0 else {
+      return []
+    }
+    var rawItems = [XelloTitlePatchInfo](repeating: XelloTitlePatchInfo(), count: maxItems)
+    var count: UInt32 = 0
+    let status: Int32 = patchesDir.withCString { patchesPtr in
+      Self.withOptionalCString(overridesDir) { overridesPtr in
+        rawItems.withUnsafeMutableBufferPointer { bufPtr in
+          guard let base = bufPtr.baseAddress else { return -1 }
+          return xello_patches_list_for_title(
+            patchesPtr,
+            overridesPtr,
+            titleID,
+            base,
+            UInt32(bufPtr.count),
+            &count
+          )
+        }
+      }
+    }
+    guard status == 0, count > 0 else { return [] }
+    let validCount = min(Int(count), rawItems.count)
+    return (0..<validCount).map { idx in
+      let item = rawItems[idx]
+      return TitlePatchInfo(
+        name: Self.extractCString(from: item.name),
+        desc: Self.extractCString(from: item.desc),
+        author: Self.extractCString(from: item.author),
+        sourceFile: Self.extractCString(from: item.source_file),
+        entryCount: item.entry_count,
+        defaultEnabled: item.default_enabled,
+        isEnabled: item.is_enabled,
+        hasUserOverride: item.has_user_override
+      )
+    }
+  }
+
+  @discardableResult
+  static func setTitlePatchEnabled(
+    overridesDir: String,
+    titleID: UInt32,
+    patchName: String,
+    enabled: Bool
+  ) -> Bool {
+    guard !overridesDir.isEmpty, titleID != 0, !patchName.isEmpty else { return false }
+    let status = overridesDir.withCString { dirPtr in
+      patchName.withCString { namePtr in
+        xello_patches_set_enabled(dirPtr, titleID, namePtr, enabled)
+      }
+    }
+    return status == 0
+  }
+
+  @discardableResult
+  static func resetTitlePatchOverrides(overridesDir: String, titleID: UInt32) -> Bool {
+    guard !overridesDir.isEmpty, titleID != 0 else { return false }
+    return overridesDir.withCString { dirPtr in
+      xello_patches_reset_overrides(dirPtr, titleID) == 0
+    }
   }
 }

@@ -5,6 +5,7 @@
 #include "xello/kernel/kernel_state.h"
 #include "xello/kernel/xam.h"
 #include "xello/kernel/xevent.h"
+#include "xello/net/network_system.h"
 
 #include "xam_internal.h"
 
@@ -14,58 +15,190 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <span>
+#include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace xello::kernel::xam {
 
 namespace {
 
-// Standard Winsock / Xbox XNet error & status constants.
-constexpr std::int32_t wsa_enotsock = 10038;
-constexpr std::int32_t wsa_enetdown = 10050;
-constexpr std::int32_t wsa_enetunreach = 10051;
-constexpr std::int32_t wsa_enotconn = 10057;
-constexpr std::int32_t wsa_host_not_found = 11001;
-constexpr std::uint32_t invalid_socket_value = 0xFFFFFFFFU;
+constexpr std::uint32_t max_guest_fd_set = 64U;
+constexpr std::size_t max_guest_io_bytes = 1024U * 1024U;
+constexpr std::size_t max_guest_opt_bytes = 256U;
+constexpr std::uint32_t max_qos_targets = 64U;
 
-// XNET_GET_XNADDR_* status flags.
-constexpr std::uint32_t xnet_get_xnaddr_static = 0x00000004U;
-// XNET_CONNECT_STATUS_* constants (3 = LOST / offline).
-constexpr std::uint32_t xnet_connect_status_lost = 0x00000003U;
-// Loopback IPv4 in network byte order (127.0.0.1).
-constexpr std::uint32_t offline_loopback_ipv4 = 0x7F000001U;
+// Xbox 360 SOCKADDR_IN (16 bytes, big-endian family/port/addr).
+struct GuestSockAddrIn {
+  base::be<std::uint16_t> sin_family;
+  base::be<std::uint16_t> sin_port;
+  base::be<std::uint32_t> sin_addr;
+  std::uint8_t sin_zero[8];
+};
+static_assert(sizeof(GuestSockAddrIn) == 16U);
+static_assert(std::is_standard_layout_v<GuestSockAddrIn>);
+static_assert(std::is_trivially_copyable_v<GuestSockAddrIn>);
 
-// Guest XNQOS header (16 bytes + 0 probe entries in offline mode).
+// Xbox 360 TIMEVAL (8 bytes).
+struct GuestTimeval {
+  base::be<std::int32_t> tv_sec;
+  base::be<std::int32_t> tv_usec;
+};
+static_assert(sizeof(GuestTimeval) == 8U);
+
+// Xbox 360 XNQOSINFO (24 bytes / 0x18).
+struct GuestXnQosInfo {
+  std::uint8_t flags;
+  std::uint8_t reserved;
+  base::be<std::uint16_t> probes_xmit;
+  base::be<std::uint16_t> probes_recv;
+  base::be<std::uint16_t> cb_data;
+  base::be<std::uint32_t> pb_data;
+  base::be<std::uint16_t> rtt_min_ms;
+  base::be<std::uint16_t> rtt_med_ms;
+  base::be<std::uint32_t> up_bits_per_sec;
+  base::be<std::uint32_t> down_bits_per_sec;
+};
+static_assert(sizeof(GuestXnQosInfo) == 0x18U);
+static_assert(std::is_standard_layout_v<GuestXnQosInfo>);
+static_assert(std::is_trivially_copyable_v<GuestXnQosInfo>);
+
+// Xbox 360 XNQOS fixed header (8 bytes; offline empty alloc uses 16 bytes for backward parity).
 struct GuestXnQosHeader {
   base::be<std::uint32_t> probes_count;
   base::be<std::uint32_t> probes_pending;
-  base::be<std::uint32_t> reserved0;
-  base::be<std::uint32_t> reserved1;
 };
-static_assert(sizeof(GuestXnQosHeader) == 16U);
+static_assert(sizeof(GuestXnQosHeader) == 8U);
+
+void SyncLastError(KernelState& ks, std::int32_t err) noexcept {
+  if (XThread* cur = XThread::GetCurrentThread(); cur != nullptr) {
+    cur->set_wsa_last_error(err);
+  }
+  GetXamState(ks).set_wsa_last_error(err);
+}
+
+[[nodiscard]] GuestXnAddr ToGuestXnAddr(const net::XnAddr& src) noexcept {
+  GuestXnAddr dst{};
+  dst.ina = src.ina;
+  dst.ina_online = src.ina_online;
+  dst.port_online = src.port_online;
+  std::memcpy(dst.ab_enet, src.ab_enet.data(), sizeof(dst.ab_enet));
+  std::memcpy(dst.ab_online, src.ab_online.data(), sizeof(dst.ab_online));
+  return dst;
+}
+
+[[nodiscard]] net::XnAddr FromGuestXnAddr(const GuestXnAddr& src) noexcept {
+  net::XnAddr dst{};
+  dst.ina = src.ina.Value();
+  dst.ina_online = src.ina_online.Value();
+  dst.port_online = src.port_online.Value();
+  std::memcpy(dst.ab_enet.data(), src.ab_enet, sizeof(src.ab_enet));
+  std::memcpy(dst.ab_online.data(), src.ab_online, sizeof(src.ab_online));
+  return dst;
+}
+
+[[nodiscard]] GuestXnAddr MakeDefaultOfflineGuestXnAddr() noexcept {
+  GuestXnAddr addr{};
+  addr.ina = net::inaddr_loopback;
+  addr.ina_online = 0U;
+  addr.port_online = 0U;
+  addr.ab_enet[0] = 0x00U;
+  addr.ab_enet[1] = 0x50U;
+  addr.ab_enet[2] = 0xF2U;
+  addr.ab_enet[3] = 0x58U;
+  addr.ab_enet[4] = 0x4DU;
+  addr.ab_enet[5] = 0x01U;
+  return addr;
+}
+
+[[nodiscard]] bool ReadGuestSockAddr(const memory::Memory& mem, std::uint32_t guest_ptr,
+                                     std::int32_t addr_len, net::SocketAddress* out_addr) {
+  if (guest_ptr == 0U || std::cmp_less(addr_len, sizeof(GuestSockAddrIn)) || out_addr == nullptr ||
+      !mem.IsInitialized()) {
+    return false;
+  }
+  GuestSockAddrIn sa{};
+  mem.CopyFromGuest(&sa, guest_ptr, sizeof(sa));
+  out_addr->family = sa.sin_family.Value();
+  out_addr->port = sa.sin_port.Value();
+  out_addr->ipv4 = sa.sin_addr.Value();
+  return true;
+}
+
+void WriteGuestSockAddr(memory::Memory& mem, std::uint32_t guest_ptr, std::uint32_t len_ptr,
+                        const net::SocketAddress& addr) {
+  if (guest_ptr == 0U || !mem.IsInitialized()) {
+    return;
+  }
+  std::uint32_t avail = sizeof(GuestSockAddrIn);
+  if (len_ptr != 0U) {
+    avail = mem.Read<std::uint32_t>(len_ptr);
+    mem.Write<std::uint32_t>(len_ptr, static_cast<std::uint32_t>(sizeof(GuestSockAddrIn)));
+  }
+  GuestSockAddrIn sa{};
+  sa.sin_family = addr.family;
+  sa.sin_port = addr.port;
+  sa.sin_addr = addr.ipv4;
+  const std::size_t copy_bytes = std::min<std::size_t>(avail, sizeof(sa));
+  if (copy_bytes > 0U) {
+    mem.CopyToGuest(guest_ptr, &sa, copy_bytes);
+  }
+}
+
+void ReadGuestFdSet(const memory::Memory& mem, std::uint32_t fd_set_ptr, net::SelectFdSet* out) {
+  out->sockets.clear();
+  if (fd_set_ptr == 0U || !mem.IsInitialized()) {
+    return;
+  }
+  const std::uint32_t count = std::min(mem.Read<std::uint32_t>(fd_set_ptr), max_guest_fd_set);
+  out->sockets.reserve(count);
+  for (std::uint32_t i = 0U; i < count; ++i) {
+    out->sockets.push_back(mem.Read<std::uint32_t>(fd_set_ptr + 4U + (i * 4U)));
+  }
+}
+
+void WriteGuestFdSet(memory::Memory& mem, std::uint32_t fd_set_ptr, const net::SelectFdSet& set) {
+  if (fd_set_ptr == 0U || !mem.IsInitialized()) {
+    return;
+  }
+  const std::uint32_t count =
+      std::min<std::uint32_t>(static_cast<std::uint32_t>(set.sockets.size()), max_guest_fd_set);
+  mem.Write<std::uint32_t>(fd_set_ptr, count);
+  for (std::uint32_t i = 0U; i < count; ++i) {
+    mem.Write<std::uint32_t>(fd_set_ptr + 4U + (i * 4U), set.sockets[i]);
+  }
+}
+
+// ============================================================================
+// Winsock / BSD Socket Ordinals (0x0001..0x0020)
+// ============================================================================
 
 // Ordinal 0x0001 (1): NetDll_WSAStartup(caller, version_req, wsa_data_ptr)
 void NetDll_WSAStartup_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const auto version_req = static_cast<std::uint16_t>(ArgU32(ctx, 1U) & 0xFFFFU);
   const std::uint32_t wsa_data_ptr = ArgGuestAddr(ctx, 2U);
+  const net::INetworkSystem* net = ks.network_system();
+  const bool online_mode = (net != nullptr && net->mode() != net::NetworkMode::kOffline);
 
   if (wsa_data_ptr != 0U && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
     GuestWsaData data{};
     data.version = (version_req != 0U) ? version_req : 0x0202U;
     data.high_version = 0x0202U;
-    constexpr const char* desc = "Xello Offline Winsock 2.2";
-    constexpr const char* status = "Offline";
+    const char* desc = online_mode ? "Xello System Link Winsock 2.2" : "Xello Offline Winsock 2.2";
+    const char* status = online_mode ? "System Link" : "Offline";
     std::memcpy(data.description, desc, std::strlen(desc) + 1U);
     std::memcpy(data.system_status, status, std::strlen(status) + 1U);
-    data.max_sockets = 0U;
-    data.max_udp_dg = 0U;
+    data.max_sockets = online_mode ? 64U : 0U;
+    data.max_udp_dg = online_mode ? 1472U : 0U;
     data.vendor_info_ptr = 0U;
     ks.memory()->CopyToGuest(wsa_data_ptr, &data, sizeof(data));
   }
 
   XamState& xam = GetXamState(ks);
   (void)xam.IncrementWsaRefCount();
-  xam.set_wsa_last_error(0);
+  SyncLastError(ks, 0);
   ReturnU32(ctx, x_error_success);
 }
 
@@ -73,79 +206,462 @@ void NetDll_WSAStartup_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 void NetDll_WSACleanup_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   XamState& xam = GetXamState(ks);
   (void)xam.DecrementWsaRefCount();
-  xam.set_wsa_last_error(0);
+  SyncLastError(ks, 0);
   ReturnU32(ctx, x_error_success);
 }
 
 // Ordinal 0x0003 (3): NetDll_socket(caller, af, type, protocol)
 void NetDll_socket_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
-  GetXamState(ks).set_wsa_last_error(wsa_enetdown);
-  ReturnU32(ctx, invalid_socket_value);
+  const std::int32_t af = ArgS32(ctx, 1U);
+  const std::int32_t type = ArgS32(ctx, 2U);
+  const std::int32_t protocol = ArgS32(ctx, 3U);
+
+  if (net::INetworkSystem* net = ks.network_system(); net != nullptr) {
+    const std::uint32_t sock = net->Socket(af, type, protocol);
+    SyncLastError(ks, net->GetLastError());
+    ReturnU32(ctx, sock);
+    return;
+  }
+  SyncLastError(ks, net::wsa_enetdown);
+  ReturnU32(ctx, net::invalid_socket);
 }
 
 // Ordinal 0x0004 (4): NetDll_closesocket(caller, sock)
 void NetDll_closesocket_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t sock = ArgU32(ctx, 1U);
-  if (sock == invalid_socket_value) {
-    GetXamState(ks).set_wsa_last_error(wsa_enotsock);
-    ReturnS32(ctx, -1);
+  if (net::INetworkSystem* net = ks.network_system(); net != nullptr) {
+    const std::int32_t rc = net->CloseSocket(sock);
+    SyncLastError(ks, net->GetLastError());
+    ReturnS32(ctx, rc);
     return;
   }
-  GetXamState(ks).set_wsa_last_error(0);
+  if (sock == net::invalid_socket) {
+    SyncLastError(ks, net::wsa_enotsock);
+    ReturnS32(ctx, net::socket_error);
+    return;
+  }
+  SyncLastError(ks, 0);
   ReturnU32(ctx, x_error_success);
+}
+
+// Ordinal 0x0005 (5): NetDll_shutdown(caller, sock, how)
+void NetDll_shutdown_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t sock = ArgU32(ctx, 1U);
+  const std::int32_t how = ArgS32(ctx, 2U);
+  if (net::INetworkSystem* net = ks.network_system(); net != nullptr) {
+    const std::int32_t rc = net->ShutdownSocket(sock, how);
+    SyncLastError(ks, net->GetLastError());
+    ReturnS32(ctx, rc);
+    return;
+  }
+  SyncLastError(ks, net::wsa_enotsock);
+  ReturnS32(ctx, net::socket_error);
 }
 
 // Ordinal 0x0006 (6): NetDll_ioctlsocket(caller, sock, cmd, argp)
 void NetDll_ioctlsocket_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
-  GetXamState(ks).set_wsa_last_error(wsa_enotsock);
-  ReturnS32(ctx, -1);
+  const std::uint32_t sock = ArgU32(ctx, 1U);
+  const std::uint32_t cmd = ArgU32(ctx, 2U);
+  const std::uint32_t arg_ptr = ArgGuestAddr(ctx, 3U);
+
+  if (net::INetworkSystem* net = ks.network_system();
+      net != nullptr && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
+    if (arg_ptr == 0U) {
+      SyncLastError(ks, net::wsa_efault);
+      ReturnS32(ctx, net::socket_error);
+      return;
+    }
+    auto arg_val = ks.memory()->Read<std::uint32_t>(arg_ptr);
+    const std::int32_t rc = net->IoctlSocket(sock, cmd, &arg_val);
+    if (rc == 0) {
+      ks.memory()->Write<std::uint32_t>(arg_ptr, arg_val);
+    }
+    SyncLastError(ks, net->GetLastError());
+    ReturnS32(ctx, rc);
+    return;
+  }
+  SyncLastError(ks, net::wsa_enotsock);
+  ReturnS32(ctx, net::socket_error);
 }
 
 // Ordinal 0x0007 (7): NetDll_setsockopt(caller, sock, level, optname, optval, optlen)
 void NetDll_setsockopt_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
-  GetXamState(ks).set_wsa_last_error(wsa_enotsock);
-  ReturnS32(ctx, -1);
+  const std::uint32_t sock = ArgU32(ctx, 1U);
+  const std::int32_t level = ArgS32(ctx, 2U);
+  const std::int32_t optname = ArgS32(ctx, 3U);
+  const std::uint32_t optval_ptr = ArgGuestAddr(ctx, 4U);
+  const std::int32_t optlen = ArgS32(ctx, 5U);
+
+  if (net::INetworkSystem* net = ks.network_system();
+      net != nullptr && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
+    if (optlen < 0 || (optlen > 0 && optval_ptr == 0U)) {
+      SyncLastError(ks, net::wsa_efault);
+      ReturnS32(ctx, net::socket_error);
+      return;
+    }
+    std::vector<std::uint8_t> host_opt;
+    if (optlen == 4) {
+      const auto host_u32 = ks.memory()->Read<std::uint32_t>(optval_ptr);
+      host_opt.resize(sizeof(host_u32));
+      std::memcpy(host_opt.data(), &host_u32, sizeof(host_u32));
+    } else if (optlen > 0) {
+      const std::size_t clamped = std::min<std::size_t>(optlen, max_guest_opt_bytes);
+      host_opt.resize(clamped);
+      ks.memory()->CopyFromGuest(host_opt.data(), optval_ptr, clamped);
+    }
+    const std::int32_t rc = net->SetSockOpt(sock, level, optname, host_opt);
+    SyncLastError(ks, net->GetLastError());
+    ReturnS32(ctx, rc);
+    return;
+  }
+  SyncLastError(ks, net::wsa_enotsock);
+  ReturnS32(ctx, net::socket_error);
+}
+
+// Ordinal 0x0008 (8): NetDll_getsockopt(caller, sock, level, optname, optval, optlen_ptr)
+void NetDll_getsockopt_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t sock = ArgU32(ctx, 1U);
+  const std::int32_t level = ArgS32(ctx, 2U);
+  const std::int32_t optname = ArgS32(ctx, 3U);
+  const std::uint32_t optval_ptr = ArgGuestAddr(ctx, 4U);
+  const std::uint32_t optlen_ptr = ArgGuestAddr(ctx, 5U);
+
+  if (net::INetworkSystem* net = ks.network_system();
+      net != nullptr && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
+    if (optval_ptr == 0U || optlen_ptr == 0U) {
+      SyncLastError(ks, net::wsa_efault);
+      ReturnS32(ctx, net::socket_error);
+      return;
+    }
+    const auto guest_len = ks.memory()->Read<std::uint32_t>(optlen_ptr);
+    std::uint32_t host_len = std::min<std::uint32_t>(guest_len, max_guest_opt_bytes);
+    std::vector<std::uint8_t> host_opt(host_len, 0U);
+    const std::int32_t rc = net->GetSockOpt(sock, level, optname, host_opt, &host_len);
+    if (rc == 0) {
+      if (host_len == 4U) {
+        std::uint32_t host_u32 = 0U;
+        std::memcpy(&host_u32, host_opt.data(), sizeof(host_u32));
+        ks.memory()->Write<std::uint32_t>(optval_ptr, host_u32);
+      } else if (host_len > 0U) {
+        ks.memory()->CopyToGuest(optval_ptr, host_opt.data(), host_len);
+      }
+      ks.memory()->Write<std::uint32_t>(optlen_ptr, host_len);
+    }
+    SyncLastError(ks, net->GetLastError());
+    ReturnS32(ctx, rc);
+    return;
+  }
+  SyncLastError(ks, net::wsa_enotsock);
+  ReturnS32(ctx, net::socket_error);
+}
+
+// Ordinal 0x0009 (9): NetDll_getsockname(caller, sock, name_ptr, namelen_ptr)
+void NetDll_getsockname_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t sock = ArgU32(ctx, 1U);
+  const std::uint32_t name_ptr = ArgGuestAddr(ctx, 2U);
+  const std::uint32_t namelen_ptr = ArgGuestAddr(ctx, 3U);
+
+  if (net::INetworkSystem* net = ks.network_system();
+      net != nullptr && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
+    if (name_ptr == 0U || namelen_ptr == 0U) {
+      SyncLastError(ks, net::wsa_efault);
+      ReturnS32(ctx, net::socket_error);
+      return;
+    }
+    net::SocketAddress addr{};
+    const std::int32_t rc = net->GetSockName(sock, &addr);
+    if (rc == 0) {
+      WriteGuestSockAddr(*ks.memory(), name_ptr, namelen_ptr, addr);
+    }
+    SyncLastError(ks, net->GetLastError());
+    ReturnS32(ctx, rc);
+    return;
+  }
+  SyncLastError(ks, net::wsa_enotsock);
+  ReturnS32(ctx, net::socket_error);
 }
 
 // Ordinal 0x000B (11): NetDll_bind(caller, sock, addr, addrlen)
 void NetDll_bind_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
-  GetXamState(ks).set_wsa_last_error(wsa_enetdown);
-  ReturnS32(ctx, -1);
+  const std::uint32_t sock = ArgU32(ctx, 1U);
+  const std::uint32_t addr_ptr = ArgGuestAddr(ctx, 2U);
+  const std::int32_t addr_len = ArgS32(ctx, 3U);
+
+  if (net::INetworkSystem* net = ks.network_system();
+      net != nullptr && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
+    net::SocketAddress addr{};
+    if (!ReadGuestSockAddr(*ks.memory(), addr_ptr, addr_len, &addr)) {
+      SyncLastError(ks, net::wsa_efault);
+      ReturnS32(ctx, net::socket_error);
+      return;
+    }
+    const std::int32_t rc = net->Bind(sock, addr);
+    SyncLastError(ks, net->GetLastError());
+    ReturnS32(ctx, rc);
+    return;
+  }
+  SyncLastError(ks, net::wsa_enetdown);
+  ReturnS32(ctx, net::socket_error);
 }
 
 // Ordinal 0x000C (12): NetDll_connect(caller, sock, addr, addrlen)
 void NetDll_connect_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
-  GetXamState(ks).set_wsa_last_error(wsa_enetunreach);
-  ReturnS32(ctx, -1);
+  const std::uint32_t sock = ArgU32(ctx, 1U);
+  const std::uint32_t addr_ptr = ArgGuestAddr(ctx, 2U);
+  const std::int32_t addr_len = ArgS32(ctx, 3U);
+
+  if (net::INetworkSystem* net = ks.network_system();
+      net != nullptr && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
+    net::SocketAddress addr{};
+    if (!ReadGuestSockAddr(*ks.memory(), addr_ptr, addr_len, &addr)) {
+      SyncLastError(ks, net::wsa_efault);
+      ReturnS32(ctx, net::socket_error);
+      return;
+    }
+    const std::int32_t rc = net->Connect(sock, addr);
+    SyncLastError(ks, net->GetLastError());
+    ReturnS32(ctx, rc);
+    return;
+  }
+  SyncLastError(ks, net::wsa_enetunreach);
+  ReturnS32(ctx, net::socket_error);
+}
+
+// Ordinal 0x000D (13): NetDll_listen(caller, sock, backlog)
+void NetDll_listen_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t sock = ArgU32(ctx, 1U);
+  const std::int32_t backlog = ArgS32(ctx, 2U);
+  if (net::INetworkSystem* net = ks.network_system(); net != nullptr) {
+    const std::int32_t rc = net->Listen(sock, backlog);
+    SyncLastError(ks, net->GetLastError());
+    ReturnS32(ctx, rc);
+    return;
+  }
+  SyncLastError(ks, net::wsa_enetdown);
+  ReturnS32(ctx, net::socket_error);
+}
+
+// Ordinal 0x000E (14): NetDll_accept(caller, sock, addr_ptr, addrlen_ptr)
+void NetDll_accept_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t sock = ArgU32(ctx, 1U);
+  const std::uint32_t addr_ptr = ArgGuestAddr(ctx, 2U);
+  const std::uint32_t addrlen_ptr = ArgGuestAddr(ctx, 3U);
+
+  if (net::INetworkSystem* net = ks.network_system(); net != nullptr) {
+    net::SocketAddress peer_addr{};
+    const std::uint32_t accepted = net->Accept(sock, &peer_addr);
+    if (accepted != net::invalid_socket && addr_ptr != 0U && ks.memory() != nullptr &&
+        ks.memory()->IsInitialized()) {
+      WriteGuestSockAddr(*ks.memory(), addr_ptr, addrlen_ptr, peer_addr);
+    }
+    SyncLastError(ks, net->GetLastError());
+    ReturnU32(ctx, accepted);
+    return;
+  }
+  SyncLastError(ks, net::wsa_enotsock);
+  ReturnU32(ctx, net::invalid_socket);
 }
 
 // Ordinal 0x000F (15): NetDll_select(caller, nfds, readfds, writefds, exceptfds, timeout)
 void NetDll_select_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t readfds_ptr = ArgGuestAddr(ctx, 2U);
+  const std::uint32_t writefds_ptr = ArgGuestAddr(ctx, 3U);
+  const std::uint32_t exceptfds_ptr = ArgGuestAddr(ctx, 4U);
+  const std::uint32_t timeout_ptr = ArgGuestAddr(ctx, 5U);
+
+  if (net::INetworkSystem* net = ks.network_system();
+      net != nullptr && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
+    net::SelectFdSet read_set{};
+    net::SelectFdSet write_set{};
+    net::SelectFdSet except_set{};
+    if (readfds_ptr != 0U) {
+      ReadGuestFdSet(*ks.memory(), readfds_ptr, &read_set);
+    }
+    if (writefds_ptr != 0U) {
+      ReadGuestFdSet(*ks.memory(), writefds_ptr, &write_set);
+    }
+    if (exceptfds_ptr != 0U) {
+      ReadGuestFdSet(*ks.memory(), exceptfds_ptr, &except_set);
+    }
+
+    std::int64_t timeout_us = -1;
+    if (timeout_ptr != 0U) {
+      GuestTimeval tv{};
+      ks.memory()->CopyFromGuest(&tv, timeout_ptr, sizeof(tv));
+      const std::int64_t sec = std::max<std::int64_t>(tv.tv_sec.Value(), 0);
+      const std::int64_t usec = std::max<std::int64_t>(tv.tv_usec.Value(), 0);
+      timeout_us = (sec * 1'000'000LL) + usec;
+    }
+
+    const std::int32_t rc = net->Select((readfds_ptr != 0U) ? &read_set : nullptr,
+                                        (writefds_ptr != 0U) ? &write_set : nullptr,
+                                        (exceptfds_ptr != 0U) ? &except_set : nullptr, timeout_us);
+    if (readfds_ptr != 0U) {
+      WriteGuestFdSet(*ks.memory(), readfds_ptr, read_set);
+    }
+    if (writefds_ptr != 0U) {
+      WriteGuestFdSet(*ks.memory(), writefds_ptr, write_set);
+    }
+    if (exceptfds_ptr != 0U) {
+      WriteGuestFdSet(*ks.memory(), exceptfds_ptr, except_set);
+    }
+    SyncLastError(ks, net->GetLastError());
+    ReturnS32(ctx, rc);
+    return;
+  }
+
   if (ks.memory() != nullptr && ks.memory()->IsInitialized()) {
-    for (const std::uint32_t arg_idx : {2U, 3U, 4U}) {
-      const std::uint32_t fd_set_ptr = ArgGuestAddr(ctx, arg_idx);
+    for (const std::uint32_t fd_set_ptr : {readfds_ptr, writefds_ptr, exceptfds_ptr}) {
       if (fd_set_ptr != 0U) {
         ks.memory()->Write<std::uint32_t>(fd_set_ptr, 0U);
       }
     }
   }
-  GetXamState(ks).set_wsa_last_error(0);
+  SyncLastError(ks, 0);
   ReturnU32(ctx, 0U);
 }
 
 // Ordinal 0x0012 (18): NetDll_recv(caller, sock, buf, len, flags)
 void NetDll_recv_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
-  GetXamState(ks).set_wsa_last_error(wsa_enotconn);
-  ReturnS32(ctx, -1);
+  const std::uint32_t sock = ArgU32(ctx, 1U);
+  const std::uint32_t buf_ptr = ArgGuestAddr(ctx, 2U);
+  const std::int32_t len = ArgS32(ctx, 3U);
+  const std::int32_t flags = ArgS32(ctx, 4U);
+
+  if (net::INetworkSystem* net = ks.network_system();
+      net != nullptr && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
+    if (len < 0 || (len > 0 && buf_ptr == 0U)) {
+      SyncLastError(ks, net::wsa_efault);
+      ReturnS32(ctx, net::socket_error);
+      return;
+    }
+    const std::size_t clamped = std::min<std::size_t>(len, max_guest_io_bytes);
+    std::vector<std::uint8_t> host_buf(clamped);
+    const std::int32_t rc = net->Recv(sock, host_buf, flags);
+    if (rc > 0) {
+      ks.memory()->CopyToGuest(buf_ptr, host_buf.data(), static_cast<std::size_t>(rc));
+    }
+    SyncLastError(ks, net->GetLastError());
+    ReturnS32(ctx, rc);
+    return;
+  }
+  SyncLastError(ks, net::wsa_enotconn);
+  ReturnS32(ctx, net::socket_error);
+}
+
+// Ordinal 0x0014 (20): NetDll_recvfrom(caller, sock, buf, len, flags, from_ptr, fromlen_ptr)
+void NetDll_recvfrom_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t sock = ArgU32(ctx, 1U);
+  const std::uint32_t buf_ptr = ArgGuestAddr(ctx, 2U);
+  const std::int32_t len = ArgS32(ctx, 3U);
+  const std::int32_t flags = ArgS32(ctx, 4U);
+  const std::uint32_t from_ptr = ArgGuestAddr(ctx, 5U);
+  const std::uint32_t fromlen_ptr = ArgGuestAddr(ctx, 6U);
+
+  if (net::INetworkSystem* net = ks.network_system();
+      net != nullptr && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
+    if (len < 0 || (len > 0 && buf_ptr == 0U)) {
+      SyncLastError(ks, net::wsa_efault);
+      ReturnS32(ctx, net::socket_error);
+      return;
+    }
+    const std::size_t clamped = std::min<std::size_t>(len, max_guest_io_bytes);
+    std::vector<std::uint8_t> host_buf(clamped);
+    net::SocketAddress from_addr{};
+    const std::int32_t rc =
+        net->RecvFrom(sock, host_buf, flags, (from_ptr != 0U) ? &from_addr : nullptr);
+    if (rc >= 0) {
+      if (rc > 0) {
+        ks.memory()->CopyToGuest(buf_ptr, host_buf.data(), static_cast<std::size_t>(rc));
+      }
+      if (from_ptr != 0U) {
+        WriteGuestSockAddr(*ks.memory(), from_ptr, fromlen_ptr, from_addr);
+      }
+    }
+    SyncLastError(ks, net->GetLastError());
+    ReturnS32(ctx, rc);
+    return;
+  }
+  SyncLastError(ks, net::wsa_enotconn);
+  ReturnS32(ctx, net::socket_error);
 }
 
 // Ordinal 0x0016 (22): NetDll_send(caller, sock, buf, len, flags)
 void NetDll_send_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
-  GetXamState(ks).set_wsa_last_error(wsa_enotconn);
-  ReturnS32(ctx, -1);
+  const std::uint32_t sock = ArgU32(ctx, 1U);
+  const std::uint32_t buf_ptr = ArgGuestAddr(ctx, 2U);
+  const std::int32_t len = ArgS32(ctx, 3U);
+  const std::int32_t flags = ArgS32(ctx, 4U);
+
+  if (net::INetworkSystem* net = ks.network_system();
+      net != nullptr && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
+    if (len < 0 || (len > 0 && buf_ptr == 0U)) {
+      SyncLastError(ks, net::wsa_efault);
+      ReturnS32(ctx, net::socket_error);
+      return;
+    }
+    const std::size_t clamped = std::min<std::size_t>(len, max_guest_io_bytes);
+    std::vector<std::uint8_t> host_buf(clamped);
+    if (clamped > 0U) {
+      ks.memory()->CopyFromGuest(host_buf.data(), buf_ptr, clamped);
+    }
+    const std::int32_t rc = net->Send(sock, host_buf, flags);
+    SyncLastError(ks, net->GetLastError());
+    ReturnS32(ctx, rc);
+    return;
+  }
+  SyncLastError(ks, net::wsa_enotconn);
+  ReturnS32(ctx, net::socket_error);
 }
 
-// Ordinal 0x001B (27): NetDll_WSAGetLastError()
+// Ordinal 0x0018 (24): NetDll_sendto(caller, sock, buf, len, flags, to_ptr, tolen)
+void NetDll_sendto_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t sock = ArgU32(ctx, 1U);
+  const std::uint32_t buf_ptr = ArgGuestAddr(ctx, 2U);
+  const std::int32_t len = ArgS32(ctx, 3U);
+  const std::int32_t flags = ArgS32(ctx, 4U);
+  const std::uint32_t to_ptr = ArgGuestAddr(ctx, 5U);
+  const std::int32_t to_len = ArgS32(ctx, 6U);
+
+  if (net::INetworkSystem* net = ks.network_system();
+      net != nullptr && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
+    if (len < 0 || (len > 0 && buf_ptr == 0U)) {
+      SyncLastError(ks, net::wsa_efault);
+      ReturnS32(ctx, net::socket_error);
+      return;
+    }
+    net::SocketAddress to_addr{};
+    if (!ReadGuestSockAddr(*ks.memory(), to_ptr, to_len, &to_addr)) {
+      SyncLastError(ks, net::wsa_efault);
+      ReturnS32(ctx, net::socket_error);
+      return;
+    }
+    const std::size_t clamped = std::min<std::size_t>(len, max_guest_io_bytes);
+    std::vector<std::uint8_t> host_buf(clamped);
+    if (clamped > 0U) {
+      ks.memory()->CopyFromGuest(host_buf.data(), buf_ptr, clamped);
+    }
+    const std::int32_t rc = net->SendTo(sock, host_buf, flags, to_addr);
+    SyncLastError(ks, net->GetLastError());
+    ReturnS32(ctx, rc);
+    return;
+  }
+  SyncLastError(ks, net::wsa_enotconn);
+  ReturnS32(ctx, net::socket_error);
+}
+
+// Ordinal 0x001A (26): NetDll_inet_addr(cp) — NO caller argument on Xbox 360 ABI!
+void NetDll_inet_addr_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t cp_ptr = ArgGuestAddr(ctx, 0U);
+  if (cp_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
+    ReturnU32(ctx, net::inaddr_none);
+    return;
+  }
+  const std::string addr_str = ReadGuestString(*ks.memory(), cp_ptr, 64U);
+  ReturnU32(ctx, net::ParseIpv4Address(addr_str));
+}
+
+// Ordinal 0x001B (27): NetDll_WSAGetLastError() — NO caller argument!
 void NetDll_WSAGetLastError_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   if (const XThread* cur = XThread::GetCurrentThread(); cur != nullptr) {
     ReturnS32(ctx, cur->wsa_last_error());
@@ -154,25 +670,103 @@ void NetDll_WSAGetLastError_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   ReturnS32(ctx, GetXamState(ks).wsa_last_error());
 }
 
-// Ordinal 0x001C (28): NetDll_WSASetLastError(error_code)
+// Ordinal 0x001C (28): NetDll_WSASetLastError(error_code) — NO caller argument!
 void NetDll_WSASetLastError_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::int32_t err = ArgS32(ctx, 0U);
-  if (XThread* cur = XThread::GetCurrentThread(); cur != nullptr) {
-    cur->set_wsa_last_error(err);
+  if (net::INetworkSystem* net = ks.network_system(); net != nullptr) {
+    net->SetLastError(err);
   }
-  GetXamState(ks).set_wsa_last_error(err);
+  SyncLastError(ks, err);
   ReturnU32(ctx, x_error_success);
 }
+
+// Ordinal 0x001D (29): NetDll_WSACreateEvent() — NO caller argument!
+void NetDll_WSACreateEvent_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  auto ev = MakeObject<XEvent>(&ks);
+  if (!ev->Initialize(EventType::kNotificationEvent, /*initial_state=*/false)) {
+    SyncLastError(ks, net::wsa_enobufs);
+    ReturnU32(ctx, 0U);
+    return;
+  }
+  std::uint32_t handle = x_invalid_handle_value;
+  if (ks.object_table().AddHandle(ev, &handle) != x_status_success) {
+    SyncLastError(ks, net::wsa_enobufs);
+    ReturnU32(ctx, 0U);
+    return;
+  }
+  SyncLastError(ks, 0);
+  ReturnU32(ctx, handle);
+}
+
+// Ordinal 0x001E (30): NetDll_WSACloseEvent(hEvent) — NO caller argument!
+void NetDll_WSACloseEvent_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t handle = ArgU32(ctx, 0U);
+  if (handle == 0U || handle == x_invalid_handle_value) {
+    SyncLastError(ks, static_cast<std::int32_t>(x_error_invalid_handle));
+    ReturnBool(ctx, false);
+    return;
+  }
+  const ObjectRef<XEvent> ev = ks.object_table().LookupObject<XEvent>(handle);
+  if (!ev || ks.object_table().RemoveHandle(handle) != x_status_success) {
+    SyncLastError(ks, static_cast<std::int32_t>(x_error_invalid_handle));
+    ReturnBool(ctx, false);
+    return;
+  }
+  SyncLastError(ks, 0);
+  ReturnBool(ctx, true);
+}
+
+// Ordinal 0x001F (31): NetDll_WSASetEvent(hEvent) — NO caller argument!
+void NetDll_WSASetEvent_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t handle = ArgU32(ctx, 0U);
+  if (ObjectRef<XEvent> ev = ks.object_table().LookupObject<XEvent>(handle); ev) {
+    (void)ev->Set();
+    SyncLastError(ks, 0);
+    ReturnBool(ctx, true);
+    return;
+  }
+  SyncLastError(ks, static_cast<std::int32_t>(x_error_invalid_handle));
+  ReturnBool(ctx, false);
+}
+
+// Ordinal 0x0020 (32): NetDll_WSAResetEvent(hEvent) — NO caller argument!
+void NetDll_WSAResetEvent_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t handle = ArgU32(ctx, 0U);
+  if (ObjectRef<XEvent> ev = ks.object_table().LookupObject<XEvent>(handle); ev) {
+    (void)ev->Reset();
+    SyncLastError(ks, 0);
+    ReturnBool(ctx, true);
+    return;
+  }
+  SyncLastError(ks, static_cast<std::int32_t>(x_error_invalid_handle));
+  ReturnBool(ctx, false);
+}
+
+// ============================================================================
+// XNet / System Link Ordinals (0x0033..0x004B)
+// ============================================================================
 
 // Ordinal 0x0033 (51): NetDll_XNetStartup(caller, params_ptr)
 void NetDll_XNetStartup_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   (void)GetXamState(ks).IncrementXNetRefCount();
+  if (net::INetworkSystem* net = ks.network_system(); net != nullptr) {
+    const std::uint32_t rc = net->XNetStartup();
+    SyncLastError(ks, net->GetLastError());
+    ReturnU32(ctx, rc);
+    return;
+  }
   ReturnU32(ctx, x_error_success);
 }
 
 // Ordinal 0x0034 (52): NetDll_XNetCleanup(caller)
 void NetDll_XNetCleanup_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   (void)GetXamState(ks).DecrementXNetRefCount();
+  if (net::INetworkSystem* net = ks.network_system(); net != nullptr) {
+    const std::uint32_t rc = net->XNetCleanup();
+    SyncLastError(ks, net->GetLastError());
+    ReturnU32(ctx, rc);
+    return;
+  }
   ReturnU32(ctx, x_error_success);
 }
 
@@ -197,62 +791,323 @@ void NetDll_XNetRandom_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   ReturnU32(ctx, x_error_success);
 }
 
+// Ordinal 0x0036 (54): NetDll_XNetCreateKey(caller, pxnkid, pxnkey)
+void NetDll_XNetCreateKey_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t xnkid_ptr = ArgGuestAddr(ctx, 1U);
+  const std::uint32_t xnkey_ptr = ArgGuestAddr(ctx, 2U);
+
+  if (xnkid_ptr == 0U || xnkey_ptr == 0U || ks.memory() == nullptr ||
+      !ks.memory()->IsInitialized()) {
+    SyncLastError(ks, net::wsa_efault);
+    ReturnU32(ctx, static_cast<std::uint32_t>(net::wsa_efault));
+    return;
+  }
+
+  net::XnKid kid{};
+  net::XnKey key{};
+  if (net::INetworkSystem* net = ks.network_system(); net != nullptr) {
+    const std::uint32_t rc = net->CreateKey(&kid, &key);
+    SyncLastError(ks, net->GetLastError());
+    if (rc != 0U) {
+      ReturnU32(ctx, rc);
+      return;
+    }
+  } else {
+    ::arc4random_buf(kid.data(), kid.size());
+    kid[0] = static_cast<std::uint8_t>((kid[0] & 0x0FU) | 0x80U);
+    ::arc4random_buf(key.data(), key.size());
+    SyncLastError(ks, 0);
+  }
+
+  ks.memory()->CopyToGuest(xnkid_ptr, kid.data(), kid.size());
+  ks.memory()->CopyToGuest(xnkey_ptr, key.data(), key.size());
+  ReturnU32(ctx, x_error_success);
+}
+
+// Ordinal 0x0037 (55): NetDll_XNetRegisterKey(caller, pxnkid, pxnkey)
+void NetDll_XNetRegisterKey_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t xnkid_ptr = ArgGuestAddr(ctx, 1U);
+  const std::uint32_t xnkey_ptr = ArgGuestAddr(ctx, 2U);
+
+  if (xnkid_ptr == 0U || xnkey_ptr == 0U || ks.memory() == nullptr ||
+      !ks.memory()->IsInitialized()) {
+    SyncLastError(ks, net::wsa_efault);
+    ReturnU32(ctx, static_cast<std::uint32_t>(net::wsa_efault));
+    return;
+  }
+
+  net::XnKid kid{};
+  net::XnKey key{};
+  ks.memory()->CopyFromGuest(kid.data(), xnkid_ptr, kid.size());
+  ks.memory()->CopyFromGuest(key.data(), xnkey_ptr, key.size());
+
+  if (net::INetworkSystem* net = ks.network_system(); net != nullptr) {
+    const std::uint32_t rc = net->RegisterKey(kid, key);
+    SyncLastError(ks, net->GetLastError());
+    ReturnU32(ctx, rc);
+    return;
+  }
+  SyncLastError(ks, 0);
+  ReturnU32(ctx, x_error_success);
+}
+
+// Ordinal 0x0038 (56): NetDll_XNetUnregisterKey(caller, pxnkid)
+void NetDll_XNetUnregisterKey_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t xnkid_ptr = ArgGuestAddr(ctx, 1U);
+  if (xnkid_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
+    SyncLastError(ks, net::wsa_efault);
+    ReturnU32(ctx, static_cast<std::uint32_t>(net::wsa_efault));
+    return;
+  }
+
+  net::XnKid kid{};
+  ks.memory()->CopyFromGuest(kid.data(), xnkid_ptr, kid.size());
+
+  if (net::INetworkSystem* net = ks.network_system(); net != nullptr) {
+    const std::uint32_t rc = net->UnregisterKey(kid);
+    SyncLastError(ks, net->GetLastError());
+    ReturnU32(ctx, rc);
+    return;
+  }
+  SyncLastError(ks, 0);
+  ReturnU32(ctx, x_error_success);
+}
+
+// Ordinal 0x0039 (57): NetDll_XNetXnAddrToInAddr(caller, pxna, pxnkid, pina)
+void NetDll_XNetXnAddrToInAddr_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t xna_ptr = ArgGuestAddr(ctx, 1U);
+  const std::uint32_t xnkid_ptr = ArgGuestAddr(ctx, 2U);
+  const std::uint32_t out_ina_ptr = ArgGuestAddr(ctx, 3U);
+
+  if (xna_ptr == 0U || out_ina_ptr == 0U || ks.memory() == nullptr ||
+      !ks.memory()->IsInitialized()) {
+    SyncLastError(ks, net::wsa_efault);
+    ReturnU32(ctx, static_cast<std::uint32_t>(net::wsa_efault));
+    return;
+  }
+
+  GuestXnAddr guest_xna{};
+  ks.memory()->CopyFromGuest(&guest_xna, xna_ptr, sizeof(guest_xna));
+  net::XnKid kid{};
+  if (xnkid_ptr != 0U) {
+    ks.memory()->CopyFromGuest(kid.data(), xnkid_ptr, kid.size());
+  }
+
+  if (net::INetworkSystem* net = ks.network_system(); net != nullptr) {
+    std::uint32_t in_addr = 0U;
+    const std::uint32_t rc = net->XnAddrToInAddr(FromGuestXnAddr(guest_xna), kid, &in_addr);
+    if (rc == 0U) {
+      ks.memory()->Write<std::uint32_t>(out_ina_ptr, in_addr);
+    }
+    SyncLastError(ks, net->GetLastError());
+    ReturnU32(ctx, rc);
+    return;
+  }
+
+  if (guest_xna.ina.Value() == net::inaddr_loopback) {
+    ks.memory()->Write<std::uint32_t>(out_ina_ptr, net::inaddr_loopback);
+    SyncLastError(ks, 0);
+    ReturnU32(ctx, x_error_success);
+    return;
+  }
+  SyncLastError(ks, net::wsa_enetdown);
+  ReturnU32(ctx, static_cast<std::uint32_t>(net::wsa_enetdown));
+}
+
 // Ordinal 0x003C (60): NetDll_XNetInAddrToXnAddr(caller, in_addr, out_xnaddr_ptr, out_xnkid_ptr)
 void NetDll_XNetInAddrToXnAddr_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t in_addr = ArgU32(ctx, 1U);
   const std::uint32_t out_xnaddr_ptr = ArgGuestAddr(ctx, 2U);
   const std::uint32_t out_xnkid_ptr = ArgGuestAddr(ctx, 3U);
 
-  if (in_addr == offline_loopback_ipv4 && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
+  if (const net::INetworkSystem* net = ks.network_system();
+      net != nullptr && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
+    net::XnAddr xnaddr{};
+    net::XnKid kid{};
+    const std::uint32_t rc = net->InAddrToXnAddr(in_addr, &xnaddr, &kid);
+    if (rc == 0U) {
+      if (out_xnaddr_ptr != 0U) {
+        const GuestXnAddr guest_addr = ToGuestXnAddr(xnaddr);
+        ks.memory()->CopyToGuest(out_xnaddr_ptr, &guest_addr, sizeof(guest_addr));
+      }
+      if (out_xnkid_ptr != 0U) {
+        ks.memory()->CopyToGuest(out_xnkid_ptr, kid.data(), kid.size());
+      }
+    }
+    SyncLastError(ks, net->GetLastError());
+    ReturnU32(ctx, rc);
+    return;
+  }
+
+  if (in_addr == net::inaddr_loopback && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
     if (out_xnaddr_ptr != 0U) {
-      GuestXnAddr addr{};
-      addr.ina = offline_loopback_ipv4;
-      addr.ina_online = 0U;
-      addr.port_online = 0U;
-      addr.ab_enet[0] = 0x00U;
-      addr.ab_enet[1] = 0x50U;
-      addr.ab_enet[2] = 0xF2U;
-      addr.ab_enet[3] = 0x58U;
-      addr.ab_enet[4] = 0x4DU;
-      addr.ab_enet[5] = 0x01U;
+      const GuestXnAddr addr = MakeDefaultOfflineGuestXnAddr();
       ks.memory()->CopyToGuest(out_xnaddr_ptr, &addr, sizeof(addr));
     }
     if (out_xnkid_ptr != 0U) {
       ks.memory()->ZeroGuest(out_xnkid_ptr, 8U);
     }
+    SyncLastError(ks, 0);
     ReturnU32(ctx, x_error_success);
     return;
   }
 
-  GetXamState(ks).set_wsa_last_error(wsa_host_not_found);
-  ReturnU32(ctx, static_cast<std::uint32_t>(wsa_host_not_found));
+  SyncLastError(ks, net::wsa_host_not_found);
+  ReturnU32(ctx, static_cast<std::uint32_t>(net::wsa_host_not_found));
+}
+
+// Ordinal 0x003F (63): NetDll_XNetUnregisterInAddr(caller, in_addr)
+void NetDll_XNetUnregisterInAddr_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t in_addr = ArgU32(ctx, 1U);
+  if (net::INetworkSystem* net = ks.network_system(); net != nullptr) {
+    const std::uint32_t rc = net->UnregisterInAddr(in_addr);
+    SyncLastError(ks, net->GetLastError());
+    ReturnU32(ctx, rc);
+    return;
+  }
+  SyncLastError(ks, 0);
+  ReturnU32(ctx, x_error_success);
 }
 
 // Ordinal 0x0042 (66): NetDll_XNetGetConnectStatus(caller, in_addr)
-void NetDll_XNetGetConnectStatus_Shim(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
-  ReturnU32(ctx, xnet_connect_status_lost);
+void NetDll_XNetGetConnectStatus_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t in_addr = ArgU32(ctx, 1U);
+  if (const net::INetworkSystem* net = ks.network_system(); net != nullptr) {
+    ReturnU32(ctx, net->GetConnectStatus(in_addr));
+    return;
+  }
+  ReturnU32(ctx, net::xnet_connect_status_lost);
 }
 
 // Ordinal 0x0045 (69): NetDll_XNetQosListen(caller, xnkid, data, data_size, bits_per_sec, flags)
-void NetDll_XNetQosListen_Shim(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+void NetDll_XNetQosListen_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t xnkid_ptr = ArgGuestAddr(ctx, 1U);
+  const std::uint32_t data_ptr = ArgGuestAddr(ctx, 2U);
+  const std::uint32_t data_size = ArgU32(ctx, 3U);
+  const std::uint32_t bits_per_sec = ArgU32(ctx, 4U);
+  const std::uint32_t flags = ArgU32(ctx, 5U);
+
+  if (net::INetworkSystem* net = ks.network_system();
+      net != nullptr && xnkid_ptr != 0U && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
+    net::XnKid kid{};
+    ks.memory()->CopyFromGuest(kid.data(), xnkid_ptr, kid.size());
+    std::vector<std::uint8_t> qos_data;
+    if (data_ptr != 0U && data_size > 0U) {
+      const std::size_t clamped = std::min<std::size_t>(data_size, 4096U);
+      qos_data.resize(clamped);
+      ks.memory()->CopyFromGuest(qos_data.data(), data_ptr, clamped);
+    }
+    const std::uint32_t rc = net->QosListen(kid, qos_data, bits_per_sec, flags);
+    SyncLastError(ks, net->GetLastError());
+    ReturnU32(ctx, rc);
+    return;
+  }
   ReturnU32(ctx, x_error_success);
 }
 
 // Ordinal 0x0046 (70): NetDll_XNetQosLookup(caller, cXa, apxna, apxnkid, apxnkey, cIna, aina,
 //                                           adwServiceId, dwBitsPerSec, dwFlags, hEvent, pxnqos)
 void NetDll_XNetQosLookup_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t cxna = ArgU32(ctx, 1U);
+  const std::uint32_t apxna_ptr = ArgGuestAddr(ctx, 2U);
+  const std::uint32_t apxnkid_ptr = ArgGuestAddr(ctx, 3U);
+  const std::uint32_t apxnkey_ptr = ArgGuestAddr(ctx, 4U);
+  const std::uint32_t flags =
+      (ks.memory() != nullptr) ? ArgU32(*ks.memory(), ctx, 9U) : ArgU32(ctx, 9U);
   const std::uint32_t event_handle =
       (ks.memory() != nullptr) ? ArgU32(*ks.memory(), ctx, 10U) : ArgU32(ctx, 10U);
   const std::uint32_t out_qos_ptr =
       (ks.memory() != nullptr) ? ArgU32(*ks.memory(), ctx, 11U) : ArgGuestAddr(ctx, 11U);
 
   if (out_qos_ptr != 0U && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
-    const std::uint32_t qos_guest_addr = ks.AllocateKernelMemory(sizeof(GuestXnQosHeader), 16U);
+    std::vector<net::QosProbeResult> results;
+    if (net::INetworkSystem* net = ks.network_system();
+        net != nullptr && cxna > 0U && apxna_ptr != 0U) {
+      const std::uint32_t clamped_count = std::min(cxna, max_qos_targets);
+      std::vector<net::XnAddr> targets;
+      std::vector<net::XnKid> kids;
+      std::vector<net::XnKey> keys;
+      targets.reserve(clamped_count);
+      kids.reserve(clamped_count);
+      keys.reserve(clamped_count);
+
+      for (std::uint32_t i = 0U; i < clamped_count; ++i) {
+        net::XnAddr xna{};
+        const auto item_xna_ptr = ks.memory()->Read<std::uint32_t>(apxna_ptr + (i * 4U));
+        if (item_xna_ptr != 0U) {
+          GuestXnAddr gx{};
+          ks.memory()->CopyFromGuest(&gx, item_xna_ptr, sizeof(gx));
+          xna = FromGuestXnAddr(gx);
+        }
+        targets.push_back(xna);
+
+        net::XnKid kid{};
+        if (apxnkid_ptr != 0U) {
+          const auto item_kid_ptr = ks.memory()->Read<std::uint32_t>(apxnkid_ptr + (i * 4U));
+          if (item_kid_ptr != 0U) {
+            ks.memory()->CopyFromGuest(kid.data(), item_kid_ptr, kid.size());
+          }
+        }
+        kids.push_back(kid);
+
+        net::XnKey key{};
+        if (apxnkey_ptr != 0U) {
+          const auto item_key_ptr = ks.memory()->Read<std::uint32_t>(apxnkey_ptr + (i * 4U));
+          if (item_key_ptr != 0U) {
+            ks.memory()->CopyFromGuest(key.data(), item_key_ptr, key.size());
+          }
+        }
+        keys.push_back(key);
+      }
+
+      (void)net->QosLookup(targets, kids, keys, flags, &results);
+      SyncLastError(ks, net->GetLastError());
+    }
+
+    // Pack XNQOS header + XNQOSINFO[] + trailing probe data into ONE kernel allocation so
+    // NetDll_XNetQosRelease frees everything cleanly in a single FreeKernelMemory() call.
+    std::size_t trailing_data_bytes = 0U;
+    for (const net::QosProbeResult& r : results) {
+      trailing_data_bytes += r.data.size();
+    }
+    const std::size_t header_and_infos =
+        sizeof(GuestXnQosHeader) + (results.size() * sizeof(GuestXnQosInfo));
+    const std::size_t alloc_size =
+        std::max<std::size_t>(16U, header_and_infos + trailing_data_bytes);
+
+    const std::uint32_t qos_guest_addr = ks.AllocateKernelMemory(alloc_size, 16U);
     if (qos_guest_addr != 0U) {
       GuestXnQosHeader hdr{};
-      hdr.probes_count = 0U;
+      hdr.probes_count = static_cast<std::uint32_t>(results.size());
       hdr.probes_pending = 0U;
       ks.memory()->CopyToGuest(qos_guest_addr, &hdr, sizeof(hdr));
+
+      std::uint32_t data_cursor = qos_guest_addr + static_cast<std::uint32_t>(header_and_infos);
+      for (std::size_t i = 0U; i < results.size(); ++i) {
+        const net::QosProbeResult& r = results[i];
+        GuestXnQosInfo info{};
+        info.flags = r.flags;
+        info.reserved = r.reserved;
+        info.probes_xmit = r.probes_xmit;
+        info.probes_recv = r.probes_recv;
+        info.cb_data = static_cast<std::uint16_t>(std::min<std::size_t>(r.data.size(), 65535U));
+        if (!r.data.empty()) {
+          info.pb_data = data_cursor;
+          ks.memory()->CopyToGuest(data_cursor, r.data.data(), r.data.size());
+          data_cursor += static_cast<std::uint32_t>(r.data.size());
+        } else {
+          info.pb_data = 0U;
+        }
+        info.rtt_min_ms = r.rtt_min_ms;
+        info.rtt_med_ms = r.rtt_med_ms;
+        info.up_bits_per_sec = r.up_bits_per_sec;
+        info.down_bits_per_sec = r.down_bits_per_sec;
+
+        const std::uint32_t info_va = qos_guest_addr +
+                                      static_cast<std::uint32_t>(sizeof(GuestXnQosHeader)) +
+                                      static_cast<std::uint32_t>(i * sizeof(GuestXnQosInfo));
+        ks.memory()->CopyToGuest(info_va, &info, sizeof(info));
+      }
     }
     ks.memory()->Write<std::uint32_t>(out_qos_ptr, qos_guest_addr);
   }
@@ -277,29 +1132,34 @@ void NetDll_XNetQosRelease_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 // Ordinal 0x0049 (73): NetDll_XNetGetTitleXnAddr(caller, out_xnaddr_ptr)
 void NetDll_XNetGetTitleXnAddr_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t out_addr_ptr = ArgGuestAddr(ctx, 1U);
+  if (const net::INetworkSystem* net = ks.network_system(); net != nullptr) {
+    net::XnAddr addr{};
+    const std::uint32_t flags = net->GetTitleXnAddr(&addr);
+    if (out_addr_ptr != 0U && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
+      const GuestXnAddr guest_addr = ToGuestXnAddr(addr);
+      ks.memory()->CopyToGuest(out_addr_ptr, &guest_addr, sizeof(guest_addr));
+    }
+    ReturnU32(ctx, flags);
+    return;
+  }
+
   if (out_addr_ptr != 0U && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
-    GuestXnAddr addr{};
-    addr.ina = offline_loopback_ipv4;
-    addr.ina_online = 0U;
-    addr.port_online = 0U;
-    addr.ab_enet[0] = 0x00U;
-    addr.ab_enet[1] = 0x50U;
-    addr.ab_enet[2] = 0xF2U;
-    addr.ab_enet[3] = 0x58U;
-    addr.ab_enet[4] = 0x4DU;
-    addr.ab_enet[5] = 0x01U;
+    const GuestXnAddr addr = MakeDefaultOfflineGuestXnAddr();
     ks.memory()->CopyToGuest(out_addr_ptr, &addr, sizeof(addr));
   }
-  ReturnU32(ctx, xnet_get_xnaddr_static);
+  ReturnU32(ctx, net::xnet_get_xnaddr_static);
 }
 
-// Ordinal 0x004B (75): NetDll_XNetGetEthernetLinkStatus(caller) -> offline = 0
-void NetDll_XNetGetEthernetLinkStatus_Shim(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+// Ordinal 0x004B (75): NetDll_XNetGetEthernetLinkStatus(caller)
+void NetDll_XNetGetEthernetLinkStatus_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  if (const net::INetworkSystem* net = ks.network_system(); net != nullptr) {
+    ReturnU32(ctx, net->GetEthernetLinkStatus());
+    return;
+  }
   ReturnU32(ctx, 0U);
 }
 
 // Ordinal 0x00C9 (201): BOOL NetDll_XHttpStartup(caller, reserved, reserved_ptr)
-// Initializes the offline Xbox 360 XHttp subsystem (returns TRUE on success).
 void NetDll_XHttpStartup_Shim(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
   ReturnBool(ctx, true);
 }
@@ -317,22 +1177,44 @@ std::size_t RegisterXamNetExports(KernelState& ks) {
   detail::RegisterHleOrdinal(ks, lib, 0x0002U, "NetDll_WSACleanup", &NetDll_WSACleanup_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0003U, "NetDll_socket", &NetDll_socket_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0004U, "NetDll_closesocket", &NetDll_closesocket_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0005U, "NetDll_shutdown", &NetDll_shutdown_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0006U, "NetDll_ioctlsocket", &NetDll_ioctlsocket_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0007U, "NetDll_setsockopt", &NetDll_setsockopt_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0008U, "NetDll_getsockopt", &NetDll_getsockopt_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0009U, "NetDll_getsockname", &NetDll_getsockname_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x000BU, "NetDll_bind", &NetDll_bind_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x000CU, "NetDll_connect", &NetDll_connect_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x000DU, "NetDll_listen", &NetDll_listen_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x000EU, "NetDll_accept", &NetDll_accept_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x000FU, "NetDll_select", &NetDll_select_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0012U, "NetDll_recv", &NetDll_recv_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0014U, "NetDll_recvfrom", &NetDll_recvfrom_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0016U, "NetDll_send", &NetDll_send_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0018U, "NetDll_sendto", &NetDll_sendto_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x001AU, "NetDll_inet_addr", &NetDll_inet_addr_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x001BU, "NetDll_WSAGetLastError",
                              &NetDll_WSAGetLastError_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x001CU, "NetDll_WSASetLastError",
                              &NetDll_WSASetLastError_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x001DU, "NetDll_WSACreateEvent",
+                             &NetDll_WSACreateEvent_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x001EU, "NetDll_WSACloseEvent", &NetDll_WSACloseEvent_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x001FU, "NetDll_WSASetEvent", &NetDll_WSASetEvent_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0020U, "NetDll_WSAResetEvent", &NetDll_WSAResetEvent_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0033U, "NetDll_XNetStartup", &NetDll_XNetStartup_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0034U, "NetDll_XNetCleanup", &NetDll_XNetCleanup_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0035U, "NetDll_XNetRandom", &NetDll_XNetRandom_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0036U, "NetDll_XNetCreateKey", &NetDll_XNetCreateKey_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0037U, "NetDll_XNetRegisterKey",
+                             &NetDll_XNetRegisterKey_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0038U, "NetDll_XNetUnregisterKey",
+                             &NetDll_XNetUnregisterKey_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0039U, "NetDll_XNetXnAddrToInAddr",
+                             &NetDll_XNetXnAddrToInAddr_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x003CU, "NetDll_XNetInAddrToXnAddr",
                              &NetDll_XNetInAddrToXnAddr_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x003FU, "NetDll_XNetUnregisterInAddr",
+                             &NetDll_XNetUnregisterInAddr_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0042U, "NetDll_XNetGetConnectStatus",
                              &NetDll_XNetGetConnectStatus_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0045U, "NetDll_XNetQosListen", &NetDll_XNetQosListen_Shim);
@@ -345,7 +1227,7 @@ std::size_t RegisterXamNetExports(KernelState& ks) {
                              &NetDll_XNetGetEthernetLinkStatus_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x00C9U, "NetDll_XHttpStartup", &NetDll_XHttpStartup_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x00CAU, "NetDll_XHttpShutdown", &NetDll_XHttpShutdown_Shim);
-  return 25U;
+  return 42U;
 }
 
 }  // namespace xello::kernel::xam

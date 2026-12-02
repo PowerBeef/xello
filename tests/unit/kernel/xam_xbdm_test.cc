@@ -19,6 +19,8 @@
 #include "xello/kernel/xfile.h"
 #include "xello/kernel/xnotify_listener.h"
 #include "xello/memory/memory.h"
+#include "xello/net/mac_network_system.h"
+#include "xello/net/network_system.h"
 #include "xello/vfs/host_path_device.h"
 #include "xello/vfs/stfs_container_device.h"
 #include "xello/vfs/virtual_file_system.h"
@@ -2752,8 +2754,10 @@ TEST_CASE("P0-10 xam.license_mask CVar, offline Live XUID, atomic content flush,
   // (0x0009000000000001ULL) and XamUserGetSigninInfo reports live-enabled flags.
   const std::optional<UserProfile> prof = GetXamState(h.ks).profile_manager().GetProfile(0U);
   REQUIRE(prof.has_value());
-  CHECK(prof->xuid == 0x0009000000000001ULL);
-  CHECK(IsOnlineCapableXuid(prof->xuid));
+  if (prof.has_value()) {
+    CHECK(prof->xuid == 0x0009000000000001ULL);
+    CHECK(IsOnlineCapableXuid(prof->xuid));
+  }
 
   const std::uint32_t signin_ptr = h.scratch_base + 0x040U;
   {
@@ -2887,7 +2891,7 @@ TEST_CASE("P0-10 xam.license_mask CVar, offline Live XUID, atomic content flush,
     ctx.r[4] = 15U;           // max_attached_packets
     ctx.r[5] = out_voice_va;  // out_voice_ptr
     CHECK(h.CallByOrdinal("xam.xex", 780U, ctx) == x_error_success);
-    const std::uint32_t voice_ctx = h.memory.Read<std::uint32_t>(out_voice_va);
+    const auto voice_ctx = h.memory.Read<std::uint32_t>(out_voice_va);
     REQUIRE(voice_ctx != 0U);
     CHECK(GetXamState(h.ks).HasVoiceContext(voice_ctx));
 
@@ -3029,11 +3033,11 @@ TEST_CASE(
     const char* name;
   };
   const std::array<ExpectedExport, 5U> expected = {{
-      {0x00C9U, "NetDll_XHttpStartup"},
-      {0x00CAU, "NetDll_XHttpShutdown"},
-      {0x01F4U, "XMsgInProcessCall"},
-      {0x0208U, "XamUserGetDeviceContext"},
-      {0x0497U, "XamVoiceIsActiveProcess"},
+      {.ordinal = 0x00C9U, .name = "NetDll_XHttpStartup"},
+      {.ordinal = 0x00CAU, .name = "NetDll_XHttpShutdown"},
+      {.ordinal = 0x01F4U, .name = "XMsgInProcessCall"},
+      {.ordinal = 0x0208U, .name = "XamUserGetDeviceContext"},
+      {.ordinal = 0x0497U, .name = "XamVoiceIsActiveProcess"},
   }};
   for (const auto& entry : expected) {
     const ExportEntry* exp = h.ks.export_resolver().FindExport("xam.xex", entry.ordinal);
@@ -3400,4 +3404,371 @@ TEST_CASE(
 
   CHECK(h.ks.object_table().RemoveHandle(ev_handle) == x_status_success);
   CHECK(h.ks.object_table().RemoveHandle(listener_h) == x_status_success);
+}
+
+// ============================================================================
+// 11. P2-5 Complete xam_net Retail Ordinals, NetDll_inet_addr (@26) & System Link
+// ============================================================================
+
+TEST_CASE(
+    "xam_net registers all retail ordinals incl. NetDll_inet_addr (@26) and runs 2-instance "
+    "System Link LAN",
+    "[kernel][xam][net]") {
+  // 1. Verify NetDll_inet_addr (0x001A / @26) edge cases & WSAEvent handles on offline harness.
+  {
+    XamTestHarness h;
+    h.Init();
+
+    const ExportEntry* inet_exp = h.ks.export_resolver().FindExport("xam.xex", 0x001AU);
+    REQUIRE(inet_exp != nullptr);
+    CHECK(inet_exp->name == "NetDll_inet_addr");
+    CHECK(inet_exp->implemented);
+
+    const std::uint32_t str_va = h.scratch_base + 0x000U;
+    auto call_inet_addr = [&](std::string_view text) -> std::uint32_t {
+      (void)WriteGuestString(h.memory, str_va, text, 64U);
+      auto ctx = h.MakeContext();
+      ctx.r[3] = str_va;  // NO caller argument on NetDll_inet_addr!
+      return static_cast<std::uint32_t>(h.CallByOrdinal("xam.xex", 26U, ctx));
+    };
+
+    CHECK(call_inet_addr("127.0.0.1") == 0x7F000001U);
+    CHECK(call_inet_addr("0.0.0.0") == 0x00000000U);
+    CHECK(call_inet_addr("255.255.255.255") == 0xFFFFFFFFU);
+    CHECK(call_inet_addr("10.36.0.17") == 0x0A240011U);
+    CHECK(call_inet_addr("invalid.ip") == 0xFFFFFFFFU);
+    CHECK(call_inet_addr("127.0.0.256") == 0xFFFFFFFFU);
+    CHECK(call_inet_addr("127.0.0") == 0xFFFFFFFFU);
+    CHECK(call_inet_addr("") == 0xFFFFFFFFU);
+
+    // Null pointer returns INADDR_NONE (0xFFFFFFFFU).
+    auto null_ctx = h.MakeContext();
+    null_ctx.r[3] = 0U;
+    CHECK(static_cast<std::uint32_t>(h.CallByOrdinal("xam.xex", 26U, null_ctx)) == 0xFFFFFFFFU);
+
+    // Verify all newly added retail ordinals are present & implemented in ExportResolver.
+    for (const std::pair<std::uint16_t, std::string_view> expected : {
+             std::pair<std::uint16_t, std::string_view>{0x0005U, "NetDll_shutdown"},
+             std::pair<std::uint16_t, std::string_view>{0x0008U, "NetDll_getsockopt"},
+             std::pair<std::uint16_t, std::string_view>{0x0009U, "NetDll_getsockname"},
+             std::pair<std::uint16_t, std::string_view>{0x000DU, "NetDll_listen"},
+             std::pair<std::uint16_t, std::string_view>{0x000EU, "NetDll_accept"},
+             std::pair<std::uint16_t, std::string_view>{0x0014U, "NetDll_recvfrom"},
+             std::pair<std::uint16_t, std::string_view>{0x0018U, "NetDll_sendto"},
+             std::pair<std::uint16_t, std::string_view>{0x001AU, "NetDll_inet_addr"},
+             std::pair<std::uint16_t, std::string_view>{0x001DU, "NetDll_WSACreateEvent"},
+             std::pair<std::uint16_t, std::string_view>{0x001EU, "NetDll_WSACloseEvent"},
+             std::pair<std::uint16_t, std::string_view>{0x001FU, "NetDll_WSASetEvent"},
+             std::pair<std::uint16_t, std::string_view>{0x0020U, "NetDll_WSAResetEvent"},
+             std::pair<std::uint16_t, std::string_view>{0x0036U, "NetDll_XNetCreateKey"},
+             std::pair<std::uint16_t, std::string_view>{0x0037U, "NetDll_XNetRegisterKey"},
+             std::pair<std::uint16_t, std::string_view>{0x0038U, "NetDll_XNetUnregisterKey"},
+             std::pair<std::uint16_t, std::string_view>{0x0039U, "NetDll_XNetXnAddrToInAddr"},
+             std::pair<std::uint16_t, std::string_view>{0x003FU, "NetDll_XNetUnregisterInAddr"},
+         }) {
+      const ExportEntry* exp = h.ks.export_resolver().FindExport("xam.xex", expected.first);
+      REQUIRE(exp != nullptr);
+      CHECK(exp->name == expected.second);
+      CHECK(exp->implemented);
+    }
+
+    // WSACreateEvent / WSASetEvent / WSAResetEvent / WSACloseEvent round-trip.
+    auto ctx = h.MakeContext();
+    const auto wsa_ev = static_cast<std::uint32_t>(h.CallByOrdinal("xam.xex", 0x001DU, ctx));
+    REQUIRE(wsa_ev != 0U);
+    {
+      const ObjectRef<XEvent> ev_obj = h.ks.object_table().LookupObject<XEvent>(wsa_ev);
+      REQUIRE(ev_obj);
+      CHECK_FALSE(ev_obj->IsSignaled());
+
+      ctx = h.MakeContext();
+      ctx.r[3] = wsa_ev;
+      CHECK(h.CallByOrdinal("xam.xex", 0x001FU, ctx) == 1ULL);
+      CHECK(ev_obj->IsSignaled());
+
+      ctx = h.MakeContext();
+      ctx.r[3] = wsa_ev;
+      CHECK(h.CallByOrdinal("xam.xex", 0x0020U, ctx) == 1ULL);
+      CHECK_FALSE(ev_obj->IsSignaled());
+    }
+    ctx = h.MakeContext();
+    ctx.r[3] = wsa_ev;
+    CHECK(h.CallByOrdinal("xam.xex", 0x001EU, ctx) == 1ULL);
+
+    ctx = h.MakeContext();
+    ctx.r[3] = 0xDEADBEEFU;
+    CHECK(h.CallByOrdinal("xam.xex", 0x001EU, ctx) == 0ULL);
+  }
+
+  // 2. Full 2-instance System Link guest-ABI flow across two independent KernelState instances.
+  {
+    auto [net_a, net_b] = xello::net::MacNetworkSystem::CreateLocalLoopbackPair(3074U);
+    REQUIRE(net_a->PublishSystemLinkService("Gears2-Host", 0x4D53082DU, 3074U));
+    REQUIRE(net_b->PublishSystemLinkService("Gears2-Client", 0x4D53082DU, 3074U));
+
+    XamTestHarness ha;
+    XamTestHarness hb;
+    ha.Init({}, 0x4D53082DU);
+    hb.Init({}, 0x4D53082DU);
+    ha.ks.SetNetworkSystem(net_a.get());
+    hb.ks.SetNetworkSystem(net_b.get());
+
+    // Link status active on both instances.
+    auto ctx_a = ha.MakeContext();
+    ctx_a.r[3] = 1U;
+    CHECK((ha.CallByName("xam.xex", "NetDll_XNetGetEthernetLinkStatus", ctx_a) &
+           xello::net::xnet_ethernet_link_active) != 0U);
+
+    // Query title XNADDRs.
+    const std::uint32_t xna_a_va = ha.scratch_base + 0x100U;
+    const std::uint32_t xna_b_va = hb.scratch_base + 0x100U;
+    ctx_a = ha.MakeContext();
+    ctx_a.r[3] = 1U;
+    ctx_a.r[4] = xna_a_va;
+    CHECK((ha.CallByName("xam.xex", "NetDll_XNetGetTitleXnAddr", ctx_a) &
+           xello::net::xnet_get_xnaddr_ethernet) != 0U);
+
+    auto ctx_b = hb.MakeContext();
+    ctx_b.r[3] = 1U;
+    ctx_b.r[4] = xna_b_va;
+    CHECK((hb.CallByName("xam.xex", "NetDll_XNetGetTitleXnAddr", ctx_b) &
+           xello::net::xnet_get_xnaddr_ethernet) != 0U);
+
+    GuestXnAddr guest_xna_a{};
+    GuestXnAddr guest_xna_b{};
+    ha.memory.CopyFromGuest(&guest_xna_a, xna_a_va, sizeof(guest_xna_a));
+    hb.memory.CopyFromGuest(&guest_xna_b, xna_b_va, sizeof(guest_xna_b));
+    CHECK(guest_xna_a.ina.Value() != guest_xna_b.ina.Value());
+
+    // CreateKey + RegisterKey on A, replicate key to B, translate XNADDR <-> IN_ADDR.
+    const std::uint32_t kid_va = ha.scratch_base + 0x200U;
+    const std::uint32_t key_va = ha.scratch_base + 0x220U;
+    ctx_a = ha.MakeContext();
+    ctx_a.r[3] = 1U;
+    ctx_a.r[4] = kid_va;
+    ctx_a.r[5] = key_va;
+    REQUIRE(ha.CallByOrdinal("xam.xex", 0x0036U, ctx_a) == x_error_success);
+
+    std::array<std::uint8_t, 8> kid_bytes{};
+    std::array<std::uint8_t, 16> key_bytes{};
+    ha.memory.CopyFromGuest(kid_bytes.data(), kid_va, kid_bytes.size());
+    ha.memory.CopyFromGuest(key_bytes.data(), key_va, key_bytes.size());
+    hb.memory.CopyToGuest(hb.scratch_base + 0x200U, kid_bytes.data(), kid_bytes.size());
+    hb.memory.CopyToGuest(hb.scratch_base + 0x220U, key_bytes.data(), key_bytes.size());
+
+    ctx_a = ha.MakeContext();
+    ctx_a.r[3] = 1U;
+    ctx_a.r[4] = kid_va;
+    ctx_a.r[5] = key_va;
+    REQUIRE(ha.CallByOrdinal("xam.xex", 0x0037U, ctx_a) == x_error_success);
+
+    ctx_b = hb.MakeContext();
+    ctx_b.r[3] = 1U;
+    ctx_b.r[4] = hb.scratch_base + 0x200U;
+    ctx_b.r[5] = hb.scratch_base + 0x220U;
+    REQUIRE(hb.CallByOrdinal("xam.xex", 0x0037U, ctx_b) == x_error_success);
+
+    // Copy A's XNADDR into B's guest RAM and resolve via NetDll_XNetXnAddrToInAddr (@0x0039).
+    const std::uint32_t remote_xna_va = hb.scratch_base + 0x300U;
+    const std::uint32_t out_ina_va = hb.scratch_base + 0x340U;
+    hb.memory.CopyToGuest(remote_xna_va, &guest_xna_a, sizeof(guest_xna_a));
+
+    ctx_b = hb.MakeContext();
+    ctx_b.r[3] = 1U;
+    ctx_b.r[4] = remote_xna_va;
+    ctx_b.r[5] = hb.scratch_base + 0x200U;
+    ctx_b.r[6] = out_ina_va;
+    REQUIRE(hb.CallByOrdinal("xam.xex", 0x0039U, ctx_b) == x_error_success);
+    const auto a_in_addr = hb.memory.Read<std::uint32_t>(out_ina_va);
+    CHECK(a_in_addr == guest_xna_a.ina.Value());
+
+    // Open UDP sockets on both peers, bind port 3074, sendto/select/recvfrom across peers!
+    ctx_a = ha.MakeContext();
+    ctx_a.r[3] = 1U;
+    ctx_a.r[4] = xello::net::af_inet;
+    ctx_a.r[5] = xello::net::sock_dgram;
+    ctx_a.r[6] = xello::net::ipproto_udp;
+    const auto sock_a =
+        static_cast<std::uint32_t>(ha.CallByName("xam.xex", "NetDll_socket", ctx_a));
+    REQUIRE(sock_a != xello::net::invalid_socket);
+
+    ctx_b = hb.MakeContext();
+    ctx_b.r[3] = 1U;
+    ctx_b.r[4] = xello::net::af_inet;
+    ctx_b.r[5] = xello::net::sock_dgram;
+    ctx_b.r[6] = xello::net::ipproto_udp;
+    const auto sock_b =
+        static_cast<std::uint32_t>(hb.CallByName("xam.xex", "NetDll_socket", ctx_b));
+    REQUIRE(sock_b != xello::net::invalid_socket);
+
+    // Big-endian SOCKADDR_IN for bind(0.0.0.0:3074).
+    const auto write_sockaddr = [](xello::memory::Memory& mem, std::uint32_t va, std::uint16_t port,
+                                   std::uint32_t ip) {
+      mem.ZeroGuest(va, 16U);
+      mem.Write<std::uint16_t>(va + 0U, static_cast<std::uint16_t>(xello::net::af_inet));
+      mem.Write<std::uint16_t>(va + 2U, port);
+      mem.Write<std::uint32_t>(va + 4U, ip);
+    };
+    const std::uint32_t sa_a_va = ha.scratch_base + 0x400U;
+    const std::uint32_t sa_b_va = hb.scratch_base + 0x400U;
+    write_sockaddr(ha.memory, sa_a_va, 3074U, xello::net::inaddr_any);
+    write_sockaddr(hb.memory, sa_b_va, 3074U, xello::net::inaddr_any);
+
+    ctx_a = ha.MakeContext();
+    ctx_a.r[3] = 1U;
+    ctx_a.r[4] = sock_a;
+    ctx_a.r[5] = sa_a_va;
+    ctx_a.r[6] = 16U;
+    REQUIRE(ha.CallByName("xam.xex", "NetDll_bind", ctx_a) == 0ULL);
+
+    ctx_b = hb.MakeContext();
+    ctx_b.r[3] = 1U;
+    ctx_b.r[4] = sock_b;
+    ctx_b.r[5] = sa_b_va;
+    ctx_b.r[6] = 16U;
+    REQUIRE(hb.CallByName("xam.xex", "NetDll_bind", ctx_b) == 0ULL);
+
+    // NetDll_getsockname verifies bound port 3074.
+    const std::uint32_t gn_va = ha.scratch_base + 0x440U;
+    const std::uint32_t gn_len_va = ha.scratch_base + 0x460U;
+    ha.memory.Write<std::uint32_t>(gn_len_va, 16U);
+    ctx_a = ha.MakeContext();
+    ctx_a.r[3] = 1U;
+    ctx_a.r[4] = sock_a;
+    ctx_a.r[5] = gn_va;
+    ctx_a.r[6] = gn_len_va;
+    REQUIRE(ha.CallByOrdinal("xam.xex", 0x0009U, ctx_a) == 0ULL);
+    CHECK(ha.memory.Read<std::uint16_t>(gn_va + 2U) == 3074U);
+
+    // Peer B sends a System Link packet directly to Peer A via NetDll_sendto (@0x0018).
+    const std::uint32_t tx_va = hb.scratch_base + 0x500U;
+    const std::uint32_t to_va = hb.scratch_base + 0x540U;
+    const std::string payload = "GEARS2_LAN_PING";
+    hb.memory.CopyToGuest(tx_va, payload.data(), payload.size());
+    write_sockaddr(hb.memory, to_va, 3074U, a_in_addr);
+
+    ctx_b = hb.MakeContext();
+    ctx_b.r[3] = 1U;
+    ctx_b.r[4] = sock_b;
+    ctx_b.r[5] = tx_va;
+    ctx_b.r[6] = payload.size();
+    ctx_b.r[7] = 0U;
+    ctx_b.r[8] = to_va;
+    ctx_b.r[9] = 16U;
+    REQUIRE(hb.CallByOrdinal("xam.xex", 0x0018U, ctx_b) == payload.size());
+
+    // Peer A polls NetDll_select and receives via NetDll_recvfrom (@0x0014).
+    const std::uint32_t fd_set_va = ha.scratch_base + 0x500U;
+    const std::uint32_t tv_va = ha.scratch_base + 0x540U;
+    ha.memory.Write<std::uint32_t>(fd_set_va + 0U, 1U);
+    ha.memory.Write<std::uint32_t>(fd_set_va + 4U, sock_a);
+    ha.memory.Write<std::int32_t>(tv_va + 0U, 0);
+    ha.memory.Write<std::int32_t>(tv_va + 4U, 50000);
+    ctx_a = ha.MakeContext();
+    ctx_a.r[3] = 1U;
+    ctx_a.r[4] = 1U;
+    ctx_a.r[5] = fd_set_va;
+    ctx_a.r[6] = 0U;
+    ctx_a.r[7] = 0U;
+    ctx_a.r[8] = tv_va;
+    REQUIRE(ha.CallByName("xam.xex", "NetDll_select", ctx_a) == 1ULL);
+    CHECK(ha.memory.Read<std::uint32_t>(fd_set_va + 0U) == 1U);
+
+    const std::uint32_t rx_va = ha.scratch_base + 0x600U;
+    const std::uint32_t from_va = ha.scratch_base + 0x640U;
+    const std::uint32_t from_len_va = ha.scratch_base + 0x660U;
+    ha.memory.Write<std::uint32_t>(from_len_va, 16U);
+    ctx_a = ha.MakeContext();
+    ctx_a.r[3] = 1U;
+    ctx_a.r[4] = sock_a;
+    ctx_a.r[5] = rx_va;
+    ctx_a.r[6] = 64U;
+    ctx_a.r[7] = 0U;
+    ctx_a.r[8] = from_va;
+    ctx_a.r[9] = from_len_va;
+    REQUIRE(ha.CallByOrdinal("xam.xex", 0x0014U, ctx_a) == payload.size());
+    std::string received(payload.size(), '\0');
+    ha.memory.CopyFromGuest(received.data(), rx_va, received.size());
+    CHECK(received == payload);
+    CHECK(ha.memory.Read<std::uint32_t>(from_va + 4U) == guest_xna_b.ina.Value());
+
+    // QoS Listen on A -> QoS Lookup on B -> verify payload & free via QosRelease!
+    const std::string qos_blob = "HOST=MARCUS";
+    const std::uint32_t qos_data_va = ha.scratch_base + 0x700U;
+    ha.memory.CopyToGuest(qos_data_va, qos_blob.data(), qos_blob.size());
+    ctx_a = ha.MakeContext();
+    ctx_a.r[3] = 1U;
+    ctx_a.r[4] = kid_va;
+    ctx_a.r[5] = qos_data_va;
+    ctx_a.r[6] = qos_blob.size();
+    ctx_a.r[7] = 500000U;
+    ctx_a.r[8] = xello::net::xnet_qos_listen_enable | xello::net::xnet_qos_listen_set_data |
+                 xello::net::xnet_qos_listen_set_bits_per_sec;
+    REQUIRE(ha.CallByName("xam.xex", "NetDll_XNetQosListen", ctx_a) == x_error_success);
+
+    const std::uint32_t apxna_va = hb.scratch_base + 0x700U;
+    const std::uint32_t apxnkid_va = hb.scratch_base + 0x710U;
+    const std::uint32_t apxnkey_va = hb.scratch_base + 0x720U;
+    const std::uint32_t qos_out_va = hb.scratch_base + 0x730U;
+    hb.memory.Write<std::uint32_t>(apxna_va, remote_xna_va);
+    hb.memory.Write<std::uint32_t>(apxnkid_va, hb.scratch_base + 0x200U);
+    hb.memory.Write<std::uint32_t>(apxnkey_va, hb.scratch_base + 0x220U);
+
+    ctx_b = hb.MakeContext();
+    ctx_b.r[3] = 1U;
+    ctx_b.r[4] = 1U;  // cXa = 1
+    ctx_b.r[5] = apxna_va;
+    ctx_b.r[6] = apxnkid_va;
+    ctx_b.r[7] = apxnkey_va;
+    ctx_b.r[8] = 0U;
+    ctx_b.r[9] = 0U;
+    ctx_b.r[10] = 0U;
+    hb.WriteStackArg32(ctx_b, 8U, 0U);
+    hb.WriteStackArg32(ctx_b, 9U, 0U);
+    hb.WriteStackArg32(ctx_b, 10U, 0U);
+    hb.WriteStackArg32(ctx_b, 11U, qos_out_va);
+    REQUIRE(hb.CallByName("xam.xex", "NetDll_XNetQosLookup", ctx_b) == x_error_success);
+
+    const auto qos_struct_va = hb.memory.Read<std::uint32_t>(qos_out_va);
+    REQUIRE(qos_struct_va != 0U);
+    CHECK(hb.memory.Read<std::uint32_t>(qos_struct_va + 0U) == 1U);  // cxnqos
+    CHECK(hb.memory.Read<std::uint32_t>(qos_struct_va + 4U) == 0U);  // cxnqosPending
+    const auto cb_data = hb.memory.Read<std::uint16_t>(qos_struct_va + 8U + 6U);
+    const auto pb_data = hb.memory.Read<std::uint32_t>(qos_struct_va + 8U + 8U);
+    REQUIRE(cb_data == qos_blob.size());
+    REQUIRE(pb_data != 0U);
+    std::string qos_rx(cb_data, '\0');
+    hb.memory.CopyFromGuest(qos_rx.data(), pb_data, qos_rx.size());
+    CHECK(qos_rx == qos_blob);
+
+    ctx_b = hb.MakeContext();
+    ctx_b.r[3] = 1U;
+    ctx_b.r[4] = qos_struct_va;
+    REQUIRE(hb.CallByName("xam.xex", "NetDll_XNetQosRelease", ctx_b) == x_error_success);
+
+    // UnregisterInAddr & UnregisterKey & closesocket cleanup.
+    ctx_b = hb.MakeContext();
+    ctx_b.r[3] = 1U;
+    ctx_b.r[4] = a_in_addr;
+    CHECK(hb.CallByOrdinal("xam.xex", 0x003FU, ctx_b) == x_error_success);
+
+    ctx_a = ha.MakeContext();
+    ctx_a.r[3] = 1U;
+    ctx_a.r[4] = kid_va;
+    CHECK(ha.CallByOrdinal("xam.xex", 0x0038U, ctx_a) == x_error_success);
+
+    ctx_a = ha.MakeContext();
+    ctx_a.r[3] = 1U;
+    ctx_a.r[4] = sock_a;
+    CHECK(ha.CallByName("xam.xex", "NetDll_closesocket", ctx_a) == 0ULL);
+    ctx_b = hb.MakeContext();
+    ctx_b.r[3] = 1U;
+    ctx_b.r[4] = sock_b;
+    CHECK(hb.CallByName("xam.xex", "NetDll_closesocket", ctx_b) == 0ULL);
+
+    ha.ks.SetNetworkSystem(nullptr);
+    hb.ks.SetNetworkSystem(nullptr);
+    net_a->Shutdown();
+    net_b->Shutdown();
+  }
 }

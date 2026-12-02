@@ -6,6 +6,7 @@
 
 #include "xello_bridge_types.h"
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -137,6 +138,13 @@ int32_t xello_engine_read_profile_toml(const char* profiles_dir, uint32_t title_
                                        uint32_t buf_size);
 int32_t xello_engine_write_profile_toml(const char* profiles_dir, uint32_t title_id,
                                         const char* toml_utf8);
+int32_t xello_engine_set_patch_overrides_dir(XelloEngine* engine, const char* overrides_dir);
+int32_t xello_patches_list_for_title(const char* patches_dir, const char* overrides_dir,
+                                     uint32_t title_id, XelloTitlePatchInfo* out_items,
+                                     uint32_t capacity, uint32_t* out_count);
+int32_t xello_patches_set_enabled(const char* overrides_dir, uint32_t title_id,
+                                  const char* patch_name, bool enabled);
+int32_t xello_patches_reset_overrides(const char* overrides_dir, uint32_t title_id);
 int32_t xello_engine_copy_frame_times(const XelloEngine* engine, double* out_ms_ring,
                                       uint32_t max_count, uint32_t* out_written);
 int32_t xello_engine_clear_caches(XelloEngine* engine, uint8_t clear_aot, uint8_t clear_shaders);

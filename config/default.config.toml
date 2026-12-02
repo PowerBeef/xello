@@ -87,6 +87,16 @@ nintendo_positional_layout = true
 # Synthesize optional Xbox impulse trigger vibration from rumble
 impulse_triggers = false
 
+[net]
+# Network backend mode: "offline", "system_link", or "rest"
+mode = "offline"
+# Default UDP port for Xbox 360 System Link LAN play
+system_link_port = 3074
+# Enable native macOS Network.framework Bonjour mDNS (_xello-syslink._udp) peer discovery
+bonjour_enabled = true
+# Optional user-configured REST matchmaking API endpoint URL (empty = disabled)
+rest_endpoint = ""
+
 [xam]
 # Xbox 360 XAM content license mask (-1 = 0xFFFFFFFF full license, 0 = trial)
 license_mask = -1
