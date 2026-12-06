@@ -124,6 +124,7 @@ class GuestClock {
   struct Snapshot {
     EpochState epoch;
     std::uint64_t host_counter = 0;
+    std::uint64_t seq = 0;
   };
 
   [[nodiscard]] std::uint64_t ReadCounter() const noexcept;
@@ -146,6 +147,7 @@ class GuestClock {
   EpochState writer_epoch_{};
 
   // Monotonic guards placed on separate 128 B cache lines to avoid cross-line false sharing.
+  alignas(cache_line_bytes) std::atomic<std::uint64_t> floor_writers_{0};
   alignas(cache_line_bytes) std::atomic<std::uint64_t> last_guest_ticks_{0};
   alignas(cache_line_bytes) std::atomic<std::uint64_t> last_host_uptime_ns_{0};
   alignas(cache_line_bytes) std::atomic<std::uint64_t> last_guest_system_time_{0};

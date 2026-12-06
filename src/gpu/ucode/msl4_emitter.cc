@@ -3608,12 +3608,15 @@ void EmitTessDomainHelpers(std::ostringstream& out, bool emit_mesh_harness, bool
   out << "constant uint kXenosTessMaxLevel = 16u;\n";
   out << "constant uint kXenosTessTopoTriangle = 0u;\n";
   out << "constant uint kXenosTessTopoQuad = 1u;\n";
+  out << "constant uint kXenosTessTopoLine = 2u;\n";
   out << "constant uint kXenosTessModeDiscrete = 0u;\n";
   out << "constant uint kXenosTessModeAdaptive = 2u;\n";
+  out << "constant uint kXenosTessFlagIndexed = 1u << 0u;\n";
   out << "constant uint kXenosTessFlagIndex32 = 1u << 1u;\n";
   out << "constant uint kXenosTessFlagAdaptiveGuestFactors = 1u << 2u;\n";
   out << "constant uint kXenosTessFlagImmediateData = 1u << 3u;\n";
-  out << "constant uint kXenosTessFlagPatchIndexFromIb = 1u << 4u;\n\n";
+  out << "constant uint kXenosTessFlagPatchIndexFromIb = 1u << 4u;\n";
+  out << "constant uint kXenosTessFlagCpIndexedPatches = 1u << 5u;\n\n";
 
   out << "struct alignas(16) XelloTessDrawParams {\n";
   out << "  uint patch_topology;\n";
@@ -3651,6 +3654,11 @@ void EmitTessDomainHelpers(std::ostringstream& out, bool emit_mesh_harness, bool
     out << "  float clamped_inside_v;\n";
     out << "  uint interior_tg_count;\n";
     out << "  uint total_mesh_tgs;\n";
+    out << "  uint4 cp_indices;\n";
+    out << "  uint is_cp_indexed;\n";
+    out << "  uint pad0;\n";
+    out << "  uint pad1;\n";
+    out << "  uint pad2;\n";
     out << "};\n\n";
   }
 
@@ -3703,6 +3711,51 @@ void EmitTessDomainHelpers(std::ostringstream& out, bool emit_mesh_harness, bool
   out << "    return ((v16 >> 8u) | ((v16 & 0xFFu) << 8u)) & 0xFFFFu;\n";
   out << "  }\n";
   out << "  return v16;\n";
+  out << "}\n\n";
+
+  out << "inline void xenos_tess_resolve_patch_indices(device const uint* ram,\n";
+  out << "                                             device const uint* imm,\n";
+  out << "                                             constant XelloTessDrawParams& tp,\n";
+  out << "                                             uint patch_id,\n";
+  out << "                                             thread uint& out_patch_index,\n";
+  out << "                                             thread uint4& out_cp_indices,\n";
+  out << "                                             thread uint& out_is_cp_indexed) {\n";
+  out << "  out_patch_index = uint(max(0, int(patch_id) + tp.base_vertex));\n";
+  out << "  out_cp_indices = uint4(0u);\n";
+  out << "  out_is_cp_indexed = 0u;\n";
+  out << "  if ((tp.flags & kXenosTessFlagCpIndexedPatches) != 0u) {\n";
+  out << "    out_is_cp_indexed = 1u;\n";
+  out << "    const uint cp_count = (tp.patch_topology == kXenosTessTopoQuad)\n";
+  out << "                              ? 4u\n";
+  out << "                              : ((tp.patch_topology == kXenosTessTopoLine) ? 2u : 3u);\n";
+  out << "    const bool use_ib = (tp.flags & kXenosTessFlagIndexed) != 0u;\n";
+  out << "    for (uint k = 0u; k < cp_count; ++k) {\n";
+  out << "      const uint stream_idx = patch_id * cp_count + k;\n";
+  out << "      const uint raw_idx = use_ib ? xenos_tess_fetch_index(ram, imm, tp, stream_idx) : "
+         "stream_idx;\n";
+  out << "      out_cp_indices[k] = uint(max(0, int(raw_idx) + tp.base_vertex));\n";
+  out << "    }\n";
+  out << "    out_patch_index = out_cp_indices.x;\n";
+  out << "  } else if ((tp.flags & kXenosTessFlagPatchIndexFromIb) != 0u) {\n";
+  out << "    const uint raw_idx = xenos_tess_fetch_index(ram, imm, tp, patch_id);\n";
+  out << "    out_patch_index = uint(max(0, int(raw_idx) + tp.base_vertex));\n";
+  out << "  }\n";
+  out << "}\n\n";
+
+  out << "inline float4 xenos_tess_build_domain_indices(uint patch_topology,\n";
+  out << "                                              uint patch_index,\n";
+  out << "                                              uint4 cp_indices,\n";
+  out << "                                              uint is_cp_indexed,\n";
+  out << "                                              float3 domain_uvw) {\n";
+  out << "  if (is_cp_indexed != 0u) {\n";
+  out << "    return float4(cp_indices);\n";
+  out << "  }\n";
+  out << "  if (patch_topology == kXenosTessTopoQuad) {\n";
+  out << "    const uint quad_id = (domain_uvw.y > 0.5f) ? ((domain_uvw.x > 0.5f) ? 2u : 3u)\n";
+  out << "                                               : ((domain_uvw.x > 0.5f) ? 1u : 0u);\n";
+  out << "    return float4(float(quad_id), float(patch_index), 0.0f, 0.0f);\n";
+  out << "  }\n";
+  out << "  return float4(float(patch_index), 0.0f, 0.0f, 0.0f);\n";
   out << "}\n\n";
 
   out << "inline float xenos_tess_clamp_factor(float raw_f, float min_lvl, float max_lvl) {\n";
@@ -4304,8 +4357,8 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
   const bool helper_callable_sig = domain_mode || mesh_vs_mode;
   if (domain_mode) {
     out << std::format("inline XelloDomainVertexOut {}(\n", domain_fn_name);
-    out << "    uint patch_index,\n";
     out << "    float3 domain_uvw,\n";
+    out << "    float4 domain_indices,\n";
     out << "    constant XelloSystemConstants& sys,\n";
     out << "    constant float4* float_consts,\n";
     out << "    constant XelloFetchConstants& fetch_consts,\n";
@@ -4475,7 +4528,12 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
   }
 
   if (domain_mode) {
-    out << "  r[0] = float4(float(patch_index), domain_uvw.x, domain_uvw.y, domain_uvw.z);\n";
+    // Authentic ATI Xenos R500 hardware tessellation domain VS ABI:
+    //   r[0] = BARYCENTRIC / parametric domain coordinates (u, v, w, 0) / (u, v, 0, 0) / (u, 0, 0,
+    //   0) r[1] = INDEX / QUADID / CP indices (Tri/Line: patch_index; Quad: (QUADID, patch_index);
+    //          CP-indexed: (cp0, cp1, cp2, cp3))
+    out << "  r[0] = float4(domain_uvw.x, domain_uvw.y, domain_uvw.z, 0.0f);\n";
+    out << "  r[1] = domain_indices;\n";
     out << "  XelloDomainVertexOut out = {};\n";
     out << "  out.position = float4(0.0f, 0.0f, 0.0f, 1.0f);\n";
   } else if (mesh_vs_mode) {
@@ -4773,7 +4831,7 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
 
   if (tess_mesh_mode) {
     std::vector<std::string> tm_decls;
-    std::string tm_args = "payload.patch_index, dom, sys, float_consts, fetch_consts, guest_ram";
+    std::string tm_args = "dom, dom_idx, sys, float_consts, fetch_consts, guest_ram";
     for (const auto& tb : meta.texture_bindings) {
       tm_decls.push_back(std::format("    {} tex_{} [[texture({})]]", TextureTypeMsl(tb.dimension),
                                      tb.fetch_slot, texture_binding_base + tb.fetch_slot));
@@ -4812,12 +4870,13 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
     out << "    out_grid.set_threadgroups_per_grid(uint3(0u, 1u, 1u));\n";
     out << "    return;\n";
     out << "  }\n";
-    out << "  uint resolved_patch_idx = uint(max(0, int(patch_id) + tess_params.base_vertex));\n";
-    out << "  if ((tess_params.flags & kXenosTessFlagPatchIndexFromIb) != 0u) {\n";
-    out << "    const uint raw_idx = xenos_tess_fetch_index(guest_ram, tess_immediate_data, "
-           "tess_params, patch_id);\n";
-    out << "    resolved_patch_idx = uint(max(0, int(raw_idx) + tess_params.base_vertex));\n";
-    out << "  }\n";
+    out << "  uint resolved_patch_idx = 0u;\n";
+    out << "  uint4 resolved_cp_indices = uint4(0u);\n";
+    out << "  uint is_cp_indexed = 0u;\n";
+    out << "  xenos_tess_resolve_patch_indices(guest_ram, tess_immediate_data, tess_params,\n";
+    out << "                                   patch_id, resolved_patch_idx, "
+           "resolved_cp_indices,\n";
+    out << "                                   is_cp_indexed);\n";
     out << "  float4 raw_edges = float4(tess_params.uniform_tess_level);\n";
     out << "  float raw_in_u = tess_params.uniform_tess_level;\n";
     out << "  float raw_in_v = tess_params.uniform_tess_level;\n";
@@ -4927,6 +4986,11 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
     out << "  payload.clamped_inside_v = ci_v;\n";
     out << "  payload.interior_tg_count = interior_tgs;\n";
     out << "  payload.total_mesh_tgs = total_tgs;\n";
+    out << "  payload.cp_indices = resolved_cp_indices;\n";
+    out << "  payload.is_cp_indexed = is_cp_indexed;\n";
+    out << "  payload.pad0 = 0u;\n";
+    out << "  payload.pad1 = 0u;\n";
+    out << "  payload.pad2 = 0u;\n";
     out << "  out_grid.set_threadgroups_per_grid(uint3(total_tgs, 1u, 1u));\n";
     out << "}\n\n";
 
@@ -4973,6 +5037,9 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
     out << "        const float v = xenos_tess_eval_coord(v0 + lv, payload.inside_seg_v, "
            "payload.clamped_inside_v, payload.tess_mode);\n";
     out << "        const float3 dom = float3(u, v, 0.0f);\n";
+    out << "        const float4 dom_idx = xenos_tess_build_domain_indices(\n";
+    out << "            payload.patch_topology, payload.patch_index, payload.cp_indices,\n";
+    out << "            payload.is_cp_indexed, dom);\n";
     out << std::format("        out_mesh.set_vertex(vi, xenos_tess_to_stage_out({}({})));\n",
                        domain_fn_name, tm_args);
     out << "      }\n";
@@ -5011,6 +5078,9 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
     out << "          else { uv = float2(0.0f, 1.0f - t); }\n";
     out << "        }\n";
     out << "        const float3 dom = float3(uv.x, uv.y, 0.0f);\n";
+    out << "        const float4 dom_idx = xenos_tess_build_domain_indices(\n";
+    out << "            payload.patch_topology, payload.patch_index, payload.cp_indices,\n";
+    out << "            payload.is_cp_indexed, dom);\n";
     out << std::format("        out_mesh.set_vertex(vi, xenos_tess_to_stage_out({}({})));\n",
                        domain_fn_name, tm_args);
     out << "      }\n";
@@ -5044,6 +5114,9 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
     out << "        const float v = xenos_tess_eval_coord(1u + v0 + lv, payload.inside_seg_v, "
            "payload.clamped_inside_v, payload.tess_mode);\n";
     out << "        const float3 dom = float3(u, v, 0.0f);\n";
+    out << "        const float4 dom_idx = xenos_tess_build_domain_indices(\n";
+    out << "            payload.patch_topology, payload.patch_index, payload.cp_indices,\n";
+    out << "            payload.is_cp_indexed, dom);\n";
     out << std::format("        out_mesh.set_vertex(vi, xenos_tess_to_stage_out({}({})));\n",
                        domain_fn_name, tm_args);
     out << "      }\n";
@@ -5107,6 +5180,9 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
     out << "        }\n";
     out << "      }\n";
     out << "      const float3 dom = float3(uv.x, uv.y, 0.0f);\n";
+    out << "      const float4 dom_idx = xenos_tess_build_domain_indices(\n";
+    out << "          payload.patch_topology, payload.patch_index, payload.cp_indices,\n";
+    out << "          payload.is_cp_indexed, dom);\n";
     out << std::format("      out_mesh.set_vertex(vi, xenos_tess_to_stage_out({}({})));\n",
                        domain_fn_name, tm_args);
     out << "    }\n";
@@ -5171,6 +5247,9 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
     out << "      const float3 dom = (u_raw / sum) * corner_a + (v_raw / sum) * corner_b + (w_raw "
            "/ "
            "sum) * corner_c;\n";
+    out << "      const float4 dom_idx = xenos_tess_build_domain_indices(\n";
+    out << "          payload.patch_topology, payload.patch_index, payload.cp_indices,\n";
+    out << "          payload.is_cp_indexed, dom);\n";
     out << std::format("      out_mesh.set_vertex(vi, xenos_tess_to_stage_out({}({})));\n",
                        domain_fn_name, tm_args);
     out << "    }\n";
@@ -5205,6 +5284,9 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
     out << "        else if (side == 1u) { dom = float3(0.0f, 1.0f - t, t); }\n";
     out << "        else { dom = float3(t, 0.0f, 1.0f - t); }\n";
     out << "      }\n";
+    out << "      const float4 dom_idx = xenos_tess_build_domain_indices(\n";
+    out << "          payload.patch_topology, payload.patch_index, payload.cp_indices,\n";
+    out << "          payload.is_cp_indexed, dom);\n";
     out << std::format("      out_mesh.set_vertex(vi, xenos_tess_to_stage_out({}({})));\n",
                        domain_fn_name, tm_args);
     out << "    }\n";
@@ -5254,6 +5336,9 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
     out << "      const float t = (m_inner > 0u) ? (float(k) / float(m_inner)) : 0.0f;\n";
     out << "      dom = mix(in_s, in_e, t);\n";
     out << "    }\n";
+    out << "    const float4 dom_idx = xenos_tess_build_domain_indices(\n";
+    out << "        payload.patch_topology, payload.patch_index, payload.cp_indices,\n";
+    out << "        payload.is_cp_indexed, dom);\n";
     out << std::format("    out_mesh.set_vertex(vi, xenos_tess_to_stage_out({}({})));\n",
                        domain_fn_name, tm_args);
     out << "  }\n";
@@ -5311,6 +5396,9 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
     out << "    const float u = xenos_tess_eval_coord(vi, segs, payload.clamped_edge_factors.x, "
            "payload.tess_mode);\n";
     out << "    const float3 dom = float3(u, 0.0f, 0.0f);\n";
+    out << "    const float4 dom_idx = xenos_tess_build_domain_indices(\n";
+    out << "        payload.patch_topology, payload.patch_index, payload.cp_indices,\n";
+    out << "        payload.is_cp_indexed, dom);\n";
     out << std::format("    out_mesh.set_vertex(vi, xenos_tess_to_stage_out({}({})));\n",
                        domain_fn_name, tm_args);
     out << "  }\n";
@@ -5336,7 +5424,7 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
     out << std::format("    constant XelloTessDrawParams& tess_params [[buffer({})]],\n",
                        tess_draw_params_buffer_index);
     std::vector<std::string> k_decls;
-    std::string k_args = "patch_index, dom, sys, float_consts, fetch_consts, guest_ram";
+    std::string k_args = "dom, dom_idx, sys, float_consts, fetch_consts, guest_ram";
     for (const auto& tb : meta.texture_bindings) {
       k_decls.push_back(std::format("    {} tex_{} [[texture({})]]", TextureTypeMsl(tb.dimension),
                                     tb.fetch_slot, texture_binding_base + tb.fetch_slot));
@@ -5416,12 +5504,14 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
            "0.0f, "
            "0.0f);\n";
     out << "  }\n";
-    out << "  uint patch_index = uint(max(0, int(patch_id) + tess_params.base_vertex));\n";
-    out << "  if ((tess_params.flags & kXenosTessFlagPatchIndexFromIb) != 0u) {\n";
-    out << "    const uint raw_idx = xenos_tess_fetch_index(guest_ram, tess_immediate_data, "
-           "tess_params, patch_id);\n";
-    out << "    patch_index = uint(max(0, int(raw_idx) + tess_params.base_vertex));\n";
-    out << "  }\n";
+    out << "  uint patch_index = 0u;\n";
+    out << "  uint4 cp_indices = uint4(0u);\n";
+    out << "  uint is_cp_indexed = 0u;\n";
+    out << "  xenos_tess_resolve_patch_indices(guest_ram, tess_immediate_data, tess_params,\n";
+    out << "                                   patch_id, patch_index, cp_indices, "
+           "is_cp_indexed);\n";
+    out << "  const float4 dom_idx = xenos_tess_build_domain_indices(\n";
+    out << "      tess_params.patch_topology, patch_index, cp_indices, is_cp_indexed, dom);\n";
     out << std::format("  (void){}({});\n", domain_fn_name, k_args);
     out << "}\n";
   }

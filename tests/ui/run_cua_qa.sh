@@ -1476,7 +1476,7 @@ def scenario_03(rec):
         cua_call("invoke_menu", {"pid": pid, "window_id": wid, "path": ["Xello", "Settings..."]})
         settings_win = wait_for_window(pid, timeout_s=6.0, exclude_ids=before_ids)
     swid = int(settings_win["window_id"])
-    move_window_to_agent_display(pid, swid, 620, 520)
+    move_window_to_agent_display(pid, swid, 620, 580)
 
     # Graphics tab (assert inner controls including Sprint #1 readbackModePicker & resolutionScalePicker
     # plus Sprint #12 opt-in settings.neuralOpticalFlowToggle)
@@ -1519,7 +1519,7 @@ def scenario_03(rec):
     rec["screenshots"].append(shot_a)
     rec["checks"].append({"check": "settings.tab.audio", "status": "passed"})
 
-    # Input tab (+ Sprint #12 settings.testRumbleButton when controller connected or visible)
+    # Input tab (+ Sprint #12 settings.testRumbleButton + Sprint #13 anti-drift deadzone sliders)
     click_by_identifier(pid, swid, "settings.tab.input", "03_tab_input")
     state_i, shot_i = wait_for_assertions(
         pid,
@@ -1528,6 +1528,9 @@ def scenario_03(rec):
         present_all=[
             "settings.tab.input",
             "settings.rumbleToggle",
+            "settings.leftDeadzoneSlider",
+            "settings.rightDeadzoneSlider",
+            "settings.triggerThresholdSlider",
             "settings.guideButtonSettings",
         ],
     )

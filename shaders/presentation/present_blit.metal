@@ -6,7 +6,6 @@
 //   - Native EDR/HDR pass-through (Xenos 7e3 / linear -> Extended Linear Display P3
 //     RGBA16Float / BGR10_XR) and SDR ACES Filmic / Extended Reinhard tone-mapping
 //     (`present_edr_vertex` / `present_edr_fragment`)
-//   - Optional Apple10+ (M5/M6) optical-flow research helper stub (strictly off default path)
 //
 // Self-contained (only #include <metal_stdlib>) so it compiles identically both
 // offline into XelloShaders.metallib and online via MTL4Compiler.
@@ -34,9 +33,6 @@ constant uint kPresentFlagForceOpaqueAlpha = 1u << 6u;
 constant uint kPresentFlagSrcPwlToLinear = 1u << 7u;
 constant uint kPresentFlagClampSubLsbBlack = 1u << 8u;
 
-constant uint kOpticalFlowFlagInvertY = 1u << 0u;
-constant uint kOpticalFlowFlagClampMotion = 1u << 1u;
-
 struct alignas(16) PresentBlitParams {
   uint output_mode;
   uint flags;
@@ -57,18 +53,6 @@ struct alignas(16) PresentBlitParams {
   uint src_height;
   uint dst_width;
   uint dst_height;
-};
-
-struct alignas(16) OpticalFlowResearchParams {
-  uint width;
-  uint height;
-  uint block_size;
-  uint flags;
-
-  float motion_scale_x;
-  float motion_scale_y;
-  float max_motion_pixels;
-  float epsilon;
 };
 
 struct PresentBlitVertexOut {
@@ -293,51 +277,4 @@ fragment float4 present_edr_fragment(PresentBlitVertexOut in [[stage_in]],
   }
 
   return float4(rgb, out_alpha);
-}
-
-// =============================================================================
-// 3. Optional M5/M6 Apple10+ Optical-Flow Research Helper Stub (OFF Default Path)
-// =============================================================================
-// Lightweight gradient motion-vector research kernel used only when explicitly
-// enabled via optical-flow research probes. Never scheduled on the default
-// presentation critical path.
-
-kernel void present_research_optical_flow_stub(
-    constant OpticalFlowResearchParams& params [[buffer(0)]],
-    texture2d<half, access::read> prev_luma [[texture(0)]],
-    texture2d<half, access::read> curr_luma [[texture(1)]],
-    texture2d<half, access::write> out_motion [[texture(2)]],
-    uint2 gid [[thread_position_in_grid]]) {
-  if (gid.x >= params.width || gid.y >= params.height) {
-    return;
-  }
-
-  const uint x_prev = (gid.x > 0u) ? (gid.x - 1u) : 0u;
-  const uint x_next = min(gid.x + 1u, params.width - 1u);
-  const uint y_prev = (gid.y > 0u) ? (gid.y - 1u) : 0u;
-  const uint y_next = min(gid.y + 1u, params.height - 1u);
-
-  const float c_curr = float(curr_luma.read(gid).r);
-  const float c_prev = float(prev_luma.read(gid).r);
-  const float ix = 0.5f * (float(curr_luma.read(uint2(x_next, gid.y)).r) -
-                           float(curr_luma.read(uint2(x_prev, gid.y)).r));
-  const float iy = 0.5f * (float(curr_luma.read(uint2(gid.x, y_next)).r) -
-                           float(curr_luma.read(uint2(gid.x, y_prev)).r));
-  const float it = c_curr - c_prev;
-
-  const float eps = max(params.epsilon, 1e-6f);
-  const float denom = ix * ix + iy * iy + eps;
-  float vx = -(ix * it / denom) * params.motion_scale_x;
-  float vy = -(iy * it / denom) * params.motion_scale_y;
-
-  if ((params.flags & kOpticalFlowFlagInvertY) != 0u) {
-    vy = -vy;
-  }
-  if ((params.flags & kOpticalFlowFlagClampMotion) != 0u) {
-    const float limit = max(params.max_motion_pixels, 0.0f);
-    vx = clamp(vx, -limit, limit);
-    vy = clamp(vy, -limit, limit);
-  }
-
-  out_motion.write(half4(half(vx), half(vy), half(0.0h), half(1.0h)), gid);
 }

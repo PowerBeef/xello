@@ -25,6 +25,7 @@ bool XSemaphore::Initialize(std::int32_t initial_count, std::int32_t maximum_cou
                                               std::memory_order_acq_rel,
                                               std::memory_order_relaxed)) {
     }
+    SyncGuestSignalState(initial_count);
     if (initial_count > 0 && HasWaitersLocked()) {
       (void)coord.WakeObjectLocked(this, static_cast<std::uint32_t>(initial_count), &wake_batch);
     }
@@ -37,25 +38,28 @@ std::uint32_t XSemaphore::Release(std::int32_t release_count, std::int32_t* out_
     return x_status_invalid_parameter;
   }
 
-  // Lock-free uncontended fast path (zero mutexes, zero wakeups when slow_pins == 0).
-  std::uint64_t cur = fast_state_.load(std::memory_order_acquire);
-  while ((cur & k_fast_sem_init_bit) != 0ULL && (cur & k_fast_pin_mask) == 0ULL) {
-    const auto cur_count = static_cast<std::int32_t>(cur & k_fast_sem_count_mask);
-    const std::int64_t next = static_cast<std::int64_t>(cur_count) + release_count;
-    if (next > maximum_count_) {
-      if (out_previous_count != nullptr) {
-        *out_previous_count = cur_count;
+  // Lock-free uncontended fast path (zero mutexes, zero wakeups when slow_pins == 0) when not
+  // bound to a guest DISPATCHER_HEADER.
+  if (guest_object_ptr() == 0U) {
+    std::uint64_t cur = fast_state_.load(std::memory_order_acquire);
+    while ((cur & k_fast_sem_init_bit) != 0ULL && (cur & k_fast_pin_mask) == 0ULL) {
+      const auto cur_count = static_cast<std::int32_t>(cur & k_fast_sem_count_mask);
+      const std::int64_t next = static_cast<std::int64_t>(cur_count) + release_count;
+      if (next > maximum_count_) {
+        if (out_previous_count != nullptr) {
+          *out_previous_count = cur_count;
+        }
+        return x_status_semaphore_limit_exceeded;
       }
-      return x_status_semaphore_limit_exceeded;
-    }
-    const std::uint64_t desired = (cur & ~k_fast_sem_count_mask) |
-                                  static_cast<std::uint64_t>(static_cast<std::uint32_t>(next));
-    if (fast_state_.compare_exchange_weak(cur, desired, std::memory_order_acq_rel,
-                                          std::memory_order_acquire)) {
-      if (out_previous_count != nullptr) {
-        *out_previous_count = cur_count;
+      const std::uint64_t desired = (cur & ~k_fast_sem_count_mask) |
+                                    static_cast<std::uint64_t>(static_cast<std::uint32_t>(next));
+      if (fast_state_.compare_exchange_weak(cur, desired, std::memory_order_acq_rel,
+                                            std::memory_order_acquire)) {
+        if (out_previous_count != nullptr) {
+          *out_previous_count = cur_count;
+        }
+        return x_status_success;
       }
-      return x_status_success;
     }
   }
 
@@ -81,6 +85,7 @@ std::uint32_t XSemaphore::Release(std::int32_t release_count, std::int32_t* out_
       if (fast_state_.compare_exchange_weak(locked_cur, desired, std::memory_order_acq_rel,
                                             std::memory_order_acquire)) {
         count_ = static_cast<std::int32_t>(next);
+        SyncGuestSignalState(count_);
         break;
       }
     }
@@ -116,6 +121,7 @@ std::uint32_t XSemaphore::SignalForWaitLocked() noexcept {
     if (fast_state_.compare_exchange_weak(cur, desired, std::memory_order_acq_rel,
                                           std::memory_order_acquire)) {
       count_ = static_cast<std::int32_t>(next);
+      SyncGuestSignalState(count_);
       break;
     }
   }
@@ -147,6 +153,7 @@ WaitAcquireResult XSemaphore::TryAcquireLocked(std::uint32_t /*waiter_thread_id*
       if (fast_state_.compare_exchange_weak(cur, cur - 1ULL, std::memory_order_acq_rel,
                                             std::memory_order_acquire)) {
         count_ = static_cast<std::int32_t>(cur_count - 1U);
+        SyncGuestSignalState(count_);
         return WaitAcquireResult::kAcquired;
       }
     }
@@ -155,6 +162,7 @@ WaitAcquireResult XSemaphore::TryAcquireLocked(std::uint32_t /*waiter_thread_id*
     return WaitAcquireResult::kNotSignaled;
   }
   --count_;
+  SyncGuestSignalState(count_);
   return WaitAcquireResult::kAcquired;
 }
 

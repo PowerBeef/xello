@@ -3,6 +3,8 @@
 
 #include "xello/base/clock.h"
 
+#include "xello/base/bit_ops.h"
+
 #include <atomic>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -290,4 +292,98 @@ TEST_CASE("CPU-OPT-9: GuestClock FastInlineState tracks pause/scale and exact 13
     const auto fast_ticks = static_cast<std::uint64_t>(prod >> guest_tick_ratio_shift);
     CHECK(fast_ticks == ScaleHostTicksToGuestTicks(delta, apple_silicon_cntfrq_hz, 1.0));
   }
+}
+
+TEST_CASE("[P2-MEM-11] TryAlignUp handles power-of-2, non-power-of-2, zero, and overflow safely",
+          "[base][bit_ops][sprint13]") {
+  using namespace xello::base;
+
+  // Power-of-2 alignments.
+  CHECK(TryAlignUp<std::uint32_t>(0U, 16U) == 0U);
+  CHECK(TryAlignUp<std::uint32_t>(1U, 16U) == 16U);
+  CHECK(TryAlignUp<std::uint32_t>(16U, 16U) == 16U);
+  CHECK(TryAlignUp<std::uint32_t>(17U, 16U) == 32U);
+  CHECK(TryAlignUp<std::uint32_t>(0xFFFFF000U, 0x1000U) == 0xFFFFF000U);
+  CHECK(TryAlignUp<std::uint32_t>(0xFFFFF001U, 0x1000U) == std::nullopt);
+  CHECK(TryAlignUp<std::uint32_t>(0xFFFFFFFFU, 2U) == std::nullopt);
+  CHECK(TryAlignUp<std::uint32_t>(0xFFFFFFFFU, 1U) == 0xFFFFFFFFU);
+  CHECK(TryAlignUp<std::uint32_t>(123U, 0U) == std::nullopt);
+
+  // Non-power-of-2 alignments & narrow/64-bit integer boundaries.
+  CHECK(TryAlignUp<std::uint32_t>(0U, 12U) == 0U);
+  CHECK(TryAlignUp<std::uint32_t>(1U, 12U) == 12U);
+  CHECK(TryAlignUp<std::uint32_t>(24U, 12U) == 24U);
+  CHECK(TryAlignUp<std::uint32_t>(25U, 12U) == 36U);
+  CHECK(TryAlignUp<std::uint8_t>(250U, 10U) == 250U);
+  CHECK(TryAlignUp<std::uint8_t>(251U, 10U) == std::nullopt);
+  CHECK(TryAlignUp<std::uint64_t>(std::numeric_limits<std::uint64_t>::max() - 15ULL, 16ULL) ==
+        std::numeric_limits<std::uint64_t>::max() - 15ULL);
+  CHECK(TryAlignUp<std::uint64_t>(std::numeric_limits<std::uint64_t>::max() - 14ULL, 16ULL) ==
+        std::nullopt);
+}
+
+TEST_CASE(
+    "[P1-BASE-07] GuestClock::Reset() concurrent stress never poisons post-Reset monotonic floor",
+    "[base][clock][sprint13]") {
+  using namespace xello::base;
+
+  // Synthetic 24 MHz counter where the mutator leaps forward by +1000 host seconds before each
+  // Reset(). Without generation-checked EnforceMonotonicFloor, a reader straddling Reset() can
+  // write the pre-Reset ~49.875 billion tick count back into last_guest_ticks_ AFTER Reset()!
+  constexpr std::uint64_t k_freq = 24'000'000ULL;
+  constexpr std::uint64_t k_big_jump_host = 1'000ULL * k_freq;  // 1000 s -> 49.875e9 guest ticks
+  constexpr std::uint64_t k_poison_threshold_ticks = 5'000'000'000ULL;  // ~100 guest seconds
+  constexpr std::uint64_t k_poison_threshold_ns = 100'000'000'000ULL;   // 100 s
+
+  fake_host_counter.store(1'000'000ULL, std::memory_order_release);
+  GuestClock clock(&ReadFakeHostCounter, k_freq, unix_to_filetime_epoch_offset);
+
+  std::atomic<bool> stop{false};
+  std::atomic<std::uint64_t> poisoned_ticks{0ULL};
+  std::atomic<std::uint64_t> poisoned_ns{0ULL};
+  std::atomic<std::uint64_t> read_ops{0ULL};
+
+  std::vector<std::thread> readers;
+  readers.reserve(6U);
+  for (int t = 0; t < 6; ++t) {
+    readers.emplace_back([&]() {
+      while (!stop.load(std::memory_order_acquire)) {
+        (void)clock.QueryGuestTickCount();
+        (void)clock.QueryHostUptimeNs();
+        (void)clock.QueryGuestSystemTime();
+        read_ops.fetch_add(1ULL, std::memory_order_relaxed);
+      }
+    });
+  }
+
+  for (int iter = 0; iter < 400; ++iter) {
+    // Advance host counter dramatically so readers concurrently compute huge tick/ns values.
+    fake_host_counter.fetch_add(k_big_jump_host, std::memory_order_acq_rel);
+    std::this_thread::yield();
+
+    // Reset() while all 6 reader threads are racing through Query* -> EnforceMonotonicFloor!
+    clock.Reset();
+
+    // Immediately verify host counter hasn't moved since Reset(): post-Reset values MUST stay near
+    // zero and NEVER jump to the pre-Reset 49.875e9 / 1e12 poison values!
+    for (int probe = 0; probe < 16; ++probe) {
+      if (clock.QueryGuestTickCount() >= k_poison_threshold_ticks) {
+        poisoned_ticks.fetch_add(1ULL, std::memory_order_relaxed);
+      }
+      if (clock.QueryHostUptimeNs() >= k_poison_threshold_ns) {
+        poisoned_ns.fetch_add(1ULL, std::memory_order_relaxed);
+      }
+    }
+  }
+
+  stop.store(true, std::memory_order_release);
+  for (auto& r : readers) {
+    r.join();
+  }
+
+  CHECK(read_ops.load(std::memory_order_relaxed) > 0ULL);
+  CHECK(poisoned_ticks.load(std::memory_order_relaxed) == 0ULL);
+  CHECK(poisoned_ns.load(std::memory_order_relaxed) == 0ULL);
+  CHECK(clock.QueryGuestTickCount() == 0ULL);
+  CHECK(clock.QueryHostUptimeNs() == 0ULL);
 }

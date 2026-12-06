@@ -73,6 +73,31 @@ std::size_t JitSymbolTable::InvalidateGuestRange(std::uint32_t guest_addr, std::
   return removed;
 }
 
+std::size_t JitSymbolTable::InvalidateHostRange(std::uintptr_t host_pc_begin,
+                                                std::uintptr_t host_pc_end) {
+  if (host_pc_begin >= host_pc_end) {
+    return 0U;
+  }
+  std::size_t removed = 0U;
+  std::unique_lock lock(mutex_);
+  auto it = entries_.lower_bound(host_pc_begin);
+  if (it != entries_.begin()) {
+    auto prev = std::prev(it);
+    if (prev->second.host_pc_end > host_pc_begin) {
+      it = prev;
+    }
+  }
+  while (it != entries_.end() && it->second.host_pc_start < host_pc_end) {
+    if (it->second.host_pc_end > host_pc_begin) {
+      it = entries_.erase(it);
+      ++removed;
+    } else {
+      ++it;
+    }
+  }
+  return removed;
+}
+
 std::optional<JitSymbolEntry> JitSymbolTable::LookupHostPc(std::uintptr_t host_pc) const {
   std::shared_lock lock(mutex_);
   if (entries_.empty()) {

@@ -826,3 +826,68 @@ TEST_CASE("Sprint10 DirtyTracker NEON vectorized scan and 4-way parallel CRC32C 
     }
   }
 }
+
+TEST_CASE(
+    "[P1-MEM-06] 16 KiB host PAGE_GUARD intersection restricts virtual_membase to VM_PROT_NONE",
+    "[memory][heap][guard][sprint13]") {
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize(xello::memory::MemoryConfig{
+      .protect_zero = true,
+      .scribble_heap = false,
+  }));
+
+  // 1. With protect_zero = true and sibling 0x1000..0x3FFF allocated RW, host 16 KiB page 0x0000
+  //    MUST be VM_PROT_NONE in virtual_membase_, while host Read/Write on sibling pages still work!
+  REQUIRE(mem.AllocateAt(0x00001000U, 0x3000U, xello::memory::PageAccess::kReadWrite));
+  CHECK(QueryHostCurrentProt(mem.TranslateVirtual(0x00000000U)) == VM_PROT_NONE);
+  mem.Write<std::uint32_t>(0x00001000U, 0xCAFEBABEU);
+  CHECK(mem.Read<std::uint32_t>(0x00001000U) == 0xCAFEBABEU);
+  // protect_zero page 0 is permanent and must NOT be cleared by ConsumeGuardPage.
+  CHECK_FALSE(mem.ConsumeGuardPage(0x00000000U));
+  CHECK(mem.shadow_page_table().LoadAddress(0x00000000U).IsGuard());
+  CHECK(QueryHostCurrentProt(mem.TranslateVirtual(0x00000000U)) == VM_PROT_NONE);
+
+  // 2. Dynamic 4 KiB PAGE_GUARD inside a 16 KiB host page at 0x40040000..0x40043FFF.
+  constexpr std::uint32_t k_host_base = 0x40040000U;
+  REQUIRE(mem.AllocateAt(k_host_base, 0x4000U, xello::memory::PageAccess::kReadWrite));
+  mem.Write<std::uint32_t>(k_host_base + 0x0000U, 0x11111111U);
+  mem.Write<std::uint32_t>(k_host_base + 0x1000U, 0x22222222U);
+  mem.Write<std::uint32_t>(k_host_base + 0x2000U, 0x33333333U);
+  mem.Write<std::uint32_t>(k_host_base + 0x3000U, 0x44444444U);
+
+  const std::uint32_t k_rw_mask = HostProtMask(VM_PROT_READ) | HostProtMask(VM_PROT_WRITE);
+  CHECK((HostProtMask(QueryHostCurrentProt(mem.TranslateVirtual(k_host_base))) & k_rw_mask) ==
+        k_rw_mask);
+
+  // Guard sub-page 1 (0x40041000..0x40041FFF): 16 KiB host page MUST drop to VM_PROT_NONE!
+  REQUIRE(mem.SetGuardPage(k_host_base + 0x1000U, 0x1000U, /*guard=*/true));
+  CHECK(mem.shadow_page_table().LoadAddress(k_host_base + 0x1000U).IsGuard());
+  CHECK_FALSE(mem.shadow_page_table().LoadAddress(k_host_base + 0x0000U).IsGuard());
+  CHECK(QueryHostCurrentProt(mem.TranslateVirtual(k_host_base)) == VM_PROT_NONE);
+
+  // Host Read/Write/Copy/Fill on sibling sub-pages succeed cleanly through the RW alias!
+  CHECK(mem.Read<std::uint32_t>(k_host_base + 0x0000U) == 0x11111111U);
+  CHECK(mem.Read<std::uint32_t>(k_host_base + 0x2000U) == 0x33333333U);
+  mem.Write<std::uint32_t>(k_host_base + 0x3000U, 0x99AABBCCU);
+  CHECK(mem.Read<std::uint32_t>(k_host_base + 0x3000U) == 0x99AABBCCU);
+
+  std::array<std::uint8_t, 8U> pat = {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U};
+  std::array<std::uint8_t, 8U> readback{};
+  mem.CopyToGuest(k_host_base + 0x2010U, pat.data(), pat.size());
+  mem.CopyFromGuest(readback.data(), k_host_base + 0x2010U, readback.size());
+  CHECK(readback == pat);
+  mem.FillGuest(k_host_base + 0x0020U, 0x5AU, 16U);
+  CHECK(mem.Read<std::uint32_t>(k_host_base + 0x0020U) == 0x5A5A5A5AU);
+
+  // Consuming the one-shot guard flag clears IsGuard() and restores host VM_PROT_READ|WRITE!
+  REQUIRE(mem.ConsumeGuardPage(k_host_base + 0x1234U));
+  CHECK_FALSE(mem.shadow_page_table().LoadAddress(k_host_base + 0x1000U).IsGuard());
+  CHECK_FALSE(mem.ConsumeGuardPage(k_host_base + 0x1234U));  // One-shot: second consume is false!
+  CHECK((HostProtMask(QueryHostCurrentProt(mem.TranslateVirtual(k_host_base))) & k_rw_mask) ==
+        k_rw_mask);
+
+  // All sibling writes performed while guarded are natively visible in virtual_membase_!
+  CHECK(mem.Read<std::uint32_t>(k_host_base + 0x0020U) == 0x5A5A5A5AU);
+  CHECK(mem.Read<std::uint32_t>(k_host_base + 0x1000U) == 0x22222222U);
+  CHECK(mem.Read<std::uint32_t>(k_host_base + 0x3000U) == 0x99AABBCCU);
+}

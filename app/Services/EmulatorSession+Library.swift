@@ -7,60 +7,100 @@ import UniformTypeIdentifiers
 import XelloBridge
 
 extension EmulatorSession {
-  // MARK: - Live Settings Mutators (HIGH-2: All Settings Wired to XelloBridge)
+  // MARK: - Live Settings Mutators ([P0-BRG-02]: Session-Scoped Mid-Game Tweaks)
 
   func updateUpscalerMode(_ mode: UpscalerMode) {
-    preferences.upscalerMode = mode
     let isRuntime = sessionState.isActive
+    if isRuntime {
+      runtimeOverrides.upscalerMode = mode
+    } else {
+      preferences.upscalerMode = mode
+      runtimeOverrides.upscalerMode = nil
+    }
     _ = engineBox?.withHandle { $0.setUpscalerMode(mode, isRuntimeOverride: isRuntime) }
     refreshTelemetry()
   }
 
   func updateFrameInterpolation(_ enabled: Bool) {
-    preferences.frameInterpolationEnabled = enabled
     let isRuntime = sessionState.isActive
+    if isRuntime {
+      runtimeOverrides.frameInterpolationEnabled = enabled
+    } else {
+      preferences.frameInterpolationEnabled = enabled
+      runtimeOverrides.frameInterpolationEnabled = nil
+    }
     _ = engineBox?.withHandle { $0.setFrameInterpolation(enabled, isRuntimeOverride: isRuntime) }
     refreshTelemetry()
   }
 
   func updateHdrEdr(_ enabled: Bool) {
-    preferences.hdrEdrEnabled = enabled
     let isRuntime = sessionState.isActive
+    if isRuntime {
+      runtimeOverrides.hdrEdrEnabled = enabled
+    } else {
+      preferences.hdrEdrEnabled = enabled
+      runtimeOverrides.hdrEdrEnabled = nil
+    }
     _ = engineBox?.withHandle { $0.setHdrEdr(enabled, isRuntimeOverride: isRuntime) }
     refreshTelemetry()
   }
 
   func updateTargetFps(_ option: TargetFpsOption) {
-    preferences.targetFps = option
     let isRuntime = sessionState.isActive
+    if isRuntime {
+      runtimeOverrides.targetFps = option
+    } else {
+      preferences.targetFps = option
+      runtimeOverrides.targetFps = nil
+    }
     _ = engineBox?.withHandle { $0.setTargetFps(option.rawValue, isRuntimeOverride: isRuntime) }
     refreshTelemetry()
   }
 
   func updateEdramMode(_ mode: EdramMode) {
-    preferences.edramMode = mode
     let isRuntime = sessionState.isActive
+    if isRuntime {
+      runtimeOverrides.edramMode = mode
+    } else {
+      preferences.edramMode = mode
+      runtimeOverrides.edramMode = nil
+    }
     _ = engineBox?.withHandle { $0.setEdramMode(mode, isRuntimeOverride: isRuntime) }
     refreshTelemetry()
   }
 
   func updateReadbackMode(_ mode: ReadbackMode) {
-    preferences.readbackMode = mode
     let isRuntime = sessionState.isActive
+    if isRuntime {
+      runtimeOverrides.readbackMode = mode
+    } else {
+      preferences.readbackMode = mode
+      runtimeOverrides.readbackMode = nil
+    }
     _ = engineBox?.withHandle { $0.setReadbackMode(mode, isRuntimeOverride: isRuntime) }
     refreshTelemetry()
   }
 
   func updateLicenseMask(_ option: LicenseMaskOption) {
-    preferences.licenseMask = option
     let isRuntime = sessionState.isActive
+    if isRuntime {
+      runtimeOverrides.licenseMask = option
+    } else {
+      preferences.licenseMask = option
+      runtimeOverrides.licenseMask = nil
+    }
     _ = engineBox?.withHandle { $0.setLicenseMask(option.rawValue, isRuntimeOverride: isRuntime) }
     refreshTelemetry()
   }
 
   func updateNetworkMode(_ mode: NetworkModeOption) {
-    preferences.networkMode = mode
     let isRuntime = sessionState.isActive
+    if isRuntime {
+      runtimeOverrides.networkMode = mode
+    } else {
+      preferences.networkMode = mode
+      runtimeOverrides.networkMode = nil
+    }
     _ = engineBox?.withHandle { $0.setNetworkMode(mode, isRuntimeOverride: isRuntime) }
     refreshTelemetry()
   }
@@ -86,43 +126,115 @@ extension EmulatorSession {
   }
 
   func updateResolutionScale(_ scale: ResolutionScaleOption) {
-    preferences.resolutionScale = scale
     let isRuntime = sessionState.isActive
+    if isRuntime {
+      runtimeOverrides.resolutionScale = scale
+    } else {
+      preferences.resolutionScale = scale
+      runtimeOverrides.resolutionScale = nil
+    }
     _ = engineBox?.withHandle { $0.setResolutionScale(scale, isRuntimeOverride: isRuntime) }
     refreshTelemetry()
   }
 
   func updateAudioForceStereo(_ forceStereo: Bool) {
-    preferences.audioForceStereo = forceStereo
     let isRuntime = sessionState.isActive
+    if isRuntime {
+      runtimeOverrides.audioForceStereo = forceStereo
+    } else {
+      preferences.audioForceStereo = forceStereo
+      runtimeOverrides.audioForceStereo = nil
+    }
     _ = engineBox?.withHandle { $0.setAudioForceStereo(forceStereo, isRuntimeOverride: isRuntime) }
     refreshTelemetry()
   }
 
   func updateAudioMuted(_ muted: Bool) {
-    preferences.audioMuted = muted
     let isRuntime = sessionState.isActive
+    if isRuntime {
+      runtimeOverrides.audioMuted = muted
+    } else {
+      preferences.audioMuted = muted
+      runtimeOverrides.audioMuted = nil
+    }
     _ = engineBox?.withHandle { $0.setAudioMuted(muted, isRuntimeOverride: isRuntime) }
     refreshTelemetry()
   }
 
   func updateRumbleEnabled(_ enabled: Bool) {
-    preferences.rumbleEnabled = enabled
     let isRuntime = sessionState.isActive
+    if isRuntime {
+      runtimeOverrides.rumbleEnabled = enabled
+    } else {
+      preferences.rumbleEnabled = enabled
+      runtimeOverrides.rumbleEnabled = nil
+    }
     _ = engineBox?.withHandle { $0.setRumbleEnabled(enabled, isRuntimeOverride: isRuntime) }
     refreshTelemetry()
   }
 
-  func updateAotCacheEnabled(_ enabled: Bool) {
-    preferences.aotCacheEnabled = enabled
+  func updateLeftDeadzonePercent(_ percent: Int) {
+    let clamped = AppPreferences.clampDeadzonePercent(percent)
     let isRuntime = sessionState.isActive
+    if isRuntime {
+      runtimeOverrides.leftDeadzonePercent = clamped
+    } else {
+      preferences.leftDeadzonePercent = clamped
+      runtimeOverrides.leftDeadzonePercent = nil
+    }
+    let raw = AppPreferences.stickRawThreshold(forPercent: clamped)
+    _ = engineBox?.withHandle { $0.setLeftDeadzone(raw, isRuntimeOverride: isRuntime) }
+    refreshTelemetry()
+  }
+
+  func updateRightDeadzonePercent(_ percent: Int) {
+    let clamped = AppPreferences.clampDeadzonePercent(percent)
+    let isRuntime = sessionState.isActive
+    if isRuntime {
+      runtimeOverrides.rightDeadzonePercent = clamped
+    } else {
+      preferences.rightDeadzonePercent = clamped
+      runtimeOverrides.rightDeadzonePercent = nil
+    }
+    let raw = AppPreferences.stickRawThreshold(forPercent: clamped)
+    _ = engineBox?.withHandle { $0.setRightDeadzone(raw, isRuntimeOverride: isRuntime) }
+    refreshTelemetry()
+  }
+
+  func updateTriggerThresholdPercent(_ percent: Int) {
+    let clamped = AppPreferences.clampDeadzonePercent(percent)
+    let isRuntime = sessionState.isActive
+    if isRuntime {
+      runtimeOverrides.triggerThresholdPercent = clamped
+    } else {
+      preferences.triggerThresholdPercent = clamped
+      runtimeOverrides.triggerThresholdPercent = nil
+    }
+    let raw = AppPreferences.triggerRawThreshold(forPercent: clamped)
+    _ = engineBox?.withHandle { $0.setTriggerThreshold(raw, isRuntimeOverride: isRuntime) }
+    refreshTelemetry()
+  }
+
+  func updateAotCacheEnabled(_ enabled: Bool) {
+    let isRuntime = sessionState.isActive
+    if isRuntime {
+      runtimeOverrides.aotCacheEnabled = enabled
+    } else {
+      preferences.aotCacheEnabled = enabled
+      runtimeOverrides.aotCacheEnabled = nil
+    }
     _ = engineBox?.withHandle { $0.setAotCacheEnabled(enabled, isRuntimeOverride: isRuntime) }
     refreshTelemetry()
   }
 
   func updateShaderCacheEnabled(_ enabled: Bool) {
-    preferences.shaderCacheEnabled = enabled
     let isRuntime = sessionState.isActive
+    if isRuntime {
+      runtimeOverrides.shaderCacheEnabled = enabled
+    } else {
+      preferences.shaderCacheEnabled = enabled
+      runtimeOverrides.shaderCacheEnabled = nil
+    }
     _ = engineBox?.withHandle { $0.setShaderCacheEnabled(enabled, isRuntimeOverride: isRuntime) }
     refreshTelemetry()
   }
@@ -280,76 +392,40 @@ extension EmulatorSession {
     launchPackage(at: URL(fileURLWithPath: candidate).standardizedFileURL.path)
   }
 
-  func resolveEffectiveProfilesDirectory(forTitleID titleID: UInt32?) -> String? {
-    Self.resolveProfilesDirectory(
-      forTitleID: titleID,
-      userProfilesDir: userProfilesDir,
-      bundledProfilesDir: bundledProfilesDir
-    )
-  }
-
-  /// Resolves the effective profiles directory for a launch. On direct opens (`Cmd+O`, URL,
-  /// `--open`) where `initialTitleID` is absent, inspects the package off `@MainActor` first so
-  /// user `profiles/<TITLE_ID>.toml` overrides take priority over bundled profiles (BUG-15).
-  func resolveLaunchProfilesDirectory(
+  /// Inspects package metadata off `@MainActor` on direct opens (`Cmd+O`, URL, `--open`) where
+  /// `initialTitleID` is absent so active title metadata populates cleanly while keeping BOTH
+  /// bundled `profiles/` and user `Application Support/Xello/profiles/` layered (`[P1-APP-06]`).
+  func inspectLaunchMetadataIfNeeded(
     path: String,
     initialTitleID: UInt32?,
     fallbackTitle: String?,
     expectedGeneration: UInt64
-  ) async -> String? {
-    if let initialTitleID, initialTitleID != 0 {
-      return resolveEffectiveProfilesDirectory(forTitleID: initialTitleID)
-    }
+  ) async {
+    guard initialTitleID == nil || initialTitleID == 0 else { return }
     let inspected = await Self.inspectPackageMetadata(
       at: path,
       userProfilesDir: userProfilesDir,
       bundledProfilesDir: bundledProfilesDir
     )
-    let resolvedID = (inspected?.titleID ?? 0) != 0 ? inspected?.titleID : nil
-    if sessionGeneration == expectedGeneration {
-      if let resolvedID {
-        activeTitleID = resolvedID
-        activeTitleIDHex = String(format: "%08X", resolvedID)
-      }
-      if let titleName = inspected?.titleName, !titleName.isEmpty, fallbackTitle == nil {
-        activeGameTitle = titleName
-      }
+    guard !Task.isCancelled, sessionGeneration == expectedGeneration else { return }
+    if let resolvedID = inspected?.titleID, resolvedID != 0 {
+      activeTitleID = resolvedID
+      activeTitleIDHex = String(format: "%08X", resolvedID)
     }
-    return resolveEffectiveProfilesDirectory(forTitleID: resolvedID)
+    if let titleName = inspected?.titleName, !titleName.isEmpty, fallbackTitle == nil {
+      activeGameTitle = titleName
+    }
   }
 
-  func resolveDirectOpenProfilesDirectory(
-    at path: String
-  ) async -> (titleID: UInt32?, profilesDir: String?) {
-    let inspected = await Self.inspectPackageMetadata(
-      at: path,
-      userProfilesDir: userProfilesDir,
-      bundledProfilesDir: bundledProfilesDir
-    )
-    let resolvedID = (inspected?.titleID ?? 0) != 0 ? inspected?.titleID : nil
-    let profilesDir = Self.resolveProfilesDirectory(
-      forTitleID: resolvedID,
-      userProfilesDir: userProfilesDir,
-      bundledProfilesDir: bundledProfilesDir
-    )
-    return (resolvedID, profilesDir)
-  }
-
-  nonisolated static func resolveProfilesDirectory(
-    forTitleID titleID: UInt32?,
-    userProfilesDir: String,
-    bundledProfilesDir: String?
-  ) -> String? {
-    if let titleID, titleID != 0 {
-      let hex = String(format: "%08X", titleID)
-      let userCandidate = URL(fileURLWithPath: userProfilesDir)
-        .appendingPathComponent("\(hex).toml")
-        .path
-      if FileManager.default.fileExists(atPath: userCandidate) {
-        return userProfilesDir
-      }
-    }
-    return bundledProfilesDir ?? userProfilesDir
+  /// Returns both bundled base profiles directory and user overlay directory so user overrides
+  /// layer on top of bundled fixes without shadowing newly shipped bundled keys (`[P1-APP-06]`).
+  nonisolated static func resolveLayeredProfileDirectories(
+    bundledProfilesDir: String?,
+    userProfilesDir: String
+  ) -> (bundled: String?, userOverlay: String?) {
+    let cleanBundled = bundledProfilesDir.flatMap { $0.isEmpty ? nil : $0 }
+    let cleanUser = userProfilesDir.isEmpty ? nil : userProfilesDir
+    return (cleanBundled, cleanUser)
   }
 
   // MARK: - Per-Title Load-Time Patch Overrides

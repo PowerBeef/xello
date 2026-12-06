@@ -6114,6 +6114,12 @@ TEST_CASE(
     r.perf.rss_steady_sample_count = 200U;
     r.perf.rss_slope_mib_per_min = 0.45;
 
+    r.title_id = 0x394F07D4U;
+    r.media_id = 0x55AA1234U;
+    r.title_name = "Diablo III: Reaper of Souls - Ultimate Evil Edition";
+    r.audio_backend_name = "auhal";
+    r.gpu.backend_name = "metal4";
+    r.telemetry.audio_frames = 44000000U;
     r.telemetry.audio_underruns = 0U;
     r.telemetry.audio_frames_rendered = 44000000U;
 
@@ -6257,5 +6263,485 @@ TEST_CASE(
     CHECK_FALSE(eval_short.playable);
     CHECK(eval_short.criteria_passed == 5U);
     CHECK_FALSE(eval_short.soak_duration_passed);
+  }
+}
+
+TEST_CASE(
+    "Sprint 13: 60-FPS soak duration math, kAuhal Criterion 4, steady-state FPS/p50, @0x0257 "
+    "stall reset, false-positive/negative rubric guards, alias auto-discovery & cert receipts",
+    "[runtime][playtest][playable_rubric][sprint13]") {
+  const fs::path playtest_dir =
+      fs::path(__FILE__).parent_path().parent_path().parent_path() / "playtest";
+  const fs::path ref_dir = playtest_dir / "reference_specs";
+  const auto d3_spec = LoadReferenceSpecFromFile(ref_dir / "394F07D4.reference.toml");
+  REQUIRE(d3_spec.ok);
+
+  // 1. 60-FPS Soak Duration Math (playable_soak.playtest.toml):
+  //    Stages 5, 6, 7 MUST NOT have 30-FPS-hardcoded wait_swaps caps, and simulated wall-clock
+  //    execution at 30, 60, and 120 FPS MUST reach >= 900,000 ms (15.0 min) while executing
+  //    playable_soak_15min & verify_playable_soak_15min_final_rubric before the cap.
+  {
+    const auto loaded_tpl =
+        PlaytestScript::LoadFromFile(playtest_dir / "templates" / "playable_soak.playtest.toml");
+    REQUIRE(loaded_tpl.ok);
+    REQUIRE(loaded_tpl.script != nullptr);
+    const PlaytestScript& tpl = *loaded_tpl.script;
+    CHECK(tpl.default_max_ms == 900000U);
+
+    bool found_5m = false;
+    bool found_10m = false;
+    bool found_15m = false;
+    for (const PlaytestStep& st : tpl.steps) {
+      if (st.label == "playable_soak_interval_5min") {
+        found_5m = true;
+        CHECK(st.duration_ms == 240000U);
+        CHECK(st.wait_swaps == 0U);
+      } else if (st.label == "playable_soak_interval_10min") {
+        found_10m = true;
+        CHECK(st.duration_ms == 290000U);
+        CHECK(st.wait_swaps == 0U);
+      } else if (st.label == "playable_soak_interval_15min") {
+        found_15m = true;
+        CHECK(st.duration_ms == 290000U);
+        CHECK(st.wait_swaps == 0U);
+      }
+    }
+    CHECK(found_5m);
+    CHECK(found_10m);
+    CHECK(found_15m);
+
+    for (const double sim_fps : {30.0, 60.0, 120.0}) {
+      double elapsed_ms = 0.0;
+      bool ran_15min_capture = false;
+      bool ran_15min_assert = false;
+      for (const PlaytestStep& st : tpl.steps) {
+        if (elapsed_ms >= static_cast<double>(tpl.default_max_ms)) {
+          break;
+        }
+        if (st.label == "playable_soak_15min") {
+          ran_15min_capture = true;
+        } else if (st.label == "verify_playable_soak_15min_final_rubric") {
+          ran_15min_assert = true;
+        }
+        double step_ms = 0.0;
+        if (st.action == PlaytestAction::kWait) {
+          if (st.wait_swaps > 0U && st.duration_ms > 0U) {
+            step_ms = std::min(static_cast<double>(st.duration_ms),
+                               static_cast<double>(st.wait_swaps) * (1000.0 / sim_fps));
+          } else if (st.wait_swaps > 0U) {
+            step_ms = static_cast<double>(st.wait_swaps) * (1000.0 / sim_fps);
+          } else {
+            step_ms = static_cast<double>(st.duration_ms);
+          }
+        } else if (st.action == PlaytestAction::kPress || st.action == PlaytestAction::kAnalog) {
+          step_ms = static_cast<double>(st.duration_ms + st.release_after_ms + st.ramp_ms);
+        } else if (st.action == PlaytestAction::kRelease) {
+          step_ms = static_cast<double>(st.duration_ms);
+        }
+        elapsed_ms = std::min(static_cast<double>(tpl.default_max_ms), elapsed_ms + step_ms);
+      }
+      INFO("sim_fps=" << sim_fps << ", elapsed_ms=" << elapsed_ms);
+      CHECK(ran_15min_capture);
+      CHECK(ran_15min_assert);
+      CHECK(elapsed_ms >= 900000.0);
+    }
+  }
+
+  auto make_clean_60fps_report = []() -> PlaytestReport {
+    PlaytestReport r{};
+    r.ok = true;
+    r.passed = true;
+    r.title_id = 0x394F07D4U;
+    r.media_id = 0xAABBCCDD;
+    r.title_name = "Diablo III: Reaper of Souls - Ultimate Evil Edition";
+    r.audio_backend_name = "auhal";
+    r.gpu.backend_name = "metal4";
+    r.elapsed_ms = 905000.0;
+    r.boot.ok = true;
+    r.boot.crashed = false;
+    r.boot.swaps = 54000U;
+    r.boot.audio_frames = 170000U;
+    r.boot.stop_reason = "max_ms_cap";
+    r.diagnostics.compatibility_tier = CompatibilityTier::kInGame;
+    r.diagnostics.unimplemented_ordinals_hit = 0U;
+    r.diagnostics.stalled = false;
+    r.perf.sample_count = 54000U;
+    r.perf.warmup_cutoff_ms = 30000.0;
+    r.perf.avg_fps = 59.6;
+    r.perf.p50_ms = 16.68;
+    r.perf.p95_ms = 18.20;
+    r.perf.p99_ms = 20.50;
+    r.perf.steady_state_hitches_gt_100ms = 0U;
+    r.perf.peak_rss_mib = 1420.0;
+    r.perf.rss_steady_sample_count = 200U;
+    r.perf.rss_slope_mib_per_min = 0.30;
+    r.telemetry.audio_frames = 170000U;
+    r.telemetry.audio_frames_rendered = 43400000U;
+    r.telemetry.audio_underruns = 0U;
+    r.telemetry.xma_contexts_active = 12U;
+    r.telemetry.xma_muted_contexts = 0U;
+
+    PlaytestCapturedFrame cf{};
+    cf.capture_index = 1U;
+    cf.timestamp_ms = 60000.0;
+    cf.label = "early_gameplay";
+    cf.source = "metal4_readback";
+    cf.metrics.width = 1280U;
+    cf.metrics.height = 720U;
+    cf.metrics.non_black_ratio = 0.94;
+    cf.metrics.tile_seam_score = 1.02;
+    cf.metrics.flat_occlusion_band_ratio = 0.0;
+    cf.metrics.has_golden_comparison = true;
+    cf.metrics.ref_structural_ssim = 0.86;
+    cf.metrics.ref_color_hist_distance = 0.08;
+    r.frames.push_back(cf);
+    return r;
+  };
+
+  // 2. [P1-QA-01] Honest kAuhal Criterion 4 enforcement (null backend, muted XMA,
+  // active-no-frames).
+  {
+    PlaytestReport r_null = make_clean_60fps_report();
+    r_null.audio_backend_name = "null";
+    const auto eval_null = PlaytestHarness::EvaluatePlayableRubric(r_null, d3_spec.spec, 900000.0);
+    CHECK_FALSE(eval_null.audio_zero_dropouts_passed);
+    CHECK_FALSE(eval_null.playable);
+
+    // Explicit synthetic override passes Criterion 4 for headless unit tests.
+    PlayableRubricConfig synth_cfg =
+        PlayableRubricConfig::FromReferenceSpec(d3_spec.spec, 900000.0);
+    synth_cfg.require_auhal_backend = false;
+    const auto eval_synth = PlaytestHarness::EvaluatePlayableRubric(r_null, synth_cfg);
+    CHECK(eval_synth.audio_zero_dropouts_passed);
+    CHECK(eval_synth.playable);
+
+    // Muted XMA contexts MUST fail Criterion 4 even with auhal + 0 underruns.
+    PlaytestReport r_muted = make_clean_60fps_report();
+    r_muted.telemetry.xma_muted_contexts = 2U;
+    CHECK_FALSE(PlaytestHarness::EvaluatePlayableRubric(r_muted, d3_spec.spec, 900000.0)
+                    .audio_zero_dropouts_passed);
+
+    // Active XMA contexts with 0 submitted audio frames MUST fail Criterion 4.
+    PlaytestReport r_silent_xma = make_clean_60fps_report();
+    r_silent_xma.telemetry.xma_contexts_active = 4U;
+    r_silent_xma.telemetry.audio_frames = 0U;
+    r_silent_xma.boot.audio_frames = 0U;
+    CHECK_FALSE(PlaytestHarness::EvaluatePlayableRubric(r_silent_xma, d3_spec.spec, 900000.0)
+                    .audio_zero_dropouts_passed);
+  }
+
+  // 3. [P1-PT-02] Steady-state avg_fps and p50_ms from post-warmup steady_sorted.
+  {
+    std::vector<double> dt;
+    std::vector<double> ts;
+    // 20 heavy cold-boot loading frames (280 ms each) inside the first 30s warmup window.
+    for (int i = 0; i < 20; ++i) {
+      dt.push_back(280.0);
+      ts.push_back(1000.0 + static_cast<double>(i) * 1000.0);
+    }
+    // 200 steady-state 60-FPS frames (16.66 ms each) after 30s warmup.
+    for (int i = 0; i < 200; ++i) {
+      dt.push_back(16.66);
+      ts.push_back(35000.0 + static_cast<double>(i) * 16.66);
+    }
+    const PlaytestPerfSummary perf =
+        ComputePerfSummaryWithSoakTelemetry(dt, ts, {}, 60000.0, 0.20, 30000.0);
+    CHECK(perf.cold_boot_hitches_gt_100ms == 20U);
+    CHECK(perf.steady_state_hitches_gt_100ms == 0U);
+    CHECK(perf.steady_state_sample_count == 200U);
+    CHECK(perf.p50_ms == Catch::Approx(16.66).margin(0.05));
+    CHECK(perf.avg_fps == Catch::Approx(1000.0 / 16.66).margin(0.2));
+
+    PlaytestReport r_steady = make_clean_60fps_report();
+    r_steady.perf = perf;
+    r_steady.perf.peak_rss_mib = 1200.0;
+    const auto eval = PlaytestHarness::EvaluatePlayableRubric(r_steady, d3_spec.spec, 900000.0);
+    CHECK(eval.target_fps_pacing_passed);
+    CHECK(eval.playable);
+  }
+
+  // 4. [P1-PT-02] @0x0257 title relaunch resets best_swaps in DetectSwapTimelineStall.
+  {
+    const std::vector<PlaytestSwapTimelinePoint> relaunch_progressing = {
+        {.step_index = 0U,
+         .step_label = "launcher_boot",
+         .elapsed_ms = 2000.0,
+         .swaps = 120U,
+         .draws = 4000U},
+        {.step_index = 1U,
+         .step_label = "pirs_relaunch",
+         .elapsed_ms = 4000.0,
+         .swaps = 0U,
+         .draws = 0U},
+        {.step_index = 2U,
+         .step_label = "relaunch_logo",
+         .elapsed_ms = 6000.0,
+         .swaps = 35U,
+         .draws = 900U},
+        {.step_index = 3U,
+         .step_label = "relaunch_menu",
+         .elapsed_ms = 8500.0,
+         .swaps = 90U,
+         .draws = 2400U},
+    };
+    std::uint64_t stall_swap = 999U;
+    double stall_ms = 999.0;
+    CHECK_FALSE(PlaytestHarness::DetectSwapTimelineStall(relaunch_progressing, "max_ms_cap",
+                                                         &stall_swap, &stall_ms));
+
+    // Genuine stall AFTER relaunch MUST still be caught accurately with post-relaunch swap count.
+    const std::vector<PlaytestSwapTimelinePoint> relaunch_then_stalled = {
+        {.step_index = 0U,
+         .step_label = "launcher_boot",
+         .elapsed_ms = 2000.0,
+         .swaps = 120U,
+         .draws = 4000U},
+        {.step_index = 1U,
+         .step_label = "pirs_relaunch",
+         .elapsed_ms = 4000.0,
+         .swaps = 10U,
+         .draws = 200U},
+        {.step_index = 2U,
+         .step_label = "relaunch_hang",
+         .elapsed_ms = 6000.0,
+         .swaps = 25U,
+         .draws = 600U},
+        {.step_index = 3U,
+         .step_label = "still_hung",
+         .elapsed_ms = 10500.0,
+         .swaps = 25U,
+         .draws = 600U},
+    };
+    CHECK(PlaytestHarness::DetectSwapTimelineStall(relaunch_then_stalled, "max_ms_cap", &stall_swap,
+                                                   &stall_ms));
+    CHECK(stall_swap == 25U);
+    CHECK(stall_ms == Catch::Approx(6000.0));
+  }
+
+  // 5. [P1-PT-01] Unresponsive animated 3D menu MUST NOT falsely pass kMenus / kInGame / PLAYABLE.
+  {
+    PlaytestReport anim_menu{};
+    anim_menu.boot.ok = true;
+    anim_menu.boot.swaps = 600U;
+    anim_menu.gpu.swaps_committed = 600U;
+    anim_menu.gpu.draws_executed = 24000U;
+    anim_menu.gpu.resolves_executed = 600U;
+    anim_menu.gpu.shader_compiles = 64U;
+    anim_menu.gpu.pipeline_compiles = 96U;
+    anim_menu.gpu.tier_a_passes = 560U;
+    anim_menu.gpu.tier_b_passes = 40U;
+
+    const auto make_anim_frame = [](std::size_t step_idx, std::string label, bool has_prev,
+                                    double mad, double ssim) -> PlaytestCapturedFrame {
+      PlaytestCapturedFrame f{};
+      f.capture_index = step_idx + 1U;
+      f.step_index = step_idx;
+      f.label = std::move(label);
+      f.source = "metal4_readback";
+      f.metrics.width = 1280U;
+      f.metrics.height = 720U;
+      f.metrics.non_black_ratio = 0.85;
+      f.metrics.unique_colors_5bit = 180U;
+      f.metrics.edge_energy = 0.05;
+      f.metrics.has_prev_comparison = has_prev;
+      f.metrics.frame_diff_mad = mad;
+      f.metrics.consecutive_ssim = ssim;
+      f.metrics.luma_delta_from_prev = 0.004;
+      return f;
+    };
+
+    // Swaps advance continuously, but inputs produce only tiny background-particle jitter &
+    // identical draw-call signatures (pre_post_frame_mad = 0.01, draw_rate_delta = 0.01).
+    anim_menu.steps = {
+        PlaytestStepRecord{.step_index = 0U,
+                           .action = PlaytestAction::kCapture,
+                           .swaps_at_start = 45U,
+                           .swaps_at_end = 45U},
+        PlaytestStepRecord{.step_index = 1U,
+                           .action = PlaytestAction::kPress,
+                           .swaps_at_start = 45U,
+                           .swaps_at_end = 60U,
+                           .has_visual_delta_probe = true,
+                           .pre_post_frame_mad = 0.010,
+                           .pre_post_luma_delta = 0.003,
+                           .pre_post_draw_rate_delta = 0.01},
+        PlaytestStepRecord{.step_index = 2U,
+                           .action = PlaytestAction::kCapture,
+                           .swaps_at_start = 120U,
+                           .swaps_at_end = 120U},
+        PlaytestStepRecord{.step_index = 3U,
+                           .action = PlaytestAction::kPress,
+                           .swaps_at_start = 120U,
+                           .swaps_at_end = 135U,
+                           .has_visual_delta_probe = true,
+                           .pre_post_frame_mad = 0.012,
+                           .pre_post_luma_delta = 0.004,
+                           .pre_post_draw_rate_delta = 0.01},
+        PlaytestStepRecord{.step_index = 4U,
+                           .action = PlaytestAction::kCapture,
+                           .swaps_at_start = 240U,
+                           .swaps_at_end = 240U},
+        PlaytestStepRecord{.step_index = 5U,
+                           .action = PlaytestAction::kAnalog,
+                           .swaps_at_start = 540U,
+                           .swaps_at_end = 600U,
+                           .has_visual_delta_probe = true,
+                           .pre_post_frame_mad = 0.011,
+                           .pre_post_luma_delta = 0.002,
+                           .pre_post_draw_rate_delta = 0.02},
+        PlaytestStepRecord{.step_index = 6U,
+                           .action = PlaytestAction::kCapture,
+                           .swaps_at_start = 600U,
+                           .swaps_at_end = 600U},
+    };
+    anim_menu.frames = {
+        make_anim_frame(0U, "title_screen", false, 0.0, 1.0),
+        make_anim_frame(2U, "main_menu", true, 0.011, 0.985),
+        make_anim_frame(4U, "opening_scene", true, 0.012, 0.982),
+        make_anim_frame(6U, "early_gameplay", true, 0.010, 0.988),
+    };
+    CHECK(PlaytestHarness::ClassifyCompatibilityTier(anim_menu) == CompatibilityTier::kBooting);
+
+    // Once real input transitions occur (draw-signature shift / ROI transition / frame delta),
+    // classification promotes cleanly to kInGame!
+    anim_menu.steps[1].pre_post_draw_rate_delta = 0.35;
+    anim_menu.steps[3].ref_roi_transition_observed = true;
+    anim_menu.steps[5].pre_post_frame_mad = 0.16;
+    CHECK(PlaytestHarness::ClassifyCompatibilityTier(anim_menu) == CompatibilityTier::kInGame);
+  }
+
+  // 6. [P1-PT-01] Missing ReferenceSpec baselines MUST fail Criterion 3 unless explicitly allowed.
+  {
+    PlaytestReport r_missing_ref = make_clean_60fps_report();
+    r_missing_ref.frames[0].metrics.has_golden_comparison = false;
+    r_missing_ref.frames[0].metrics.ref_structural_ssim = 0.0;
+    r_missing_ref.reference_spec_active = true;
+    r_missing_ref.reference_checkpoints_expected = 5U;
+    r_missing_ref.reference_baselines_missing = 5U;
+
+    const auto eval_strict =
+        PlaytestHarness::EvaluatePlayableRubric(r_missing_ref, d3_spec.spec, 900000.0);
+    CHECK(eval_strict.reference_baselines_missing);
+    CHECK(eval_strict.missing_reference_baseline_count == 5U);
+    CHECK_FALSE(eval_strict.visual_and_ui_integrity_passed);
+    CHECK_FALSE(eval_strict.playable);
+
+    // Explicit smoke opt-in records missing flag transparently without failing Criterion 3.
+    PlayableRubricConfig smoke_cfg =
+        PlayableRubricConfig::FromReferenceSpec(d3_spec.spec, 900000.0);
+    smoke_cfg.allow_missing_reference_baselines = true;
+    const auto eval_smoke = PlaytestHarness::EvaluatePlayableRubric(r_missing_ref, smoke_cfg);
+    CHECK(eval_smoke.reference_baselines_missing);
+    CHECK(eval_smoke.visual_and_ui_integrity_passed);
+  }
+
+  // 7. [P1-PT-02] Transient early loading black/flat/frozen capture vs steady-state defect.
+  {
+    PlaytestReport r_transient = make_clean_60fps_report();
+    PlaytestCapturedFrame boot_black{};
+    boot_black.capture_index = 1U;
+    boot_black.timestamp_ms = 4000.0;  // Inside warmup_cutoff_ms = 30000.0
+    boot_black.label = "boot_splash";
+    boot_black.source = "metal4_readback";
+    boot_black.metrics.width = 1280U;
+    boot_black.metrics.height = 720U;
+    boot_black.metrics.non_black_ratio = 0.0;
+
+    PlaytestCapturedFrame steady_ok = r_transient.frames[0];
+    steady_ok.capture_index = 2U;
+    steady_ok.timestamp_ms = 60000.0;
+    r_transient.frames = {boot_black, steady_ok};
+    r_transient.error_count = 1U;
+    r_transient.issues.push_back(PlaytestIssue{
+        .severity = IssueSeverity::kError,
+        .category = IssueCategory::kBlackScreen,
+        .step_index = 0U,
+        .frame_index = 1U,
+        .diagnosis = "transient cold-boot black fade",
+    });
+
+    const auto eval_transient =
+        PlaytestHarness::EvaluatePlayableRubric(r_transient, d3_spec.spec, 900000.0);
+    CHECK(eval_transient.visual_and_ui_integrity_passed);
+    CHECK(eval_transient.playable);
+
+    // A kBlackScreen on the settled steady-state frame (index 2, >= warmup) MUST still fail!
+    r_transient.issues.push_back(PlaytestIssue{
+        .severity = IssueSeverity::kError,
+        .category = IssueCategory::kBlackScreen,
+        .step_index = 5U,
+        .frame_index = 2U,
+        .diagnosis = "steady-state black screen regression",
+    });
+    const auto eval_steady_defect =
+        PlaytestHarness::EvaluatePlayableRubric(r_transient, d3_spec.spec, 900000.0);
+    CHECK_FALSE(eval_steady_defect.visual_and_ui_integrity_passed);
+    CHECK_FALSE(eval_steady_defect.playable);
+  }
+
+  // 8. [P1-PT-02] Auto-discover reference_specs/<TITLE_ID>.reference.toml incl. alias 5841144C.
+  {
+    CHECK(PlaytestHarness::ResolveCanonicalTitleIdAlias(0x5841144CU) == 0x43430840U);
+    const auto direct = PlaytestHarness::AutoDiscoverReferenceSpecForTitle(0x394F07D4U, ref_dir);
+    REQUIRE(direct.has_value());
+    CHECK(direct->title_id == 0x394F07D4U);
+
+    const auto aliased = PlaytestHarness::AutoDiscoverReferenceSpecForTitle(0x5841144CU, ref_dir);
+    REQUIRE(aliased.has_value());
+    CHECK(aliased->title_id == 0x43430840U);
+    CHECK(aliased->title_name.find("Revelations 2") != std::string::npos);
+  }
+
+  // 9. [P1-QA-02] Rotation-persistent certification receipts (<TITLE_ID>.playable.json).
+  {
+    const fs::path cert_dir = fs::temp_directory_path() / "xello_s13_cert_receipt_test";
+    std::error_code ec;
+    fs::remove_all(cert_dir, ec);
+
+    PlaytestReport pass_rep = make_clean_60fps_report();
+    pass_rep.playable_rubric =
+        PlaytestHarness::EvaluatePlayableRubric(pass_rep, d3_spec.spec, 900000.0);
+    REQUIRE(pass_rep.playable_rubric->playable);
+
+    fs::path receipt_path;
+    REQUIRE(PlaytestHarness::WriteCertificationReceipt(pass_rep, cert_dir, &receipt_path));
+    CHECK(receipt_path.filename() == "394F07D4.playable.json");
+    REQUIRE(fs::is_regular_file(receipt_path));
+
+    std::ifstream in(receipt_path, std::ios::in | std::ios::binary);
+    REQUIRE(in.is_open());
+    std::ostringstream buf;
+    buf << in.rdbuf();
+    const std::string json = buf.str();
+    CHECK(json.find(R"("title_id": "394F07D4")") != std::string::npos);
+    CHECK(json.find(R"("title_name": "Diablo III: Reaper of Souls - Ultimate Evil Edition")") !=
+          std::string::npos);
+    CHECK(json.find(R"("media_id": "AABBCCDD")") != std::string::npos);
+    CHECK(json.find(R"("timestamp_utc": ")") != std::string::npos);
+    CHECK(json.find(R"("audio_backend": "auhal")") != std::string::npos);
+    CHECK(json.find(R"("gpu_backend": "metal4")") != std::string::npos);
+    CHECK(json.find(R"("soak_duration_ms": 905000.00)") != std::string::npos);
+    CHECK(json.find(R"("steady_avg_fps": 59.60)") != std::string::npos);
+    CHECK(json.find(R"("p50_ms": 16.680)") != std::string::npos);
+    CHECK(json.find(R"("p95_ms": 18.200)") != std::string::npos);
+    CHECK(json.find(R"("p99_ms": 20.500)") != std::string::npos);
+    CHECK(json.find(R"("peak_rss_mib": 1420.00)") != std::string::npos);
+    CHECK(json.find(R"("audio_underruns": 0)") != std::string::npos);
+    CHECK(json.find(R"("hitches_over_100ms": 0)") != std::string::npos);
+    CHECK(json.find(R"("structural_ssim": 0.86000)") != std::string::npos);
+    CHECK(json.find(R"("playable_rubric_passed": true)") != std::string::npos);
+
+    // Non-passing rubric or synthetic title_id == 0 MUST NOT emit a receipt.
+    PlaytestReport fail_rep = pass_rep;
+    fail_rep.playable_rubric->playable = false;
+    fs::path no_path;
+    CHECK_FALSE(PlaytestHarness::WriteCertificationReceipt(fail_rep, cert_dir, &no_path));
+    CHECK(no_path.empty());
+
+    PlaytestReport zero_tid = pass_rep;
+    zero_tid.title_id = 0U;
+    CHECK_FALSE(PlaytestHarness::WriteCertificationReceipt(zero_tid, cert_dir, &no_path));
+
+    fs::remove_all(cert_dir, ec);
   }
 }

@@ -370,6 +370,9 @@ class XObject {
   void set_guest_object_ptr(std::uint32_t guest_ptr) noexcept {
     guest_object_ptr_.store(guest_ptr, std::memory_order_release);
   }
+  // Atomically mirrors `signal_state` into guest `DISPATCHER_HEADER::SignalState` (+0x04) when
+  // this XObject is bound to a writable guest kernel dispatcher struct.
+  void SyncGuestSignalState(std::int32_t signal_state) const noexcept;
 
   [[nodiscard]] std::uint32_t handle() const noexcept {
     return primary_handle_.load(std::memory_order_acquire);

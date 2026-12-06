@@ -220,30 +220,29 @@ void VdspMixer::DownmixPlanarBlock(const std::array<const float*, xaudio_channel
     vDSP_vsma(in_ch[static_cast<std::size_t>(ChannelIndex::kBackRight)], 1, &inv_sqrt2, out_r, 1,
               out_r, 1, n);
 
-    if (config.lfe_downmix_gain > 0.0F) {
-      const float lfe_gain = config.lfe_downmix_gain;
+    const float lfe_gain = std::max(0.0F, config.lfe_downmix_gain);
+    if (lfe_gain > 0.0F) {
       vDSP_vsma(in_ch[static_cast<std::size_t>(ChannelIndex::kLfe)], 1, &lfe_gain, out_l, 1, out_l,
                 1, n);
       vDSP_vsma(in_ch[static_cast<std::size_t>(ChannelIndex::kLfe)], 1, &lfe_gain, out_r, 1, out_r,
                 1, n);
     }
 
+    // Normalize ITU-R BS.775-3 sum by 1 / (1 + sqrt(2) + lfe_gain) so full-scale 5.1 mixes never
+    // hard-clip when folded down to stereo or mono.
+    const float effective_gain = gain * DownmixNormGain(lfe_gain);
+
     if (active == 1U) {
-      // Mono downmix: M = (L + R) * 0.5
-      constexpr float half = 0.5F;
+      // Mono downmix: M = (L + R) * 0.5 * effective_gain
+      const float mono_gain = 0.5F * effective_gain;
       vDSP_vadd(out_l, 1, out_r, 1, out_l, 1, n);
-      vDSP_vsmul(out_l, 1, &half, out_l, 1, n);
-      if (gain != 1.0F) {
-        vDSP_vsmul(out_l, 1, &gain, out_l, 1, n);
-      }
+      vDSP_vsmul(out_l, 1, &mono_gain, out_l, 1, n);
       vDSP_vclip(out_l, 1, &clip_min, &clip_max, out_l, 1, n);
       return;
     }
 
-    if (gain != 1.0F) {
-      vDSP_vsmul(out_l, 1, &gain, out_l, 1, n);
-      vDSP_vsmul(out_r, 1, &gain, out_r, 1, n);
-    }
+    vDSP_vsmul(out_l, 1, &effective_gain, out_l, 1, n);
+    vDSP_vsmul(out_r, 1, &effective_gain, out_r, 1, n);
     vDSP_vclip(out_l, 1, &clip_min, &clip_max, out_l, 1, n);
     vDSP_vclip(out_r, 1, &clip_min, &clip_max, out_r, 1, n);
     return;

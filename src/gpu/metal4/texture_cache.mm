@@ -1142,9 +1142,8 @@ struct TextureCache::Impl {
 
           if (barrier_tracker != nullptr) {
             barrier_tracker->RecordWrite(ResourceDomain::kStagingBuffer, GpuStage::kDispatch);
-            const BarrierRecord intra =
-                barrier_tracker->PlanReadBarrier(ResourceDomain::kStagingBuffer, GpuStage::kBlit);
-            EmitBarrierOnEncoder(comp_enc, intra);
+            (void)EmitReadBarriersOnEncoder(comp_enc, barrier_tracker,
+                                            ResourceDomain::kStagingBuffer, GpuStage::kBlit);
           } else {
             [comp_enc barrierAfterEncoderStages:MTLStageDispatch
                             beforeEncoderStages:MTLStageBlit

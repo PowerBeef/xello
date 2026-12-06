@@ -55,6 +55,8 @@ trap 'rm -f "${TMP_INPUTS}" "${TMP_OUTPUTS}"' EXIT
     scripts/build_core_for_xcode.sh \
     scripts/build_ffmpeg_xma.sh \
     scripts/gen_xcfilelists.sh \
+    third_party/ffmpeg-xma/configure \
+    .git/modules/third_party/ffmpeg-xma/HEAD \
     third_party/spdlog/CMakeLists.txt \
     third_party/tomlplusplus/CMakeLists.txt; do
     if [[ -f "${REPO_ROOT}/${f}" ]]; then
@@ -65,7 +67,10 @@ trap 'rm -f "${TMP_INPUTS}" "${TMP_OUTPUTS}"' EXIT
   for dir in \
     cmake \
     include \
+    shaders \
     src \
+    third_party/ffmpeg-xma/libavcodec \
+    third_party/ffmpeg-xma/libavutil \
     third_party/spdlog/cmake \
     third_party/spdlog/include \
     third_party/spdlog/src \
@@ -83,7 +88,7 @@ trap 'rm -f "${TMP_INPUTS}" "${TMP_OUTPUTS}"' EXIT
       find "${dir}" -type f \
         \( -name '*.cmake' -o -name 'CMakeLists.txt' -o -name '*.h' -o -name '*.hpp' \
            -o -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.mm' \
-           -o -name 'module.modulemap' \) \
+           -o -name '*.metal' -o -name '*.S' -o -name 'module.modulemap' \) \
         ! -path 'games/*' \
         ! -path 'SystemUpdate/*' \
         ! -path '.local-baselines/*' \

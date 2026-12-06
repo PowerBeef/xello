@@ -421,3 +421,34 @@ TEST_CASE("BUG-06: DirtyTracker multi-consumer active-low bitmask never blinds s
     REQUIRE(seen_vb[p] == final_v);
   }
 }
+
+TEST_CASE(
+    "[P1-MEM-06] ShadowPageTable 16 KiB host protection intersects to kNoAccess on PAGE_GUARD",
+    "[memory][shadow_page_table][sprint13]") {
+  xello::memory::ShadowPageTable spt;
+  constexpr std::uint32_t k_base = 0x40000000U;
+  constexpr std::uint32_t k_first_page = k_base >> xello::memory::guest_page_shift_4k;
+
+  xello::memory::ShadowPageEntry rw_entry{};
+  rw_entry.SetAccess(xello::memory::PageAccess::kReadWrite);
+  rw_entry.SetAllocated(true);
+  spt.SetRange(k_first_page, 4U, rw_entry);
+  CHECK(spt.ComputeHostPage16KUnion(k_base) == xello::memory::PageAccess::kReadWrite);
+  CHECK_FALSE(spt.HasGuardedSubPageInHostPage16K(k_base));
+
+  // Guard a single 4 KiB sub-page (sub-page 2) inside the 16 KiB host page:
+  // host protection MUST intersect to kNoAccess so hardware traps all accesses to the 16 KiB page!
+  xello::memory::ShadowPageEntry guard_entry = rw_entry;
+  guard_entry.SetGuard(true);
+  spt.SetRange(k_first_page + 2U, 1U, guard_entry);
+  CHECK(spt.HasGuardedSubPageInHostPage16K(k_base));
+  CHECK(spt.HasGuardedSubPageInHostPage16K(k_base + 0x3FFFU));
+  CHECK(spt.ComputeHostPage16KUnion(k_base) == xello::memory::PageAccess::kNoAccess);
+  CHECK(spt.ComputeHostPage16KUnion(k_base + 0x1000U) == xello::memory::PageAccess::kNoAccess);
+  CHECK(spt.HasMixedSubPageState(k_base));
+
+  // Clearing the guard flag restores the union (kReadWrite) across all 4 sub-pages.
+  spt.SetRange(k_first_page + 2U, 1U, rw_entry);
+  CHECK_FALSE(spt.HasGuardedSubPageInHostPage16K(k_base));
+  CHECK(spt.ComputeHostPage16KUnion(k_base) == xello::memory::PageAccess::kReadWrite);
+}

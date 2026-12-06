@@ -272,11 +272,21 @@ bool A64CodeCache::Initialize(const A64CodeCacheConfig& config) {
   }
 
   pool_base_ = static_cast<std::uint8_t*>(jit_mem);
+  active_pool_base_ = pool_base_;
   indirection_table_ = static_cast<std::atomic<void*>*>(table_mem);
+  stub_end_offset_ = 0U;
+  stub_span_count_ = 0U;
   write_offset_.store(0U, std::memory_order_relaxed);
   committed_blocks_.store(0U, std::memory_order_relaxed);
+  cache_epoch_.store(0U, std::memory_order_relaxed);
+  flush_count_.store(0U, std::memory_order_relaxed);
   resolve_thunk_ = nullptr;
   committed_spans_.clear();
+  overflow_slabs_.clear();
+  for (AtomicSlabRange& slot : overflow_slab_ranges_) {
+    slot.begin.store(0U, std::memory_order_relaxed);
+    slot.end.store(0U, std::memory_order_relaxed);
+  }
   page_to_guest_entries_.clear();
   entry_page_ranges_.clear();
   fallback_entries_.clear();
@@ -297,9 +307,15 @@ void A64CodeCache::Shutdown() {
     return;
   }
 
+  std::vector<OwnedOverflowSlab> slabs_to_unmap;
   {
     std::unique_lock lock(emit_mutex_);
     committed_spans_.clear();
+    for (AtomicSlabRange& slot : overflow_slab_ranges_) {
+      slot.begin.store(0U, std::memory_order_release);
+      slot.end.store(0U, std::memory_order_release);
+    }
+    slabs_to_unmap.swap(overflow_slabs_);
   }
   {
     std::unique_lock lock(page_map_mutex_);
@@ -309,6 +325,11 @@ void A64CodeCache::Shutdown() {
     smc_history_.clear();
   }
 
+  for (const OwnedOverflowSlab& slab : slabs_to_unmap) {
+    if (slab.base != nullptr && slab.size > 0U) {
+      ::munmap(slab.base, slab.size);
+    }
+  }
   if (indirection_table_ != nullptr && indirection_table_bytes_ > 0U) {
     ::munmap(indirection_table_, indirection_table_bytes_);
     indirection_table_ = nullptr;
@@ -317,11 +338,16 @@ void A64CodeCache::Shutdown() {
   if (pool_base_ != nullptr && pool_size_ > 0U) {
     ::munmap(pool_base_, pool_size_);
     pool_base_ = nullptr;
+    active_pool_base_ = nullptr;
     pool_size_ = 0U;
   }
 
+  stub_end_offset_ = 0U;
+  stub_span_count_ = 0U;
   write_offset_.store(0U, std::memory_order_relaxed);
   committed_blocks_.store(0U, std::memory_order_relaxed);
+  cache_epoch_.store(0U, std::memory_order_relaxed);
+  flush_count_.store(0U, std::memory_order_relaxed);
   resolve_thunk_ = nullptr;
   initialized_ = false;
 }
@@ -336,19 +362,21 @@ void* A64CodeCache::CommitCode(std::span<const std::uint32_t> code_words) {
 
   const std::size_t aligned_offset =
       base::AlignUp(write_offset_.load(std::memory_order_relaxed), std::size_t{16});
-  if (aligned_offset + code_bytes > pool_size_) {
-    XELLO_LOG_ERROR(base::LogCategory::kJit,
-                    "A64CodeCache exhausted: requested {} bytes at offset {} / {}", code_bytes,
-                    aligned_offset, pool_size_);
+  if (code_bytes > pool_size_ || aligned_offset > pool_size_ - code_bytes) {
+    XELLO_LOG_WARN(base::LogCategory::kJit,
+                   "A64CodeCache exhausted: requested {} bytes at offset {} / {}", code_bytes,
+                   aligned_offset, pool_size_);
     return nullptr;
   }
 
-  std::uint8_t* dst = pool_base_ + aligned_offset;
+  std::uint8_t* const slab_base = active_pool_base_;
+  std::uint8_t* dst = slab_base + aligned_offset;
   if (!JitCodeWriter::WriteBytes(dst, code_words.data(), code_bytes, /*flush_icache=*/true)) {
     return nullptr;
   }
 
   committed_spans_.push_back(CommittedSpan{
+      .slab_base = slab_base,
       .byte_offset = aligned_offset,
       .word_count = code_words.size(),
   });
@@ -395,13 +423,14 @@ std::vector<void*> A64CodeCache::CommitCodeBatch(
     return results;
   }
 
+  std::uint8_t* const slab_base = active_pool_base_;
   std::vector<JitCodeWriter::WriteSpan> write_spans;
   write_spans.reserve(non_empty_count);
   for (std::size_t i = 0U; i < code_blocks.size(); ++i) {
     if (code_blocks[i].empty()) {
       continue;
     }
-    std::uint8_t* dst = pool_base_ + offsets[i];
+    std::uint8_t* dst = slab_base + offsets[i];
     write_spans.push_back(JitCodeWriter::WriteSpan{
         .dst = dst,
         .src = code_blocks[i].data(),
@@ -409,7 +438,7 @@ std::vector<void*> A64CodeCache::CommitCodeBatch(
     });
     results[i] = dst;
   }
-  if (!JitCodeWriter::WriteSpans(write_spans, /*flush_icache=*/true, pool_base_ + first_offset,
+  if (!JitCodeWriter::WriteSpans(write_spans, /*flush_icache=*/true, slab_base + first_offset,
                                  cursor - first_offset)) {
     return {};
   }
@@ -417,6 +446,7 @@ std::vector<void*> A64CodeCache::CommitCodeBatch(
   for (std::size_t i = 0U; i < code_blocks.size(); ++i) {
     if (!code_blocks[i].empty()) {
       committed_spans_.push_back(CommittedSpan{
+          .slab_base = slab_base,
           .byte_offset = offsets[i],
           .word_count = code_blocks[i].size(),
       });
@@ -569,6 +599,296 @@ bool A64CodeCache::TryRegisterGuestEntrySpan(std::uint32_t guest_addr, std::uint
   if (shadow_table != nullptr && effective_start != guest_addr) {
     shadow_table->MarkTranslatedCode(effective_start, effective_size);
   }
+  return true;
+}
+
+bool A64CodeCache::TryRegisterGuestEntryBatch(std::span<const GuestEntryRegistration> entries,
+                                              std::uint64_t expected_smc_generation,
+                                              memory::ShadowPageTable* shadow_table) {
+  if (!initialized_ || entries.empty()) {
+    return false;
+  }
+
+  struct PreparedEntry {
+    std::uint32_t guest_addr = 0U;
+    std::uint32_t effective_start = 0U;
+    std::uint64_t end_addr = 0ULL;
+    std::uint32_t effective_size = 0U;
+    std::uint32_t first_page = 0U;
+    std::uint32_t last_page = 0U;
+    void* host_code = nullptr;
+    std::span<const std::uint32_t> extra_covered_pages{};
+  };
+
+  std::vector<PreparedEntry> prepared;
+  prepared.reserve(entries.size());
+  for (const GuestEntryRegistration& e : entries) {
+    if (e.host_code == nullptr) {
+      return false;
+    }
+    const std::uint32_t span_start = (e.span_start != 0U) ? e.span_start : e.guest_addr;
+    const std::uint32_t effective_start = std::min(e.guest_addr, span_start);
+    const std::uint64_t raw_end = std::max<std::uint64_t>(
+        static_cast<std::uint64_t>(e.guest_addr) + 4ULL,
+        static_cast<std::uint64_t>(span_start) +
+            static_cast<std::uint64_t>(e.span_size > 0U ? e.span_size : 4U));
+    const std::uint64_t end_addr = std::min<std::uint64_t>(raw_end, 0x1'0000'0000ULL);
+    const auto effective_size = static_cast<std::uint32_t>(end_addr - effective_start);
+    const std::uint32_t first_page = effective_start >> memory::guest_page_shift_4k;
+    const auto last_page =
+        static_cast<std::uint32_t>((end_addr - 1ULL) >> memory::guest_page_shift_4k);
+    prepared.push_back(PreparedEntry{
+        .guest_addr = e.guest_addr,
+        .effective_start = effective_start,
+        .end_addr = end_addr,
+        .effective_size = effective_size,
+        .first_page = first_page,
+        .last_page = last_page,
+        .host_code = e.host_code,
+        .extra_covered_pages = e.extra_covered_pages,
+    });
+  }
+
+  // [P0-AOT-02]: Single page_map_mutex_ unique_lock for atomic all-or-nothing batch validation &
+  // publication so a concurrent `icbi` can NEVER leave fn[0] live with a direct BL/B into a stale
+  // unregistered fn[k].
+  std::unique_lock lock(page_map_mutex_);
+  for (const PreparedEntry& p : prepared) {
+    if (HasRangeBeenInvalidatedSinceLocked(p.effective_start, p.end_addr,
+                                           expected_smc_generation)) {
+      return false;
+    }
+    for (const std::uint32_t page : p.extra_covered_pages) {
+      const std::uint32_t page_start = page << memory::guest_page_shift_4k;
+      const std::uint64_t page_end =
+          static_cast<std::uint64_t>(page_start) + memory::guest_page_size_4k;
+      if (HasRangeBeenInvalidatedSinceLocked(page_start, page_end, expected_smc_generation)) {
+        return false;
+      }
+    }
+  }
+
+  for (const PreparedEntry& p : prepared) {
+    RegisterGuestEntryLocked(p.guest_addr, p.effective_size, p.first_page, p.last_page, p.host_code,
+                             shadow_table);
+    if (shadow_table != nullptr && p.effective_start != p.guest_addr) {
+      shadow_table->MarkTranslatedCode(p.effective_start, p.effective_size);
+    }
+  }
+  return true;
+}
+
+void A64CodeCache::MarkStubRegionEnd() noexcept {
+  std::unique_lock lock(emit_mutex_);
+  stub_end_offset_ = write_offset_.load(std::memory_order_acquire);
+  stub_span_count_ = committed_spans_.size();
+}
+
+bool A64CodeCache::ContainsHostPc(std::uintptr_t host_pc) const noexcept {
+  if (!initialized_ || host_pc == 0U) {
+    return false;
+  }
+  if (host_pc >= pool_start() && host_pc < pool_end()) {
+    return true;
+  }
+  for (const AtomicSlabRange& slot : overflow_slab_ranges_) {
+    const std::uintptr_t begin = slot.begin.load(std::memory_order_acquire);
+    if (begin == 0U) {
+      continue;
+    }
+    const std::uintptr_t end = slot.end.load(std::memory_order_acquire);
+    if (host_pc >= begin && host_pc < end) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::size_t A64CodeCache::ResetHostRangesLocked(
+    std::span<const std::pair<std::uintptr_t, std::uintptr_t>> tier1_ranges,
+    memory::ShadowPageTable* shadow_table) noexcept {
+  auto in_any_range = [&](std::uintptr_t pc) noexcept -> bool {
+    for (const auto& [r_begin, r_end] : tier1_ranges) {
+      if (pc >= r_begin && pc < r_end) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  std::size_t reset_count = 0U;
+  for (auto it = entry_page_ranges_.begin(); it != entry_page_ranges_.end();) {
+    const std::uint32_t guest_addr = it->first;
+    const GuestPageRange range = it->second;
+    bool matches = false;
+
+    if (IsInIndirectionRange(guest_addr)) {
+      const std::size_t slot = IndirectionSlotIndex(guest_addr);
+      void* const cur = indirection_table_[slot].load(std::memory_order_acquire);
+      const auto cur_pc = reinterpret_cast<std::uintptr_t>(cur);
+      if (in_any_range(cur_pc)) {
+        indirection_table_[slot].store(resolve_thunk_, std::memory_order_release);
+        matches = true;
+      }
+    } else {
+      if (const auto fit = fallback_entries_.find(guest_addr); fit != fallback_entries_.end()) {
+        const auto cur_pc = reinterpret_cast<std::uintptr_t>(fit->second);
+        if (in_any_range(cur_pc)) {
+          fallback_entries_.erase(fit);
+          matches = true;
+        }
+      }
+    }
+
+    if (matches) {
+      for (std::uint32_t page = range.first_page; page <= range.last_page; ++page) {
+        if (const auto pit = page_to_guest_entries_.find(page);
+            pit != page_to_guest_entries_.end()) {
+          std::erase(pit->second, guest_addr);
+          if (pit->second.empty()) {
+            page_to_guest_entries_.erase(pit);
+            if (shadow_table != nullptr) {
+              shadow_table->ClearTranslatedCode(page << memory::guest_page_shift_4k,
+                                                memory::guest_page_size_4k);
+            }
+          }
+        }
+      }
+      it = entry_page_ranges_.erase(it);
+      ++reset_count;
+    } else {
+      ++it;
+    }
+  }
+  return reset_count;
+}
+
+std::size_t A64CodeCache::FlushTier1Epoch(
+    memory::ShadowPageTable* shadow_table,
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>>* out_flushed_ranges) {
+  if (!initialized_) {
+    return 0U;
+  }
+
+  std::vector<std::pair<std::uintptr_t, std::uintptr_t>> ranges;
+  std::vector<OwnedOverflowSlab> slabs_to_unmap;
+  std::size_t reset_count = 0U;
+  std::uint64_t new_epoch = 0U;
+
+  {
+    // Strict lock order: emit_mutex_ before page_map_mutex_.
+    std::unique_lock emit_lock(emit_mutex_);
+    ranges.reserve(1U + overflow_slabs_.size());
+    if (pool_start() + stub_end_offset_ < pool_end()) {
+      ranges.emplace_back(pool_start() + stub_end_offset_, pool_end());
+    }
+    for (const OwnedOverflowSlab& slab : overflow_slabs_) {
+      const auto begin = reinterpret_cast<std::uintptr_t>(slab.base);
+      ranges.emplace_back(begin, begin + slab.size);
+    }
+
+    {
+      std::unique_lock page_lock(page_map_mutex_);
+      reset_count = ResetHostRangesLocked(ranges, shadow_table);
+    }
+
+    for (AtomicSlabRange& slot : overflow_slab_ranges_) {
+      slot.begin.store(0U, std::memory_order_release);
+      slot.end.store(0U, std::memory_order_release);
+    }
+    slabs_to_unmap.swap(overflow_slabs_);
+
+    active_pool_base_ = pool_base_;
+    committed_spans_.resize(std::min(stub_span_count_, committed_spans_.size()));
+    write_offset_.store(stub_end_offset_, std::memory_order_release);
+    committed_blocks_.store(committed_spans_.size(), std::memory_order_release);
+    new_epoch = cache_epoch_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+    flush_count_.fetch_add(1U, std::memory_order_relaxed);
+  }
+
+  for (const OwnedOverflowSlab& slab : slabs_to_unmap) {
+    if (slab.base != nullptr && slab.size > 0U) {
+      ::munmap(slab.base, slab.size);
+    }
+  }
+
+  if (out_flushed_ranges != nullptr) {
+    *out_flushed_ranges = std::move(ranges);
+  }
+
+  XELLO_LOG_INFO(base::LogCategory::kJit,
+                 "Tier-1 safe-point cache flush (epoch={}): reset {} Tier-1 entries, rewound "
+                 "write_offset to {} B (reclaimed {} overflow slabs)",
+                 new_epoch, reset_count, stub_end_offset_, slabs_to_unmap.size());
+  return reset_count;
+}
+
+bool A64CodeCache::RotateLiveTier1Epoch(
+    memory::ShadowPageTable* shadow_table,
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>>* out_flushed_ranges) {
+  if (!initialized_ || pool_size_ == 0U) {
+    return false;
+  }
+
+  std::vector<std::pair<std::uintptr_t, std::uintptr_t>> ranges;
+  std::size_t reset_count = 0U;
+  std::uint64_t new_epoch = 0U;
+
+  {
+    std::unique_lock emit_lock(emit_mutex_);
+    if (overflow_slabs_.size() >= k_max_overflow_slabs) {
+      XELLO_LOG_ERROR(base::LogCategory::kJit, "Tier-1 live epoch rotation cap ({} slabs) reached",
+                      k_max_overflow_slabs);
+      return false;
+    }
+
+    void* new_slab = ::mmap(nullptr, pool_size_, PROT_READ | PROT_WRITE | PROT_EXEC,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+    if (new_slab == MAP_FAILED) {
+      XELLO_LOG_ERROR(base::LogCategory::kJit,
+                      "mmap(MAP_JIT, {} bytes) failed during live Tier-1 epoch rotation",
+                      pool_size_);
+      return false;
+    }
+    JitCodeWriter::EnsureExecuteMode();
+
+    ranges.reserve(1U + overflow_slabs_.size());
+    if (pool_start() + stub_end_offset_ < pool_end()) {
+      ranges.emplace_back(pool_start() + stub_end_offset_, pool_end());
+    }
+    for (const OwnedOverflowSlab& slab : overflow_slabs_) {
+      const auto begin = reinterpret_cast<std::uintptr_t>(slab.base);
+      ranges.emplace_back(begin, begin + slab.size);
+    }
+
+    {
+      std::unique_lock page_lock(page_map_mutex_);
+      reset_count = ResetHostRangesLocked(ranges, shadow_table);
+    }
+
+    auto* const slab_ptr = static_cast<std::uint8_t*>(new_slab);
+    const std::size_t slot_idx = overflow_slabs_.size();
+    const auto slab_begin = reinterpret_cast<std::uintptr_t>(slab_ptr);
+    overflow_slab_ranges_[slot_idx].end.store(slab_begin + pool_size_, std::memory_order_release);
+    overflow_slab_ranges_[slot_idx].begin.store(slab_begin, std::memory_order_release);
+    overflow_slabs_.push_back(OwnedOverflowSlab{.base = slab_ptr, .size = pool_size_});
+
+    active_pool_base_ = slab_ptr;
+    committed_spans_.resize(std::min(stub_span_count_, committed_spans_.size()));
+    write_offset_.store(0U, std::memory_order_release);
+    committed_blocks_.store(committed_spans_.size(), std::memory_order_release);
+    new_epoch = cache_epoch_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+    flush_count_.fetch_add(1U, std::memory_order_relaxed);
+  }
+
+  if (out_flushed_ranges != nullptr) {
+    *out_flushed_ranges = std::move(ranges);
+  }
+
+  XELLO_LOG_INFO(base::LogCategory::kJit,
+                 "Tier-1 live epoch rotation (epoch={}): reset {} Tier-1 entries onto fresh "
+                 "{} MiB MAP_JIT slab (old slabs retained until safe point)",
+                 new_epoch, reset_count, pool_size_ / (1024U * 1024U));
   return true;
 }
 
@@ -736,7 +1056,8 @@ CodeAuditReport A64CodeCache::AuditAllCommittedCode() const {
 
   std::unique_lock lock(emit_mutex_);
   for (const auto& span : committed_spans_) {
-    const auto* words = reinterpret_cast<const std::uint32_t*>(pool_base_ + span.byte_offset);
+    const std::uint8_t* const base = (span.slab_base != nullptr) ? span.slab_base : pool_base_;
+    const auto* words = reinterpret_cast<const std::uint32_t*>(base + span.byte_offset);
     const CodeAuditReport part = AuditArm64Instructions(std::span{words, span.word_count});
     total.total_instructions += part.total_instructions;
     total.sme_instruction_count += part.sme_instruction_count;

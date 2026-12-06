@@ -94,7 +94,8 @@ class ZArchiveEntry final : public VfsEntry {
     const std::uint32_t count = reader->GetDirEntryCount(node_handle_);
     for (std::uint32_t i = 0U; i < count; ++i) {
       ZArchiveReader::DirEntry dir_entry{};
-      if (!reader->GetDirEntry(node_handle_, i, dir_entry) || dir_entry.name.empty()) {
+      if (!reader->GetDirEntry(node_handle_, i, dir_entry) ||
+          !detail::IsValidVfsEntryName(dir_entry.name)) {
         return VfsStatus::kInvalidFormat;
       }
 

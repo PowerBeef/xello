@@ -377,13 +377,18 @@ void XAudioBridge::PumpThreadMain() {
   workgroup_joined_.store(false, std::memory_order_release);
 
   // Dynamically track hardware vs headless mode inside the loop so CoreAudio output hotplug
-  // transitions never stall guest audio pumping.
+  // transitions or temporary DAC stalls never freeze guest audio pumping.
   constexpr auto hw_poll_slice = std::chrono::milliseconds(1);
+  constexpr auto hw_stall_timeout = std::chrono::milliseconds(25);
   constexpr std::uint64_t max_catchup_samples =
       static_cast<std::uint64_t>(xaudio_frame_samples) * 4U;
   const auto interval = std::chrono::microseconds(config_.frame_interval_us);
 
   std::uint64_t next_hw_sample = 0U;
+  std::uint64_t last_hw_rendered = 0U;
+  std::uint64_t last_device_epoch = 0U;
+  auto last_hw_progress = std::chrono::steady_clock::now();
+  bool hw_stalled = false;
   bool had_clients = false;
   bool was_live_hw = false;
   auto next_tick = std::chrono::steady_clock::now() + interval;
@@ -400,16 +405,56 @@ void XAudioBridge::PumpThreadMain() {
         driver_ != nullptr && !driver_->IsHeadless() && driver_->IsRunning();
 
     if (live_hardware_pacing) {
-      if (!was_live_hw) {
-        had_clients = false;
-        next_hw_sample = driver_->frames_rendered();
+      const std::uint64_t hw_rendered = driver_->frames_rendered();
+      const std::uint64_t cur_epoch = driver_->device_epoch();
+      const auto now = std::chrono::steady_clock::now();
+
+      // Rebase `next_hw_sample` cleanly on initial live-HW entry, device hot-swap epoch change,
+      // or counter reset across output reconfiguration.
+      if (!was_live_hw || cur_epoch != last_device_epoch || hw_rendered < last_hw_rendered) {
+        if (!was_live_hw) {
+          had_clients = false;
+        }
+        next_hw_sample = hw_rendered;
+        last_hw_rendered = hw_rendered;
+        last_device_epoch = cur_epoch;
+        last_hw_progress = now;
+        hw_stalled = false;
         was_live_hw = true;
+      } else if (hw_rendered > last_hw_rendered) {
+        if (hw_stalled) {
+          // Resuming from steady_clock fallback: rebase crystal-locked phase onto live hardware.
+          next_hw_sample = hw_rendered;
+          hw_stalled = false;
+        }
+        last_hw_rendered = hw_rendered;
+        last_hw_progress = now;
+      } else if (!hw_stalled && (now - last_hw_progress) >= hw_stall_timeout) {
+        // CoreAudio DAC counter stalled for >= 25 ms (hot-swap, device sleep, or muted sandbox):
+        // fall back seamlessly to steady_clock pacing until frames_rendered() resumes advancing.
+        hw_stalled = true;
+        next_tick = now + interval;
+      }
+
+      if (hw_stalled) {
+        {
+          std::unique_lock lock(pump_mutex_);
+          if (pump_cv_.wait_until(lock, next_tick, [this]() { return pump_stop_requested_; })) {
+            break;
+          }
+        }
+        PumpOnce();
+        const auto after = std::chrono::steady_clock::now();
+        next_tick += interval;
+        if (next_tick < after) {
+          next_tick = after + interval;
+        }
+        continue;
       }
 
       // Crystal-lock the 256-sample (5.333 ms) XAudio2 pump cadence directly to CoreAudio's exact
       // 48 kHz hardware sample counter (`driver_->frames_rendered()`), eliminating macOS timer
       // coalescing drops and guest<->host clock drift while keeping steady-state latency <= 8 ms.
-      const std::uint64_t hw_rendered = driver_->frames_rendered();
       if (hw_rendered == 0U) {
         std::unique_lock lock(pump_mutex_);
         if (pump_cv_.wait_for(lock, hw_poll_slice, [this]() { return pump_stop_requested_; })) {
@@ -450,6 +495,7 @@ void XAudioBridge::PumpThreadMain() {
       if (was_live_hw) {
         next_tick = std::chrono::steady_clock::now() + interval;
         was_live_hw = false;
+        hw_stalled = false;
       }
 
       {

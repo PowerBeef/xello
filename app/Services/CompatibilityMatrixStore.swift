@@ -77,12 +77,33 @@ nonisolated enum CompatibilityStatus: String, CaseIterable, Identifiable, Equata
 nonisolated struct CompatibilityMatrixEntry: Identifiable, Equatable, Hashable, Sendable {
   var id: String { titleIDHex }
   let titleIDHex: String
+  let aliasTitleIDs: [String]
   let name: String
   let engine: String
   let genre: String
   let localAnchor: Bool
   let status: CompatibilityStatus
   let stressors: [String]
+
+  init(
+    titleIDHex: String,
+    aliasTitleIDs: [String] = [],
+    name: String,
+    engine: String,
+    genre: String,
+    localAnchor: Bool,
+    status: CompatibilityStatus,
+    stressors: [String]
+  ) {
+    self.titleIDHex = titleIDHex
+    self.aliasTitleIDs = aliasTitleIDs
+    self.name = name
+    self.engine = engine
+    self.genre = genre
+    self.localAnchor = localAnchor
+    self.status = status
+    self.stressors = stressors
+  }
 }
 
 nonisolated struct CompatibilityMatrixSnapshot: Equatable, Sendable {
@@ -90,16 +111,39 @@ nonisolated struct CompatibilityMatrixSnapshot: Equatable, Sendable {
   let totalTitles: Int
   let targetPlayableCount: Int
   let entriesByTitleID: [String: CompatibilityMatrixEntry]
+  let aliasToPrimaryTitleID: [String: String]
+
+  init(
+    schemaVersion: Int,
+    totalTitles: Int,
+    targetPlayableCount: Int,
+    entriesByTitleID: [String: CompatibilityMatrixEntry],
+    aliasToPrimaryTitleID: [String: String] = [:]
+  ) {
+    self.schemaVersion = schemaVersion
+    self.totalTitles = totalTitles
+    self.targetPlayableCount = targetPlayableCount
+    self.entriesByTitleID = entriesByTitleID
+    self.aliasToPrimaryTitleID = aliasToPrimaryTitleID
+  }
 
   static let empty = Self(
     schemaVersion: 0,
     totalTitles: 0,
     targetPlayableCount: 0,
-    entriesByTitleID: [:]
+    entriesByTitleID: [:],
+    aliasToPrimaryTitleID: [:]
   )
 
   func entry(forTitleIDHex titleIDHex: String) -> CompatibilityMatrixEntry? {
-    entriesByTitleID[titleIDHex.uppercased()]
+    let normalized = titleIDHex.uppercased()
+    if let direct = entriesByTitleID[normalized] {
+      return direct
+    }
+    if let primary = aliasToPrimaryTitleID[normalized] {
+      return entriesByTitleID[primary]
+    }
+    return nil
   }
 
   func status(forTitleIDHex titleIDHex: String) -> CompatibilityStatus {
@@ -256,6 +300,7 @@ nonisolated private struct CompatibilityMatrixParser {
 
   private struct MutableTitle {
     var titleID = ""
+    var aliasTitleIDs: [String] = []
     var name = ""
     var engine = ""
     var genre = ""
@@ -270,6 +315,7 @@ nonisolated private struct CompatibilityMatrixParser {
   private var targetPlayableCount = 0
   private var currentTitle: MutableTitle?
   private var entries: [String: CompatibilityMatrixEntry] = [:]
+  private var aliases: [String: String] = [:]
   private var pendingArrayKey: String?
   private var pendingArrayBuffer = ""
 
@@ -326,7 +372,8 @@ nonisolated private struct CompatibilityMatrixParser {
       schemaVersion: schemaVersion,
       totalTitles: totalTitles,
       targetPlayableCount: targetPlayableCount,
-      entriesByTitleID: entries
+      entriesByTitleID: entries,
+      aliasToPrimaryTitleID: aliases
     )
   }
 
@@ -355,6 +402,10 @@ nonisolated private struct CompatibilityMatrixParser {
     switch key {
     case "title_id":
       title.titleID = CompatibilityMatrixStore.unquote(value).uppercased()
+    case "alias_title_ids":
+      title.aliasTitleIDs = CompatibilityMatrixStore.parseStringArray(value).map {
+        $0.uppercased()
+      }
     case "name":
       title.name = CompatibilityMatrixStore.unquote(value)
     case "engine":
@@ -382,6 +433,7 @@ nonisolated private struct CompatibilityMatrixParser {
     }
     let entry = CompatibilityMatrixEntry(
       titleIDHex: title.titleID,
+      aliasTitleIDs: title.aliasTitleIDs,
       name: title.name,
       engine: title.engine,
       genre: title.genre,
@@ -390,6 +442,9 @@ nonisolated private struct CompatibilityMatrixParser {
       stressors: title.stressors
     )
     entries[entry.titleIDHex] = entry
+    for alias in entry.aliasTitleIDs where !alias.isEmpty && alias != entry.titleIDHex {
+      aliases[alias] = entry.titleIDHex
+    }
     currentTitle = nil
   }
 }

@@ -321,11 +321,14 @@ void Memory::CopyToGuest(std::uint32_t guest_addr, const void* src, std::size_t 
   std::size_t remaining = size;
 
   // Segment 1: Virtual address space (< 0xA0000000) — no DirtyTracker updates; route the
-  // VM_PROT_NONE [0x7F000000, 0x7FFFFFFF] fastmem MMIO window cleanly through MmioRegistry.
+  // VM_PROT_NONE [0x7F000000, 0x7FFFFFFF] fastmem MMIO window cleanly through MmioRegistry, and
+  // route any guarded 16 KiB host page slice transparently through its permanently-RW alias.
   if (remaining > 0U && cur_va < mmio_region_base) {
     const std::size_t chunk =
         std::min<std::size_t>(remaining, static_cast<std::size_t>(mmio_region_base - cur_va));
-    std::memcpy(virtual_membase_ + cur_va, src_bytes, chunk);
+    if (!WriteGuardedVirtualBytes(static_cast<std::uint32_t>(cur_va), src_bytes, chunk)) {
+      std::memcpy(virtual_membase_ + cur_va, src_bytes, chunk);
+    }
     src_bytes += chunk;
     cur_va += chunk;
     remaining -= chunk;
@@ -341,7 +344,9 @@ void Memory::CopyToGuest(std::uint32_t guest_addr, const void* src, std::size_t 
   if (remaining > 0U && cur_va < physical_mirror_64k_base) {
     const std::size_t chunk = std::min<std::size_t>(
         remaining, static_cast<std::size_t>(physical_mirror_64k_base - cur_va));
-    std::memcpy(virtual_membase_ + cur_va, src_bytes, chunk);
+    if (!WriteGuardedVirtualBytes(static_cast<std::uint32_t>(cur_va), src_bytes, chunk)) {
+      std::memcpy(virtual_membase_ + cur_va, src_bytes, chunk);
+    }
     src_bytes += chunk;
     cur_va += chunk;
     remaining -= chunk;
@@ -392,7 +397,9 @@ void Memory::CopyFromGuest(void* dst, std::uint32_t guest_addr, std::size_t size
   if (remaining > 0U && cur_va < mmio_region_base) {
     const std::size_t chunk =
         std::min<std::size_t>(remaining, static_cast<std::size_t>(mmio_region_base - cur_va));
-    std::memcpy(dst_bytes, virtual_membase_ + cur_va, chunk);
+    if (!ReadGuardedVirtualBytes(static_cast<std::uint32_t>(cur_va), dst_bytes, chunk)) {
+      std::memcpy(dst_bytes, virtual_membase_ + cur_va, chunk);
+    }
     dst_bytes += chunk;
     cur_va += chunk;
     remaining -= chunk;
@@ -408,7 +415,9 @@ void Memory::CopyFromGuest(void* dst, std::uint32_t guest_addr, std::size_t size
   if (remaining > 0U && cur_va < physical_mirror_64k_base) {
     const std::size_t chunk = std::min<std::size_t>(
         remaining, static_cast<std::size_t>(physical_mirror_64k_base - cur_va));
-    std::memcpy(dst_bytes, virtual_membase_ + cur_va, chunk);
+    if (!ReadGuardedVirtualBytes(static_cast<std::uint32_t>(cur_va), dst_bytes, chunk)) {
+      std::memcpy(dst_bytes, virtual_membase_ + cur_va, chunk);
+    }
     dst_bytes += chunk;
     cur_va += chunk;
     remaining -= chunk;
@@ -450,7 +459,9 @@ void Memory::FillGuest(std::uint32_t guest_addr, std::uint8_t value, std::size_t
   if (remaining > 0U && cur_va < mmio_region_base) {
     const std::size_t chunk =
         std::min<std::size_t>(remaining, static_cast<std::size_t>(mmio_region_base - cur_va));
-    std::memset(virtual_membase_ + cur_va, value, chunk);
+    if (!FillGuardedVirtualBytes(static_cast<std::uint32_t>(cur_va), value, chunk)) {
+      std::memset(virtual_membase_ + cur_va, value, chunk);
+    }
     cur_va += chunk;
     remaining -= chunk;
   }
@@ -475,7 +486,9 @@ void Memory::FillGuest(std::uint32_t guest_addr, std::uint8_t value, std::size_t
   if (remaining > 0U && cur_va < physical_mirror_64k_base) {
     const std::size_t chunk = std::min<std::size_t>(
         remaining, static_cast<std::size_t>(physical_mirror_64k_base - cur_va));
-    std::memset(virtual_membase_ + cur_va, value, chunk);
+    if (!FillGuardedVirtualBytes(static_cast<std::uint32_t>(cur_va), value, chunk)) {
+      std::memset(virtual_membase_ + cur_va, value, chunk);
+    }
     cur_va += chunk;
     remaining -= chunk;
   }
@@ -584,6 +597,155 @@ bool Memory::Protect(std::uint32_t guest_addr, std::uint32_t size, PageAccess ne
                      PageAccess* out_old_access) {
   Heap* heap = LookupHeap(guest_addr);
   return heap != nullptr && heap->Protect(guest_addr, size, new_access, out_old_access);
+}
+
+bool Memory::SetGuardPage(std::uint32_t guest_addr, std::uint32_t size, bool guard) {
+  if (!initialized_ || guest_addr >= physical_mirror_64k_base) {
+    return false;
+  }
+  Heap* heap = LookupHeap(guest_addr);
+  if (heap == nullptr || heap->Type() != HeapType::kVirtual) {
+    return false;
+  }
+  return static_cast<VirtualHeap*>(heap)->SetGuardPage(guest_addr, size, guard);
+}
+
+bool Memory::ConsumeGuardPage(std::uint32_t guest_addr) {
+  if (!initialized_ || guest_addr >= physical_mirror_64k_base) {
+    return false;
+  }
+  Heap* heap = LookupHeap(guest_addr);
+  if (heap == nullptr || heap->Type() != HeapType::kVirtual) {
+    return false;
+  }
+  return static_cast<VirtualHeap*>(heap)->ConsumeGuardPage(guest_addr);
+}
+
+bool Memory::ReadGuardedVirtualBytes(std::uint32_t guest_addr, void* dst,
+                                     std::size_t size) const noexcept {
+  if (!initialized_ || dst == nullptr || size == 0U || guest_addr >= physical_mirror_64k_base) {
+    return false;
+  }
+  const std::uint64_t end =
+      std::min<std::uint64_t>(static_cast<std::uint64_t>(guest_addr) + size,
+                              static_cast<std::uint64_t>(physical_mirror_64k_base));
+  const std::uint64_t first_host =
+      static_cast<std::uint64_t>(guest_addr) & ~static_cast<std::uint64_t>(host_page_size_16k - 1U);
+  bool any_guarded = false;
+  for (std::uint64_t p = first_host; p < end; p += host_page_size_16k) {
+    if (shadow_page_table_.HasGuardedSubPageInHostPage16K(static_cast<std::uint32_t>(p))) {
+      any_guarded = true;
+      break;
+    }
+  }
+  if (!any_guarded) {
+    return false;
+  }
+
+  auto* out = static_cast<std::uint8_t*>(dst);
+  std::uint64_t cur = guest_addr;
+  auto rem = static_cast<std::size_t>(end - guest_addr);
+  while (rem > 0U) {
+    const Heap* heap = LookupHeap(static_cast<std::uint32_t>(cur));
+    if (heap == nullptr || heap->Type() != HeapType::kVirtual) {
+      return false;
+    }
+    const auto* vheap = static_cast<const VirtualHeap*>(heap);
+    const std::uint64_t heap_end =
+        static_cast<std::uint64_t>(vheap->HeapBase()) + vheap->HeapSize();
+    const std::size_t chunk = std::min<std::size_t>(rem, static_cast<std::size_t>(heap_end - cur));
+    if (!vheap->ReadGuardedBytes(static_cast<std::uint32_t>(cur), out, chunk)) {
+      return false;
+    }
+    out += chunk;
+    cur += chunk;
+    rem -= chunk;
+  }
+  return true;
+}
+
+bool Memory::WriteGuardedVirtualBytes(std::uint32_t guest_addr, const void* src,
+                                      std::size_t size) noexcept {
+  if (!initialized_ || src == nullptr || size == 0U || guest_addr >= physical_mirror_64k_base) {
+    return false;
+  }
+  const std::uint64_t end =
+      std::min<std::uint64_t>(static_cast<std::uint64_t>(guest_addr) + size,
+                              static_cast<std::uint64_t>(physical_mirror_64k_base));
+  const std::uint64_t first_host =
+      static_cast<std::uint64_t>(guest_addr) & ~static_cast<std::uint64_t>(host_page_size_16k - 1U);
+  bool any_guarded = false;
+  for (std::uint64_t p = first_host; p < end; p += host_page_size_16k) {
+    if (shadow_page_table_.HasGuardedSubPageInHostPage16K(static_cast<std::uint32_t>(p))) {
+      any_guarded = true;
+      break;
+    }
+  }
+  if (!any_guarded) {
+    return false;
+  }
+
+  const auto* in = static_cast<const std::uint8_t*>(src);
+  std::uint64_t cur = guest_addr;
+  auto rem = static_cast<std::size_t>(end - guest_addr);
+  while (rem > 0U) {
+    Heap* heap = LookupHeap(static_cast<std::uint32_t>(cur));
+    if (heap == nullptr || heap->Type() != HeapType::kVirtual) {
+      return false;
+    }
+    auto* vheap = static_cast<VirtualHeap*>(heap);
+    const std::uint64_t heap_end =
+        static_cast<std::uint64_t>(vheap->HeapBase()) + vheap->HeapSize();
+    const std::size_t chunk = std::min<std::size_t>(rem, static_cast<std::size_t>(heap_end - cur));
+    if (!vheap->WriteGuardedBytes(static_cast<std::uint32_t>(cur), in, chunk)) {
+      return false;
+    }
+    in += chunk;
+    cur += chunk;
+    rem -= chunk;
+  }
+  return true;
+}
+
+bool Memory::FillGuardedVirtualBytes(std::uint32_t guest_addr, std::uint8_t value,
+                                     std::size_t size) noexcept {
+  if (!initialized_ || size == 0U || guest_addr >= physical_mirror_64k_base) {
+    return false;
+  }
+  const std::uint64_t end =
+      std::min<std::uint64_t>(static_cast<std::uint64_t>(guest_addr) + size,
+                              static_cast<std::uint64_t>(physical_mirror_64k_base));
+  const std::uint64_t first_host =
+      static_cast<std::uint64_t>(guest_addr) & ~static_cast<std::uint64_t>(host_page_size_16k - 1U);
+  bool any_guarded = false;
+  for (std::uint64_t p = first_host; p < end; p += host_page_size_16k) {
+    if (shadow_page_table_.HasGuardedSubPageInHostPage16K(static_cast<std::uint32_t>(p))) {
+      any_guarded = true;
+      break;
+    }
+  }
+  if (!any_guarded) {
+    return false;
+  }
+
+  std::uint64_t cur = guest_addr;
+  auto rem = static_cast<std::size_t>(end - guest_addr);
+  while (rem > 0U) {
+    Heap* heap = LookupHeap(static_cast<std::uint32_t>(cur));
+    if (heap == nullptr || heap->Type() != HeapType::kVirtual) {
+      return false;
+    }
+    auto* vheap = static_cast<VirtualHeap*>(heap);
+    const std::uint64_t heap_end =
+        static_cast<std::uint64_t>(vheap->HeapBase()) + vheap->HeapSize();
+    const std::size_t chunk = std::min<std::size_t>(rem, static_cast<std::size_t>(heap_end - cur));
+    if (!vheap->FillGuardedBytes(static_cast<std::uint32_t>(cur), value, chunk)) {
+      return false;
+    }
+    cur += chunk;
+    rem -= chunk;
+  }
+  return true;
 }
 
 std::uint32_t Memory::QuerySize(std::uint32_t guest_addr) const {

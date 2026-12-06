@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
+#include "xello/base/clock.h"
 #include "xello/cpu/a64/a64_backend.h"
 #include "xello/cpu/a64/a64_code_cache.h"
 #include "xello/cpu/a64/a64_exception_handler.h"
@@ -12,13 +13,21 @@
 #include "xello/kernel/kernel_state.h"
 #include "xello/memory/memory.h"
 
+#include <array>
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
+#include <csignal>
 #include <cstdint>
+#include <cstring>
+#include <dlfcn.h>
+#include <execinfo.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -869,5 +878,483 @@ TEST_CASE(
   CHECK(post_ctx.r[3] == 0x55AAULL);
   CHECK(backend.stats().extern_calls == k_expected + 1ULL);
 
+  backend.Shutdown();
+}
+
+TEST_CASE("[P0-CPU-01] Unresolved ResolveFunctionThunk triggers deterministic brk #0xF001 trap",
+          "[cpu][a64][sprint13]") {
+  Memory mem;
+  REQUIRE(mem.Initialize());
+  REQUIRE(mem.AllocateAt(0x82000000U, 0x00010000U, PageAccess::kExecuteReadWrite));
+
+  A64Backend backend;
+  A64BackendConfig cfg{};
+  cfg.code_cache_size = 2ULL * 1024ULL * 1024ULL;
+  cfg.install_exception_handler = true;
+  REQUIRE(backend.Initialize(&mem, cfg));
+
+  // Force the resolver callback to return nullptr (uncompilable / unresolvable target).
+  backend.SetResolveCallback([](std::uint32_t) -> void* { return nullptr; });
+
+  constexpr std::uint32_t k_caller_pc = 0x82001000U;
+  constexpr std::uint32_t k_missing_target = 0x82002000U;
+  HIRBuilder b;
+  b.SetGuestRange(k_caller_pc, k_caller_pc + 16U);
+  b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), b.LoadConstantUint64(0x1111ULL));
+  b.Call(k_missing_target);
+  b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), b.LoadConstantUint64(0x2222ULL));
+  b.Return();
+  b.Finalize();
+  REQUIRE(backend.CompileHIR(b.Module(), k_caller_pc, "unresolved_caller").ok);
+
+  PPCContext ctx{};
+  GuestFaultRecord fault{};
+  // Must NEVER silently return with r3 == 0x2222; MUST trap deterministically via brk #0xF001!
+  CHECK_FALSE(backend.ExecuteGuarded(&ctx, k_caller_pc, &fault));
+  CHECK(fault.kind == GuestFaultKind::kGuestTrap);
+  CHECK(fault.signal_number == SIGTRAP);
+  CHECK(ctx.r[3] != 0x2222ULL);
+
+  backend.Shutdown();
+}
+
+TEST_CASE(
+    "[P0-CPU-01] A64CodeCache safe-point Tier-1 epoch flush and live rotation preserve Tier-2",
+    "[cpu][a64][sprint13]") {
+  Memory mem;
+  REQUIRE(mem.Initialize());
+  REQUIRE(mem.AllocateAt(0x82000000U, 0x00080000U, PageAccess::kExecuteReadWrite));
+
+  // Configure a tight 64 KiB Tier-1 code pool so we cross the 90% high-watermark quickly!
+  A64Backend backend;
+  A64BackendConfig cfg{};
+  cfg.code_cache_size = 64ULL * 1024ULL;
+  cfg.install_exception_handler = false;
+  REQUIRE(backend.Initialize(&mem, cfg));
+  REQUIRE(backend.code_cache().stub_end_offset() > 0U);
+  REQUIRE(backend.code_cache().high_watermark_bytes() < backend.code_cache().pool_capacity_bytes());
+
+  // 1. Register a synthetic Tier-2 entry outside Tier-1 pool (simulated .xlaot / promoted arena)
+  //    plus a matching symbol entry, to prove Tier-1 epoch flush NEVER clears Tier-2 entries!
+  constexpr std::uint32_t k_tier2_guest_pc = 0x82040000U;
+  static const std::array<std::uint32_t, 2> k_fake_tier2_code = {0xD65F03C0U, 0xD65F03C0U};
+  void* const fake_tier2_ptr = const_cast<std::uint32_t*>(k_fake_tier2_code.data());
+  backend.code_cache().RegisterGuestEntry(k_tier2_guest_pc, 0x10U, fake_tier2_ptr,
+                                          &mem.shadow_page_table());
+  backend.symbol_table().Register(JitSymbolEntry{
+      .host_pc_start = reinterpret_cast<std::uintptr_t>(fake_tier2_ptr),
+      .host_pc_end = reinterpret_cast<std::uintptr_t>(fake_tier2_ptr) + 8U,
+      .guest_addr = k_tier2_guest_pc,
+      .guest_size = 0x10U,
+      .module_name = "tier2.xlaot",
+  });
+
+  // 2. Compile chunky Tier-1 functions (driven by dynamic r4 so HIR constant-folding cannot
+  // collapse
+  //    the chain) until we trigger at least 2 safe-point Tier-1 epoch flushes!
+  auto build_fat_fn = [](HIRBuilder& b, std::uint32_t guest_pc, std::uint64_t ret_val) {
+    b.SetGuestRange(guest_pc, guest_pc + 0x40U);
+    HIRValue* acc = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(4U)), TypeName::kInt64);
+    acc = b.Add(acc, b.LoadConstantUint64(ret_val));
+    for (std::uint32_t k = 1U; k <= 40U; ++k) {
+      acc = b.Add(acc, b.LoadConstantUint64((k * 0x10101ULL) + ret_val));
+      acc = b.Xor(acc, b.LoadConstantUint64((k * 0x37373ULL) ^ ret_val));
+    }
+    b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), acc);
+    b.Return();
+    b.Finalize();
+  };
+
+  constexpr std::uint32_t k_fn_count = 180U;
+  for (std::uint32_t i = 0U; i < k_fn_count; ++i) {
+    const std::uint32_t pc = 0x82001000U + (i * 0x80U);
+    HIRBuilder b;
+    build_fat_fn(b, pc, 0x1000ULL + i);
+    const A64CompileResult res = backend.CompileHIR(b.Module(), pc, "tier1_flush_test");
+    REQUIRE(res.ok);
+    REQUIRE(res.host_code != nullptr);
+  }
+
+  CHECK(backend.code_cache().flush_count() >= 2U);
+  CHECK(backend.code_cache().cache_epoch() >= 2U);
+  CHECK(backend.stats().tier1_cache_flushes >= 2U);
+  CHECK(backend.code_cache().used_bytes() < backend.code_cache().pool_capacity_bytes());
+
+  // Early flushed Tier-1 entry must have been reset back to resolve_thunk_ (LookupCompiledEntry ==
+  // nullptr), while our Tier-2 entry and its symbol MUST remain completely untouched!
+  CHECK(backend.code_cache().LookupCompiledEntry(0x82001000U) == nullptr);
+  CHECK(backend.code_cache().LookupCompiledEntry(k_tier2_guest_pc) == fake_tier2_ptr);
+  CHECK(backend.symbol_table()
+            .LookupHostPc(reinterpret_cast<std::uintptr_t>(fake_tier2_ptr))
+            .has_value());
+
+  // Recompiling and executing the previously flushed function succeeds cleanly!
+  {
+    HIRBuilder b;
+    build_fat_fn(b, 0x82001000U, 0x1000ULL);
+    const A64CompileResult res = backend.CompileHIR(b.Module(), 0x82001000U, "tier1_recompile");
+    REQUIRE(res.ok);
+    PPCContext ctx{};
+    ctx.r[4] = 42ULL;
+    REQUIRE(backend.Execute(&ctx, 0x82001000U));
+    CHECK(ctx.r[3] != 0ULL);
+  }
+
+  // 3. Live mid-execution overflow rotation: a guest dispatcher calls 160 uncompiled chunky targets
+  //    on-demand through ResolveFunctionThunk while a Tier-1 frame is actively on the stack!
+  constexpr std::uint32_t k_dispatch_pc = 0x82050000U;
+  constexpr std::uint32_t k_callee_base = 0x82051000U;
+  constexpr std::uint32_t k_live_callees = 160U;
+  {
+    HIRBuilder b;
+    b.SetGuestRange(k_dispatch_pc, k_dispatch_pc + (k_live_callees * 4U) + 16U);
+    for (std::uint32_t i = 0U; i < k_live_callees; ++i) {
+      b.Call(k_callee_base + (i * 0x80U));
+    }
+    b.Return();
+    b.Finalize();
+    REQUIRE(backend.CompileHIR(b.Module(), k_dispatch_pc, "live_dispatcher").ok);
+  }
+
+  std::atomic<std::uint32_t> resolved_count{0U};
+  backend.SetResolveCallback([&](std::uint32_t target_pc) -> void* {
+    if (target_pc < k_callee_base || target_pc >= k_callee_base + (k_live_callees * 0x80U)) {
+      return nullptr;
+    }
+    HIRBuilder b;
+    b.SetGuestRange(target_pc, target_pc + 0x40U);
+    HIRValue* cur = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), TypeName::kInt64);
+    HIRValue* scratch =
+        b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(4U)), TypeName::kInt64);
+    for (std::uint32_t k = 1U; k <= 32U; ++k) {
+      scratch = b.Xor(scratch, b.LoadConstantUint64((k * 0x13579ULL) ^ target_pc));
+      scratch = b.Add(scratch, b.LoadConstantUint64(k * 0x2468BULL));
+    }
+    b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(4U)), scratch);
+    cur = b.Add(cur, b.LoadConstantUint64(1ULL));
+    b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), cur);
+    b.Return();
+    b.Finalize();
+    const A64CompileResult cr = backend.CompileHIR(b.Module(), target_pc, "live_callee");
+    if (cr.ok) {
+      resolved_count.fetch_add(1U, std::memory_order_relaxed);
+      return cr.host_code;
+    }
+    return nullptr;
+  });
+
+  const std::uint64_t flushes_before_live = backend.code_cache().flush_count();
+  PPCContext live_ctx{};
+  live_ctx.r[3] = 0ULL;
+  REQUIRE(backend.Execute(&live_ctx, k_dispatch_pc));
+  CHECK(live_ctx.r[3] == k_live_callees);
+  CHECK(resolved_count.load(std::memory_order_relaxed) == k_live_callees);
+  // Safe-point flush ran upon leaving active guest execution and reclaimed overflow slabs cleanly!
+  CHECK(backend.code_cache().flush_count() > flushes_before_live);
+  CHECK(backend.code_cache().LookupCompiledEntry(k_tier2_guest_pc) == fake_tier2_ptr);
+
+  backend.Shutdown();
+}
+
+TEST_CASE("[P1-MEM-06] Guest JIT 4 KiB PAGE_GUARD inside shared 16 KiB host page + protect_zero",
+          "[cpu][a64][memory][guard][sprint13]") {
+  auto query_host_prot = [](const void* addr) -> vm_prot_t {
+    mach_vm_address_t region_addr = reinterpret_cast<mach_vm_address_t>(addr);
+    mach_vm_size_t region_size = 0U;
+    vm_region_basic_info_data_64_t info{};
+    mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object_name = MACH_PORT_NULL;
+    const kern_return_t kr =
+        ::mach_vm_region(mach_task_self(), &region_addr, &region_size, VM_REGION_BASIC_INFO_64,
+                         reinterpret_cast<vm_region_info_t>(&info), &info_count, &object_name);
+    if (object_name != MACH_PORT_NULL) {
+      (void)::mach_port_deallocate(mach_task_self(), object_name);
+    }
+    REQUIRE(kr == KERN_SUCCESS);
+    return info.protection;
+  };
+
+  Memory mem;
+  REQUIRE(mem.Initialize(MemoryConfig{.protect_zero = true, .scribble_heap = false}));
+  REQUIRE(mem.AllocateAt(0x82000000U, 0x00020000U, PageAccess::kExecuteReadWrite));
+  REQUIRE(mem.AllocateAt(0x00001000U, 0x00003000U, PageAccess::kReadWrite));
+  constexpr std::uint32_t k_host_base = 0x40100000U;
+  REQUIRE(mem.AllocateAt(k_host_base, 0x00004000U, PageAccess::kReadWrite));
+
+  A64Backend backend;
+  A64BackendConfig cfg{};
+  cfg.code_cache_size = 4ULL * 1024ULL * 1024ULL;
+  cfg.install_exception_handler = true;
+  REQUIRE(backend.Initialize(&mem, cfg));
+
+  // Compile simple guest load32(r3) -> r4 and store32(r3, r4) helpers.
+  constexpr std::uint32_t k_load_pc = 0x82001000U;
+  constexpr std::uint32_t k_store_pc = 0x82001100U;
+  {
+    HIRBuilder b;
+    b.SetGuestRange(k_load_pc, k_load_pc + 16U);
+    HIRValue* ea = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), TypeName::kInt32);
+    HIRValue* val = b.Load(ea, TypeName::kInt32, MemFlags::kBigEndian);
+    b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(4U)),
+                   b.ZeroExtend(val, TypeName::kInt64));
+    b.Return();
+    b.Finalize();
+    REQUIRE(backend.CompileHIR(b.Module(), k_load_pc, "guard_load32").ok);
+  }
+  {
+    HIRBuilder b;
+    b.SetGuestRange(k_store_pc, k_store_pc + 16U);
+    HIRValue* ea = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), TypeName::kInt32);
+    HIRValue* val = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(4U)), TypeName::kInt32);
+    b.Store(ea, val, MemFlags::kBigEndian);
+    b.Return();
+    b.Finalize();
+    REQUIRE(backend.CompileHIR(b.Module(), k_store_pc, "guard_store32").ok);
+  }
+
+  // 1. Guard sub-page 1 (0x40101000..0x40101FFF) inside the 16 KiB host page:
+  mem.Write<std::uint32_t>(k_host_base + 0x0000U, 0xAAAAAAAAU);
+  mem.Write<std::uint32_t>(k_host_base + 0x1000U, 0xBBBBBBBBU);
+  mem.Write<std::uint32_t>(k_host_base + 0x2000U, 0xCCCCCCCCU);
+  mem.Write<std::uint32_t>(k_host_base + 0x3000U, 0xDDDDDDDDU);
+  REQUIRE(mem.SetGuardPage(k_host_base + 0x1000U, 0x1000U, /*guard=*/true));
+  CHECK(query_host_prot(mem.TranslateVirtual(k_host_base)) == VM_PROT_NONE);
+
+  // Guest JIT loads & stores on valid sibling sub-pages 0, 2, 3 succeed transparently via
+  // FastmemMmioTrampoline with ZERO faults!
+  for (const std::uint32_t off : {0x0000U, 0x2000U, 0x3000U}) {
+    PPCContext ctx{};
+    ctx.r[3] = k_host_base + off;
+    ctx.r[4] = 0x12340000U + off;
+    GuestFaultRecord fault{};
+    REQUIRE(backend.ExecuteGuarded(&ctx, k_store_pc, &fault));
+    CHECK(fault.kind == GuestFaultKind::kNone);
+
+    ctx.r[4] = 0ULL;
+    REQUIRE(backend.ExecuteGuarded(&ctx, k_load_pc, &fault));
+    CHECK(fault.kind == GuestFaultKind::kNone);
+    CHECK(ctx.r[4] == (0x12340000ULL + off));
+  }
+  // Guard sub-page 1 is STILL armed after sibling accesses!
+  CHECK(mem.shadow_page_table().LoadAddress(k_host_base + 0x1000U).IsGuard());
+
+  // 2. Guest JIT access on guarded sub-page 1 MUST deliver STATUS_GUARD_PAGE_VIOLATION
+  //    (0x80000001) and atomically clear the one-shot guard flag!
+  {
+    PPCContext ctx{};
+    ctx.r[3] = k_host_base + 0x1000U;
+    GuestFaultRecord fault{};
+    CHECK_FALSE(backend.ExecuteGuarded(&ctx, k_load_pc, &fault));
+    CHECK(fault.kind == GuestFaultKind::kGuestGuardPage);
+    CHECK(fault.nt_status == k_status_guard_page_violation);
+    CHECK(fault.guest_addr == k_host_base + 0x1000U);
+    CHECK_FALSE(mem.shadow_page_table().LoadAddress(k_host_base + 0x1000U).IsGuard());
+    CHECK((query_host_prot(mem.TranslateVirtual(k_host_base)) & (VM_PROT_READ | VM_PROT_WRITE)) ==
+          (VM_PROT_READ | VM_PROT_WRITE));
+  }
+
+  // 3. Re-executing the exact same guest JIT access on sub-page 1 now succeeds natively!
+  {
+    PPCContext ctx{};
+    ctx.r[3] = k_host_base + 0x1000U;
+    GuestFaultRecord fault{};
+    REQUIRE(backend.ExecuteGuarded(&ctx, k_load_pc, &fault));
+    CHECK(fault.kind == GuestFaultKind::kNone);
+    CHECK(ctx.r[4] == 0xBBBBBBBBULL);
+    // And sibling values written through the trampoline are natively present!
+    CHECK(mem.Read<std::uint32_t>(k_host_base + 0x0000U) == 0x12340000U);
+    CHECK(mem.Read<std::uint32_t>(k_host_base + 0x2000U) == 0x12342000U);
+    CHECK(mem.Read<std::uint32_t>(k_host_base + 0x3000U) == 0x12343000U);
+  }
+
+  // 4. protect_zero = true on 0x00000000: sibling 0x00001000..0x00003FFF works transparently via
+  //    trampoline, while null deref at 0x00000000 faults permanently as kGuestMemoryFault!
+  CHECK(query_host_prot(mem.TranslateVirtual(0x00000000U)) == VM_PROT_NONE);
+  {
+    PPCContext ctx{};
+    ctx.r[3] = 0x00001004U;
+    ctx.r[4] = 0x778899AAULL;
+    GuestFaultRecord fault{};
+    REQUIRE(backend.ExecuteGuarded(&ctx, k_store_pc, &fault));
+    ctx.r[4] = 0ULL;
+    REQUIRE(backend.ExecuteGuarded(&ctx, k_load_pc, &fault));
+    CHECK(ctx.r[4] == 0x778899AAULL);
+  }
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    PPCContext ctx{};
+    ctx.r[3] = 0x00000000U;
+    GuestFaultRecord fault{};
+    CHECK_FALSE(backend.ExecuteGuarded(&ctx, k_load_pc, &fault));
+    CHECK(fault.kind == GuestFaultKind::kGuestMemoryFault);
+    CHECK(fault.nt_status == k_status_access_violation);
+    CHECK(mem.shadow_page_table().LoadAddress(0x00000000U).IsGuard());
+  }
+
+  backend.Shutdown();
+}
+
+TEST_CASE("[P1-CPU-05] SMC write callback executes off-signal via FastmemMmioTrampoline",
+          "[cpu][a64][smc][sprint13]") {
+  Memory mem;
+  REQUIRE(mem.Initialize());
+  constexpr std::uint32_t k_code_page = 0x82020000U;
+  REQUIRE(mem.AllocateAt(0x82000000U, 0x00040000U, PageAccess::kExecuteReadWrite));
+
+  A64Backend backend;
+  A64BackendConfig cfg{};
+  cfg.code_cache_size = 4ULL * 1024ULL * 1024ULL;
+  cfg.install_exception_handler = true;
+  REQUIRE(backend.Initialize(&mem, cfg));
+
+  // Compile a dummy function at k_code_page so HasTranslatedCode() is set, then write-protect it!
+  {
+    HIRBuilder b;
+    b.SetGuestRange(k_code_page, k_code_page + 16U);
+    b.Return();
+    b.Finalize();
+    REQUIRE(backend.CompileHIR(b.Module(), k_code_page, "smc_victim").ok);
+  }
+  REQUIRE(mem.shadow_page_table().LoadAddress(k_code_page).HasTranslatedCode());
+  REQUIRE(mem.Protect(k_code_page, 0x4000U, PageAccess::kReadOnly));
+
+  // Compile a guest writer at 0x82001000 that stores r4 into [r3].
+  constexpr std::uint32_t k_writer_pc = 0x82001000U;
+  {
+    HIRBuilder b;
+    b.SetGuestRange(k_writer_pc, k_writer_pc + 16U);
+    HIRValue* ea = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), TypeName::kInt32);
+    HIRValue* val = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(4U)), TypeName::kInt32);
+    b.Store(ea, val, MemFlags::kBigEndian);
+    b.Return();
+    b.Finalize();
+    REQUIRE(backend.CompileHIR(b.Module(), k_writer_pc, "smc_writer").ok);
+  }
+
+  struct SmcCtx {
+    Memory* mem = nullptr;
+    A64Backend* backend = nullptr;
+    std::mutex mu;
+    std::atomic<std::uint32_t> calls{0U};
+    std::atomic<std::uint32_t> last_addr{0U};
+    std::atomic<bool> saw_sigtramp{false};
+    std::atomic<bool> saw_trampoline_entry{false};
+    std::atomic<bool> trap_active_cleared{false};
+  } smc_ctx;
+  smc_ctx.mem = &mem;
+  smc_ctx.backend = &backend;
+
+  A64ExceptionHandler::SetSmcFaultHandler(
+      [](std::uint32_t guest_addr, void* ud) noexcept -> bool {
+        auto* s = static_cast<SmcCtx*>(ud);
+        // Exercise non-async-signal-safe primitives (std::mutex + heap allocation + backtrace) that
+        // are strictly safe ONLY because FastmemMmioTrampoline exited signal context first!
+        std::scoped_lock lock(s->mu);
+        std::vector<std::uint8_t> heap_probe(256U, 0x5AU);
+        (void)heap_probe;
+
+        const auto* active = A64ExceptionHandler::CurrentThreadState();
+        if (active != nullptr && active->fastmem_mmio_trap.active == 0U) {
+          s->trap_active_cleared.store(true, std::memory_order_release);
+        }
+
+        std::array<void*, 32U> frames{};
+        const int depth = ::backtrace(frames.data(), static_cast<int>(frames.size()));
+        for (int i = 0; i < depth; ++i) {
+          Dl_info info{};
+          if (::dladdr(frames[static_cast<std::size_t>(i)], &info) != 0 &&
+              info.dli_sname != nullptr) {
+            if (std::strstr(info.dli_sname, "sigtramp") != nullptr ||
+                std::strstr(info.dli_sname, "SignalHandler") != nullptr) {
+              s->saw_sigtramp.store(true, std::memory_order_release);
+            }
+            if (std::strstr(info.dli_sname, "XelloExecuteFastmemMmioTrap") != nullptr) {
+              s->saw_trampoline_entry.store(true, std::memory_order_release);
+            }
+          }
+        }
+
+        s->last_addr.store(guest_addr, std::memory_order_release);
+        s->calls.fetch_add(1U, std::memory_order_acq_rel);
+        const std::uint32_t page = guest_addr & ~0x3FFFU;
+        (void)s->backend->InvalidateGuestRange(page, 0x4000U);
+        return s->mem->Protect(page, 0x4000U, PageAccess::kReadWrite);
+      },
+      &smc_ctx);
+
+  PPCContext ctx{};
+  ctx.r[3] = k_code_page + 0x10U;
+  ctx.r[4] = 0xDEADBEEFULL;
+  GuestFaultRecord fault{};
+  REQUIRE(backend.ExecuteGuarded(&ctx, k_writer_pc, &fault));
+
+  A64ExceptionHandler::SetSmcFaultHandler(nullptr, nullptr);
+
+  CHECK(smc_ctx.calls.load() == 1U);
+  CHECK(smc_ctx.last_addr.load() == k_code_page + 0x10U);
+  CHECK_FALSE(smc_ctx.saw_sigtramp.load());
+  CHECK(smc_ctx.saw_trampoline_entry.load());
+  CHECK(smc_ctx.trap_active_cleared.load());
+  CHECK(mem.Read<std::uint32_t>(k_code_page + 0x10U) == 0xDEADBEEFU);
+
+  backend.Shutdown();
+}
+
+TEST_CASE("[P1-BASE-07] Inline JIT kLoadClock LDUMAXAL stays generation-guarded across Reset()",
+          "[cpu][a64][clock][sprint13]") {
+  Memory mem;
+  REQUIRE(mem.Initialize());
+  REQUIRE(mem.AllocateAt(0x82000000U, 0x00010000U, PageAccess::kExecuteReadWrite));
+
+  A64Backend backend;
+  A64BackendConfig cfg{};
+  cfg.code_cache_size = 2ULL * 1024ULL * 1024ULL;
+  cfg.install_exception_handler = false;
+  REQUIRE(backend.Initialize(&mem, cfg));
+
+  constexpr std::uint32_t k_mftb_pc = 0x82001000U;
+  {
+    HIRBuilder b;
+    b.SetGuestRange(k_mftb_pc, k_mftb_pc + 16U);
+    HIRValue* t = b.LoadClock();
+    b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), t);
+    b.Return();
+    b.Finalize();
+    REQUIRE(backend.CompileHIR(b.Module(), k_mftb_pc, "inline_mftb").ok);
+  }
+
+  auto& global_clock = xello::base::GuestClock::Global();
+  std::atomic<bool> stop{false};
+  std::atomic<std::uint64_t> jit_reads{0ULL};
+
+  std::vector<std::thread> jit_readers;
+  jit_readers.reserve(4U);
+  for (int t = 0; t < 4; ++t) {
+    jit_readers.emplace_back([&]() {
+      PPCContext ctx{};
+      while (!stop.load(std::memory_order_acquire)) {
+        (void)backend.Execute(&ctx, k_mftb_pc);
+        jit_reads.fetch_add(1ULL, std::memory_order_relaxed);
+      }
+    });
+  }
+
+  std::atomic<std::uint64_t> poisoned{0ULL};
+  for (int i = 0; i < 40; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    global_clock.Reset();
+    // Immediately after Reset(), ticks MUST drop well below 500 ms (25M ticks), never stuck high.
+    const std::uint64_t after = global_clock.QueryGuestTickCount();
+    if (after > 25'000'000ULL) {
+      poisoned.fetch_add(1ULL, std::memory_order_relaxed);
+    }
+  }
+
+  stop.store(true, std::memory_order_release);
+  for (auto& r : jit_readers) {
+    r.join();
+  }
+
+  CHECK(jit_reads.load() > 0ULL);
+  CHECK(poisoned.load() == 0ULL);
   backend.Shutdown();
 }

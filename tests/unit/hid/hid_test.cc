@@ -121,11 +121,15 @@ TEST_CASE("HID deadzone curves and trigger normalization match Xbox 360 threshol
     REQUIRE(nan_res.y == 0);
   }
 
-  SECTION("Trigger normalization honors XINPUT_GAMEPAD_TRIGGER_THRESHOLD = 30") {
+  SECTION("Trigger normalization defaults to 0 raw passthrough and honors explicit threshold 30") {
     REQUIRE(xello::hid::NormalizeTrigger(0.0f) == 0U);
-    REQUIRE(xello::hid::NormalizeTrigger(30.0f / 255.0f) == 0U);
-    REQUIRE(xello::hid::NormalizeTrigger(31.0f / 255.0f) >= 1U);
-    REQUIRE(xello::hid::NormalizeTrigger(0.5f) > 100U);
+    REQUIRE(xello::hid::NormalizeTrigger(30.0f / 255.0f) == 30U);
+    REQUIRE(xello::hid::NormalizeTrigger(0.5f) == 128U);
+    REQUIRE(xello::hid::NormalizeTrigger(30.0f / 255.0f, xello::hid::xinput_trigger_threshold) ==
+            0U);
+    REQUIRE(xello::hid::NormalizeTrigger(31.0f / 255.0f, xello::hid::xinput_trigger_threshold) >=
+            1U);
+    REQUIRE(xello::hid::NormalizeTrigger(0.5f, xello::hid::xinput_trigger_threshold) > 100U);
     REQUIRE(xello::hid::NormalizeTrigger(1.0f) == 255U);
     REQUIRE(xello::hid::NormalizeTrigger(1.5f) == 255U);
     REQUIRE(xello::hid::NormalizeTrigger(-0.2f) == 0U);
@@ -204,12 +208,21 @@ TEST_CASE("HID button mapping supports Xbox, DualSense, Switch Pro, Elite paddle
     xello::hid::EnsureHidCVarsRegistered();
     auto& cvars = xello::base::CVarRegistry::Instance();
 
-    const auto orig_left = cvars.Get<std::int64_t>("hid.left_deadzone").value_or(7849);
-    const auto orig_right = cvars.Get<std::int64_t>("hid.right_deadzone").value_or(8689);
-    const auto orig_trig = cvars.Get<std::int64_t>("hid.trigger_threshold").value_or(30);
+    const auto orig_left = cvars.Get<std::int64_t>("hid.left_deadzone").value_or(0);
+    const auto orig_right = cvars.Get<std::int64_t>("hid.right_deadzone").value_or(0);
+    const auto orig_trig = cvars.Get<std::int64_t>("hid.trigger_threshold").value_or(0);
     const auto orig_nintendo = cvars.Get<bool>("hid.nintendo_positional_layout").value_or(true);
     const auto orig_rumble = cvars.Get<bool>("hid.rumble").value_or(true);
     const auto orig_impulse = cvars.Get<bool>("hid.impulse_triggers").value_or(false);
+
+    // Default host deadzones & trigger threshold MUST be 0 (1:1 raw Xbox 360 hardware parity).
+    const GamepadMappingConfig default_cfg{};
+    CHECK(default_cfg.left_deadzone == 0);
+    CHECK(default_cfg.right_deadzone == 0);
+    CHECK(default_cfg.trigger_threshold == 0U);
+    CHECK(orig_left == 0);
+    CHECK(orig_right == 0);
+    CHECK(orig_trig == 0);
 
     REQUIRE(cvars.Set<std::int64_t>("hid.left_deadzone", 4000));
     REQUIRE(cvars.Set<std::int64_t>("hid.right_deadzone", 5000));
@@ -1015,10 +1028,14 @@ TEST_CASE("MacInputSystem integrates GameController, keyboard fallback, keystrok
       REQUIRE((st.gamepad.buttons & xello::hid::xinput_button_a) != 0U);
       REQUIRE(st.gamepad.thumb_ly == xello::hid::xinput_thumb_max);
 
-      // Auto-generated keystroke from keyboard button press.
+      // Auto-generated keystrokes from keyboard button + left-stick press
+      // (`include_triggers_and_sticks = true` emits VK_PAD_LTHUMB_UP for W).
       XInputKeystroke ks{};
       REQUIRE(input.GetKeystroke(0U, 0U, &ks) == InputResult::kSuccess);
       REQUIRE(ks.virtual_key == xello::hid::xinput_vk_pad_a);
+      REQUIRE(ks.flags == xello::hid::xinput_keystroke_keydown);
+      REQUIRE(input.GetKeystroke(0U, 0U, &ks) == InputResult::kSuccess);
+      REQUIRE(ks.virtual_key == xello::hid::xinput_vk_pad_lthumb_up);
       REQUIRE(ks.flags == xello::hid::xinput_keystroke_keydown);
       REQUIRE(input.GetKeystroke(0U, 0U, &ks) == InputResult::kEmpty);
 
@@ -1255,12 +1272,12 @@ TEST_CASE("GCInputDriver and MacInputSystem emit physical gamepad VK_PAD keystro
   if (slot >= 0) {
     const auto u_slot = static_cast<std::uint32_t>(slot);
 
-    // Parameter validation on PollKeystroke.
+    // Parameter validation on MacInputSystem::GetKeystroke (XINPUT_FLAG_GAMEPAD vs KEYBOARD).
     XInputKeystroke dummy{};
-    CHECK(input.gc_driver().PollKeystroke(u_slot, 0U, nullptr) == InputResult::kInvalidParameter);
-    CHECK(input.gc_driver().PollKeystroke(u_slot, 0x20U, &dummy) == InputResult::kInvalidParameter);
-    CHECK(input.gc_driver().PollKeystroke(9U, 0U, &dummy) == InputResult::kDeviceNotConnected);
-    CHECK(input.gc_driver().PollKeystroke(u_slot, 0U, &dummy) == InputResult::kEmpty);
+    CHECK(input.GetKeystroke(u_slot, 0U, nullptr) == InputResult::kInvalidParameter);
+    CHECK(input.GetKeystroke(u_slot, 0x20U, &dummy) == InputResult::kInvalidParameter);
+    CHECK(input.GetKeystroke(9U, 0U, &dummy) == InputResult::kDeviceNotConnected);
+    CHECK(input.GetKeystroke(u_slot, 0U, &dummy) == InputResult::kEmpty);
 
     // 1. Press A, Y, LB, Start, L3, LT, RT, LThumb Up-Left, RThumb Down-Right.
     RawGamepadSample s1{};
@@ -1279,26 +1296,21 @@ TEST_CASE("GCInputDriver and MacInputSystem emit physical gamepad VK_PAD keystro
     s1.right_stick_y = -0.9f;
     REQUIRE(input.gc_driver().UpdateSyntheticSnapshotForTesting(u_slot, s1));
 
-    const auto drain_driver_ks = [&]() {
-      std::vector<XInputKeystroke> out;
-      XInputKeystroke ks{};
-      while (input.gc_driver().PollKeystroke(u_slot, 0U, &ks) == InputResult::kSuccess) {
-        out.push_back(ks);
-      }
-      return out;
-    };
     const auto drain_mac_ks = [&]() {
       std::vector<XInputKeystroke> out;
       XInputKeystroke ks{};
-      while (input.GetKeystroke(u_slot, 0U, &ks) == InputResult::kSuccess) {
+      while (input.GetKeystroke(u_slot, xello::hid::xinput_flag_gamepad, &ks) ==
+             InputResult::kSuccess) {
         out.push_back(ks);
       }
       return out;
     };
 
-    const std::vector<XInputKeystroke> drv_down = drain_driver_ks();
-    const std::vector<XInputKeystroke> mac_down = drain_mac_ks();
-    REQUIRE(drv_down == mac_down);
+    // Keyboard-only flag MUST NOT steal or emit gamepad VK_PAD_* keystrokes.
+    CHECK(input.GetKeystroke(u_slot, xello::hid::xinput_flag_keyboard, &dummy) ==
+          InputResult::kEmpty);
+
+    const std::vector<XInputKeystroke> drv_down = drain_mac_ks();
     REQUIRE(drv_down.size() == 9U);
 
     const auto contains_ks = [](const std::vector<XInputKeystroke>& list, std::uint16_t vk,
@@ -1347,9 +1359,7 @@ TEST_CASE("GCInputDriver and MacInputSystem emit physical gamepad VK_PAD keystro
     s2.right_stick_y = 1.0f;
     REQUIRE(input.gc_driver().UpdateSyntheticSnapshotForTesting(u_slot, s2));
 
-    const std::vector<XInputKeystroke> drv_step2 = drain_driver_ks();
-    const std::vector<XInputKeystroke> mac_step2 = drain_mac_ks();
-    REQUIRE(drv_step2 == mac_step2);
+    const std::vector<XInputKeystroke> drv_step2 = drain_mac_ks();
     CHECK(contains_ks(drv_step2, xello::hid::xinput_vk_pad_a, xello::hid::xinput_keystroke_keyup,
                       u_slot));
     CHECK(contains_ks(drv_step2, xello::hid::xinput_vk_pad_ltrigger,
@@ -1373,9 +1383,7 @@ TEST_CASE("GCInputDriver and MacInputSystem emit physical gamepad VK_PAD keystro
     RawGamepadSample neutral{};
     neutral.kind = ControllerKind::kXbox;
     REQUIRE(input.gc_driver().UpdateSyntheticSnapshotForTesting(u_slot, neutral));
-    const std::vector<XInputKeystroke> drv_up = drain_driver_ks();
-    const std::vector<XInputKeystroke> mac_up = drain_mac_ks();
-    REQUIRE(drv_up == mac_up);
+    const std::vector<XInputKeystroke> drv_up = drain_mac_ks();
     CHECK(contains_ks(drv_up, xello::hid::xinput_vk_pad_lthumb_right,
                       xello::hid::xinput_keystroke_keyup, u_slot));
     CHECK(contains_ks(drv_up, xello::hid::xinput_vk_pad_rthumb_up,
@@ -1787,6 +1795,213 @@ TEST_CASE("VK_PAD keystroke synthesis, thumbstick hysteresis, and menu auto-repe
     }
 
     input.Shutdown();
+  }
+}
+
+TEST_CASE(
+    "Sprint13 [P1-HID-01..03][P2-HID-04]: 0-deadzone raw parity, opt-in deadzone + GetRawState, "
+    "Cmd+F non-sticking, focus-resign reset, keystroke flags, StartPlayer recovery & Guide guard",
+    "[hid][sprint13]") {
+  // 1. [P1-HID-01] Default 0 deadzone passes small stick & trigger counts 1:1, while explicit
+  //    non-zero host deadzones rescale GetState AND preserve raw pre-deadzone counts in
+  //    GetRawState.
+  SECTION("0 default deadzone passthrough vs explicit non-zero deadzone + GetRawState") {
+    RawGamepadSample small{};
+    small.kind = ControllerKind::kXbox;
+    small.left_stick_x = 0.10f;           // ~3277 (well inside legacy 7849 deadzone!)
+    small.right_stick_y = -0.15f;         // ~-4915 (inside legacy 8689 deadzone!)
+    small.left_trigger = 15.0f / 255.0f;  // 15 (inside legacy 30 threshold!)
+
+    // Default config (deadzones = 0): exact 1:1 passthrough!
+    const XInputGamepad raw_gp = xello::hid::ConvertRawSampleToXInputGamepad(small);
+    CHECK(raw_gp.thumb_lx == 3277);
+    CHECK(raw_gp.thumb_ry == -4915);
+    CHECK(raw_gp.left_trigger == 15U);
+
+    // Explicit non-zero user deadzone configuration zeros small inputs and rescales larger ones.
+    GamepadMappingConfig user_dz{};
+    user_dz.left_deadzone = xello::hid::xinput_left_thumb_deadzone;
+    user_dz.right_deadzone = xello::hid::xinput_right_thumb_deadzone;
+    user_dz.trigger_threshold = xello::hid::xinput_trigger_threshold;
+    const XInputGamepad filtered_gp = xello::hid::ConvertRawSampleToXInputGamepad(small, user_dz);
+    CHECK(filtered_gp.thumb_lx == 0);
+    CHECK(filtered_gp.thumb_ry == 0);
+    CHECK(filtered_gp.left_trigger == 0U);
+
+    // Live MacInputSystem preserves raw counts in GetRawState even when user configures deadzone.
+    MacInputConfig cfg{};
+    cfg.apply_cvar_overrides = false;
+    cfg.keyboard_enabled = false;
+    cfg.gc_config.enable_haptics = false;
+    cfg.gc_config.enable_guide_button_capture = false;
+    cfg.gc_config.mapping = user_dz;
+    MacInputSystem input(cfg);
+    REQUIRE(input.Initialize());
+    const std::int32_t slot = input.gc_driver().AttachSyntheticSnapshotControllerForTesting();
+    if (slot >= 0) {
+      const auto u_slot = static_cast<std::uint32_t>(slot);
+      REQUIRE(input.gc_driver().UpdateSyntheticSnapshotForTesting(u_slot, small));
+      XInputState state{};
+      XInputState raw_state{};
+      REQUIRE(input.GetState(u_slot, &state) == InputResult::kSuccess);
+      REQUIRE(input.GetRawState(u_slot, &raw_state) == InputResult::kSuccess);
+      CHECK(state.gamepad.thumb_lx == 0);
+      CHECK(state.gamepad.thumb_ry == 0);
+      CHECK(state.gamepad.left_trigger == 0U);
+      CHECK(raw_state.gamepad.thumb_lx == 3277);
+      CHECK(raw_state.gamepad.thumb_ry == -4915);
+      CHECK(raw_state.gamepad.left_trigger == 15U);
+      REQUIRE(input.gc_driver().DetachSyntheticSnapshotControllerForTesting(u_slot));
+    }
+    input.Shutdown();
+  }
+
+  // 2. [P1-HID-02] Cmd+F (Command-modified KeyDown) ignored + resign-active / resign-key reset.
+  SECTION("Cmd+F does not stick right trigger and resign notifications release held keys") {
+    KeyboardDriverConfig kb_cfg{};
+    kb_cfg.enabled = true;
+    kb_cfg.install_appkit_monitor = false;
+    kb_cfg.enable_gc_keyboard = false;
+    KeyboardDriver kb(kb_cfg);
+    REQUIRE(kb.Initialize());
+
+    // mac_vk_f is bound to right_trigger by default; Cmd+F MUST be ignored so RT never sticks!
+    CHECK_FALSE(kb.DispatchSyntheticAppKitKeyEventForTesting(
+        xello::hid::mac_vk_f, /*key_down=*/true, /*command_modifier=*/true));
+    XInputState st{};
+    REQUIRE(kb.GetState(&st) == InputResult::kSuccess);
+    CHECK(st.gamepad.right_trigger == 0U);
+
+    // Normal F KeyDown activates RT, then NSApplicationDidResignActiveNotification resets it!
+    REQUIRE(kb.DispatchSyntheticAppKitKeyEventForTesting(xello::hid::mac_vk_f, /*key_down=*/true,
+                                                         /*command_modifier=*/false));
+    REQUIRE(kb.GetState(&st) == InputResult::kSuccess);
+    CHECK(st.gamepad.right_trigger == 255U);
+
+    kb.PostResignNotificationForTesting(/*window_resign=*/false);
+    REQUIRE(kb.GetState(&st) == InputResult::kSuccess);
+    CHECK(st.gamepad.right_trigger == 0U);
+
+    // Hold W (left stick up), then NSWindowDidResignKeyNotification releases all keys cleanly!
+    REQUIRE(kb.DispatchSyntheticAppKitKeyEventForTesting(xello::hid::mac_vk_w, /*key_down=*/true,
+                                                         /*command_modifier=*/false));
+    REQUIRE(kb.GetState(&st) == InputResult::kSuccess);
+    CHECK(st.gamepad.thumb_ly == xello::hid::xinput_thumb_max);
+
+    kb.PostResignNotificationForTesting(/*window_resign=*/true);
+    REQUIRE(kb.GetState(&st) == InputResult::kSuccess);
+    CHECK(st.gamepad.thumb_ly == 0);
+    kb.Shutdown();
+  }
+
+  // 3. [P1-HID-03] Keyboard & VirtualState emit trigger/stick keystrokes, and GetKeystroke honors
+  //    XINPUT_FLAG_GAMEPAD (0x01) vs XINPUT_FLAG_KEYBOARD (0x02).
+  SECTION("Keyboard/virtual trigger+stick keystrokes and GAMEPAD vs KEYBOARD flag filtering") {
+    MacInputConfig cfg{};
+    cfg.apply_cvar_overrides = false;
+    cfg.keyboard_enabled = true;
+    cfg.gc_config.enable_haptics = false;
+    cfg.gc_config.enable_guide_button_capture = false;
+    cfg.keyboard_config.install_appkit_monitor = false;
+    cfg.keyboard_config.enable_gc_keyboard = false;
+    MacInputSystem input(cfg);
+    REQUIRE(input.Initialize());
+
+    // Keyboard F (RT) and W (LThumb Up) MUST synthesize trigger & stick VK_PAD_* keystrokes.
+    REQUIRE(input.SetKeyState(xello::hid::mac_vk_f, true));
+    REQUIRE(input.SetKeyState(xello::hid::mac_vk_w, true));
+
+    // XINPUT_FLAG_KEYBOARD (0x02) must NOT return gamepad VK_PAD_* keystrokes!
+    XInputKeystroke ks{};
+    CHECK(input.GetKeystroke(0U, xello::hid::xinput_flag_keyboard, &ks) == InputResult::kEmpty);
+
+    // Push a non-gamepad USB/chatpad keyboard event and verify XINPUT_FLAG_KEYBOARD pops ONLY it.
+    input.PushKeystroke(XInputKeystroke{
+        .virtual_key = 0x0041U,  // 'A' keyboard VK
+        .unicode = 'A',
+        .flags = xello::hid::xinput_keystroke_keydown,
+        .user_index = 0U,
+        .hid_code = 0x04U,
+    });
+    REQUIRE(input.GetKeystroke(0U, xello::hid::xinput_flag_keyboard, &ks) == InputResult::kSuccess);
+    CHECK(ks.virtual_key == 0x0041U);
+    CHECK(input.GetKeystroke(0U, xello::hid::xinput_flag_keyboard, &ks) == InputResult::kEmpty);
+
+    // Now XINPUT_FLAG_GAMEPAD (0x01) pops the queued keyboard-mapped RT & LThumb Up keystrokes!
+    bool saw_rtrigger = false;
+    bool saw_lthumb_up = false;
+    while (input.GetKeystroke(0U, xello::hid::xinput_flag_gamepad, &ks) == InputResult::kSuccess) {
+      if (ks.virtual_key == xello::hid::xinput_vk_pad_rtrigger &&
+          ks.flags == xello::hid::xinput_keystroke_keydown) {
+        saw_rtrigger = true;
+      }
+      if (ks.virtual_key == xello::hid::xinput_vk_pad_lthumb_up &&
+          ks.flags == xello::hid::xinput_keystroke_keydown) {
+        saw_lthumb_up = true;
+      }
+    }
+    CHECK(saw_rtrigger);
+    CHECK(saw_lthumb_up);
+
+    // SetVirtualState MUST also emit trigger & stick keystrokes.
+    XInputGamepad virt{};
+    virt.left_trigger = 200U;
+    virt.thumb_rx = 30000;
+    input.SetVirtualState(1U, virt);
+    bool saw_virt_lt = false;
+    bool saw_virt_rstick = false;
+    while (input.GetKeystroke(1U, xello::hid::xinput_flag_gamepad, &ks) == InputResult::kSuccess) {
+      if (ks.virtual_key == xello::hid::xinput_vk_pad_ltrigger) {
+        saw_virt_lt = true;
+      }
+      if (ks.virtual_key == xello::hid::xinput_vk_pad_rthumb_right) {
+        saw_virt_rstick = true;
+      }
+    }
+    CHECK(saw_virt_lt);
+    CHECK(saw_virt_rstick);
+    input.Shutdown();
+  }
+
+  // 4. [P2-HID-04] StartPlayer() failure recovery via MarkSendFailed() & OpenGuideButtonSettings
+  //    guard when 0 controllers are connected.
+  SECTION("StartPlayer failure rebuilds cleanly and OpenGuideButtonSettings requires controller") {
+    GCDriverConfig gc_cfg{};
+    gc_cfg.enable_haptics = true;
+    gc_cfg.enable_guide_button_capture = false;
+    GCInputDriver driver(gc_cfg);
+    REQUIRE(driver.Initialize());
+
+    if (driver.ConnectedCount() == 0U) {
+      std::string err;
+      CHECK_FALSE(driver.OpenGuideButtonSettings(&err));
+      CHECK_FALSE(err.empty());
+    }
+
+    const std::int32_t slot = driver.AttachSyntheticSnapshotControllerForTesting();
+    if (slot >= 0) {
+      const auto u_slot = static_cast<std::uint32_t>(slot);
+      REQUIRE(driver.AttachSyntheticHapticsForTesting(u_slot, /*dual_handle=*/false,
+                                                      /*impulse_triggers=*/false));
+      REQUIRE(driver.FailNextSyntheticStartPlayerForTesting(u_slot));
+
+      // First vibration fails StartPlayer -> MarkSendFailed() sets needs_rebuild_ & clears
+      // player_started_ so zero dynamic updates occur on the failed attempt.
+      REQUIRE(driver.SetVibration(u_slot, XInputVibration{40000U, 0U}) == InputResult::kSuccess);
+      const auto after_fail = driver.QuerySyntheticHapticsMetricsForTesting(u_slot);
+      CHECK(after_fail.dynamic_updates == 0U);
+      CHECK(after_fail.player_starts == 0U);
+
+      // Subsequent vibration MUST rebuild the player, start it, and deliver the dynamic update!
+      REQUIRE(driver.SetVibration(u_slot, XInputVibration{50000U, 0U}) == InputResult::kSuccess);
+      const auto after_recover = driver.QuerySyntheticHapticsMetricsForTesting(u_slot);
+      CHECK(after_recover.player_rebuilds > after_fail.player_rebuilds);
+      CHECK(after_recover.player_starts >= 1U);
+      CHECK(after_recover.dynamic_updates >= 1U);
+
+      REQUIRE(driver.DetachSyntheticSnapshotControllerForTesting(u_slot));
+    }
+    driver.Shutdown();
   }
 }
 

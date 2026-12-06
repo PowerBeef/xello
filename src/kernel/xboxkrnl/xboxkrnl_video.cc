@@ -832,9 +832,11 @@ void VdSetDisplayMode(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 }
 
 void VdSetDisplayModeOverride(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  // Authentic Xbox 360 PPC64 ABI:
+  //   VdSetDisplayModeOverride(uint32_t width [r3], uint32_t height [r4], float refresh_rate [f1]).
   const std::uint32_t width = ArgU32(ctx, 0U);
   const std::uint32_t height = ArgU32(ctx, 1U);
-  const std::uint32_t refresh_bits = ArgU32(ctx, 2U);
+  const auto refresh = static_cast<float>(ArgF64(ctx, 0U));
 
   auto apply_override = [&](gpu::DisplayMode& mode) {
     if (width >= 320U && width <= 3840U) {
@@ -843,11 +845,8 @@ void VdSetDisplayModeOverride(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     if (height >= 240U && height <= 2160U) {
       mode.height = height;
     }
-    if (refresh_bits != 0U) {
-      const auto refresh = std::bit_cast<float>(refresh_bits);
-      if (refresh >= 24.0F && refresh <= 240.0F) {
-        mode.refresh_rate = refresh;
-      }
+    if (refresh >= 24.0F && refresh <= 240.0F) {
+      mode.refresh_rate = refresh;
     }
     if (mode.height > 0U) {
       mode.aspect_ratio = static_cast<float>(mode.width) / static_cast<float>(mode.height);

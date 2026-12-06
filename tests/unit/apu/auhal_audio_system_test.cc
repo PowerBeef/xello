@@ -80,7 +80,7 @@ TEST_CASE("AuhalAudioSystem full lifecycle, guest frame submit, CVars, and laten
     CHECK(apu.IsInitialized());
     CHECK(apu.xma_decoder() != nullptr);
     CHECK(apu.xma_decoder()->IsMmioRegistered());
-    CHECK(apu.GetSpeakerConfig() == xello::apu::default_speaker_config);
+    CHECK(apu.GetSpeakerConfig() == xello::apu::stereo_speaker_config);
 
     // Verify CVars were registered cleanly.
     auto& reg = xello::base::CVarRegistry::Instance();
@@ -127,11 +127,18 @@ TEST_CASE("AuhalAudioSystem full lifecycle, guest frame submit, CVars, and laten
     }
     CHECK(peak > 0.1F);
 
-    // Runtime mute & stereo toggles.
+    // Runtime mute & stereo toggles (SetForceStereo syncs Xbox 360 speaker_config_).
     apu.SetMuted(true);
     CHECK(apu.IsMuted());
     apu.SetForceStereo(false);
     CHECK_FALSE(apu.IsForceStereo());
+    CHECK(apu.GetSpeakerConfig() == xello::apu::default_speaker_config);
+    apu.SetForceStereo(true);
+    CHECK(apu.IsForceStereo());
+    CHECK(apu.GetSpeakerConfig() == xello::apu::stereo_speaker_config);
+    apu.SetForceStereo(false);
+    CHECK_FALSE(apu.IsForceStereo());
+    CHECK(apu.GetSpeakerConfig() == xello::apu::default_speaker_config);
     apu.SetMaxQueuedFrames(6U);
     CHECK(apu.ring_buffer().max_queued_frames() == 6U);
     apu.SetSpeakerConfig(0x0000003FU);

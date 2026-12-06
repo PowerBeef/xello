@@ -3127,11 +3127,11 @@ TEST_CASE("Phase 7: Tessellation domain-evaluation mode & Tier-B ROV fragment mo
     CHECK(dom.msl_source.find("struct XelloDomainVertexOut {") != std::string::npos);
     CHECK(dom.msl_source.find("inline XelloDomainVertexOut xenos_domain_eval(") !=
           std::string::npos);
-    CHECK(dom.msl_source.find("uint patch_index,") != std::string::npos);
     CHECK(dom.msl_source.find("float3 domain_uvw,") != std::string::npos);
-    CHECK(dom.msl_source.find(
-              "r[0] = float4(float(patch_index), domain_uvw.x, domain_uvw.y, domain_uvw.z);") !=
+    CHECK(dom.msl_source.find("float4 domain_indices,") != std::string::npos);
+    CHECK(dom.msl_source.find("r[0] = float4(domain_uvw.x, domain_uvw.y, domain_uvw.z, 0.0f);") !=
           std::string::npos);
+    CHECK(dom.msl_source.find("r[1] = domain_indices;") != std::string::npos);
     CHECK(dom.msl_source.find("device uint* guest_ram,") != std::string::npos);
     CHECK(dom.msl_source.find("texture_buffer<float, access::read> vfetch_rgb_0") !=
           std::string::npos);
@@ -3148,7 +3148,7 @@ TEST_CASE("Phase 7: Tessellation domain-evaluation mode & Tier-B ROV fragment mo
     CHECK(dom_cs.msl_source.find("inline XelloDomainVertexOut xenos_domain_eval(") !=
           std::string::npos);
     CHECK(dom_cs.msl_source.find("kernel void tess_memexport_kernel(") != std::string::npos);
-    CHECK(dom_cs.msl_source.find("(void)xenos_domain_eval(patch_index,") != std::string::npos);
+    CHECK(dom_cs.msl_source.find("(void)xenos_domain_eval(dom, dom_idx,") != std::string::npos);
 
     // Invalid: rov_edram_mode on vertex shader fails cleanly.
     MslEmitOptions bad_rov{};
@@ -7293,7 +7293,7 @@ TEST_CASE(
   CHECK(tess_cs.msl_source.find("kernel void xenos_tess_memexport_main(") != std::string::npos);
   CHECK(tess_cs.msl_source.find("uint2 gid [[thread_position_in_grid]],") != std::string::npos);
   CHECK(tess_cs.msl_source.find("xenos_tess_read_adaptive_factors(") != std::string::npos);
-  CHECK(tess_cs.msl_source.find("(void)xenos_domain_eval(patch_index, dom,") != std::string::npos);
+  CHECK(tess_cs.msl_source.find("(void)xenos_domain_eval(dom, dom_idx,") != std::string::npos);
 
   // 3. Invalid combinations rejected cleanly.
   EmitOptions bad_ps{};
@@ -7548,6 +7548,166 @@ TEST_CASE("Sprint #11: tfetch signed 4.1 half-texel offsets and RGB-only color_e
     CHECK(ps.msl_source.find("(-0.5f / max(float(tex_0.get_height()), 1.0f))") !=
           std::string::npos);
     CHECK(ps.msl_source.find("int2(1, -2)") != std::string::npos);
+  }
+}
+
+TEST_CASE(
+    "Sprint #13 P0-GPU-02: Authentic ATI Xenos R500 HLSL tessellation domain VS ABI "
+    "(r0 BARYCENTRIC + r1 INDEX/QUADID/CP indices)",
+    "[gpu][ucode][tess][sprint13]") {
+  constexpr std::uint8_t k_swiz_xxxx = EncodeAluSwizzle(
+      {SwizzleChannel::kX, SwizzleChannel::kX, SwizzleChannel::kX, SwizzleChannel::kX});
+  constexpr std::uint8_t k_swiz_yyyy = EncodeAluSwizzle(
+      {SwizzleChannel::kY, SwizzleChannel::kY, SwizzleChannel::kY, SwizzleChannel::kY});
+  constexpr std::uint8_t k_swiz_zzzz = EncodeAluSwizzle(
+      {SwizzleChannel::kZ, SwizzleChannel::kZ, SwizzleChannel::kZ, SwizzleChannel::kZ});
+  const std::uint16_t k_vf_xyzw = EncodeFetchDstSwizzle(
+      {SwizzleChannel::kX, SwizzleChannel::kY, SwizzleChannel::kZ, SwizzleChannel::kW});
+
+  // 1. Authentic retail HLSL CP-indexed TrianglePatch domain VS:
+  //    float3 uvw : BARYCENTRIC (r0.xyz), int3 cp : INDEX (r1.xyz)
+  //    vfetch r2, r1.x, vf0  (CP0)
+  //    vfetch r3, r1.y, vf0  (CP1)
+  //    vfetch r4, r1.z, vf0  (CP2)
+  //    oPos = r2 * r0.xxxx + r3 * r0.yyyy + r4 * r0.zzzz
+  {
+    UcodeProgramBuilder b;
+    const std::uint32_t vf0 = b.AddVFetchSlot(VertexFetchInstruction{
+        .opcode = FetchOpcode::kVertexFetch,
+        .src_reg = 1U,
+        .src_swiz = 0U,  // r1.x = CP0 index
+        .dst_reg = 2U,
+        .dst_swiz = k_vf_xyzw,
+        .const_index = 0U,
+        .const_index_sel = 0U,
+        .format = VertexFormat::k32_32_32_32Float,
+        .stride = 4U,
+        .offset = 0,
+    });
+    (void)b.AddVFetchSlot(VertexFetchInstruction{
+        .opcode = FetchOpcode::kVertexFetch,
+        .src_reg = 1U,
+        .src_swiz = 1U,  // r1.y = CP1 index
+        .dst_reg = 3U,
+        .dst_swiz = k_vf_xyzw,
+        .const_index = 0U,
+        .const_index_sel = 0U,
+        .format = VertexFormat::k32_32_32_32Float,
+        .stride = 4U,
+        .offset = 0,
+    });
+    (void)b.AddVFetchSlot(VertexFetchInstruction{
+        .opcode = FetchOpcode::kVertexFetch,
+        .src_reg = 1U,
+        .src_swiz = 2U,  // r1.z = CP2 index
+        .dst_reg = 4U,
+        .dst_swiz = k_vf_xyzw,
+        .const_index = 0U,
+        .const_index_sel = 0U,
+        .format = VertexFormat::k32_32_32_32Float,
+        .stride = 4U,
+        .offset = 0,
+    });
+
+    const std::uint32_t a0 = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMul,
+        .vector_dest = 5U,
+        .vector_write_mask = 0xFU,
+        .src_reg = {2U, 0U, 0U},
+        .src_swiz = {0x00U, k_swiz_xxxx, 0x00U},
+    });
+    (void)b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMulAdd,
+        .vector_dest = 5U,
+        .vector_write_mask = 0xFU,
+        .src_reg = {3U, 0U, 5U},
+        .src_swiz = {0x00U, k_swiz_yyyy, 0x00U},
+    });
+    (void)b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMulAdd,
+        .vector_dest = static_cast<std::uint8_t>(export_position),
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {4U, 0U, 5U},
+        .src_swiz = {0x00U, k_swiz_zzzz, 0x00U},
+    });
+
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec, .address = vf0, .count = 3U, .serialize = 0x15U});
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc, .alloc_type = AllocType::kPosition, .alloc_size = 0U});
+    b.AddCf(
+        ControlFlowInstruction{.opcode = ControlFlowOpcode::kExecEnd, .address = a0, .count = 3U});
+
+    EmitOptions opts{};
+    opts.emit_tess_mesh_vs = true;
+    const CompiledShader res = CompileUcodeToMsl4(b.Build(), ShaderType::kVertex, opts);
+    REQUIRE(res.ok);
+    CHECK(res.is_tessellation_domain);
+    CHECK(res.is_tess_mesh_vs);
+    CHECK(res.msl_source.find("r[0] = float4(domain_uvw.x, domain_uvw.y, domain_uvw.z, 0.0f);") !=
+          std::string::npos);
+    CHECK(res.msl_source.find("r[1] = domain_indices;") != std::string::npos);
+    CHECK(res.msl_source.find("int(r[1].x)") != std::string::npos);
+    CHECK(res.msl_source.find("int(r[1].y)") != std::string::npos);
+    CHECK(res.msl_source.find("int(r[1].z)") != std::string::npos);
+    CHECK(res.msl_source.find("kXenosTessFlagCpIndexedPatches") != std::string::npos);
+    CHECK(res.msl_source.find("xenos_tess_resolve_patch_indices(") != std::string::npos);
+    CHECK(res.msl_source.find("xenos_tess_build_domain_indices(") != std::string::npos);
+    CHECK(res.msl_source.find("payload.cp_indices = resolved_cp_indices;") != std::string::npos);
+    CHECK(res.msl_source.find("payload.is_cp_indexed = is_cp_indexed;") != std::string::npos);
+  }
+
+  // 2. Authentic retail HLSL QuadPatch domain VS consuming BARYCENTRIC (r0.xy), QUADID (r1.x),
+  //    and patch INDEX (r1.y) for indirect patch-record vfetch.
+  {
+    UcodeProgramBuilder b;
+    const std::uint32_t vf0 = b.AddVFetchSlot(VertexFetchInstruction{
+        .opcode = FetchOpcode::kVertexFetch,
+        .src_reg = 1U,
+        .src_swiz = 1U,  // r1.y = QuadPatch INDEX
+        .dst_reg = 2U,
+        .dst_swiz = k_vf_xyzw,
+        .const_index = 0U,
+        .const_index_sel = 0U,
+        .format = VertexFormat::k32_32_32_32Float,
+        .stride = 4U,
+        .offset = 0,
+    });
+    const std::uint32_t a0 = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = static_cast<std::uint8_t>(export_position),
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {2U, 0U, 0U},
+    });
+    const std::uint32_t a1 = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {1U, 1U, 0U},
+        .src_swiz = {k_swiz_xxxx, k_swiz_xxxx, 0x00U},  // exports QUADID in oInterp0
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec, .address = vf0, .count = 1U, .serialize = 0x1U});
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc, .alloc_type = AllocType::kPosition, .alloc_size = 0U});
+    b.AddCf(ControlFlowInstruction{.opcode = ControlFlowOpcode::kExec, .address = a0, .count = 1U});
+    b.AddCf(ControlFlowInstruction{.opcode = ControlFlowOpcode::kAlloc,
+                                   .alloc_type = AllocType::kInterpolators,
+                                   .alloc_size = 0U});
+    b.AddCf(
+        ControlFlowInstruction{.opcode = ControlFlowOpcode::kExecEnd, .address = a1, .count = 1U});
+
+    EmitOptions opts{};
+    opts.emit_tess_mesh_vs = true;
+    const CompiledShader res = CompileUcodeToMsl4(b.Build(), ShaderType::kVertex, opts);
+    REQUIRE(res.ok);
+    CHECK(res.msl_source.find("int(r[1].y)") != std::string::npos);
+    CHECK(res.msl_source.find("const uint quad_id = (domain_uvw.y > 0.5f)") != std::string::npos);
+    CHECK(res.msl_source.find("return float4(float(quad_id), float(patch_index), 0.0f, 0.0f);") !=
+          std::string::npos);
   }
 }
 

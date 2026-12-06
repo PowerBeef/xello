@@ -28,6 +28,7 @@ bool XEvent::Initialize(EventType event_type, bool initial_state) {
                                               std::memory_order_acq_rel,
                                               std::memory_order_relaxed)) {
     }
+    SyncGuestSignalState(initial_state ? 1 : 0);
 
     if (initial_state && HasWaitersLocked()) {
       const std::uint32_t max_wake = (event_type_ == EventType::kNotificationEvent)
@@ -40,16 +41,18 @@ bool XEvent::Initialize(EventType event_type, bool initial_state) {
 }
 
 std::int32_t XEvent::Set() {
-  // Lock-free zero-broadcast fast path when initialized and uncontended (zero waiters & zero
-  // active WaitMultiple / SignalAndWait inspectors).
-  std::uint64_t cur = fast_state_.load(std::memory_order_acquire);
-  while ((cur & k_fast_init_bit) != 0ULL && (cur & k_fast_pin_mask) == 0ULL) {
-    if ((cur & k_fast_signaled_bit) != 0ULL) {
-      return 1;
-    }
-    if (fast_state_.compare_exchange_weak(cur, cur | k_fast_signaled_bit, std::memory_order_acq_rel,
-                                          std::memory_order_acquire)) {
-      return 0;
+  // Lock-free zero-broadcast fast path when initialized, uncontended (zero waiters & zero
+  // active WaitMultiple / SignalAndWait inspectors), and not bound to a guest DISPATCHER_HEADER.
+  if (guest_object_ptr() == 0U) {
+    std::uint64_t cur = fast_state_.load(std::memory_order_acquire);
+    while ((cur & k_fast_init_bit) != 0ULL && (cur & k_fast_pin_mask) == 0ULL) {
+      if ((cur & k_fast_signaled_bit) != 0ULL) {
+        return 1;
+      }
+      if (fast_state_.compare_exchange_weak(cur, cur | k_fast_signaled_bit,
+                                            std::memory_order_acq_rel, std::memory_order_acquire)) {
+        return 0;
+      }
     }
   }
 
@@ -62,6 +65,7 @@ std::int32_t XEvent::Set() {
         fast_state_.fetch_or(k_fast_signaled_bit, std::memory_order_acq_rel);
     prev = ((prev_raw & k_fast_signaled_bit) != 0ULL) ? 1 : 0;
     signaled_ = true;
+    SyncGuestSignalState(1);
     pulse_tickets_ = 0U;
     pulse_waiters_remaining_ = 0U;
     if (HasWaitersLocked()) {
@@ -75,15 +79,17 @@ std::int32_t XEvent::Set() {
 }
 
 std::int32_t XEvent::Reset() {
-  // Lock-free uncontended fast path (zero mutexes).
-  std::uint64_t cur = fast_state_.load(std::memory_order_acquire);
-  while ((cur & k_fast_init_bit) != 0ULL && (cur & k_fast_pin_mask) == 0ULL) {
-    if ((cur & k_fast_signaled_bit) == 0ULL) {
-      return 0;
-    }
-    if (fast_state_.compare_exchange_weak(cur, cur & ~k_fast_signaled_bit,
-                                          std::memory_order_acq_rel, std::memory_order_acquire)) {
-      return 1;
+  // Lock-free uncontended fast path (zero mutexes) when not bound to a guest DISPATCHER_HEADER.
+  if (guest_object_ptr() == 0U) {
+    std::uint64_t cur = fast_state_.load(std::memory_order_acquire);
+    while ((cur & k_fast_init_bit) != 0ULL && (cur & k_fast_pin_mask) == 0ULL) {
+      if ((cur & k_fast_signaled_bit) == 0ULL) {
+        return 0;
+      }
+      if (fast_state_.compare_exchange_weak(cur, cur & ~k_fast_signaled_bit,
+                                            std::memory_order_acq_rel, std::memory_order_acquire)) {
+        return 1;
+      }
     }
   }
 
@@ -93,6 +99,7 @@ std::int32_t XEvent::Reset() {
       fast_state_.fetch_and(~k_fast_signaled_bit, std::memory_order_acq_rel);
   const std::int32_t prev = ((prev_raw & k_fast_signaled_bit) != 0ULL) ? 1 : 0;
   signaled_ = false;
+  SyncGuestSignalState(0);
   pulse_tickets_ = 0U;
   pulse_waiters_remaining_ = 0U;
   return prev;
@@ -108,6 +115,7 @@ std::int32_t XEvent::Pulse() {
         fast_state_.fetch_and(~k_fast_signaled_bit, std::memory_order_acq_rel);
     prev = ((prev_raw & k_fast_signaled_bit) != 0ULL) ? 1 : 0;
     signaled_ = false;
+    SyncGuestSignalState(0);
     if (active_waiters_ > 0U) {
       ++pulse_epoch_;
       pulse_tickets_ = (event_type_ == EventType::kSynchronizationEvent) ? 1U : active_waiters_;
@@ -156,6 +164,7 @@ void XEvent::OnWaitEndLocked() noexcept {
 std::uint32_t XEvent::SignalForWaitLocked() noexcept {
   (void)fast_state_.fetch_or(k_fast_signaled_bit, std::memory_order_acq_rel);
   signaled_ = true;
+  SyncGuestSignalState(1);
   pulse_tickets_ = 0U;
   pulse_waiters_remaining_ = 0U;
   if (HasWaitersLocked()) {
@@ -184,6 +193,7 @@ WaitAcquireResult XEvent::TryAcquireLocked(std::uint32_t /*waiter_thread_id*/, b
     if (event_type_ == EventType::kSynchronizationEvent) {
       (void)fast_state_.fetch_and(~k_fast_signaled_bit, std::memory_order_acq_rel);
       signaled_ = false;
+      SyncGuestSignalState(0);
     }
     return WaitAcquireResult::kAcquired;
   }

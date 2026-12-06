@@ -689,7 +689,7 @@ TEST_CASE("Metal4Context zero-copy guest RAM, triple-buffered allocators, and MT
   CHECK(ctx.TextureViewPoolCapacity() >= 256U);
   CHECK(ctx.TextureViewPoolBaseResourceId() != 0U);
   CHECK(ctx.ResidencySetAllocationCount() >= 3U);
-  CHECK(ctx.ConstantRingSlotCapacityBytes() >= 5ULL * 1024ULL * 1024ULL);
+  CHECK(ctx.ConstantRingSlotCapacityBytes() >= 16ULL * 1024ULL * 1024ULL);
 
   // Write big-endian floats via CPU into 0xA0010000 and verify zero-copy visibility through the
   // exact same physical backing pointer wrapped by guestRAMBuffer.
@@ -1778,15 +1778,54 @@ TEST_CASE("Track 4 hardening: CRIT-03 BarrierTracker per-stage and alias hazard 
 
   // PlanProducerBarrier records downstream queue satisfaction for a domain written in the active
   // encoder while preserving intra-pass dirty bits for subsequent draws in the same encoder.
+  // On a render encoder, Fragment/Tile writes CANNOT be synchronized via kIntraPass (Metal 4.1
+  // TBDR only permits Vertex|Object|Mesh in barrierAfterEncoderStages); they remain unsatisfied
+  // and signal NeedsRenderEncoderSplitForRead / out_requires_encoder_split = true!
   tracker.RecordWrite(ResourceDomain::kEdramBuffer, GpuStage::kFragment, false);
   const BarrierRecord prod =
       tracker.PlanProducerBarrier(ResourceDomain::kEdramBuffer, GpuStage::kFragment,
                                   GpuStage::kDispatch, BarrierVisibility::kDeviceAndAlias);
   CHECK(prod.kind == BarrierKind::kProducerQueue);
-  // Intra-pass reader in the SAME render encoder still sees the fragment write!
-  const BarrierRecord same_pass =
-      tracker.PlanReadBarrier(ResourceDomain::kEdramBuffer, GpuStage::kTile, false);
-  CHECK(same_pass.kind == BarrierKind::kIntraPass);
+  CHECK(tracker.NeedsRenderEncoderSplitForRead(ResourceDomain::kEdramBuffer, GpuStage::kVertex));
+  CHECK(tracker.NeedsRenderEncoderSplitForRead(ResourceDomain::kEdramBuffer, GpuStage::kMesh));
+  std::array<BarrierRecord, 2U> frag_read{};
+  bool split_needed = false;
+  const std::size_t frag_read_cnt =
+      tracker.PlanReadBarriers(ResourceDomain::kEdramBuffer, GpuStage::kVertex | GpuStage::kMesh,
+                               false, frag_read, &split_needed);
+  CHECK(frag_read_cnt == 0U);
+  CHECK(split_needed);
+  // Fragment write must STILL remain unsatisfied (never marked satisfied by a dropped kIntraPass!).
+  CHECK(tracker.NeedsRenderEncoderSplitForRead(ResourceDomain::kEdramBuffer, GpuStage::kVertex));
+
+  // Vertex intra-pass write in the same render encoder IS valid for kIntraPass!
+  tracker.RecordWrite(ResourceDomain::kStagingBuffer, GpuStage::kVertex, false);
+  CHECK_FALSE(
+      tracker.NeedsRenderEncoderSplitForRead(ResourceDomain::kStagingBuffer, GpuStage::kFragment));
+  std::array<BarrierRecord, 2U> vtx_read{};
+  bool vtx_split = true;
+  const std::size_t vtx_read_cnt = tracker.PlanReadBarriers(
+      ResourceDomain::kStagingBuffer, GpuStage::kFragment, false, vtx_read, &vtx_split);
+  REQUIRE(vtx_read_cnt == 1U);
+  CHECK_FALSE(vtx_split);
+  CHECK(vtx_read[0].kind == BarrierKind::kIntraPass);
+  CHECK(vtx_read[0].after_stages == GpuStage::kVertex);
+  CHECK(vtx_read[0].before_stages == GpuStage::kFragment);
+  tracker.EndEncoder();
+
+  // Splitting the render encoder promotes the earlier Fragment write to queue_dirty_stages so the
+  // next render encoder emits a valid kConsumerQueue barrier for Vertex | Mesh!
+  tracker.BeginEncoder(EncoderDomain::kRender);
+  std::array<BarrierRecord, 2U> post_split{};
+  bool post_split_needed = true;
+  const std::size_t post_split_cnt =
+      tracker.PlanReadBarriers(ResourceDomain::kEdramBuffer, GpuStage::kVertex | GpuStage::kMesh,
+                               false, post_split, &post_split_needed);
+  REQUIRE(post_split_cnt == 1U);
+  CHECK_FALSE(post_split_needed);
+  CHECK(post_split[0].kind == BarrierKind::kConsumerQueue);
+  CHECK(post_split[0].after_stages == GpuStage::kFragment);
+  CHECK(post_split[0].before_stages == (GpuStage::kVertex | GpuStage::kMesh));
   tracker.EndEncoder();
 
   // Next compute encoder: kDispatch (covered by producer barrier) is elided on kEdramBuffer,
@@ -1919,4 +1958,143 @@ TEST_CASE("Track 4 hardening: CRIT-02 DeferredRetirementQueue & HIGH-02 Pipeline
   }
 
   ctx.Shutdown();
+}
+
+TEST_CASE("Sprint #13 P0-GPU-01: 64 MiB constant ring, BE DMA index cache & flush-and-retry",
+          "[gpu][metal4][p0_gpu_01]") {
+  if (!RequireLiveMetal4Device()) {
+    SKIP("Metal GPU device unavailable in sandboxed environment.");
+  }
+
+  xello::memory::Memory memory;
+  REQUIRE(memory.Initialize());
+
+  // 1. Default Metal4Context allocates a 64 MiB constant ring (>= 16 MiB per frame slot).
+  {
+    Metal4Context default_ctx;
+    REQUIRE(default_ctx.Initialize(&memory));
+    CHECK(default_ctx.Config().constant_ring_bytes == 64ULL * 1024ULL * 1024ULL);
+    CHECK(default_ctx.ConstantRingSlotCapacityBytes() >= 16ULL * 1024ULL * 1024ULL);
+    default_ctx.Shutdown();
+  }
+
+  // 2. Configure a small constant ring (768 KiB = 256 KiB/slot) on Metal4GraphicsSystem to
+  // exercise both (a) dirty-page-tracked BE DMA index cache hits/false-sharing/invalidations and
+  // (b) mid-frame constant-ring flush-and-retry with zero silent draw drops!
+  Metal4GraphicsConfig cfg{};
+  cfg.default_width = 64U;
+  cfg.default_height = 64U;
+  cfg.enable_vblank_thread = false;
+  cfg.start_command_processor_thread = false;
+  cfg.enable_mmio_hooks = false;
+  cfg.enable_async_specialization = false;
+  cfg.constant_ring_bytes = 3ULL * 256ULL * 1024ULL;
+
+  Metal4GraphicsSystem gpu(cfg);
+  REQUIRE(gpu.Initialize(&memory));
+
+  constexpr std::uint32_t k_vb_phys = 0x00020000U;
+  constexpr std::uint32_t k_vb_mirror = 0xA0020000U;
+  const std::array<float, 24U> verts = {
+      -0.75F, -0.75F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F,  // v0: red
+      0.75F,  -0.75F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F,  // v1: green
+      0.0F,   0.75F,  0.5F, 1.0F, 0.0F, 0.0F, 1.0F, 1.0F,  // v2: blue
+  };
+  for (std::size_t i = 0U; i < verts.size(); ++i) {
+    memory.Write<float>(k_vb_mirror + static_cast<std::uint32_t>(i * 4U), verts[i]);
+  }
+
+  const auto vs_ucode = BuildTriangleVertexShaderUcode(77);
+  const auto ps_ucode = BuildTrianglePixelShaderUcode(77);
+  gpu.OnShaderLoad(ShaderType::kVertex, 0x00010000U, vs_ucode);
+  gpu.OnShaderLoad(ShaderType::kPixel, 0x00011000U, ps_ucode);
+
+  RegisterFile& regs = gpu.command_processor()->register_file();
+  RbModeControl mode{};
+  mode.set_edram_mode(EdramMode::kColorDepth);
+  regs.Write(Register::kRbModeControl, mode.raw);
+  regs.Write(Register::kRbClearColor, 0xFF000000U);
+  regs.Write(Register::kRbColorMask, 0x0000000FU);
+  regs.WriteFloat(Register::kPaClVportXScale, 32.0F);
+  regs.WriteFloat(Register::kPaClVportXOffset, 32.0F);
+  regs.WriteFloat(Register::kPaClVportYScale, -32.0F);
+  regs.WriteFloat(Register::kPaClVportYOffset, 32.0F);
+  regs.WriteFloat(Register::kPaClVportZScale, 1.0F);
+  regs.WriteFloat(Register::kPaClVportZOffset, 0.0F);
+
+  VertexFetchConstant vfc{};
+  vfc.words[0] = k_vb_phys | 3U;
+  vfc.words[1] = static_cast<std::uint32_t>(Endian::k8in32) | (24U << 2U);
+  regs.SetVertexFetchConstant(0U, vfc);
+
+  // Big-endian 16-bit DMA index buffer (k8in16) at physical 0x00040000.
+  constexpr std::uint32_t k_be_ib_phys = 0x00040000U;
+  constexpr std::uint32_t k_be_ib_mirror = 0xA0040000U;
+  memory.Write<std::uint16_t>(k_be_ib_mirror + 0U, 0U);
+  memory.Write<std::uint16_t>(k_be_ib_mirror + 2U, 1U);
+  memory.Write<std::uint16_t>(k_be_ib_mirror + 4U, 2U);
+
+  DrawCallInfo be_draw{};
+  be_draw.primitive_type = PrimitiveType::kTriangleList;
+  be_draw.index_source = IndexSource::kDma;
+  be_draw.index_format = IndexFormat::kInt16;
+  be_draw.index_endian = Endian::k8in16;
+  be_draw.index_count = 3U;
+  be_draw.index_buffer_phys_addr = k_be_ib_phys;
+  be_draw.index_buffer_size_words = 2U;
+
+  // Draw 1: cold cache miss.
+  gpu.OnDraw(be_draw);
+  CHECK(gpu.Stats().index_cache_misses == 1U);
+  CHECK(gpu.Stats().index_cache_hits == 0U);
+
+  // Draw 2: clean page -> zero-touch cache hit.
+  gpu.OnDraw(be_draw);
+  CHECK(gpu.Stats().index_cache_misses == 1U);
+  CHECK(gpu.Stats().index_cache_hits == 1U);
+
+  // Draw 3: false sharing on the SAME 4 KiB physical page (write at +0x100) -> DirtyTracker fires,
+  // FEAT_CRC32 verifies the index bytes are unchanged -> still a cache hit!
+  memory.Write<std::uint32_t>(k_be_ib_mirror + 0x100U, 0xCAFEBABEU);
+  gpu.OnDraw(be_draw);
+  CHECK(gpu.Stats().index_cache_misses == 1U);
+  CHECK(gpu.Stats().index_cache_hits == 2U);
+
+  // Draw 4: actual mutation of the index buffer bytes -> cache miss + re-swap.
+  memory.Write<std::uint16_t>(k_be_ib_mirror + 0U, 2U);
+  memory.Write<std::uint16_t>(k_be_ib_mirror + 2U, 1U);
+  memory.Write<std::uint16_t>(k_be_ib_mirror + 4U, 0U);
+  gpu.OnDraw(be_draw);
+  CHECK(gpu.Stats().index_cache_misses == 2U);
+  CHECK(gpu.Stats().index_cache_hits == 2U);
+
+  // 3. Exhaust the 256 KiB per-slot constant ring using large inline immediate draws (each
+  // ~48 KiB) + dirty ALU constant uploads -> verify flush-and-retry succeeds with 0 drops!
+  constexpr std::uint32_t k_big_imm_count = 12000U;  // 48 KiB per draw -> 8 draws = 384 KiB!
+  std::vector<std::uint32_t> big_imm_indices(k_big_imm_count);
+  for (std::uint32_t i = 0U; i < k_big_imm_count; ++i) {
+    big_imm_indices[i] = i % 3U;
+  }
+  DrawCallInfo big_imm{};
+  big_imm.primitive_type = PrimitiveType::kTriangleList;
+  big_imm.index_source = IndexSource::kImmediate;
+  big_imm.index_format = IndexFormat::kInt32;
+  big_imm.index_endian = Endian::kNone;
+  big_imm.index_count = k_big_imm_count;
+  big_imm.inline_indices = big_imm_indices;
+
+  const std::uint64_t draws_before = gpu.Stats().draws_executed;
+  constexpr std::uint32_t k_ring_stress_draws = 8U;
+  for (std::uint32_t i = 0U; i < k_ring_stress_draws; ++i) {
+    regs.WriteFloat(Register::kSqAluConstBase, static_cast<float>(i + 1U));
+    gpu.OnDraw(big_imm);
+  }
+  CHECK(gpu.WaitUntilIdle(5000U));
+
+  const Metal4GraphicsStats final_stats = gpu.Stats();
+  CHECK(final_stats.draws_executed == draws_before + k_ring_stress_draws);
+  CHECK(final_stats.constant_ring_flushes >= 1U);
+  CHECK(final_stats.constant_ring_drops == 0U);
+
+  gpu.Shutdown();
 }

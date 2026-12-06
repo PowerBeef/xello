@@ -42,6 +42,11 @@ class JitSymbolTable {
   // [guest_addr, guest_addr + size). Returns number of entries removed.
   std::size_t InvalidateGuestRange(std::uint32_t guest_addr, std::uint32_t size);
 
+  // Removes all entries whose host PC range lies within [host_pc_begin, host_pc_end).
+  // Preserves all symbols outside that range (e.g. Tier-2 .xlaot / promoted symbols during a
+  // Tier-1 MAP_JIT epoch flush). Returns number of entries removed.
+  std::size_t InvalidateHostRange(std::uintptr_t host_pc_begin, std::uintptr_t host_pc_end);
+
   // O(log N) lookup returning the entry satisfying host_pc_start <= host_pc < host_pc_end.
   [[nodiscard]] std::optional<JitSymbolEntry> LookupHostPc(std::uintptr_t host_pc) const;
 

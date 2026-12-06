@@ -48,6 +48,7 @@ nonisolated final class Sprint12UxBridgeTests: XCTestCase {
     }
     Self.storeBE32(&bytes, at: 0x344, contentType)
     Self.storeBE32(&bytes, at: 0x360, titleID)
+    bytes[0x379] = 0x24  // Authentic STFS volume descriptor size (0x24); volume_type at 0x3A9 == 0
     var nameOffset = 0x411
     for unit in displayName.utf16 where nameOffset + 1 < 0x491 {
       bytes[nameOffset] = UInt8(truncatingIfNeeded: unit >> 8)
@@ -93,6 +94,9 @@ nonisolated final class Sprint12UxBridgeTests: XCTestCase {
     let fez = try XCTUnwrap(snapshot.entry(forTitleIDHex: "584109C0"))
     XCTAssertEqual(fez.status, .booting)
     XCTAssertTrue(fez.status.showsOnLibraryGrid)
+    XCTAssertEqual(snapshot.entry(forTitleIDHex: "4D5307F1")?.status, .inGame)
+    XCTAssertEqual(snapshot.entry(forTitleIDHex: "4D53085F")?.status, .menus)
+    XCTAssertEqual(snapshot.entry(forTitleIDHex: "5841144C")?.titleIDHex, "43430840")
 
     let halo3 = try XCTUnwrap(snapshot.entry(forTitleIDHex: "4D5307E6"))
     XCTAssertEqual(halo3.status, .untested)
@@ -219,18 +223,19 @@ nonisolated final class Sprint12UxBridgeTests: XCTestCase {
     XCTAssertEqual(empty.fileCount, 0)
     XCTAssertEqual(empty.totalBytes, 0)
 
-    let titleSaveDir = savesRoot.appendingPathComponent(titleID, isDirectory: true)
+    let titleSaveDir = try SaveAndContentService.canonicalSaveDirectoryURL(
+      titleIDHex: titleID, contentRoot: contentRoot
+    )
     try FileManager.default.createDirectory(at: titleSaveDir, withIntermediateDirectories: true)
     let saveFile = titleSaveDir.appendingPathComponent("campaign_slot0.sav")
     let payload = Data(repeating: 0x5A, count: 4096)
     try payload.write(to: saveFile)
 
     let populated = SaveAndContentService.inspectSaveData(
-      titleIDHex: titleID,
-      savesRoot: savesRoot,
-      contentRoot: contentRoot
+      titleIDHex: titleID, savesRoot: savesRoot, contentRoot: contentRoot
     )
     XCTAssertTrue(populated.hasSaveData)
+    XCTAssertEqual(populated.preferredRevealURL.standardizedFileURL, titleSaveDir.standardizedFileURL)
     XCTAssertEqual(populated.fileCount, 1)
     XCTAssertEqual(populated.totalBytes, 4096)
     XCTAssertNotNil(populated.lastModified)
@@ -419,20 +424,14 @@ nonisolated final class Sprint12UxBridgeTests: XCTestCase {
     XCTAssertEqual(Set(AccessibilityID.allMandatory).count, 20)
 
     // All 7 new Sprint #12 accessibility identifiers match the exact agreed contract.
-    XCTAssertEqual(
-      AccessibilityID.settingsNeuralOpticalFlowToggle,
-      "settings.neuralOpticalFlowToggle"
-    )
+    XCTAssertEqual(AccessibilityID.settingsNeuralOpticalFlowToggle, "settings.neuralOpticalFlowToggle")
     XCTAssertEqual(AccessibilityID.settingsSystemLinkStatus, "settings.systemLinkStatus")
     XCTAssertEqual(AccessibilityID.settingsTestRumbleButton, "settings.testRumbleButton")
     XCTAssertEqual(AccessibilityID.hudSwapDiscButton, "hud.swapDiscButton")
     XCTAssertEqual(AccessibilityID.inspectorSaveDataSection, "inspector.saveDataSection")
     XCTAssertEqual(AccessibilityID.inspectorDlcUpdatesSection, "inspector.dlcUpdatesSection")
     XCTAssertEqual(AccessibilityID.libraryCompatBadge, "library.compatBadge")
-    XCTAssertEqual(
-      AccessibilityID.libraryCompatBadge(titleIDHex: "4d530919"),
-      "library.compatBadge.4D530919"
-    )
+    XCTAssertEqual(AccessibilityID.libraryCompatBadge(titleIDHex: "4d530919"), "library.compatBadge.4D530919")
   }
 }
 
@@ -456,7 +455,7 @@ extension Sprint12UxBridgeTests {
     try validBlob.write(to: validStfsURL)
 
     for badID in ["../../AB", "../4D530", "00000000", "4D53091G", "SHORT", ""] {
-      assertInvalidTitleID(badID, saves: savesRoot, content: contentRoot, validStfs: validStfsURL)
+      assertInvalidTitleID(badID, content: contentRoot, validStfs: validStfsURL)
     }
 
     let craftedSummary = TitleSaveDataSummary(
@@ -483,13 +482,12 @@ extension Sprint12UxBridgeTests {
 
   private func assertInvalidTitleID(
     _ badID: String,
-    saves: URL,
     content: URL,
     validStfs: URL
   ) {
     let checks: [() throws -> Void] = [
       { _ = try SaveAndContentService.validateTitleIDHex(badID) },
-      { _ = try SaveAndContentService.saveDirectoryURL(titleIDHex: badID, savesRoot: saves) },
+      { _ = try SaveAndContentService.saveDirectoryURL(titleIDHex: badID, contentRoot: content) },
       {
         _ = try SaveAndContentService.installedContentDirectoryURL(
           titleIDHex: badID,

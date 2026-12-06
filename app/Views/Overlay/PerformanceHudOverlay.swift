@@ -48,7 +48,7 @@ struct PerformanceHudOverlay: View {
     let fps = String(format: "%.1f FPS", session.runtimeSnapshot.fps)
     let frameMs = String(format: "%.1f ms", session.runtimeSnapshot.frameTimeMs)
     let edram = session.runtimeSnapshot.activeEdramTierSummary
-    let upscaler = session.preferences.upscalerMode.shortLabel
+    let upscaler = session.effectiveUpscalerMode.shortLabel
     let rss = String(format: "%.1f GiB", session.runtimeSnapshot.residentMemoryGiB)
     return "\(fps) · \(frameMs) · \(edram) · \(upscaler) · \(rss)"
   }

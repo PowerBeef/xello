@@ -66,6 +66,7 @@ struct A64BackendStats {
   std::uint64_t lazy_resolutions = 0U;
   std::uint64_t mmio_reads = 0U;
   std::uint64_t mmio_writes = 0U;
+  std::uint64_t tier1_cache_flushes = 0U;
 
   [[nodiscard]] double AverageCompileTimeUs() const noexcept {
     if (functions_compiled == 0U) {
@@ -215,6 +216,11 @@ class A64Backend {
                                      std::uint32_t trap_code) noexcept;
 
   void PopulateContextRuntimePointers(ppc::PPCContext* ctx) const noexcept;
+  void EnterGuestExecution() noexcept;
+  void LeaveGuestExecution() noexcept;
+  void TryFlushPendingTier1AtSafePoint() noexcept;
+  void FlushTier1CodeCacheLocked() noexcept;
+  bool RotateTier1CodeCacheLiveLocked() noexcept;
 
   bool initialized_ = false;
   A64BackendConfig config_{};
@@ -254,6 +260,15 @@ class A64Backend {
   std::mutex resolve_inflight_mutex_;
   std::condition_variable resolve_inflight_cv_;
   std::unordered_map<std::uint32_t, std::thread::id> in_flight_resolves_;
+
+  // [P0-CPU-01]: Cooperative safe-point tracking for Tier-1 MAP_JIT cache epoch flushes.
+  // Strict lock order: compile_mutex_ -> safe_point_mutex_ (LeaveGuestExecution never holds
+  // safe_point_mutex_ while acquiring compile_mutex_).
+  std::mutex safe_point_mutex_;
+  std::condition_variable safe_point_cv_;
+  std::atomic<std::uint32_t> active_guest_exec_count_{0U};
+  std::atomic<bool> tier1_flush_pending_{false};
+  bool tier1_flushing_in_progress_ = false;
 
   std::atomic<std::uint64_t> stat_functions_compiled_{0U};
   std::atomic<std::uint64_t> stat_total_host_bytes_{0U};

@@ -6,6 +6,8 @@
 #include <bit>
 #include <concepts>
 #include <cstdint>
+#include <limits>
+#include <optional>
 #include <type_traits>
 
 namespace xello::base {
@@ -29,6 +31,35 @@ template <std::unsigned_integral T>
     return value;
   }
   return static_cast<T>(value + (alignment - remainder));
+}
+
+// [P2-MEM-11]: Overflow-safe variant of AlignUp returning std::nullopt on alignment == 0 or if
+// rounding up would wrap T.
+template <std::unsigned_integral T>
+[[nodiscard]] constexpr std::optional<T> TryAlignUp(T value, T alignment) noexcept {
+  if (alignment == static_cast<T>(0)) {
+    return std::nullopt;
+  }
+  if (alignment == static_cast<T>(1)) {
+    return value;
+  }
+  const T max_val = std::numeric_limits<T>::max();
+  if (IsPowerOfTwo(alignment)) {
+    const T mask = static_cast<T>(alignment - static_cast<T>(1));
+    if (value > static_cast<T>(max_val - mask)) {
+      return std::nullopt;
+    }
+    return static_cast<T>((value + mask) & ~mask);
+  }
+  const T remainder = static_cast<T>(value % alignment);
+  if (remainder == static_cast<T>(0)) {
+    return value;
+  }
+  const T addend = static_cast<T>(alignment - remainder);
+  if (value > static_cast<T>(max_val - addend)) {
+    return std::nullopt;
+  }
+  return static_cast<T>(value + addend);
 }
 
 template <std::unsigned_integral T>

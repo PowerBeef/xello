@@ -145,6 +145,22 @@ VfsEntry::VfsEntry(VfsDevice* device, VfsEntry* parent, std::string path)
 
 VfsEntry::~VfsEntry() = default;
 
+void VfsEntry::RelocateLocked(VfsEntry* new_parent, std::string new_path) {
+  parent_ = new_parent;
+  weak_parent_ = (new_parent != nullptr) ? new_parent->weak_from_this() : std::weak_ptr<VfsEntry>{};
+  path_ = std::move(new_path);
+  if (path_.empty()) {
+    name_.clear();
+  } else {
+    const std::size_t slash = path_.find_last_of("\\/");
+    if (slash == std::string::npos) {
+      name_ = path_;
+    } else {
+      name_ = path_.substr(slash + 1U);
+    }
+  }
+}
+
 VfsDevice* VfsEntry::device() const noexcept {
   if (device_ == nullptr) {
     return nullptr;

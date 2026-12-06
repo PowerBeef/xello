@@ -28,6 +28,10 @@ class IInputSystem {
   virtual void Shutdown() {}
 
   virtual InputResult GetState(std::uint32_t user_index, XInputState* out_state) = 0;
+  // Pre-deadzone 1:1 raw controller state for Xbox 360 XamInputRawState (defaults to GetState).
+  virtual InputResult GetRawState(std::uint32_t user_index, XInputState* out_state) {
+    return GetState(user_index, out_state);
+  }
   virtual InputResult SetState(std::uint32_t user_index, const XInputVibration& vibration) = 0;
   virtual InputResult GetCapabilities(std::uint32_t user_index, std::uint32_t flags,
                                       XInputCapabilities* out_caps) = 0;

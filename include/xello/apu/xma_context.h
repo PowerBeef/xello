@@ -377,12 +377,17 @@ class alignas(128) XmaContext {
 
   bool EnsureScratchAllocatedLocked() noexcept;
   bool EnsureCodecInitializedLocked(const XmaContextData& data) noexcept;
+  bool ReopenAndPrimeCodecLocked(std::uint8_t sample_rate_code, bool is_stereo,
+                                 bool is_xma1) noexcept;
+  bool FlushAndReprimeCodecLocked() noexcept;
+  bool PrimeWmaProOverlapLocked(bool is_stereo) noexcept;
   void DestroyCodecContextLocked() noexcept;
   void DestroyAllAvHandlesLocked() noexcept;
   bool DecodeExtractedFrameLocked(const ExtractedFrame& frame, const XmaContextData& data,
                                   FrameSubframeWindow window, bool* out_recovered_silence) noexcept;
   void FlushCodecLocked(const XmaContextData& data) noexcept;
-  void AppendDecodedAvFrameLocked(const AVFrame* av_frame, bool is_stereo) noexcept;
+  void AppendDecodedAvFrameLocked(const AVFrame* av_frame, bool is_stereo,
+                                  FrameSubframeWindow window) noexcept;
   std::uint32_t DrainPendingSubframesToGuestLocked(XmaContextData* data,
                                                    std::uint32_t max_blocks_to_write,
                                                    std::uint32_t* out_blocks_written) noexcept;
@@ -404,17 +409,24 @@ class alignas(128) XmaContext {
   std::atomic<bool> scratch_ready_{false};
   std::atomic<std::uint32_t> codec_format_key_{0U};
 
-  // Pre-allocated FFmpeg XMA1/XMA2 decoder handles (av_frame_/av_packet_ allocated at Initialize,
-  // av_ctx_ pre-opened off the decode worker thread on Initialize/EnableContext/UnlockContext).
+  // Pre-allocated FFmpeg AV_CODEC_ID_WMAPRO decoder handles (av_frame_/av_packet_ allocated at
+  // Initialize, av_ctx_ pre-opened & overlap-primed off the decode worker thread on
+  // Initialize/EnableContext/UnlockContext).
   AVCodecContext* av_ctx_ = nullptr;
   AVFrame* av_frame_ = nullptr;
   AVPacket* av_packet_ = nullptr;
   std::uint32_t codec_sample_rate_ = 0U;
+  std::uint8_t codec_sample_rate_code_ = 3U;
   bool codec_is_stereo_ = false;
   bool codec_is_xma1_ = false;
   std::uint32_t frames_sent_since_flush_ = 0U;
-  std::uint8_t xma1_seq_num_ = 0U;
+  std::uint8_t wmapro_seq_num_ = 0U;
   std::uint32_t last_output_buffer_ptr_ = 0U;
+  std::uint32_t last_input_buffer_0_ptr_ = 0U;
+  std::uint32_t last_input_buffer_1_ptr_ = 0U;
+  std::uint32_t last_committed_read_offset_ = 0U;
+  std::uint8_t last_committed_current_buffer_ = 0U;
+  bool has_committed_stream_state_ = false;
 
   // Fixed-capacity pre-allocated scratch buffers (allocated once in Initialize off the RT thread).
   std::unique_ptr<ScratchStorage> scratch_;

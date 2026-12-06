@@ -194,6 +194,24 @@ void CVarEntry::SyncScalarCacheLocked() noexcept {
   }
 }
 
+bool CVarEntry::RecomputeEffectiveLocked() {
+  CVarValue next_value = default_value;
+  CVarSource next_source = CVarSource::kDefault;
+  for (std::size_t idx = cvar_source_count; idx > 0U; --idx) {
+    const std::size_t slot = idx - 1U;
+    if (const auto& layer_val = layers[slot]; layer_val.has_value()) {
+      next_value = *layer_val;
+      next_source = static_cast<CVarSource>(slot);
+      break;
+    }
+  }
+  const bool changed = (value != next_value);
+  value = std::move(next_value);
+  SyncScalarCacheLocked();
+  source.store(static_cast<std::uint8_t>(next_source), std::memory_order_release);
+  return changed;
+}
+
 CVarSnapshot CVarEntry::SnapshotLocked() const {
   return CVarSnapshot{
       .full_name = full_name,
@@ -208,25 +226,59 @@ CVarSnapshot CVarEntry::SnapshotLocked() const {
 }
 
 bool CVarEntry::ApplyValue(const CVarValue& new_value, CVarSource new_source) {
+  const auto slot = static_cast<std::size_t>(new_source);
+  if (slot >= cvar_source_count) {
+    return false;
+  }
+
   std::vector<CVarChangeCallback> callbacks_copy;
   std::optional<CVarSnapshot> updated_snapshot;
+  bool took_effect = false;
 
   {
     std::scoped_lock lock(mutex);
-    const auto current_source = static_cast<CVarSource>(source.load(std::memory_order_relaxed));
-    if (static_cast<std::uint8_t>(new_source) < static_cast<std::uint8_t>(current_source)) {
-      return false;
-    }
-
     const auto coerced = CoerceTomlValue(type, new_value);
     if (!coerced.has_value()) {
       return false;
     }
 
-    const bool changed = (value != *coerced);
-    value = *coerced;
-    SyncScalarCacheLocked();
-    source.store(static_cast<std::uint8_t>(new_source), std::memory_order_release);
+    layers[slot] = *coerced;
+    const bool changed = RecomputeEffectiveLocked();
+    const auto effective_source = static_cast<CVarSource>(source.load(std::memory_order_relaxed));
+    took_effect = (effective_source == new_source);
+
+    if (changed && !callbacks.empty()) {
+      callbacks_copy = callbacks;
+      updated_snapshot = SnapshotLocked();
+    }
+  }
+
+  if (updated_snapshot.has_value()) {
+    for (const auto& cb : callbacks_copy) {
+      if (cb) {
+        cb(*updated_snapshot);
+      }
+    }
+  }
+  return took_effect;
+}
+
+bool CVarEntry::ClearLayer(CVarSource layer_source) {
+  const auto slot = static_cast<std::size_t>(layer_source);
+  if (slot >= cvar_source_count) {
+    return false;
+  }
+
+  std::vector<CVarChangeCallback> callbacks_copy;
+  std::optional<CVarSnapshot> updated_snapshot;
+
+  {
+    std::scoped_lock lock(mutex);
+    if (!layers[slot].has_value()) {
+      return false;
+    }
+    layers[slot].reset();
+    const bool changed = RecomputeEffectiveLocked();
 
     if (changed && !callbacks.empty()) {
       callbacks_copy = callbacks;
@@ -250,10 +302,10 @@ void CVarEntry::ResetToDefault() {
 
   {
     std::scoped_lock lock(mutex);
-    const bool changed = (value != default_value);
-    value = default_value;
-    SyncScalarCacheLocked();
-    source.store(static_cast<std::uint8_t>(CVarSource::kDefault), std::memory_order_release);
+    for (auto& layer : layers) {
+      layer.reset();
+    }
+    const bool changed = RecomputeEffectiveLocked();
 
     if (changed && !callbacks.empty()) {
       callbacks_copy = callbacks;
@@ -814,6 +866,74 @@ CliParseResult CVarRegistry::ParseCommandLine(std::span<const std::string_view> 
   }
 
   return result;
+}
+
+std::size_t CVarRegistry::ClearLayer(CVarSource source) {
+  std::vector<std::shared_ptr<detail::CVarEntry>> all_entries;
+  {
+    std::scoped_lock lock(mutex_);
+    switch (source) {
+      case CVarSource::kGlobalToml:
+        pending_global_toml_.clear();
+        break;
+      case CVarSource::kProfileToml:
+        pending_profile_toml_.clear();
+        break;
+      case CVarSource::kEnv:
+        pending_env_.clear();
+        break;
+      case CVarSource::kCli:
+        pending_cli_.clear();
+        break;
+      case CVarSource::kDefault:
+      case CVarSource::kRuntimeOverride:
+        break;
+    }
+    all_entries.reserve(entries_.size());
+    for (const auto& [key, entry] : entries_) {
+      (void)key;
+      all_entries.push_back(entry);
+    }
+  }
+
+  std::size_t cleared_count = 0U;
+  for (const auto& entry : all_entries) {
+    if (entry && entry->ClearLayer(source)) {
+      ++cleared_count;
+    }
+  }
+  return cleared_count;
+}
+
+bool CVarRegistry::ClearEntryLayer(std::string_view full_name, CVarSource source) {
+  const std::string key = NormalizeKey(full_name);
+  std::shared_ptr<detail::CVarEntry> entry;
+  bool erased_pending = false;
+  {
+    std::scoped_lock lock(mutex_);
+    switch (source) {
+      case CVarSource::kGlobalToml:
+        erased_pending = (pending_global_toml_.erase(key) > 0U);
+        break;
+      case CVarSource::kProfileToml:
+        erased_pending = (pending_profile_toml_.erase(key) > 0U);
+        break;
+      case CVarSource::kEnv:
+        erased_pending = (pending_env_.erase(ToEnvVarName(key, env_prefix_)) > 0U);
+        break;
+      case CVarSource::kCli:
+        erased_pending = (pending_cli_.erase(key) > 0U);
+        break;
+      case CVarSource::kDefault:
+      case CVarSource::kRuntimeOverride:
+        break;
+    }
+    entry = ResolveKeyLocked(key, /*allow_leaf_match=*/false);
+  }
+  if (entry) {
+    return entry->ClearLayer(source) || erased_pending;
+  }
+  return erased_pending;
 }
 
 void CVarRegistry::ResetForTesting() {

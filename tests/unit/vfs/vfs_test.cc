@@ -4,6 +4,7 @@
 #include "xello/vfs/disc_image_device.h"
 #include "xello/vfs/host_path_device.h"
 #include "xello/vfs/module_info.h"
+#include "xello/vfs/overlay_device.h"
 #include "xello/vfs/stfs_container_device.h"
 #include "xello/vfs/vfs_device.h"
 #include "xello/vfs/vfs_entry.h"
@@ -2468,6 +2469,317 @@ TEST_CASE("Sprint 8: HostPathDevice & VirtualFileSystem RenameEntry and >2 GiB s
   CHECK(nread == marker.size());
   CHECK(BytesToString(read_back) == marker);
   large_file->Close();
+}
+
+TEST_CASE(
+    "Sprint 13 [P0-VFS-01]: HostPathDevice::RenameEntry in-place mutation preserves duplicate "
+    "handles and open child handles under renamed directories",
+    "[vfs][host_path][rename][sprint13]") {
+  const auto write_text_file = [](const std::filesystem::path& p, std::string_view s) {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    REQUIRE(f.is_open());
+    f.write(s.data(), static_cast<std::streamsize>(s.size()));
+  };
+  ScopedTempDir tmp;
+  const std::filesystem::path dir_direct = tmp.path() / "direct";
+  const std::filesystem::path dir_atomic = tmp.path() / "atomic";
+  std::filesystem::create_directories(dir_direct / "sub");
+  std::filesystem::create_directories(dir_atomic / "sub");
+  write_text_file(dir_direct / "a.sav", "INIT_A");
+  write_text_file(dir_direct / "sub" / "child.sav", "INIT_C");
+  write_text_file(dir_atomic / "a.sav", "ATOM_A");
+  write_text_file(dir_atomic / "sub" / "child.sav", "ATOM_C");
+
+  VirtualFileSystem vfs;
+  REQUIRE(vfs.MountDevice(std::make_unique<HostPathDevice>(R"(\Device\Direct)", dir_direct, false,
+                                                           false)) == VfsStatus::kSuccess);
+  REQUIRE(vfs.MountDevice(std::make_unique<HostPathDevice>(R"(\Device\Atomic)", dir_atomic, false,
+                                                           true)) == VfsStatus::kSuccess);
+  REQUIRE(vfs.RegisterSymbolicLink("d:", R"(\Device\Direct)"));
+  REQUIRE(vfs.RegisterSymbolicLink("a:", R"(\Device\Atomic)"));
+
+  // 1. Direct mode: two open handles h1, h2 on `a.sav`; rename `a.sav` -> `b.sav`; writes through
+  //    BOTH handles land on `b.sav` (never an orphan inode), and `a.sav` stays gone!
+  {
+    std::unique_ptr<VfsFile> h1;
+    std::unique_ptr<VfsFile> h2;
+    REQUIRE(vfs.OpenFile(R"(d:\a.sav)", VfsFileAccess::kReadWrite, &h1) == VfsStatus::kSuccess);
+    REQUIRE(vfs.OpenFile(R"(d:\a.sav)", VfsFileAccess::kReadWrite, &h2) == VfsStatus::kSuccess);
+    REQUIRE(vfs.RenameEntry(R"(d:\a.sav)", R"(d:\b.sav)", true) == VfsStatus::kSuccess);
+
+    const std::string p1 = "PART1_";
+    const std::string p2 = "PART2!";
+    std::size_t w1 = 0U;
+    std::size_t w2 = 0U;
+    REQUIRE(h1->WriteSync(std::as_bytes(std::span<const char>(p1.data(), p1.size())), 0U, &w1) ==
+            VfsStatus::kSuccess);
+    REQUIRE(h2->WriteSync(std::as_bytes(std::span<const char>(p2.data(), p2.size())), 6U, &w2) ==
+            VfsStatus::kSuccess);
+    CHECK(h1->Flush() == VfsStatus::kSuccess);
+    CHECK(h2->Flush() == VfsStatus::kSuccess);
+    h1->Close();
+    h2->Close();
+
+    CHECK(vfs.ResolvePath(R"(d:\a.sav)") == nullptr);
+    std::vector<std::byte> out;
+    REQUIRE(vfs.ReadFileAll(R"(d:\b.sav)", &out) == VfsStatus::kSuccess);
+    CHECK(BytesToString(out) == "PART1_PART2!");
+  }
+
+  // 2. Direct mode: open child handle inside `sub`, rename `sub` -> `sub_moved`, write child!
+  {
+    std::unique_ptr<VfsFile> ch;
+    REQUIRE(vfs.OpenFile(R"(d:\sub\child.sav)", VfsFileAccess::kReadWrite, &ch) ==
+            VfsStatus::kSuccess);
+    REQUIRE(vfs.RenameEntry(R"(d:\sub)", R"(d:\sub_moved)", true) == VfsStatus::kSuccess);
+    const std::string upd = "CHILD_AFTER_DIR_RENAME";
+    std::size_t nw = 0U;
+    REQUIRE(ch->WriteSync(std::as_bytes(std::span<const char>(upd.data(), upd.size())), 0U, &nw) ==
+            VfsStatus::kSuccess);
+    ch->Close();
+
+    std::vector<std::byte> out;
+    REQUIRE(vfs.ReadFileAll(R"(d:\sub_moved\child.sav)", &out) == VfsStatus::kSuccess);
+    CHECK(BytesToString(out) == upd);
+  }
+
+  // 3. Atomic-writes mode: duplicate handles + dirty staging before rename + post-rename write
+  //    + renamed directory child handle -> zero orphan temp files and all writes land on target!
+  {
+    std::unique_ptr<VfsFile> h1;
+    std::unique_ptr<VfsFile> h2;
+    REQUIRE(vfs.OpenFile(R"(a:\a.sav)", VfsFileAccess::kReadWrite, &h1) == VfsStatus::kSuccess);
+    REQUIRE(vfs.OpenFile(R"(a:\a.sav)", VfsFileAccess::kReadWrite, &h2) == VfsStatus::kSuccess);
+    const std::string pre = "PRE___";
+    std::size_t nw = 0U;
+    REQUIRE(h1->WriteSync(std::as_bytes(std::span<const char>(pre.data(), pre.size())), 0U, &nw) ==
+            VfsStatus::kSuccess);
+    REQUIRE(vfs.RenameEntry(R"(a:\a.sav)", R"(a:\b.sav)", true) == VfsStatus::kSuccess);
+    const std::string post = "POST!!";
+    REQUIRE(h2->WriteSync(std::as_bytes(std::span<const char>(post.data(), post.size())), 6U,
+                          &nw) == VfsStatus::kSuccess);
+    h1->Close();
+    h2->Close();
+
+    std::vector<std::byte> out;
+    REQUIRE(vfs.ReadFileAll(R"(a:\b.sav)", &out) == VfsStatus::kSuccess);
+    CHECK(BytesToString(out) == "PRE___POST!!");
+
+    std::unique_ptr<VfsFile> ch;
+    REQUIRE(vfs.OpenFile(R"(a:\sub\child.sav)", VfsFileAccess::kReadWrite, &ch) ==
+            VfsStatus::kSuccess);
+    const std::string c1 = "DIR1_";
+    REQUIRE(ch->WriteSync(std::as_bytes(std::span<const char>(c1.data(), c1.size())), 0U, &nw) ==
+            VfsStatus::kSuccess);
+    REQUIRE(vfs.RenameEntry(R"(a:\sub)", R"(a:\sub2)", true) == VfsStatus::kSuccess);
+    const std::string c2 = "DIR2!";
+    REQUIRE(ch->WriteSync(std::as_bytes(std::span<const char>(c2.data(), c2.size())), 5U, &nw) ==
+            VfsStatus::kSuccess);
+    ch->Close();
+
+    REQUIRE(vfs.ReadFileAll(R"(a:\sub2\child.sav)", &out) == VfsStatus::kSuccess);
+    CHECK(BytesToString(out) == "DIR1_DIR2!");
+
+    for (const auto& ent : std::filesystem::recursive_directory_iterator(dir_atomic)) {
+      CHECK(ent.path().filename().string().find(".xello_tmp.") == std::string::npos);
+    }
+  }
+
+  // 4. [P2-VFS-06] off_t overflow guard on SetLength / ReadSync / WriteSync.
+  {
+    std::unique_ptr<VfsFile> f;
+    REQUIRE(vfs.OpenFile(R"(d:\b.sav)", VfsFileAccess::kReadWrite, &f) == VfsStatus::kSuccess);
+    CHECK(f->SetLength(std::numeric_limits<std::uint64_t>::max()) == VfsStatus::kOutOfRange);
+    std::array<std::byte, 4> buf{};
+    std::size_t n = 0U;
+    CHECK(f->ReadSync(buf, std::numeric_limits<std::uint64_t>::max(), &n) ==
+          VfsStatus::kOutOfRange);
+    CHECK(f->WriteSync(buf, std::numeric_limits<std::uint64_t>::max(), &n) ==
+          VfsStatus::kOutOfRange);
+    f->Close();
+  }
+}
+
+TEST_CASE(
+    "Sprint 13 [P1-VFS-02..04]: SVOD 2*data_block_offset validation, STFS unallocated blocks "
+    "hash_levels, and OverlayDevice 2048 B sector geometry + dynamic metadata",
+    "[vfs][svod][stfs][overlay][sprint13]") {
+  const auto write_bin_file = [](const std::filesystem::path& p,
+                                 const std::vector<std::uint8_t>& data) {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    REQUIRE(f.is_open());
+    f.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+  };
+  const auto write_text_file = [](const std::filesystem::path& p, std::string_view s) {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    REQUIRE(f.is_open());
+    f.write(s.data(), static_cast<std::streamsize>(s.size()));
+  };
+  ScopedTempDir tmp;
+
+  // 1. [P1-VFS-02] Enhanced GDF SVOD with data_block_offset = 0x40 (64 4 KiB blocks = 128 GDFX
+  //    sectors) and root_sector = 129: sector 129-32=97 is empty zeros while sector 129-128=1
+  //    holds the real GDFX root! Mount() MUST pick sector_bias == 128U via GDFX root parsing.
+  {
+    const std::filesystem::path svod_hdr = tmp.path() / "god_2x_bias";
+    const std::filesystem::path svod_data_dir = tmp.path() / "god_2x_bias.data";
+    std::filesystem::create_directories(svod_data_dir);
+
+    std::vector<std::uint8_t> hdr(0x500U, 0U);
+    WriteBE32(hdr.data() + 0x000U, static_cast<std::uint32_t>(StfsMagic::kLive));
+    WriteBE32(hdr.data() + 0x344U, 0x7000U);  // Games on Demand
+    hdr[0x379U] = 0x24U;
+    hdr[0x379U + 0x18U] = 0x40U;  // enhanced GDF layout flag
+    constexpr std::uint64_t k_page = 4096ULL;
+    constexpr std::uint32_t k_num_pages = 80U;  // 160 GDFX sectors (0x50000 logical bytes)
+    WriteLE24(hdr.data() + 0x379U + 0x19U, k_num_pages);
+    WriteLE24(hdr.data() + 0x379U + 0x1CU, 0x40U);  // data_block_offset = 64 -> 2*64 = 128 sectors!
+    WriteBE32(hdr.data() + 0x3A9U, 1U);             // volume_type = SVOD
+    WriteBE32(hdr.data() + 0x3ADU, 1U);             // data_file_count = 1
+
+    constexpr std::size_t k_logical_bytes = k_num_pages * k_page;
+    std::vector<std::uint8_t> logical(k_logical_bytes, 0U);
+    constexpr std::string_view k_gdfx_magic = "MICROSOFT*XBOX*MEDIA";
+    std::memcpy(logical.data() + 0x0000U, k_gdfx_magic.data(), k_gdfx_magic.size());
+    WriteLE32(logical.data() + 20U, 129U);
+    WriteLE32(logical.data() + 24U, 2048U);
+    std::memcpy(logical.data() + 0x7ECU, k_gdfx_magic.data(), k_gdfx_magic.size());
+
+    const std::string fname = "tu_ok.txt";
+    const std::string fdata = "SVOD_2X_BIAS_OK";
+    std::vector<std::uint8_t> root_dir;
+    (void)AppendGdfxEntry(root_dir, 0U, 0U, 130U, static_cast<std::uint32_t>(fdata.size()), 0x80U,
+                          fname);
+    root_dir.resize(2048U, 0xFFU);
+    std::memcpy(logical.data() + (1U * 2048U), root_dir.data(), root_dir.size());
+    std::memcpy(logical.data() + (2U * 2048U), fdata.data(), fdata.size());
+
+    const auto last_loc =
+        XContentContainerDevice::LogicalOffsetToPhysical((k_num_pages - 1ULL) * k_page);
+    std::vector<std::uint8_t> phys(last_loc.file_offset + k_page, 0U);
+    for (std::uint64_t blk = 0U; blk < k_num_pages; ++blk) {
+      const auto loc = XContentContainerDevice::LogicalOffsetToPhysical(blk * k_page);
+      std::memcpy(phys.data() + loc.file_offset, logical.data() + (blk * k_page), k_page);
+    }
+    WriteBE64(hdr.data() + 0x3B1U, phys.size());
+    write_bin_file(svod_hdr, hdr);
+    write_bin_file(svod_data_dir / "Data0000", phys);
+
+    XContentContainerDevice svod("svod2x:", svod_hdr);
+    REQUIRE(svod.Mount() == VfsStatus::kSuccess);
+    CHECK(svod.header_info().sector_bias == 128U);
+    VfsEntry* entry = svod.ResolvePath("tu_ok.txt");
+    REQUIRE(entry != nullptr);
+    std::vector<std::byte> payload;
+    REQUIRE(entry->ReadAll(&payload) == VfsStatus::kSuccess);
+    CHECK(BytesToString(payload) == fdata);
+  }
+
+  // 2. [P1-VFS-03] STFS container with total_allocated_blocks=10 (<=170, 1 hash level) AND
+  //    total_unallocated_blocks=500 (sum=510 > 170!), read_only_format=false (shift=1),
+  //    root_active_index=true (active L0 hash table at backing block 1!).
+  {
+    const std::filesystem::path stfs_path = tmp.path() / "unalloc_con.bin";
+    constexpr std::uint64_t k_base_off = 0xA000ULL;
+    std::vector<std::uint8_t> pkg(k_base_off + (4U * 0x1000U), 0U);
+    WriteBE32(pkg.data() + 0x000U, 0x434F4E20U);  // "CON "
+    WriteBE32(pkg.data() + 0x340U, 0xA000U);
+    WriteBE32(pkg.data() + 0x344U, 0x00000001U);
+    WriteBE32(pkg.data() + 0x3A9U, 0U);
+    pkg[0x379U + 0U] = 0x24U;
+    pkg[0x379U + 2U] = 0x02U;  // read_only=0 (shift=1), root_active_index=1
+    WriteLE16(pkg.data() + 0x379U + 3U, 1U);
+    pkg[0x379U + 5U] = 0U;
+    WriteBE32(pkg.data() + 0x379U + 28U, 10U);
+    WriteBE32(pkg.data() + 0x379U + 32U, 500U);
+
+    const std::size_t l0_active_off = k_base_off + 0x1000U;
+    pkg[l0_active_off + (0U * 24U) + 20U] = 0x80U;
+    pkg[l0_active_off + (0U * 24U) + 21U] = 0xFFU;
+    pkg[l0_active_off + (0U * 24U) + 22U] = 0xFFU;
+    pkg[l0_active_off + (0U * 24U) + 23U] = 0xFFU;
+    pkg[l0_active_off + (1U * 24U) + 20U] = 0x80U;
+    pkg[l0_active_off + (1U * 24U) + 21U] = 0xFFU;
+    pkg[l0_active_off + (1U * 24U) + 22U] = 0xFFU;
+    pkg[l0_active_off + (1U * 24U) + 23U] = 0xFFU;
+
+    const std::size_t ft_off = k_base_off + 0x2000U;
+    const std::string name = "save.bin";
+    const std::string body = "STFS_1LEVEL_WITH_UNALLOCATED_OK";
+    std::memcpy(pkg.data() + ft_off, name.data(), name.size());
+    pkg[ft_off + 0x28U] = static_cast<std::uint8_t>(name.size());
+    pkg[ft_off + 0x29U] = 1U;
+    pkg[ft_off + 0x2CU] = 1U;
+    pkg[ft_off + 0x2FU] = 1U;
+    WriteBE16(pkg.data() + ft_off + 0x32U, 0xFFFFU);
+    WriteBE32(pkg.data() + ft_off + 0x34U, static_cast<std::uint32_t>(body.size()));
+
+    std::memcpy(pkg.data() + k_base_off + 0x3000U, body.data(), body.size());
+    write_bin_file(stfs_path, pkg);
+
+    StfsContainerDevice stfs("stfs_unalloc:", stfs_path);
+    REQUIRE(stfs.Mount() == VfsStatus::kSuccess);
+    VfsEntry* ent = stfs.ResolvePath("save.bin");
+    REQUIRE(ent != nullptr);
+    std::vector<std::byte> out;
+    REQUIRE(ent->ReadAll(&out) == VfsStatus::kSuccess);
+    CHECK(BytesToString(out) == body);
+  }
+
+  // 3. [P1-VFS-04] OverlayDevice forwards 2048 B DVD sector geometry from base layer AND
+  //    OverlayEntry::size() / timestamps() dynamically track backing HostPathEntry updates.
+  {
+    const std::filesystem::path iso_path = tmp.path() / "base_disc.iso";
+    const std::filesystem::path tu_dir = tmp.path() / "tu_upper";
+    std::filesystem::create_directories(tu_dir);
+    write_text_file(tu_dir / "patch.cfg", "V1");
+
+    std::vector<std::uint8_t> iso(40U * 2048U, 0U);
+    constexpr std::string_view k_magic = "MICROSOFT*XBOX*MEDIA";
+    std::memcpy(iso.data() + (32U * 2048U), k_magic.data(), k_magic.size());
+    WriteLE32(iso.data() + (32U * 2048U) + 20U, 33U);
+    WriteLE32(iso.data() + (32U * 2048U) + 24U, 2048U);
+    std::memcpy(iso.data() + (32U * 2048U) + 0x7ECU, k_magic.data(), k_magic.size());
+    const std::string disc_file = "disc.bin";
+    const std::size_t r_off = 33U * 2048U;
+    WriteLE32(iso.data() + r_off + 4U, 34U);
+    WriteLE32(iso.data() + r_off + 8U, 4U);
+    iso[r_off + 12U] = 0x80U;
+    iso[r_off + 13U] = static_cast<std::uint8_t>(disc_file.size());
+    std::memcpy(iso.data() + r_off + 14U, disc_file.data(), disc_file.size());
+    std::memcpy(iso.data() + (34U * 2048U), "DISC", 4U);
+    write_bin_file(iso_path, iso);
+
+    auto base_disc = std::make_shared<DiscImageDevice>("disc:", iso_path);
+    auto upper_tu = std::make_shared<HostPathDevice>("tu:", tu_dir, /*read_only=*/false);
+    REQUIRE(base_disc->Mount() == VfsStatus::kSuccess);
+    REQUIRE(upper_tu->Mount() == VfsStatus::kSuccess);
+    CHECK(base_disc->bytes_per_sector() == 2048U);
+    CHECK(upper_tu->bytes_per_sector() == 4096U);
+
+    OverlayDevice overlay("game:", {upper_tu, base_disc});
+    REQUIRE(overlay.Mount() == VfsStatus::kSuccess);
+    CHECK(overlay.bytes_per_sector() == 2048U);
+    CHECK(overlay.sectors_per_allocation_unit() == base_disc->sectors_per_allocation_unit());
+    CHECK(overlay.total_allocation_units() == base_disc->total_allocation_units());
+    CHECK(overlay.available_allocation_units() == base_disc->available_allocation_units());
+
+    VfsEntry* ov_ent = overlay.ResolvePath("patch.cfg");
+    REQUIRE(ov_ent != nullptr);
+    CHECK(ov_ent->size() == 2U);
+
+    std::unique_ptr<VfsFile> wf;
+    VfsEntry* backing_ent = upper_tu->ResolvePath("patch.cfg");
+    REQUIRE(backing_ent != nullptr);
+    REQUIRE(backing_ent->Open(VfsFileAccess::kReadWrite, &wf) == VfsStatus::kSuccess);
+    const std::string grown = "UPDATED_OVERLAY_PAYLOAD_12345";
+    std::size_t nw = 0U;
+    REQUIRE(wf->WriteSync(std::as_bytes(std::span<const char>(grown.data(), grown.size())), 0U,
+                          &nw) == VfsStatus::kSuccess);
+    wf->Close();
+    CHECK(ov_ent->size() == grown.size());
+    CHECK(ov_ent->timestamps().write_timestamp == backing_ent->timestamps().write_timestamp);
+  }
 }
 
 }  // namespace xello::vfs::testing

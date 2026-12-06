@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <ctime>
 #include <fcntl.h>
+#include <limits>
 #include <span>
 #include <string>
 #include <string_view>
@@ -253,13 +254,39 @@ class UniqueFd {
   int fd_ = -1;
 };
 
-// Stateless 64-bit pread wrapper handling EINTR and short reads.
+[[nodiscard]] inline bool IsValidVfsEntryName(std::string_view name) noexcept {
+  if (name.empty() || name == "." || name == "..") {
+    return false;
+  }
+  for (const char ch : name) {
+    if (ch == '/' || ch == '\\' || ch == '\0') {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Stateless 64-bit pread wrapper handling EINTR, short reads, and off_t overflow.
 [[nodiscard]] inline bool PreadLoop(int fd, std::uint64_t offset, std::span<std::byte> dest,
                                     std::size_t* out_bytes_read) noexcept {
+  constexpr auto k_max_off = static_cast<std::uint64_t>(std::numeric_limits<off_t>::max());
   std::size_t total = 0U;
+  if (offset > k_max_off) {
+    if (out_bytes_read != nullptr) {
+      *out_bytes_read = 0U;
+    }
+    return false;
+  }
   while (total < dest.size()) {
-    const ssize_t n =
-        ::pread(fd, dest.data() + total, dest.size() - total, static_cast<off_t>(offset + total));
+    const std::uint64_t total_u64 = static_cast<std::uint64_t>(total);
+    if (total_u64 > (k_max_off - offset)) {
+      if (out_bytes_read != nullptr) {
+        *out_bytes_read = total;
+      }
+      return false;
+    }
+    const ssize_t n = ::pread(fd, dest.data() + total, dest.size() - total,
+                              static_cast<off_t>(offset + total_u64));
     if (n < 0) {
       if (errno == EINTR) {
         continue;
@@ -288,10 +315,24 @@ class UniqueFd {
 
 [[nodiscard]] inline bool PwriteLoop(int fd, std::uint64_t offset, std::span<const std::byte> src,
                                      std::size_t* out_bytes_written) noexcept {
+  constexpr auto k_max_off = static_cast<std::uint64_t>(std::numeric_limits<off_t>::max());
   std::size_t total = 0U;
+  if (offset > k_max_off) {
+    if (out_bytes_written != nullptr) {
+      *out_bytes_written = 0U;
+    }
+    return false;
+  }
   while (total < src.size()) {
-    const ssize_t n =
-        ::pwrite(fd, src.data() + total, src.size() - total, static_cast<off_t>(offset + total));
+    const std::uint64_t total_u64 = static_cast<std::uint64_t>(total);
+    if (total_u64 > (k_max_off - offset)) {
+      if (out_bytes_written != nullptr) {
+        *out_bytes_written = total;
+      }
+      return false;
+    }
+    const ssize_t n = ::pwrite(fd, src.data() + total, src.size() - total,
+                               static_cast<off_t>(offset + total_u64));
     if (n < 0) {
       if (errno == EINTR) {
         continue;

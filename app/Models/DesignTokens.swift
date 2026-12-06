@@ -64,6 +64,9 @@ nonisolated enum AccessibilityID {
   static let settingsAudioMuteToggle = "settings.audioMuteToggle"
   static let settingsRumbleToggle = "settings.rumbleToggle"
   static let settingsTestRumbleButton = "settings.testRumbleButton"
+  static let settingsLeftDeadzoneSlider = "settings.leftDeadzoneSlider"
+  static let settingsRightDeadzoneSlider = "settings.rightDeadzoneSlider"
+  static let settingsTriggerThresholdSlider = "settings.triggerThresholdSlider"
 
   static func settingsTestRumbleButton(slot: Int) -> String {
     slot == 0 ? settingsTestRumbleButton : "\(settingsTestRumbleButton).\(slot)"

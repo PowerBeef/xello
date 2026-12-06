@@ -67,6 +67,7 @@ class MacInputSystem final : public IInputSystem {
   void Shutdown() override;
 
   InputResult GetState(std::uint32_t user_index, XInputState* out_state) override;
+  InputResult GetRawState(std::uint32_t user_index, XInputState* out_state) override;
   InputResult SetState(std::uint32_t user_index, const XInputVibration& vibration) override;
   InputResult GetCapabilities(std::uint32_t user_index, std::uint32_t flags,
                               XInputCapabilities* out_caps) override;

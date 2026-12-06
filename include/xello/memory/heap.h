@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace xello::memory {
@@ -88,7 +89,7 @@ class VirtualHeap final : public Heap {
   VirtualHeap(std::uint32_t heap_base, std::uint32_t heap_size, std::uint32_t page_size,
               std::uint8_t* virtual_membase, ShadowPageTable* shadow_table, bool scribble_heap,
               bool protect_zero = false);
-  ~VirtualHeap() override = default;
+  ~VirtualHeap() override;
 
   [[nodiscard]] HeapType Type() const noexcept override { return HeapType::kVirtual; }
   [[nodiscard]] std::uint32_t HeapBase() const noexcept override { return heap_base_; }
@@ -114,6 +115,23 @@ class VirtualHeap final : public Heap {
   void SetScribbleHeap(bool enabled) noexcept;
   [[nodiscard]] bool IsScribbleHeapEnabled() const noexcept;
 
+  // [P1-MEM-06]: Sets or clears 4 KiB PAGE_GUARD on allocated pages and syncs 16 KiB host page
+  // VM_PROT_NONE intersection + permanently-RW alias for valid sibling 4 KiB sub-pages.
+  bool SetGuardPage(std::uint32_t guest_address, std::uint32_t size, bool guard);
+
+  // Atomically clears a one-shot 4 KiB PAGE_GUARD flag at `guest_address` (excluding permanent
+  // protect_zero page 0 with kNoAccess) and restores 16 KiB host protections if unguarded.
+  bool ConsumeGuardPage(std::uint32_t guest_address);
+
+  // Thread-safe access to bytes inside 16 KiB host pages restricted to VM_PROT_NONE by a sibling
+  // guarded 4 KiB sub-page, using the permanently-RW Mach VM alias with zero TOCTOU race.
+  [[nodiscard]] bool ReadGuardedBytes(std::uint32_t guest_address, void* dst,
+                                      std::size_t size) const noexcept;
+  [[nodiscard]] bool WriteGuardedBytes(std::uint32_t guest_address, const void* src,
+                                       std::size_t size) noexcept;
+  [[nodiscard]] bool FillGuardedBytes(std::uint32_t guest_address, std::uint8_t value,
+                                      std::size_t size) noexcept;
+
  private:
   struct AllocationRecord {
     std::uint32_t first_page = 0U;
@@ -130,6 +148,9 @@ class VirtualHeap final : public Heap {
   void CommitAllocationLocked(std::uint32_t first_page, std::uint32_t page_count, PageAccess access,
                               bool zero_or_scribble);
   void SyncHostProtectionRangeLocked(std::uint32_t guest_start, std::uint32_t byte_size) noexcept;
+  [[nodiscard]] std::uint8_t* EnsureGuardedHostAliasLocked(
+      std::uint32_t host_page_16k_index) noexcept;
+  void ReleaseGuardedHostAliasLocked(std::uint32_t host_page_16k_index) noexcept;
 
   std::uint32_t heap_base_ = 0U;
   std::uint32_t heap_size_ = 0U;
@@ -145,6 +166,9 @@ class VirtualHeap final : public Heap {
   mutable std::mutex mutex_;
   std::vector<std::uint64_t> allocated_bitmap_;
   std::map<std::uint32_t, AllocationRecord> allocations_;
+  // Permanently-RW 16 KiB Mach VM aliases for 16 KiB host pages restricted to VM_PROT_NONE by a
+  // guarded 4 KiB sub-page (keyed by guest_addr >> host_page_shift_16k).
+  std::unordered_map<std::uint32_t, std::uint8_t*> guarded_host_aliases_;
   std::uint32_t allocated_pages_ = 0U;
   std::uint32_t next_search_page_ = 0U;
 };

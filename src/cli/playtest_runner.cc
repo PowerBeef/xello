@@ -3,15 +3,22 @@
 
 #include "playtest_runner.h"
 
+#include "xello/base/cvar.h"
 #include "xello/base/logging.h"
 #include "xello/base/profiling.h"
 #include "xello/gpu/metal4/metal4_context.h"
+#include "xello/kernel/xex_headers.h"
 #include "xello/runtime/playtest_harness.h"
 #include "xello/runtime/title_profile.h"
+#include "xello/vfs/stfs_container_device.h"
 #include "xello/vfs/virtual_file_system.h"
+#include "xello/vfs/xcontent_device.h"
+
+#include "cli_internal.h"
 
 #include <algorithm>
 #include <cctype>
+#include <cstddef>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -29,28 +36,6 @@ namespace {
 
 namespace fs = std::filesystem;
 
-[[nodiscard]] std::string ToLowerAscii(std::string_view input) {
-  std::string out;
-  out.reserve(input.size());
-  for (const unsigned char ch : input) {
-    out.push_back(static_cast<char>(std::tolower(ch)));
-  }
-  return out;
-}
-
-[[nodiscard]] bool EqualsIgnoreCaseAscii(std::string_view lhs, std::string_view rhs) noexcept {
-  if (lhs.size() != rhs.size()) {
-    return false;
-  }
-  for (std::size_t i = 0U; i < lhs.size(); ++i) {
-    if (std::tolower(static_cast<unsigned char>(lhs[i])) !=
-        std::tolower(static_cast<unsigned char>(rhs[i]))) {
-      return false;
-    }
-  }
-  return true;
-}
-
 [[nodiscard]] std::string SanitizeDirToken(std::string_view raw) {
   std::string out;
   out.reserve(raw.size());
@@ -64,68 +49,66 @@ namespace fs = std::filesystem;
   return out.empty() ? std::string("title") : out;
 }
 
-[[nodiscard]] std::string JsonEscape(std::string_view text) {
-  std::string out;
-  out.reserve(text.size() + 8U);
-  for (const unsigned char ch : text) {
-    switch (ch) {
-      case '\"':
-        out += "\\\"";
-        break;
-      case '\\':
-        out += "\\\\";
-        break;
-      case '\n':
-        out += "\\n";
-        break;
-      case '\r':
-        out += "\\r";
-        break;
-      case '\t':
-        out += "\\t";
-        break;
-      default:
-        out.push_back(static_cast<char>(ch));
-        break;
-    }
-  }
-  return out;
-}
-
-[[nodiscard]] bool IsSupportedGameDirectory(const fs::path& dir) {
+// Fast read-only probe extracting a package's 32-bit Xbox 360 Title ID without booting guest code,
+// so `--games-dir` & `--title` runs can auto-discover `tests/playtest/reference_specs/<ID>.toml`.
+[[nodiscard]] std::uint32_t ProbePackageTitleId(const fs::path& target_path) {
   std::error_code ec;
-  const std::string name_lower = ToLowerAscii(dir.filename().string());
-  if (name_lower.ends_with(".data")) {
-    return false;
-  }
-  for (const auto& entry : fs::directory_iterator(dir, ec)) {
-    if (ec) {
-      break;
+  if (fs::is_regular_file(target_path, ec) &&
+      ToLowerAscii(target_path.extension().string()) == ".xex") {
+    std::ifstream in(target_path, std::ios::in | std::ios::binary);
+    if (in.is_open()) {
+      constexpr std::size_t k_max_probe_bytes = 256U * 1024U;
+      std::vector<std::byte> buf(k_max_probe_bytes);
+      in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+      const auto n = static_cast<std::size_t>(in.gcount());
+      buf.resize(n);
+      xello::kernel::Xex2ParsedHeaders hdrs{};
+      if (xello::kernel::ParseXex2Headers(buf, &hdrs) == xello::kernel::XexLoadStatus::kSuccess &&
+          hdrs.execution_info.has_value() && hdrs.execution_info->title_id != 0U) {
+        return hdrs.execution_info->title_id;
+      }
     }
-    if (entry.is_regular_file(ec)) {
-      const std::string fname = ToLowerAscii(entry.path().filename().string());
-      if (fname == "default.xex" || fname.ends_with(".xex")) {
-        return true;
+    return 0U;
+  }
+
+  xello::vfs::VirtualFileSystem vfs;
+  const xello::vfs::AutoMountResult mount =
+      vfs.AutoMountPackage(target_path, xello::vfs::kCdromDevicePath, /*host_dir_read_only=*/true);
+  if (mount.status != xello::vfs::VfsStatus::kSuccess || mount.device == nullptr) {
+    return 0U;
+  }
+
+  std::uint32_t container_tid = 0U;
+  if (const auto* stfs = dynamic_cast<const xello::vfs::StfsContainerDevice*>(mount.device)) {
+    container_tid = stfs->header_info().title_id;
+  } else if (const auto* svod =
+                 dynamic_cast<const xello::vfs::XContentContainerDevice*>(mount.device)) {
+    container_tid = svod->header_info().title_id;
+  }
+
+  const std::string xex_vfs = FindPrimaryXexVfsPath(vfs, mount.device);
+  if (!xex_vfs.empty()) {
+    std::unique_ptr<xello::vfs::VfsFile> file;
+    if (vfs.OpenFile(xex_vfs, xello::vfs::VfsFileAccess::kReadOnly, &file) ==
+            xello::vfs::VfsStatus::kSuccess &&
+        file != nullptr && file->entry() != nullptr) {
+      constexpr std::size_t k_max_probe_bytes = 256U * 1024U;
+      const std::size_t to_read = static_cast<std::size_t>(
+          std::min<std::uint64_t>(file->entry()->size(), k_max_probe_bytes));
+      std::vector<std::byte> buf(to_read);
+      std::size_t bytes_read = 0U;
+      if (file->ReadSync(buf, 0U, &bytes_read) == xello::vfs::VfsStatus::kSuccess &&
+          bytes_read >= 24U) {
+        buf.resize(bytes_read);
+        xello::kernel::Xex2ParsedHeaders hdrs{};
+        if (xello::kernel::ParseXex2Headers(buf, &hdrs) == xello::kernel::XexLoadStatus::kSuccess &&
+            hdrs.execution_info.has_value() && hdrs.execution_info->title_id != 0U) {
+          return hdrs.execution_info->title_id;
+        }
       }
     }
   }
-  return false;
-}
-
-[[nodiscard]] bool WriteTextFile(const fs::path& path, const std::string& content) {
-  std::error_code ec;
-  if (path.has_parent_path()) {
-    fs::create_directories(path.parent_path(), ec);
-    if (ec) {
-      return false;
-    }
-  }
-  std::ofstream out(path, std::ios::out | std::ios::binary | std::ios::trunc);
-  if (!out.is_open()) {
-    return false;
-  }
-  out.write(content.data(), static_cast<std::streamsize>(content.size()));
-  return out.good();
+  return container_tid;
 }
 
 void PrintPlaytestSummary(std::string_view label, const xello::runtime::PlaytestReport& rep) {
@@ -197,6 +180,15 @@ void PrintPlaytestSummary(std::string_view label, const xello::runtime::Playtest
               << std::setprecision(1) << rep.diagnostics.stall_since_ms << " ms)";
   }
   std::cout << "\n";
+  std::cout << "      Audio:   backend="
+            << (rep.audio_backend_name.empty() ? "unspecified" : rep.audio_backend_name)
+            << " | underruns=" << rep.telemetry.audio_underruns
+            << " | frames_sub=" << std::max(rep.telemetry.audio_frames, rep.boot.audio_frames)
+            << " | xma_active=" << rep.telemetry.xma_contexts_active
+            << " (muted=" << rep.telemetry.xma_muted_contexts << ")\n";
+  if (rep.playable_rubric.has_value()) {
+    std::cout << "      Rubric:  " << rep.playable_rubric->summary << "\n";
+  }
   if (!rep.report_json_path.empty()) {
     std::cout << "      Report:  " << rep.report_json_path << "\n";
   }
@@ -256,6 +248,16 @@ int RunPlaytestStage(const PlaytestCliOptions& options) {
 
   xello::runtime::EmulatorConfig emu_cfg = options.base_emu_config;
   emu_cfg.enable_vblank_thread = true;
+
+  if (EqualsIgnoreCaseAscii(options.audio_backend, "null")) {
+    emu_cfg.audio_backend = xello::runtime::AudioBackendKind::kNull;
+  } else if (EqualsIgnoreCaseAscii(options.audio_backend, "auhal")) {
+    emu_cfg.audio_backend = xello::runtime::AudioBackendKind::kAuhal;
+  } else {
+    std::cerr << "playtest: invalid --audio backend '" << options.audio_backend
+              << "' (supported: auhal, null)\n";
+    return 1;
+  }
 
   if (EqualsIgnoreCaseAscii(options.gpu_backend, "null")) {
     emu_cfg.gpu_backend = xello::runtime::GpuBackendKind::kNull;
@@ -357,13 +359,18 @@ int RunPlaytestStage(const PlaytestCliOptions& options) {
     emu_cfg.dlc_dir = *discovered_dlc_dir;
   }
 
+  const bool apu_muted =
+      xello::base::CVarRegistry::Instance().Get<bool>("apu.mute").value_or(false);
   std::cout << "Xello Phase 9 Deterministic Playtest & Visual/Perf Harness (stage=playtest, "
                "script="
             << script.name << ", titles=" << targets.size() << ", gpu="
             << ((emu_cfg.gpu_backend == xello::runtime::GpuBackendKind::kMetal4) ? "metal4"
                                                                                  : "null")
-            << ", max_ms=" << effective_max_ms << (options.ab_tier_a ? ", ab_tier_a=1" : "")
-            << ")\n";
+            << ", audio="
+            << ((emu_cfg.audio_backend == xello::runtime::AudioBackendKind::kAuhal) ? "auhal"
+                                                                                    : "null")
+            << (apu_muted ? " [muted]" : "") << ", max_ms=" << effective_max_ms
+            << (options.ab_tier_a ? ", ab_tier_a=1" : "") << ")\n";
 
   std::vector<xello::runtime::PlaytestReport> reports;
   reports.reserve(targets.size());
@@ -372,9 +379,13 @@ int RunPlaytestStage(const PlaytestCliOptions& options) {
   const bool single_explicit_dir =
       (targets.size() == 1U) && options.output_dir_explicit && options.title_path.has_value();
 
+  const bool enforce_15min_soak =
+      EqualsIgnoreCaseAscii(script.name, "playable_soak") || (script.default_max_ms >= 900000U);
+
   for (const fs::path& target : targets) {
     xello::runtime::PlaytestRunConfig run_cfg{};
     run_cfg.max_ms = effective_max_ms;
+    run_cfg.min_soak_duration_ms = enforce_15min_soak ? 900000.0 : 0.0;
     run_cfg.capture_gputrace_on_error = options.capture_gputrace_on_error;
     run_cfg.require_live_metal4 = (emu_cfg.gpu_backend == xello::runtime::GpuBackendKind::kMetal4);
     if (options.golden_dir.has_value()) {
@@ -385,6 +396,18 @@ int RunPlaytestStage(const PlaytestCliOptions& options) {
     }
     if (ref_spec.has_value()) {
       run_cfg.reference_spec = *ref_spec;
+    } else {
+      const std::uint32_t probed_tid = ProbePackageTitleId(target);
+      if (probed_tid != 0U) {
+        if (auto auto_spec =
+                xello::runtime::PlaytestHarness::AutoDiscoverReferenceSpecForTitle(probed_tid);
+            auto_spec.has_value()) {
+          std::cout << "  [ref-spec] Auto-discovered " << auto_spec->source_path.filename().string()
+                    << " for " << target.filename().string() << " ("
+                    << xello::runtime::TitleProfile::FormatTitleId(probed_tid) << ")\n";
+          run_cfg.reference_spec = std::move(*auto_spec);
+        }
+      }
     }
     run_cfg.output_dir = single_explicit_dir
                              ? options.output_dir
@@ -394,6 +417,28 @@ int RunPlaytestStage(const PlaytestCliOptions& options) {
         options.ab_tier_a
             ? xello::runtime::PlaytestHarness::RunTitleAbTierA(target, emu_cfg, script, run_cfg)
             : xello::runtime::PlaytestHarness::RunTitle(target, emu_cfg, script, run_cfg);
+
+    // Fallback reference-spec discovery if Title ID only became known at boot/relaunch time.
+    if (!run_cfg.reference_spec.has_value() && rep.title_id != 0U) {
+      if (auto late_spec =
+              xello::runtime::PlaytestHarness::AutoDiscoverReferenceSpecForTitle(rep.title_id);
+          late_spec.has_value()) {
+        if (rep.title_name.empty()) {
+          rep.title_name = late_spec->title_name;
+        }
+        rep.reference_spec_active = true;
+        xello::runtime::PlayableRubricConfig rubric_cfg =
+            xello::runtime::PlayableRubricConfig::FromReferenceSpec(*late_spec,
+                                                                    run_cfg.min_soak_duration_ms);
+        rubric_cfg.allow_missing_reference_baselines = run_cfg.allow_missing_reference_baselines;
+        rep.playable_rubric =
+            xello::runtime::PlaytestHarness::EvaluatePlayableRubric(rep, rubric_cfg);
+        if (!rep.report_json_path.empty()) {
+          (void)xello::runtime::PlaytestHarness::WriteReportJson(rep, rep.report_json_path);
+        }
+      }
+    }
+
     if (run_cfg.require_live_metal4 && (rep.boot.stop_reason == "metal4_gpu_unavailable" ||
                                         !EqualsIgnoreCaseAscii(rep.gpu.backend_name, "metal4"))) {
       std::cerr << "playtest: Metal4GraphicsSystem failed to initialize for '"
@@ -402,6 +447,19 @@ int RunPlaytestStage(const PlaytestCliOptions& options) {
       any_failure = true;
     }
     PrintPlaytestSummary(target.filename().string(), rep);
+
+    // Rotation-persistent Playable certification receipt ([P1-QA-02]): preserve auditable proof
+    // across <= 12-game local SSD rotations.
+    if (rep.playable_rubric.has_value() && rep.playable_rubric->playable && rep.title_id != 0U) {
+      fs::path receipt_path;
+      const std::string title_hint =
+          !rep.title_name.empty() ? rep.title_name : target.stem().string();
+      if (xello::runtime::PlaytestHarness::WriteCertificationReceipt(
+              rep, options.certifications_dir, &receipt_path, title_hint)) {
+        std::cout << "      Cert:    " << receipt_path.string() << " (PLAYABLE certified)\n";
+      }
+    }
+
     if (!rep.passed) {
       any_failure = true;
     }
@@ -434,6 +492,15 @@ int RunPlaytestStage(const PlaytestCliOptions& options) {
          << R"(      "title_id": ")" << xello::runtime::TitleProfile::FormatTitleId(r.title_id)
          << "\",\n"
          << R"(      "passed": )" << (r.passed ? "true" : "false") << ",\n"
+         << R"(      "audio_backend": ")" << JsonEscape(r.audio_backend_name) << "\",\n"
+         << R"(      "playable_rubric_passed": )"
+         << ((r.playable_rubric.has_value() && r.playable_rubric->playable) ? "true" : "false")
+         << ",\n"
+         << R"(      "reference_baselines_missing": )"
+         << ((r.playable_rubric.has_value() && r.playable_rubric->reference_baselines_missing)
+                 ? "true"
+                 : "false")
+         << ",\n"
          << R"(      "terminated_by_max_ms_cap": )"
          << (r.terminated_by_max_ms_cap ? "true" : "false") << ",\n"
          << R"(      "compatibility_tier": ")"

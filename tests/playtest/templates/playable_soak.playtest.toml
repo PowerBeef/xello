@@ -264,11 +264,11 @@ max_hitches_100ms = 0
 max_audio_underruns = 0
 
 # Stage 5: Playable Soak Checkpoint A (~5 min sustained multi-zone streaming & save pulse)
+# Wall-clock driven (no 30-FPS wait_swaps cap) so 60-FPS titles run the full 15-minute soak.
 [[steps]]
 action = "wait"
 label = "playable_soak_interval_5min"
 duration_ms = 240000
-wait_swaps = 7200
 
 [[steps]]
 action = "analog"
@@ -326,7 +326,6 @@ max_rss_slope_mib_per_min = 8.0
 action = "wait"
 label = "playable_soak_interval_10min"
 duration_ms = 290000
-wait_swaps = 8700
 
 [[steps]]
 action = "analog"
@@ -377,7 +376,6 @@ max_rss_slope_mib_per_min = 5.0
 action = "wait"
 label = "playable_soak_interval_15min"
 duration_ms = 290000
-wait_swaps = 8700
 
 [[steps]]
 action = "release"
@@ -407,3 +405,10 @@ max_rss_mib = 3584.0
 max_hitches_100ms = 0
 max_audio_underruns = 0
 max_rss_slope_mib_per_min = 5.0
+
+# Tail wall-clock hold (bounded by default_max_ms = 900000) so fast 60-FPS titles whose Stages 1-4
+# boot/menu transitions finish early still sustain the full >= 900,000 ms (15.0 min) soak floor.
+[[steps]]
+action = "wait"
+label = "playable_soak_15min_tail_hold"
+duration_ms = 90000

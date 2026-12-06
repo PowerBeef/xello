@@ -1,13 +1,18 @@
 // Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 //
-// Default local signing ("Sign to Run Locally") so clean checkouts build
-// without requiring a personal Apple Team ID in version control.
+// Default local signing ("Sign to Run Locally") so clean checkouts build and
+// launch without requiring a personal Apple Team ID in version control.
+// Per ADR-4 ("-" only non-HR Debug), ad-hoc signing defaults to
+// ENABLE_HARDENED_RUNTIME = NO so dyld does not reject @rpath LGPL-2.1 dylibs
+// under Library Validation (CS_LV) when no Team ID is present.
 // Developers with a local Apple Development certificate can override
-// DEVELOPMENT_TEAM and CODE_SIGN_IDENTITY in the gitignored
-// build/LocalSigning.xcconfig (matching ADR-4 Hardened Runtime signing).
+// DEVELOPMENT_TEAM, CODE_SIGN_IDENTITY, and ENABLE_HARDENED_RUNTIME = YES in
+// the gitignored build/LocalSigning.xcconfig (Release always forces
+// ENABLE_HARDENED_RUNTIME = YES via project.yml).
 
 CODE_SIGN_STYLE = Automatic
 CODE_SIGN_IDENTITY = -
+ENABLE_HARDENED_RUNTIME = NO
 
 #include? "../build/LocalSigning.xcconfig"

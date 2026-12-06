@@ -16,6 +16,7 @@
 #include "xello/gpu/common/registers.h"
 #include "xello/gpu/ucode/module_info.h"
 #include "xello/gpu/ucode/msl4_emitter.h"
+#include "xello/memory/dirty_tracker.h"
 #include "xello/memory/memory.h"
 #include "xello/memory/mmio.h"
 #include "xello/memory/module_info.h"
@@ -167,13 +168,10 @@ constexpr std::uint32_t k_d1mode_vblank_status_bit = 0x1U;
   }
 }
 
-[[nodiscard]] std::array<float, 4U> UnpackClearColorArray(std::uint32_t rb_clear_color) noexcept {
-  return {
-      static_cast<float>((rb_clear_color >> 0U) & 0xFFU) / 255.0F,
-      static_cast<float>((rb_clear_color >> 8U) & 0xFFU) / 255.0F,
-      static_cast<float>((rb_clear_color >> 16U) & 0xFFU) / 255.0F,
-      static_cast<float>((rb_clear_color >> 24U) & 0xFFU) / 255.0F,
-  };
+[[nodiscard]] std::array<float, 4U> UnpackClearColorArray(
+    ColorRenderTargetFormat fmt, std::uint32_t rb_clear_color,
+    std::uint32_t rb_clear_color_hi) noexcept {
+  return UnpackEdramClearColor(fmt, rb_clear_color, rb_clear_color_hi);
 }
 
 struct DualSourceBlendAnalysis {
@@ -1679,6 +1677,59 @@ struct Metal4GraphicsSystem::Impl {
   std::vector<std::uint32_t> converted_indices_scratch;
   std::vector<RectListSynthesisRecord> rect_records_scratch;
 
+  // Sprint #13 P0-GPU-01: Dirty-page-tracked byte-swapped DMA index buffer cache.
+  // Prevents big-endian retail DMA index buffers (k8in16/k8in32) and promoted 16-bit strip
+  // buffers from exhausting the per-frame constant ring. Validated via Memory::DirtyTracker
+  // (DirtyConsumer::kIndexBufferCache) + hardware FEAT_CRC32 for false-sharing elimination.
+  struct DmaIndexCacheKey {
+    std::uint32_t phys_addr = 0U;
+    std::uint32_t byte_size = 0U;
+    std::uint8_t index_type = 0U;
+    std::uint8_t endian = 0U;
+    std::uint8_t promote_strip = 0U;
+    std::uint8_t reserved = 0U;
+
+    [[nodiscard]] bool operator==(const DmaIndexCacheKey&) const noexcept = default;
+  };
+
+  struct DmaIndexCacheKeyHash {
+    [[nodiscard]] std::size_t operator()(const DmaIndexCacheKey& k) const noexcept {
+      std::uint64_t h = (static_cast<std::uint64_t>(k.phys_addr) << 32ULL) |
+                        static_cast<std::uint64_t>(k.byte_size);
+      const std::uint64_t meta = static_cast<std::uint64_t>(k.index_type) |
+                                 (static_cast<std::uint64_t>(k.endian) << 8ULL) |
+                                 (static_cast<std::uint64_t>(k.promote_strip) << 16ULL);
+      h ^= meta * 0x9E3779B97F4A7C15ULL;
+      h ^= h >> 30U;
+      h *= 0xBF58476D1CE4E5B9ULL;
+      h ^= h >> 27U;
+      h *= 0x94D049BB133111EBULL;
+      h ^= h >> 31U;
+      return static_cast<std::size_t>(h);
+    }
+  };
+
+  struct DmaIndexCacheEntry {
+    id<MTLBuffer> buffer = nil;
+    std::uint64_t gpu_address = 0U;
+    std::size_t alloc_bytes = 0U;
+    std::uint32_t first_page = 0U;
+    std::uint32_t last_page = 0U;
+    std::uint32_t hash_start = 0U;
+    std::uint32_t hash_len = 0U;
+    std::uint64_t validated_epoch_sum = 0U;
+    std::uint32_t content_crc32 = 0U;
+    std::uint64_t last_used_fence = 0U;
+    std::uint64_t lru_seq = 0U;
+  };
+
+  static constexpr std::size_t k_dma_index_cache_max_bytes = 64ULL * 1024ULL * 1024ULL;
+  static constexpr std::size_t k_dma_index_cache_max_entries = 2048U;
+  std::vector<std::uint32_t> index_page_epochs;
+  std::unordered_map<DmaIndexCacheKey, DmaIndexCacheEntry, DmaIndexCacheKeyHash> dma_index_cache;
+  std::size_t dma_index_cache_bytes = 0U;
+  std::uint64_t index_cache_lru_seq = 0U;
+
   bool state_force_rebind = true;
   bool pipeline_dirty = true;
   std::uint64_t last_seen_spec_gen = 0U;
@@ -1748,6 +1799,10 @@ struct Metal4GraphicsSystem::Impl {
   std::atomic<std::uint64_t> zpd_zero_draw_skips{0U};
   std::atomic<std::uint64_t> front_and_back_culled_draws{0U};
   std::atomic<std::uint64_t> strip_index_promotions{0U};
+  std::atomic<std::uint64_t> constant_ring_flushes{0U};
+  std::atomic<std::uint64_t> constant_ring_drops{0U};
+  std::atomic<std::uint64_t> index_cache_hits{0U};
+  std::atomic<std::uint64_t> index_cache_misses{0U};
   std::atomic<std::uint64_t> shader_loads{0U};
   std::atomic<std::uint64_t> tier_a_passes{0U};
   std::atomic<std::uint64_t> tier_b_passes{0U};
@@ -2909,7 +2964,8 @@ struct Metal4GraphicsSystem::Impl {
     const bool height_tile_aligned = ((eff_edram_h % tile_h_px) == 0U);
     const EdramTileTracker& tracker = edram_manager.tier_policy().tile_tracker();
 
-    const auto fallback_clear_rgba = UnpackClearColorArray(regs.rb_clear_color());
+    const std::uint32_t reg_clear_lo = regs.rb_clear_color();
+    const std::uint32_t reg_clear_hi = regs.Read(Register::kRbColorClearHi);
     std::uint32_t pass_max_edram_h = eff_edram_h;
     active_pass_color_bases.fill(0U);
     for (std::uint32_t i = 0U; i < 4U; ++i) {
@@ -2920,7 +2976,8 @@ struct Metal4GraphicsSystem::Impl {
       const RbColorInfo ci = regs.rb_color_info(i);
       bool should_clear = false;
       bool color_already_in_rov = false;
-      std::array<float, 4U> clear_rgba = fallback_clear_rgba;
+      std::array<float, 4U> clear_rgba =
+          UnpackClearColorArray(ci.color_format(), reg_clear_lo, reg_clear_hi);
       if (const auto cit = pending_color_clears.find(ci.color_base());
           cit != pending_color_clears.end()) {
         should_clear = true;
@@ -3097,14 +3154,14 @@ struct Metal4GraphicsSystem::Impl {
     barrier_tracker.BeginEncoder(EncoderDomain::kRender);
     if (active_pass_is_rov) {
       active_render_encoder.label = @"Xello-TierB-ROV-TranslatedPass";
-      const BarrierRecord edram_barrier = barrier_tracker.PlanReadBarrier(
-          ResourceDomain::kEdramBuffer, GpuStage::kFragment, /*aliased_read=*/true);
-      EmitBarrierOnEncoder(active_render_encoder, edram_barrier);
+      (void)EmitReadBarriersOnEncoder(active_render_encoder, &barrier_tracker,
+                                      ResourceDomain::kEdramBuffer, GpuStage::kFragment,
+                                      /*aliased_read=*/true);
     } else {
       color_texture = GetEdramActiveColorTexture(edram_manager, 0U);
-      const BarrierRecord rt_barrier = barrier_tracker.PlanReadBarrier(
-          ResourceDomain::kRenderTarget, GpuStage::kFragment, /*aliased_read=*/true);
-      EmitBarrierOnEncoder(active_render_encoder, rt_barrier);
+      (void)EmitReadBarriersOnEncoder(active_render_encoder, &barrier_tracker,
+                                      ResourceDomain::kRenderTarget, GpuStage::kFragment,
+                                      /*aliased_read=*/true);
     }
 
     // Emit any pending consumer barriers if prior compute/blit wrote to guest RAM or textures.
@@ -3443,6 +3500,308 @@ struct Metal4GraphicsSystem::Impl {
     return true;
   }
 
+  // Sprint #13 P0-GPU-01: Flush the active frame slot and cleanly restore render encoder, textures,
+  // PSO (re-validating rov_edram_mode / rasterization_enabled / depth_only_pass against the new
+  // pass), constant banks, dynamic state, and visibility mode after constant ring exhaustion.
+  bool FlushAndRestoreOnDrawStateLocked(RegisterFile& regs, const DrawCallInfo& info,
+                                        bool pure_vs_memexport, bool raster_enabled,
+                                        EdramMode edram_mode) {
+    constant_ring_flushes.fetch_add(1U, std::memory_order_relaxed);
+    (void)FlushFrameLocked(/*perform_readback=*/false, /*wait_for_gpu=*/false);
+    if (!EnsureFrameActiveLocked()) {
+      return false;
+    }
+    if ((active_vs_texture_mask | active_ps_texture_mask) != 0U) {
+      BindTexturesBeforeRenderPassLocked(regs);
+    }
+    const bool retry_encoder_ready =
+        pure_vs_memexport ? EnsureAttachmentlessMemexportEncoderLocked()
+                          : EnsureRenderEncoderLocked(regs, /*force_tier_a=*/false,
+                                                      FastClearRemapMode::kNone, &info);
+    if (!retry_encoder_ready) {
+      return false;
+    }
+    (void)EmitReadBarriersOnEncoder(active_render_encoder, &barrier_tracker,
+                                    ResourceDomain::kGuestRam,
+                                    GpuStage::kVertex | GpuStage::kFragment);
+    if (argument_tables_dirty) {
+      [active_render_encoder setArgumentTable:context.impl()->vertex_argument_table
+                                     atStages:MTLRenderStageVertex];
+      [active_render_encoder setArgumentTable:context.impl()->fragment_argument_table
+                                     atStages:MTLRenderStageFragment];
+      argument_tables_dirty = false;
+    }
+
+    const bool want_rov = raster_enabled && active_pass_is_rov;
+    const bool depth_only = (edram_mode == EdramMode::kDepthOnly);
+    if (last_pipeline_handle == 0U || last_pipeline_key.rov_edram_mode != want_rov ||
+        last_pipeline_key.rasterization_enabled != raster_enabled ||
+        last_pipeline_key.depth_only_pass != depth_only) {
+      const RenderPipelineKey retry_key =
+          BuildRenderPipelineKeyLocked(regs, raster_enabled, want_rov);
+      const RenderPipelineLookupResult pso_res =
+          pipeline_cache.GetOrCreateRenderPipeline(retry_key);
+      if (!pso_res.ok) {
+        return false;
+      }
+      last_pipeline_handle = pso_res.pipeline_handle;
+      last_pipeline_key = retry_key;
+      last_seen_spec_gen = pipeline_cache.SpecializationGeneration();
+      pipeline_dirty = false;
+    }
+
+    regs.MarkAllDirty();
+    const std::uint32_t retry_dirty = regs.ConsumeDirtyFlags();
+    if (active_vs_rgb_vfetch_count != 0U) {
+      BindRgbVFetchTextureBuffersLocked(regs, &info);
+    }
+    if (!UploadDirtyConstantsLocked(regs, retry_dirty, info.base_vertex)) {
+      return false;
+    }
+    id<MTLRenderPipelineState> pso =
+        LookupPipelineStateObject(pipeline_cache, last_pipeline_handle);
+    if (pso == nil) {
+      return false;
+    }
+    [active_render_encoder setRenderPipelineState:pso];
+    last_bound_pso = pso;
+    ApplyDynamicRenderStateLocked(regs, retry_dirty);
+    state_force_rebind = false;
+    SyncVisibilityResultModeLocked(regs);
+    return true;
+  }
+
+  // Sprint #13 P0-GPU-01: Dirty-page-tracked byte-swapped DMA index buffer cache lookup/upload.
+  // Returns a resident GPU address valid for the active command buffer, or 0 if uncacheable
+  // (caller falls back to constant-ring staging with flush-and-retry).
+  [[nodiscard]] std::uint64_t ResolveCachedDmaIndexBufferLocked(const DrawCallInfo& info,
+                                                                bool is_u32,
+                                                                bool promote_u16_strip_to_u32,
+                                                                std::size_t out_bytes) {
+    if (info.index_source != IndexSource::kDma || info.index_count == 0U || out_bytes == 0U ||
+        memory == nullptr || !memory->IsInitialized() || context.impl() == nullptr ||
+        context.impl()->device == nil) {
+      return 0U;
+    }
+    const std::size_t aligned_out_bytes =
+        xello::base::AlignUp(out_bytes, static_cast<std::size_t>(16U));
+    if (aligned_out_bytes > k_dma_index_cache_max_bytes) {
+      return 0U;
+    }
+
+    const std::uint32_t masked_phys =
+        info.index_buffer_phys_addr & xello::memory::physical_address_mask;
+    const std::size_t guest_elem_bytes = is_u32 ? 4U : 2U;
+    const std::uint64_t guest_bytes_64 =
+        static_cast<std::uint64_t>(info.index_count) * guest_elem_bytes;
+    if (guest_bytes_64 == 0U ||
+        static_cast<std::uint64_t>(masked_phys) >= xello::memory::physical_ram_size) {
+      return 0U;
+    }
+    const std::uint32_t guest_bytes = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(guest_bytes_64, xello::memory::physical_ram_size - masked_phys));
+
+    // Pitfall #28: 16-bit k8in32/k16in32 swaps halfwords across 32-bit word boundaries, so dirty
+    // tracking & CRC32 hashing cover the enclosing 4-byte-aligned physical byte span.
+    const std::uint32_t hash_start = masked_phys & ~3U;
+    const std::uint64_t hash_end_64 = std::min<std::uint64_t>(
+        xello::base::AlignUp(static_cast<std::uint64_t>(masked_phys) + guest_bytes, 4ULL),
+        xello::memory::physical_ram_size);
+    if (hash_end_64 <= hash_start) {
+      return 0U;
+    }
+    const auto hash_len = static_cast<std::uint32_t>(hash_end_64 - hash_start);
+    const std::uint32_t first_page = hash_start >> xello::memory::DirtyTracker::page_shift;
+    const std::uint32_t last_page =
+        (hash_start + hash_len - 1U) >> xello::memory::DirtyTracker::page_shift;
+
+    if (index_page_epochs.size() != xello::memory::DirtyTracker::page_count) {
+      index_page_epochs.assign(xello::memory::DirtyTracker::page_count, 0U);
+    }
+
+    // Consume DirtyConsumer::kIndexBufferCache bits BEFORE reading/hashing guest RAM (acq_rel).
+    (void)memory->dirty_tracker().ConsumeDirtyPagesInRange(
+        hash_start, hash_len, [&](std::uint32_t page) noexcept { ++index_page_epochs[page]; },
+        xello::memory::DirtyConsumer::kIndexBufferCache);
+
+    std::uint64_t epoch_sum = 0U;
+    for (std::uint32_t p = first_page; p <= last_page; ++p) {
+      epoch_sum += static_cast<std::uint64_t>(index_page_epochs[p]);
+    }
+
+    const DmaIndexCacheKey key{
+        .phys_addr = masked_phys,
+        .byte_size = guest_bytes,
+        .index_type = static_cast<std::uint8_t>(info.index_format),
+        .endian = static_cast<std::uint8_t>(info.index_endian),
+        .promote_strip = static_cast<std::uint8_t>(promote_u16_strip_to_u32 ? 1U : 0U),
+        .reserved = 0U,
+    };
+
+    const auto fill_swapped_indices = [&](void* dst_ptr) noexcept {
+      const std::uint8_t* guest_ram_base = memory->physical_ram_backing_rw();
+      if (promote_u16_strip_to_u32) {
+        auto* dst = static_cast<std::uint32_t*>(dst_ptr);
+        for (std::uint32_t i = 0U; i < info.index_count; ++i) {
+          dst[i] = static_cast<std::uint32_t>(FetchGuestIndex16(
+              guest_ram_base, xello::memory::physical_ram_size, masked_phys, i, info.index_endian));
+        }
+      } else if (is_u32) {
+        auto* dst = static_cast<std::uint32_t*>(dst_ptr);
+        for (std::uint32_t i = 0U; i < info.index_count; ++i) {
+          dst[i] = FetchGuestIndex32(guest_ram_base, xello::memory::physical_ram_size, masked_phys,
+                                     i, info.index_endian);
+        }
+      } else {
+        auto* dst = static_cast<std::uint16_t*>(dst_ptr);
+        for (std::uint32_t i = 0U; i < info.index_count; ++i) {
+          dst[i] = FetchGuestIndex16(guest_ram_base, xello::memory::physical_ram_size, masked_phys,
+                                     i, info.index_endian);
+        }
+      }
+    };
+
+    const std::uint64_t cur_fence = context.NextCommitFenceValue();
+    const auto it = dma_index_cache.find(key);
+    if (it != dma_index_cache.end()) {
+      DmaIndexCacheEntry& entry = it->second;
+      if (entry.validated_epoch_sum == epoch_sum) {
+        entry.last_used_fence = cur_fence;
+        entry.lru_seq = ++index_cache_lru_seq;
+        index_cache_hits.fetch_add(1U, std::memory_order_relaxed);
+        return entry.gpu_address;
+      }
+
+      const std::uint32_t new_crc = xello::memory::DirtyTracker::HashBytes(
+          memory->physical_ram_backing_rw() + hash_start, hash_len);
+      entry.validated_epoch_sum = epoch_sum;
+      if (new_crc == entry.content_crc32) {
+        // False sharing on a 4 KiB physical page: exact index bytes unchanged.
+        entry.last_used_fence = cur_fence;
+        entry.lru_seq = ++index_cache_lru_seq;
+        index_cache_hits.fetch_add(1U, std::memory_order_relaxed);
+        return entry.gpu_address;
+      }
+
+      // Actual index data mutation: avoid overwriting a buffer still referenced by in-flight GPU.
+      const std::uint64_t completed_fence = context.CompletedFenceValue();
+      if (entry.buffer == nil || entry.alloc_bytes < aligned_out_bytes ||
+          entry.last_used_fence > completed_fence) {
+        if (entry.buffer != nil) {
+          context.impl()->RetireAllocation(entry.buffer, entry.last_used_fence);
+          dma_index_cache_bytes = (dma_index_cache_bytes >= entry.alloc_bytes)
+                                      ? (dma_index_cache_bytes - entry.alloc_bytes)
+                                      : 0U;
+          entry.buffer = nil;
+          entry.gpu_address = 0U;
+          entry.alloc_bytes = 0U;
+        }
+        @autoreleasepool {
+          const MTLResourceOptions opts =
+              MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
+          id<MTLBuffer> new_buf = [context.impl()->device newBufferWithLength:aligned_out_bytes
+                                                                      options:opts];
+          if (new_buf == nil) {
+            dma_index_cache.erase(it);
+            return 0U;
+          }
+          new_buf.label = @"Xello-DmaIndexCacheBuffer";
+          (void)context.impl()->AddResidentAllocation(new_buf);
+          entry.buffer = new_buf;
+          entry.gpu_address = static_cast<std::uint64_t>(new_buf.gpuAddress);
+          entry.alloc_bytes = aligned_out_bytes;
+          dma_index_cache_bytes += aligned_out_bytes;
+        }
+      }
+      fill_swapped_indices([entry.buffer contents]);
+      entry.content_crc32 = new_crc;
+      entry.last_used_fence = cur_fence;
+      entry.lru_seq = ++index_cache_lru_seq;
+      index_cache_misses.fetch_add(1U, std::memory_order_relaxed);
+      return entry.gpu_address;
+    }
+
+    // Cache miss: enforce 64 MiB / 2048-entry LRU cap before allocating.
+    const std::uint64_t completed_fence = context.CompletedFenceValue();
+    while (!dma_index_cache.empty() &&
+           (dma_index_cache_bytes + aligned_out_bytes > k_dma_index_cache_max_bytes ||
+            dma_index_cache.size() >= k_dma_index_cache_max_entries)) {
+      auto victim = dma_index_cache.end();
+      auto fallback_victim = dma_index_cache.end();
+      for (auto cit = dma_index_cache.begin(); cit != dma_index_cache.end(); ++cit) {
+        if (fallback_victim == dma_index_cache.end() ||
+            cit->second.lru_seq < fallback_victim->second.lru_seq) {
+          fallback_victim = cit;
+        }
+        if (cit->second.last_used_fence <= completed_fence) {
+          if (victim == dma_index_cache.end() || cit->second.lru_seq < victim->second.lru_seq) {
+            victim = cit;
+          }
+        }
+      }
+      if (victim == dma_index_cache.end()) {
+        victim = fallback_victim;
+      }
+      if (victim->second.buffer != nil) {
+        context.impl()->RetireAllocation(victim->second.buffer, victim->second.last_used_fence);
+      }
+      dma_index_cache_bytes = (dma_index_cache_bytes >= victim->second.alloc_bytes)
+                                  ? (dma_index_cache_bytes - victim->second.alloc_bytes)
+                                  : 0U;
+      dma_index_cache.erase(victim);
+    }
+
+    id<MTLBuffer> buf = nil;
+    @autoreleasepool {
+      const MTLResourceOptions opts =
+          MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
+      buf = [context.impl()->device newBufferWithLength:aligned_out_bytes options:opts];
+      if (buf == nil) {
+        return 0U;
+      }
+      buf.label = @"Xello-DmaIndexCacheBuffer";
+      (void)context.impl()->AddResidentAllocation(buf);
+    }
+
+    const std::uint32_t crc = xello::memory::DirtyTracker::HashBytes(
+        memory->physical_ram_backing_rw() + hash_start, hash_len);
+    fill_swapped_indices([buf contents]);
+
+    DmaIndexCacheEntry entry{};
+    entry.buffer = buf;
+    entry.gpu_address = static_cast<std::uint64_t>(buf.gpuAddress);
+    entry.alloc_bytes = aligned_out_bytes;
+    entry.first_page = first_page;
+    entry.last_page = last_page;
+    entry.hash_start = hash_start;
+    entry.hash_len = hash_len;
+    entry.validated_epoch_sum = epoch_sum;
+    entry.content_crc32 = crc;
+    entry.last_used_fence = cur_fence;
+    entry.lru_seq = ++index_cache_lru_seq;
+
+    const std::uint64_t gpu_addr = entry.gpu_address;
+    dma_index_cache.emplace(key, std::move(entry));
+    dma_index_cache_bytes += aligned_out_bytes;
+    index_cache_misses.fetch_add(1U, std::memory_order_relaxed);
+    return gpu_addr;
+  }
+
+  void ClearDmaIndexCacheLocked() {
+    if (context.impl() != nullptr) {
+      for (auto& [k, entry] : dma_index_cache) {
+        if (entry.buffer != nil) {
+          context.impl()->RetireAllocation(entry.buffer, entry.last_used_fence);
+          entry.buffer = nil;
+        }
+      }
+    }
+    dma_index_cache.clear();
+    dma_index_cache_bytes = 0U;
+    index_cache_lru_seq = 0U;
+    index_page_epochs.clear();
+  }
+
   // Helper shared by OnDraw and TryDispatchMeshOrTessDrawLocked so vertex and mesh draws build
   // identical RenderPipelineKey state (alpha-to-coverage, param_gen, verbatim RB_COLOR_MASK).
   [[nodiscard]] RenderPipelineKey BuildRenderPipelineKeyLocked(
@@ -3604,9 +3963,8 @@ struct Metal4GraphicsSystem::Impl {
       }
       enc.label = @"Xello-Present-MsaaResolve";
       barrier_tracker.BeginEncoder(EncoderDomain::kRender);
-      const BarrierRecord rb = barrier_tracker.PlanReadBarrier(ResourceDomain::kRenderTarget,
-                                                               GpuStage::kFragment, false);
-      EmitBarrierOnEncoder(enc, rb);
+      (void)EmitReadBarriersOnEncoder(enc, &barrier_tracker, ResourceDomain::kRenderTarget,
+                                      GpuStage::kFragment, /*aliased_read=*/false);
       barrier_tracker.RecordWrite(ResourceDomain::kRenderTarget, GpuStage::kFragment);
       [enc endEncoding];
       barrier_tracker.EndEncoder();
@@ -4409,8 +4767,7 @@ struct Metal4GraphicsSystem::Impl {
         barrier_tracker.BeginEncoder(EncoderDomain::kCompute);
         const ResourceDomain src_domain =
             used_frontbuffer ? ResourceDomain::kTextureCache : ResourceDomain::kRenderTarget;
-        const BarrierRecord rb = barrier_tracker.PlanReadBarrier(src_domain, GpuStage::kBlit);
-        EmitBarrierOnEncoder(comp_enc, rb);
+        (void)EmitReadBarriersOnEncoder(comp_enc, &barrier_tracker, src_domain, GpuStage::kBlit);
         [comp_enc copyFromTexture:src_1x
                       sourceSlice:0
                       sourceLevel:0
@@ -4792,9 +5149,7 @@ struct Metal4GraphicsSystem::Impl {
           const ResourceDomain src_domain = (used_frontbuffer && rb_src == src_1x)
                                                 ? ResourceDomain::kTextureCache
                                                 : ResourceDomain::kRenderTarget;
-          const BarrierRecord rb_barrier =
-              barrier_tracker.PlanReadBarrier(src_domain, GpuStage::kBlit);
-          EmitBarrierOnEncoder(comp_enc, rb_barrier);
+          (void)EmitReadBarriersOnEncoder(comp_enc, &barrier_tracker, src_domain, GpuStage::kBlit);
 
           [comp_enc copyFromTexture:rb_src
                            sourceSlice:0
@@ -5007,6 +5362,13 @@ struct Metal4GraphicsSystem::Impl {
       }
     }
 
+    if (active_render_encoder != nil &&
+        barrier_tracker.NeedsRenderEncoderSplitForRead(ResourceDomain::kGuestRam,
+                                                       GpuStage::kMesh | GpuStage::kFragment,
+                                                       /*aliased_read=*/false)) {
+      EndRenderEncoderLocked();
+    }
+
     if (!EnsureRenderEncoderLocked(regs, /*force_tier_a=*/false, fast_clear_remap, &info)) {
       return false;
     }
@@ -5036,13 +5398,20 @@ struct Metal4GraphicsSystem::Impl {
       BindRgbVFetchTextureBuffersLocked(regs, &info);
     }
 
-    if (!UploadDirtyConstantsLocked(regs, dirty_flags, info.base_vertex, fast_clear_remap)) {
+    const auto flush_and_restore_mesh_state = [&]() -> bool {
+      constant_ring_flushes.fetch_add(1U, std::memory_order_relaxed);
       (void)FlushFrameLocked(/*perform_readback=*/false, /*wait_for_gpu=*/false);
       if (!EnsureFrameActiveLocked()) {
         return false;
       }
       if ((active_vs_texture_mask | active_ps_texture_mask) != 0U) {
         BindTexturesBeforeRenderPassLocked(regs);
+      }
+      if (active_render_encoder != nil &&
+          barrier_tracker.NeedsRenderEncoderSplitForRead(ResourceDomain::kGuestRam,
+                                                         GpuStage::kMesh | GpuStage::kFragment,
+                                                         /*aliased_read=*/false)) {
+        EndRenderEncoderLocked();
       }
       if (!EnsureRenderEncoderLocked(regs, /*force_tier_a=*/false, fast_clear_remap, &info)) {
         return false;
@@ -5071,40 +5440,21 @@ struct Metal4GraphicsSystem::Impl {
         return false;
       }
       ApplyDynamicRenderStateLocked(regs, retry_dirty, fast_clear_remap);
+      return true;
+    };
+
+    if (!UploadDirtyConstantsLocked(regs, dirty_flags, info.base_vertex, fast_clear_remap)) {
+      if (!flush_and_restore_mesh_state()) {
+        constant_ring_drops.fetch_add(1U, std::memory_order_relaxed);
+        XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                       "TryDispatchGuestMeshDrawLocked: constant ring exhausted after flush");
+        return false;
+      }
     } else {
       ApplyDynamicRenderStateLocked(regs, dirty_flags, fast_clear_remap);
     }
 
     const bool is_immediate = (info.index_source == IndexSource::kImmediate);
-    std::uint64_t imm_indices_gpu_addr = (context.GuestRamGpuAddress() != 0U)
-                                             ? context.GuestRamGpuAddress()
-                                             : context.impl()->constant_ring_gpu_base;
-    if (is_immediate) {
-      const bool is_u32 = (info.index_format == IndexFormat::kInt32);
-      const std::size_t raw_bytes = static_cast<std::size_t>(info.index_count) * (is_u32 ? 4U : 2U);
-      const std::size_t staged_bytes =
-          xello::base::AlignUp(std::max<std::size_t>(raw_bytes, 4U), static_cast<std::size_t>(4U));
-      const ConstantRingSlice imm_slice = context.AllocateConstants(staged_bytes, 16U);
-      if (!imm_slice.valid()) {
-        return false;
-      }
-      std::memset(imm_slice.cpu_ptr, 0, staged_bytes);
-      if (is_u32) {
-        auto* dst = static_cast<std::uint32_t*>(imm_slice.cpu_ptr);
-        for (std::uint32_t i = 0U; i < info.index_count; ++i) {
-          const std::uint32_t raw = (i < info.inline_indices.size()) ? info.inline_indices[i] : 0U;
-          dst[i] = GpuEndianSwap32(raw, info.index_endian);
-        }
-      } else {
-        auto* dst = static_cast<std::uint16_t*>(imm_slice.cpu_ptr);
-        for (std::uint32_t i = 0U; i < info.index_count; ++i) {
-          dst[i] = FetchIndex16FromWords(info.inline_indices, i, info.index_endian);
-        }
-      }
-      imm_indices_gpu_addr = imm_slice.gpu_address;
-      indexed_draws_staged.fetch_add(1U, std::memory_order_relaxed);
-    }
-
     const std::array<float, 2U> pt_minmax =
         DecodeXenosPointMinMaxRegister(regs.Read(Register::kPaSuPointMinMax));
     ucode::XelloMeshDrawParamsLayout mparams{};
@@ -5134,16 +5484,64 @@ struct Metal4GraphicsSystem::Impl {
         static_cast<float>(std::max(1.0, last_mtl_viewport.height)),
     };
 
-    const ConstantRingSlice mp_slice =
-        context.AllocateConstants(sizeof(ucode::XelloMeshDrawParamsLayout), 256U);
-    if (!mp_slice.valid()) {
+    std::uint64_t imm_indices_gpu_addr = (context.GuestRamGpuAddress() != 0U)
+                                             ? context.GuestRamGpuAddress()
+                                             : context.impl()->constant_ring_gpu_base;
+    ConstantRingSlice mp_slice{};
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      ConstantRingSlice imm_slice{};
+      bool ok = true;
+      if (is_immediate) {
+        const bool is_u32 = (info.index_format == IndexFormat::kInt32);
+        const std::size_t raw_bytes =
+            static_cast<std::size_t>(info.index_count) * (is_u32 ? 4U : 2U);
+        const std::size_t staged_bytes = xello::base::AlignUp(std::max<std::size_t>(raw_bytes, 4U),
+                                                              static_cast<std::size_t>(4U));
+        imm_slice = context.AllocateConstants(staged_bytes, 16U);
+        if (!imm_slice.valid()) {
+          ok = false;
+        }
+      }
+      if (ok) {
+        mp_slice = context.AllocateConstants(sizeof(ucode::XelloMeshDrawParamsLayout), 256U);
+        if (!mp_slice.valid()) {
+          ok = false;
+        }
+      }
+      if (ok) {
+        if (is_immediate) {
+          const bool is_u32 = (info.index_format == IndexFormat::kInt32);
+          std::memset(imm_slice.cpu_ptr, 0, imm_slice.size_bytes);
+          if (is_u32) {
+            auto* dst = static_cast<std::uint32_t*>(imm_slice.cpu_ptr);
+            for (std::uint32_t i = 0U; i < info.index_count; ++i) {
+              const std::uint32_t raw =
+                  (i < info.inline_indices.size()) ? info.inline_indices[i] : 0U;
+              dst[i] = GpuEndianSwap32(raw, info.index_endian);
+            }
+          } else {
+            auto* dst = static_cast<std::uint16_t*>(imm_slice.cpu_ptr);
+            for (std::uint32_t i = 0U; i < info.index_count; ++i) {
+              dst[i] = FetchIndex16FromWords(info.inline_indices, i, info.index_endian);
+            }
+          }
+          imm_indices_gpu_addr = imm_slice.gpu_address;
+          indexed_draws_staged.fetch_add(1U, std::memory_order_relaxed);
+        }
+        std::memcpy(mp_slice.cpu_ptr, &mparams, sizeof(mparams));
+        break;
+      }
+      if (attempt == 0 && flush_and_restore_mesh_state()) {
+        continue;
+      }
+      constant_ring_drops.fetch_add(1U, std::memory_order_relaxed);
+      XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                     "TryDispatchGuestMeshDrawLocked: constant ring exhausted for mesh params");
       return false;
     }
-    std::memcpy(mp_slice.cpu_ptr, &mparams, sizeof(mparams));
 
-    const BarrierRecord ram_barrier =
-        barrier_tracker.PlanReadBarrier(ResourceDomain::kGuestRam, GpuStage::kMesh);
-    EmitBarrierOnEncoder(active_render_encoder, ram_barrier);
+    (void)EmitReadBarriersOnEncoder(active_render_encoder, &barrier_tracker,
+                                    ResourceDomain::kGuestRam, GpuStage::kMesh);
 
     id<MTL4ArgumentTable> mesh_tbl = context.impl()->vertex_argument_table;
     [mesh_tbl setAddress:mp_slice.gpu_address atIndex:ucode::mesh_draw_params_buffer_index];
@@ -5204,7 +5602,17 @@ struct Metal4GraphicsSystem::Impl {
     const bool adaptive_guest_factors = (tess_mode == TessellationMode::kAdaptive) &&
                                         info.is_indexed() &&
                                         (info.index_format == IndexFormat::kInt32);
-    const bool indexed_patch_ids = !adaptive_guest_factors && info.is_indexed();
+    // Authentic ATI Xenos R500 patch-indexing classification:
+    //   - Adaptive + 32-bit IB: IB carries per-patch float tessellation factors (not indices);
+    //     patch_index = patch_id + base_vertex.
+    //   - Explicit (major_mode == kExplicit): each patch consumes cp_per_patch control-point
+    //     indices (from IB when indexed, or sequential patch_id*cp+k when auto-indexed) in r[1].
+    //   - Implicit (major_mode == kImplicit): 1 patch per entry (index_count patches); when
+    //     indexed, IB[patch_id] supplies the patch index; QuadPatch passes (QUADID, patch_index).
+    const bool cp_indexed_patches =
+        !adaptive_guest_factors && (info.major_mode == MajorMode::kExplicit);
+    const bool indexed_patch_ids =
+        !adaptive_guest_factors && !cp_indexed_patches && info.is_indexed();
 
     std::uint64_t imm_gpu_addr = (context.GuestRamGpuAddress() != 0U)
                                      ? context.GuestRamGpuAddress()
@@ -5232,7 +5640,6 @@ struct Metal4GraphicsSystem::Impl {
         }
       }
       imm_gpu_addr = imm_slice.gpu_address;
-      indexed_draws_staged.fetch_add(1U, std::memory_order_relaxed);
     }
 
     std::uint32_t adaptive_stride_floats = 6U;
@@ -5254,7 +5661,8 @@ struct Metal4GraphicsSystem::Impl {
                ((info.index_format == IndexFormat::kInt32) ? ucode::tess_flag_index32 : 0U) |
                (adaptive_guest_factors ? ucode::tess_flag_adaptive_guest_factors : 0U) |
                (is_immediate ? ucode::tess_flag_immediate_data : 0U) |
-               (indexed_patch_ids ? ucode::tess_flag_patch_index_from_ib : 0U);
+               (indexed_patch_ids ? ucode::tess_flag_patch_index_from_ib : 0U) |
+               (cp_indexed_patches ? ucode::tess_flag_cp_indexed_patches : 0U);
     tp.index_base_bytes =
         is_immediate ? 0U : (info.index_buffer_phys_addr & xello::memory::physical_address_mask);
     tp.index_endian = is_immediate ? static_cast<std::uint32_t>(Endian::kNone)
@@ -5309,6 +5717,13 @@ struct Metal4GraphicsSystem::Impl {
       }
     }
 
+    if (active_render_encoder != nil &&
+        barrier_tracker.NeedsRenderEncoderSplitForRead(
+            ResourceDomain::kGuestRam, GpuStage::kObject | GpuStage::kMesh | GpuStage::kFragment,
+            /*aliased_read=*/false)) {
+      EndRenderEncoderLocked();
+    }
+
     if (!EnsureRenderEncoderLocked(regs, /*force_tier_a=*/false, FastClearRemapMode::kNone,
                                    &info)) {
       return false;
@@ -5342,7 +5757,8 @@ struct Metal4GraphicsSystem::Impl {
       BindRgbVFetchTextureBuffersLocked(regs, /*draw_info=*/nullptr);
     }
 
-    if (!UploadDirtyConstantsLocked(regs, dirty_flags, info.base_vertex)) {
+    const auto flush_and_restore_tess_mesh_state = [&]() -> bool {
+      constant_ring_flushes.fetch_add(1U, std::memory_order_relaxed);
       (void)FlushFrameLocked(/*perform_readback=*/false, /*wait_for_gpu=*/false);
       if (!EnsureFrameActiveLocked()) {
         return false;
@@ -5379,26 +5795,47 @@ struct Metal4GraphicsSystem::Impl {
         return false;
       }
       ApplyDynamicRenderStateLocked(regs, retry_dirty);
+      return true;
+    };
+
+    if (!UploadDirtyConstantsLocked(regs, dirty_flags, info.base_vertex)) {
+      if (!flush_and_restore_tess_mesh_state()) {
+        constant_ring_drops.fetch_add(1U, std::memory_order_relaxed);
+        XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                       "TryDispatchGuestTessMeshDrawLocked: constant ring exhausted after flush");
+        return false;
+      }
     } else {
       ApplyDynamicRenderStateLocked(regs, dirty_flags);
     }
 
     ucode::XelloTessDrawParamsLayout tp{};
     std::uint64_t imm_gpu_addr = 0U;
-    if (!BuildGuestTessDrawParamsLocked(info, tess_mode, eff_min, eff_max, patch_count, &tp,
-                                        &imm_gpu_addr)) {
+    ConstantRingSlice tp_slice{};
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      const bool built = BuildGuestTessDrawParamsLocked(info, tess_mode, eff_min, eff_max,
+                                                        patch_count, &tp, &imm_gpu_addr);
+      if (built) {
+        tp_slice = context.AllocateConstants(sizeof(ucode::XelloTessDrawParamsLayout), 256U);
+      }
+      if (built && tp_slice.valid()) {
+        if (info.index_source == IndexSource::kImmediate && info.index_count > 0U) {
+          indexed_draws_staged.fetch_add(1U, std::memory_order_relaxed);
+        }
+        std::memcpy(tp_slice.cpu_ptr, &tp, sizeof(tp));
+        break;
+      }
+      if (attempt == 0 && flush_and_restore_tess_mesh_state()) {
+        continue;
+      }
+      constant_ring_drops.fetch_add(1U, std::memory_order_relaxed);
+      XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                     "TryDispatchGuestTessMeshDrawLocked: constant ring exhausted for tess params");
       return false;
     }
-    const ConstantRingSlice tp_slice =
-        context.AllocateConstants(sizeof(ucode::XelloTessDrawParamsLayout), 256U);
-    if (!tp_slice.valid()) {
-      return false;
-    }
-    std::memcpy(tp_slice.cpu_ptr, &tp, sizeof(tp));
 
-    const BarrierRecord ram_barrier = barrier_tracker.PlanReadBarrier(
-        ResourceDomain::kGuestRam, GpuStage::kObject | GpuStage::kMesh);
-    EmitBarrierOnEncoder(active_render_encoder, ram_barrier);
+    (void)EmitReadBarriersOnEncoder(active_render_encoder, &barrier_tracker,
+                                    ResourceDomain::kGuestRam, GpuStage::kObject | GpuStage::kMesh);
 
     id<MTL4ArgumentTable> mesh_tbl = context.impl()->vertex_argument_table;
     [mesh_tbl setAddress:tp_slice.gpu_address atIndex:ucode::tess_draw_params_buffer_index];
@@ -5490,33 +5927,58 @@ struct Metal4GraphicsSystem::Impl {
 
     PopulateSystemConstants(regs, info.base_vertex, edram_rt_width, edram_rt_height,
                             GetConfiguredHalfPixelOffset(), &cached_sys_layout);
-    const ConstantRingSlice sys_slice =
-        context.AllocateConstants(sizeof(ucode::XelloSystemConstantsLayout), 256U);
     const auto vs_raw = regs.VsConstantsRaw();
-    const ConstantRingSlice vs_slice = context.AllocateConstants(vs_raw.size_bytes(), 256U);
     PackFetchConstants(regs, &cached_fetch_layout);
     PopulateMemExportStreamsLocked(regs, &cached_fetch_layout);
-    const ConstantRingSlice fetch_slice =
-        context.AllocateConstants(sizeof(ucode::XelloFetchConstantsLayout), 256U);
-    if (!sys_slice.valid() || !vs_slice.valid() || !fetch_slice.valid()) {
-      return false;
-    }
-    std::memcpy(sys_slice.cpu_ptr, &cached_sys_layout, sizeof(cached_sys_layout));
-    std::memcpy(vs_slice.cpu_ptr, vs_raw.data(), vs_raw.size_bytes());
-    std::memcpy(fetch_slice.cpu_ptr, &cached_fetch_layout, sizeof(cached_fetch_layout));
 
+    ConstantRingSlice sys_slice{};
+    ConstantRingSlice vs_slice{};
+    ConstantRingSlice fetch_slice{};
+    ConstantRingSlice tp_slice{};
     ucode::XelloTessDrawParamsLayout tp{};
     std::uint64_t imm_gpu_addr = 0U;
-    if (!BuildGuestTessDrawParamsLocked(info, tess_mode, eff_min, eff_max, patch_count, &tp,
-                                        &imm_gpu_addr)) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      sys_slice = context.AllocateConstants(sizeof(ucode::XelloSystemConstantsLayout), 256U);
+      vs_slice = context.AllocateConstants(vs_raw.size_bytes(), 256U);
+      fetch_slice = context.AllocateConstants(sizeof(ucode::XelloFetchConstantsLayout), 256U);
+      bool built = false;
+      if (sys_slice.valid() && vs_slice.valid() && fetch_slice.valid()) {
+        built = BuildGuestTessDrawParamsLocked(info, tess_mode, eff_min, eff_max, patch_count, &tp,
+                                               &imm_gpu_addr);
+        if (built) {
+          tp_slice = context.AllocateConstants(sizeof(ucode::XelloTessDrawParamsLayout), 256U);
+        }
+      }
+      if (sys_slice.valid() && vs_slice.valid() && fetch_slice.valid() && built &&
+          tp_slice.valid()) {
+        if (info.index_source == IndexSource::kImmediate && info.index_count > 0U) {
+          indexed_draws_staged.fetch_add(1U, std::memory_order_relaxed);
+        }
+        std::memcpy(sys_slice.cpu_ptr, &cached_sys_layout, sizeof(cached_sys_layout));
+        std::memcpy(vs_slice.cpu_ptr, vs_raw.data(), vs_raw.size_bytes());
+        std::memcpy(fetch_slice.cpu_ptr, &cached_fetch_layout, sizeof(cached_fetch_layout));
+        std::memcpy(tp_slice.cpu_ptr, &tp, sizeof(tp));
+        break;
+      }
+      if (attempt == 0) {
+        constant_ring_flushes.fetch_add(1U, std::memory_order_relaxed);
+        (void)FlushFrameLocked(/*perform_readback=*/false, /*wait_for_gpu=*/false);
+        if (EnsureFrameActiveLocked()) {
+          if (active_vs_texture_mask != 0U) {
+            BindTexturesBeforeRenderPassLocked(regs, /*also_bind_compute=*/true);
+          }
+          if (active_vs_rgb_vfetch_count != 0U) {
+            BindRgbVFetchTextureBuffersLocked(regs, /*draw_info=*/nullptr,
+                                              /*also_bind_compute=*/true);
+          }
+          continue;
+        }
+      }
+      constant_ring_drops.fetch_add(1U, std::memory_order_relaxed);
+      XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                     "TryDispatchGuestTessComputeDrawLocked: constant ring exhausted after flush");
       return false;
     }
-    const ConstantRingSlice tp_slice =
-        context.AllocateConstants(sizeof(ucode::XelloTessDrawParamsLayout), 256U);
-    if (!tp_slice.valid()) {
-      return false;
-    }
-    std::memcpy(tp_slice.cpu_ptr, &tp, sizeof(tp));
 
     const std::uint32_t max_segs = ComputeTessFactor(eff_max, tess_mode, eff_min, eff_max).segments;
     std::uint32_t max_verts_per_patch = max_segs + 1U;
@@ -5537,9 +5999,8 @@ struct Metal4GraphicsSystem::Impl {
     comp_enc.label = @"Xello-GuestTessComputeMemExport";
 
     barrier_tracker.BeginEncoder(EncoderDomain::kCompute);
-    const BarrierRecord read_bar = barrier_tracker.PlanReadBarrier(
-        ResourceDomain::kGuestRam, GpuStage::kDispatch, /*aliased_read=*/true);
-    EmitBarrierOnEncoder(comp_enc, read_bar);
+    (void)EmitReadBarriersOnEncoder(comp_enc, &barrier_tracker, ResourceDomain::kGuestRam,
+                                    GpuStage::kDispatch, /*aliased_read=*/true);
 
     id<MTL4ArgumentTable> comp_tbl = context.impl()->compute_argument_table;
     [comp_tbl setAddress:sys_slice.gpu_address atIndex:ucode::system_constants_buffer_index];
@@ -5619,8 +6080,14 @@ struct Metal4GraphicsSystem::Impl {
           (info.primitive_type == PrimitiveType::kQuadPatch)
               ? 4U
               : ((info.primitive_type == PrimitiveType::kLinePatch) ? 2U : 3U);
+      const bool adaptive_guest_factors = (tess_mode == TessellationMode::kAdaptive) &&
+                                          info.is_indexed() &&
+                                          (info.index_format == IndexFormat::kInt32);
+      const bool implicit_patch_count =
+          (info.major_mode == MajorMode::kImplicit) && !adaptive_guest_factors;
       const std::uint32_t patch_count =
-          std::max<std::uint32_t>(1U, info.index_count / cp_per_patch);
+          implicit_patch_count ? std::max<std::uint32_t>(1U, info.index_count)
+                               : std::max<std::uint32_t>(1U, info.index_count / cp_per_patch);
 
       const EdramMode edram_mode = regs.rb_mode_control().edram_mode();
       if (edram_mode == EdramMode::kNop) {
@@ -5703,6 +6170,13 @@ struct Metal4GraphicsSystem::Impl {
         BindTexturesBeforeRenderPassLocked(regs);
       }
 
+      if (active_render_encoder != nil &&
+          barrier_tracker.NeedsRenderEncoderSplitForRead(ResourceDomain::kGuestRam,
+                                                         GpuStage::kObject | GpuStage::kMesh,
+                                                         /*aliased_read=*/false)) {
+        EndRenderEncoderLocked();
+      }
+
       if (!EnsureRenderEncoderLocked(regs, /*force_tier_a=*/true)) {
         return true;
       }
@@ -5724,8 +6198,30 @@ struct Metal4GraphicsSystem::Impl {
             pipeline_cache, active_ps_hash, prog.param_gen(),
             static_cast<std::uint8_t>(regs.sq_context_misc().param_gen_pos()), interp_q.flat_mask,
             interp_q.centroid_mask);
-        if (guest_ps.valid && (guest_ps.interpolator_mask & ~0x000FU) == 0U &&
-            UploadDirtyConstantsLocked(regs, dirty, info.base_vertex)) {
+        if (guest_ps.valid && (guest_ps.interpolator_mask & ~0x000FU) == 0U) {
+          bool constants_ok = UploadDirtyConstantsLocked(regs, dirty, info.base_vertex);
+          if (!constants_ok) {
+            constant_ring_flushes.fetch_add(1U, std::memory_order_relaxed);
+            (void)FlushFrameLocked(/*perform_readback=*/false, /*wait_for_gpu=*/false);
+            if (EnsureFrameActiveLocked()) {
+              if (active_ps_texture_mask != 0U) {
+                BindTexturesBeforeRenderPassLocked(regs);
+              }
+              if (EnsureRenderEncoderLocked(regs, /*force_tier_a=*/true)) {
+                regs.MarkAllDirty();
+                const std::uint32_t retry_dirty = regs.ConsumeDirtyFlags();
+                ApplyDynamicRenderStateLocked(regs, retry_dirty);
+                constants_ok = UploadDirtyConstantsLocked(regs, retry_dirty, info.base_vertex);
+              }
+            }
+            if (!constants_ok) {
+              constant_ring_drops.fetch_add(1U, std::memory_order_relaxed);
+              XELLO_LOG_WARN(
+                  xello::base::LogCategory::kGpu,
+                  "TryDispatchMeshOrTessDrawLocked: constant ring exhausted for fallback guest PS");
+              return true;
+            }
+          }
           treq.target.guest_ps_hash = active_ps_hash;
           treq.target.guest_ps_library = (__bridge void*)guest_ps.library;
           treq.target.guest_ps_entry_name = guest_ps.entry_point_name.data();
@@ -5782,6 +6278,13 @@ struct Metal4GraphicsSystem::Impl {
     }
 
     if (is_rect_quad) {
+      if (active_render_encoder != nil &&
+          barrier_tracker.NeedsRenderEncoderSplitForRead(ResourceDomain::kGuestRam,
+                                                         GpuStage::kObject | GpuStage::kMesh,
+                                                         /*aliased_read=*/false)) {
+        EndRenderEncoderLocked();
+      }
+
       if (!EnsureRenderEncoderLocked(regs, /*force_tier_a=*/true)) {
         return false;
       }
@@ -6355,6 +6858,9 @@ bool Metal4GraphicsSystem::Initialize(xello::memory::Memory* memory) {
   Metal4ContextConfig ctx_cfg{};
   ctx_cfg.capture_frame = impl_->config.capture_frame;
   ctx_cfg.capture_output_path = impl_->config.capture_output_path;
+  if (impl_->config.constant_ring_bytes > 0U) {
+    ctx_cfg.constant_ring_bytes = impl_->config.constant_ring_bytes;
+  }
   if (!impl_->context.Initialize(memory, ctx_cfg)) {
     return false;
   }
@@ -6632,19 +7138,26 @@ void Metal4GraphicsSystem::Shutdown() {
           xello::base::LogCategory::kGpu,
           "Metal4GraphicsSystem::Shutdown UMA summary: mtlDeviceAlloc={} MiB, "
           "texCacheResident={} MiB (count={}, evictions={}, staging={} KiB), "
-          "edramPrivate={} MiB (surfaces={}, evictions={}), residencyCount={}",
+          "edramPrivate={} MiB (surfaces={}, evictions={}), "
+          "dmaIndexCache={} KiB (entries={}, hits={}, misses={}), "
+          "constRing(flushes={}, drops={}), residencyCount={}",
           mtl_alloc_mib, tc_stats.resident_bytes / (1024ULL * 1024ULL),
           tc_stats.cached_texture_count, tc_stats.lru_evictions,
           tc_stats.staging_buffer_bytes / 1024ULL,
           ed_stats.private_resident_bytes / (1024ULL * 1024ULL),
           ed_stats.private_color_allocations + ed_stats.private_depth_allocations,
-          ed_stats.surface_evictions,
+          ed_stats.surface_evictions, impl_->dma_index_cache_bytes / 1024ULL,
+          impl_->dma_index_cache.size(), impl_->index_cache_hits.load(std::memory_order_relaxed),
+          impl_->index_cache_misses.load(std::memory_order_relaxed),
+          impl_->constant_ring_flushes.load(std::memory_order_relaxed),
+          impl_->constant_ring_drops.load(std::memory_order_relaxed),
           impl_->context.impl() != nullptr
               ? impl_->context.impl()->stat_resident_allocations.load(std::memory_order_relaxed)
               : 0ULL);
     }
 
     @autoreleasepool {
+      impl_->ClearDmaIndexCacheLocked();
       impl_->depth_stencil_cache.clear();
       impl_->last_bound_pso = nil;
       impl_->last_guest_mesh_pso = nil;
@@ -7262,6 +7775,13 @@ void Metal4GraphicsSystem::OnDraw(const DrawCallInfo& info) {
       }
     }
 
+    if (impl_->active_render_encoder != nil &&
+        impl_->barrier_tracker.NeedsRenderEncoderSplitForRead(
+            ResourceDomain::kGuestRam, GpuStage::kVertex | GpuStage::kFragment,
+            /*aliased_read=*/false)) {
+      impl_->EndRenderEncoderLocked();
+    }
+
     const bool encoder_ready =
         pure_vs_memexport ? impl_->EnsureAttachmentlessMemexportEncoderLocked()
                           : impl_->EnsureRenderEncoderLocked(regs, /*force_tier_a=*/false,
@@ -7269,6 +7789,9 @@ void Metal4GraphicsSystem::OnDraw(const DrawCallInfo& info) {
     if (!encoder_ready) {
       return;
     }
+    (void)EmitReadBarriersOnEncoder(impl_->active_render_encoder, &impl_->barrier_tracker,
+                                    ResourceDomain::kGuestRam,
+                                    GpuStage::kVertex | GpuStage::kFragment);
 
     if (impl_->argument_tables_dirty) {
       [impl_->active_render_encoder setArgumentTable:impl_->context.impl()->vertex_argument_table
@@ -7333,42 +7856,21 @@ void Metal4GraphicsSystem::OnDraw(const DrawCallInfo& info) {
     // Upload dirty constant banks into the shared ring buffer (zero Obj-C allocations).
     if (!impl_->UploadDirtyConstantsLocked(regs, dirty_flags, info.base_vertex)) {
       // Ring slice exhausted mid-frame: flush and retry in the next frame slot cleanly.
-      (void)impl_->FlushFrameLocked(/*perform_readback=*/false, /*wait_for_gpu=*/false);
-      if (!impl_->EnsureFrameActiveLocked()) {
+      if (!impl_->FlushAndRestoreOnDrawStateLocked(regs, info, pure_vs_memexport, raster_enabled,
+                                                   edram_mode)) {
+        impl_->constant_ring_drops.fetch_add(1U, std::memory_order_relaxed);
+        XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                       "OnDraw: constant ring exhausted after flush during constant upload");
         return;
       }
-      if ((impl_->active_vs_texture_mask | impl_->active_ps_texture_mask) != 0U) {
-        impl_->BindTexturesBeforeRenderPassLocked(regs);
+    } else {
+      if (impl_->state_force_rebind || dirty_flags != 0U || impl_->depth_bounds_dirty ||
+          impl_->cached_vp_fast_clear_remap != FastClearRemapMode::kNone) {
+        impl_->ApplyDynamicRenderStateLocked(regs, dirty_flags);
       }
-      const bool retry_encoder_ready =
-          pure_vs_memexport ? impl_->EnsureAttachmentlessMemexportEncoderLocked()
-                            : impl_->EnsureRenderEncoderLocked(regs, /*force_tier_a=*/false,
-                                                               FastClearRemapMode::kNone, &info);
-      if (!retry_encoder_ready) {
-        return;
-      }
-      regs.MarkAllDirty();
-      const std::uint32_t retry_dirty = regs.ConsumeDirtyFlags();
-      if (impl_->active_vs_rgb_vfetch_count != 0U) {
-        impl_->BindRgbVFetchTextureBuffersLocked(regs, &info);
-      }
-      if (!impl_->UploadDirtyConstantsLocked(regs, retry_dirty, info.base_vertex)) {
-        return;
-      }
-      id<MTLRenderPipelineState> pso =
-          LookupPipelineStateObject(impl_->pipeline_cache, impl_->last_pipeline_handle);
-      if (pso == nil) {
-        return;
-      }
-      [impl_->active_render_encoder setRenderPipelineState:pso];
-      impl_->last_bound_pso = pso;
-      impl_->ApplyDynamicRenderStateLocked(regs, retry_dirty);
-    } else if (impl_->state_force_rebind || dirty_flags != 0U || impl_->depth_bounds_dirty ||
-               impl_->cached_vp_fast_clear_remap != FastClearRemapMode::kNone) {
-      impl_->ApplyDynamicRenderStateLocked(regs, dirty_flags);
+      impl_->state_force_rebind = false;
+      impl_->SyncVisibilityResultModeLocked(regs);
     }
-    impl_->state_force_rebind = false;
-    impl_->SyncVisibilityResultModeLocked(regs);
 
     // Check whether PrimitiveProcessor index rewriting is required (non-Metal topologies or custom
     // primitive restart index).
@@ -7434,9 +7936,19 @@ void Metal4GraphicsSystem::OnDraw(const DrawCallInfo& info) {
       }
 
       const std::size_t out_bytes = impl_->converted_indices_scratch.size() * sizeof(std::uint32_t);
-      const ConstantRingSlice idx_slice = impl_->context.AllocateConstants(out_bytes, 16U);
+      ConstantRingSlice idx_slice = impl_->context.AllocateConstants(out_bytes, 16U);
       if (!idx_slice.valid()) {
-        return;
+        if (impl_->FlushAndRestoreOnDrawStateLocked(regs, info, pure_vs_memexport, raster_enabled,
+                                                    edram_mode)) {
+          idx_slice = impl_->context.AllocateConstants(out_bytes, 16U);
+        }
+        if (!idx_slice.valid()) {
+          impl_->constant_ring_drops.fetch_add(1U, std::memory_order_relaxed);
+          XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                         "OnDraw: constant ring exhausted for converted index buffer ({} bytes)",
+                         out_bytes);
+          return;
+        }
       }
       std::memcpy(idx_slice.cpu_ptr, impl_->converted_indices_scratch.data(), out_bytes);
 
@@ -7498,64 +8010,87 @@ void Metal4GraphicsSystem::OnDraw(const DrawCallInfo& info) {
         index_gpu_addr = impl_->context.GuestRamGpuAddress() + info.index_buffer_phys_addr;
         impl_->indexed_draws_zero_copy.fetch_add(1U, std::memory_order_relaxed);
       } else {
-        // Endian-swapped DMA indices, promoted 16-bit strips, or inline immediate indices: stage in
-        // constant ring (0 allocs).
-        const ConstantRingSlice idx_slice = impl_->context.AllocateConstants(total_idx_bytes, 16U);
-        if (!idx_slice.valid()) {
-          return;
+        // Sprint #13 P0-GPU-01: Serve big-endian DMA index buffers (k8in16/k8in32) and promoted
+        // 16-bit DMA strips from the dirty-page-tracked DMA index buffer cache (zero constant-ring
+        // pressure!). Fall back to flush-and-retry constant-ring staging for immediate inline
+        // indices or uncacheable buffers.
+        if (info.index_source == IndexSource::kDma) {
+          index_gpu_addr = impl_->ResolveCachedDmaIndexBufferLocked(
+              info, is_u32, promote_u16_strip_to_u32, total_idx_bytes);
         }
-        if (promote_u16_strip_to_u32) {
-          auto* dst = static_cast<std::uint32_t*>(idx_slice.cpu_ptr);
-          if (info.index_source == IndexSource::kImmediate) {
-            for (std::uint32_t i = 0U; i < info.index_count; ++i) {
-              dst[i] = static_cast<std::uint32_t>(
-                  FetchIndex16FromWords(info.inline_indices, i, info.index_endian));
+        if (index_gpu_addr != 0U) {
+          if (promote_u16_strip_to_u32) {
+            impl_->strip_index_promotions.fetch_add(1U, std::memory_order_relaxed);
+          }
+          impl_->indexed_draws_staged.fetch_add(1U, std::memory_order_relaxed);
+        } else {
+          ConstantRingSlice idx_slice = impl_->context.AllocateConstants(total_idx_bytes, 16U);
+          if (!idx_slice.valid()) {
+            if (impl_->FlushAndRestoreOnDrawStateLocked(regs, info, pure_vs_memexport,
+                                                        raster_enabled, edram_mode)) {
+              idx_slice = impl_->context.AllocateConstants(total_idx_bytes, 16U);
+            }
+            if (!idx_slice.valid()) {
+              impl_->constant_ring_drops.fetch_add(1U, std::memory_order_relaxed);
+              XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                             "OnDraw: constant ring exhausted for staged index buffer ({} bytes)",
+                             total_idx_bytes);
+              return;
+            }
+          }
+          if (promote_u16_strip_to_u32) {
+            auto* dst = static_cast<std::uint32_t*>(idx_slice.cpu_ptr);
+            if (info.index_source == IndexSource::kImmediate) {
+              for (std::uint32_t i = 0U; i < info.index_count; ++i) {
+                dst[i] = static_cast<std::uint32_t>(
+                    FetchIndex16FromWords(info.inline_indices, i, info.index_endian));
+              }
+            } else if (impl_->memory != nullptr && impl_->memory->IsInitialized()) {
+              const std::uint32_t masked_phys =
+                  info.index_buffer_phys_addr & xello::memory::physical_address_mask;
+              const std::uint8_t* guest_ram_base = impl_->memory->physical_ram_backing_rw();
+              for (std::uint32_t i = 0U; i < info.index_count; ++i) {
+                dst[i] = static_cast<std::uint32_t>(
+                    FetchGuestIndex16(guest_ram_base, xello::memory::physical_ram_size, masked_phys,
+                                      i, info.index_endian));
+              }
+            }
+            impl_->strip_index_promotions.fetch_add(1U, std::memory_order_relaxed);
+          } else if (info.index_source == IndexSource::kImmediate) {
+            if (is_u32) {
+              auto* dst = static_cast<std::uint32_t*>(idx_slice.cpu_ptr);
+              for (std::uint32_t i = 0U; i < info.index_count; ++i) {
+                const std::uint32_t raw =
+                    (i < info.inline_indices.size()) ? info.inline_indices[i] : 0U;
+                dst[i] = GpuEndianSwap32(raw, info.index_endian);
+              }
+            } else {
+              auto* dst = static_cast<std::uint16_t*>(idx_slice.cpu_ptr);
+              for (std::uint32_t i = 0U; i < info.index_count; ++i) {
+                dst[i] = FetchIndex16FromWords(info.inline_indices, i, info.index_endian);
+              }
             }
           } else if (impl_->memory != nullptr && impl_->memory->IsInitialized()) {
             const std::uint32_t masked_phys =
                 info.index_buffer_phys_addr & xello::memory::physical_address_mask;
             const std::uint8_t* guest_ram_base = impl_->memory->physical_ram_backing_rw();
-            for (std::uint32_t i = 0U; i < info.index_count; ++i) {
-              dst[i] = static_cast<std::uint32_t>(
-                  FetchGuestIndex16(guest_ram_base, xello::memory::physical_ram_size, masked_phys,
-                                    i, info.index_endian));
+            if (is_u32) {
+              auto* dst = static_cast<std::uint32_t*>(idx_slice.cpu_ptr);
+              for (std::uint32_t i = 0U; i < info.index_count; ++i) {
+                dst[i] = FetchGuestIndex32(guest_ram_base, xello::memory::physical_ram_size,
+                                           masked_phys, i, info.index_endian);
+              }
+            } else {
+              auto* dst = static_cast<std::uint16_t*>(idx_slice.cpu_ptr);
+              for (std::uint32_t i = 0U; i < info.index_count; ++i) {
+                dst[i] = FetchGuestIndex16(guest_ram_base, xello::memory::physical_ram_size,
+                                           masked_phys, i, info.index_endian);
+              }
             }
           }
-          impl_->strip_index_promotions.fetch_add(1U, std::memory_order_relaxed);
-        } else if (info.index_source == IndexSource::kImmediate) {
-          if (is_u32) {
-            auto* dst = static_cast<std::uint32_t*>(idx_slice.cpu_ptr);
-            for (std::uint32_t i = 0U; i < info.index_count; ++i) {
-              const std::uint32_t raw =
-                  (i < info.inline_indices.size()) ? info.inline_indices[i] : 0U;
-              dst[i] = GpuEndianSwap32(raw, info.index_endian);
-            }
-          } else {
-            auto* dst = static_cast<std::uint16_t*>(idx_slice.cpu_ptr);
-            for (std::uint32_t i = 0U; i < info.index_count; ++i) {
-              dst[i] = FetchIndex16FromWords(info.inline_indices, i, info.index_endian);
-            }
-          }
-        } else if (impl_->memory != nullptr && impl_->memory->IsInitialized()) {
-          const std::uint32_t masked_phys =
-              info.index_buffer_phys_addr & xello::memory::physical_address_mask;
-          const std::uint8_t* guest_ram_base = impl_->memory->physical_ram_backing_rw();
-          if (is_u32) {
-            auto* dst = static_cast<std::uint32_t*>(idx_slice.cpu_ptr);
-            for (std::uint32_t i = 0U; i < info.index_count; ++i) {
-              dst[i] = FetchGuestIndex32(guest_ram_base, xello::memory::physical_ram_size,
-                                         masked_phys, i, info.index_endian);
-            }
-          } else {
-            auto* dst = static_cast<std::uint16_t*>(idx_slice.cpu_ptr);
-            for (std::uint32_t i = 0U; i < info.index_count; ++i) {
-              dst[i] = FetchGuestIndex16(guest_ram_base, xello::memory::physical_ram_size,
-                                         masked_phys, i, info.index_endian);
-            }
-          }
+          index_gpu_addr = idx_slice.gpu_address;
+          impl_->indexed_draws_staged.fetch_add(1U, std::memory_order_relaxed);
         }
-        index_gpu_addr = idx_slice.gpu_address;
-        impl_->indexed_draws_staged.fetch_add(1U, std::memory_order_relaxed);
       }
 
       // D3D9-GAP-02: Pass baseVertex:0 / vertexStart:0 because sys.vfetch_base_vertex applies
@@ -7724,13 +8259,28 @@ void Metal4GraphicsSystem::OnResolve(const ResolveInfo& info) {
 
     auto queue_color_clear = [&](bool already_in_rov, std::uint32_t eff_h) {
       impl_->pending_color_clears[info.source_color_info.color_base()] = Impl::PendingColorClear{
-          .rgba = UnpackClearColorArray(info.clear_color),
+          .rgba = UnpackClearColorArray(info.source_color_info.color_format(), info.clear_color,
+                                        info.clear_color_hi),
           .format = info.source_color_info.color_format(),
           .pitch_pixels = src_pitch,
           .height_pixels = std::max(1U, std::min(impl_->edram_rt_height, eff_h)),
           .msaa_samples = src_msaa,
           .already_in_rov = already_in_rov,
       };
+    };
+
+    auto is_full_depth_rect = [&](std::uint32_t rx, std::uint32_t ry, std::uint32_t rw,
+                                  std::uint32_t rh) noexcept -> bool {
+      if (rx != 0U || ry != 0U) {
+        return false;
+      }
+      const std::uint32_t depth_base = info.source_depth_info.depth_base();
+      const std::uint32_t live_h = impl_->edram_manager.LiveTierASurfaceHeight(
+          depth_base, /*is_depth=*/true, src_pitch, src_msaa);
+      const std::uint32_t target_w = std::min(src_pitch, impl_->edram_rt_width);
+      const std::uint32_t target_h =
+          (live_h != 0U) ? live_h : std::min(impl_->rt_height, impl_->edram_rt_height);
+      return (rw >= target_w) && (rh >= target_h);
     };
 
     auto queue_depth_clear = [&](bool already_in_rov, std::uint32_t eff_h) {
@@ -7764,7 +8314,11 @@ void Metal4GraphicsSystem::OnResolve(const ResolveInfo& info) {
         clr.color_format = info.source_color_info.color_format();
         clr.color_pitch_tiles = EdramSurfacePitchTiles(
             src_pitch, src_msaa, IsColorRenderTargetFormat64Bpp(clr.color_format));
-        clr.clear_color_value = UnpackClearColorArray(info.clear_color);
+        clr.clear_color_value =
+            UnpackClearColorArray(clr.color_format, info.clear_color, info.clear_color_hi);
+        clr.use_raw_color_words = true;
+        clr.raw_color_lo = info.clear_color;
+        clr.raw_color_hi = info.clear_color_hi;
       }
       if (clear_d) {
         clr.clear_depth = true;
@@ -7802,9 +8356,16 @@ void Metal4GraphicsSystem::OnResolve(const ResolveInfo& info) {
                           eff_h);
       }
       if (do_depth_clear) {
-        notify_clear_surface(make_depth_surf(eff_h));
-        queue_depth_clear(/*already_in_rov=*/was_rov && impl_->edram_rov_engine.IsInitialized(),
-                          eff_h);
+        if (is_full_depth_rect(creq.rect_x, creq.rect_y, creq.rect_width, creq.rect_height)) {
+          notify_clear_surface(make_depth_surf(eff_h));
+          queue_depth_clear(/*already_in_rov=*/was_rov && impl_->edram_rov_engine.IsInitialized(),
+                            eff_h);
+        } else if (!was_rov && impl_->EnsureFrameActiveLocked()) {
+          (void)impl_->edram_manager.ClearDepthRect(
+              info.source_depth_info.depth_base(), src_msaa, creq.rect_x, creq.rect_y,
+              creq.rect_width, creq.rect_height, decode_depth_clear(),
+              info.depth_clear_value.stencil_clear(), &impl_->barrier_tracker);
+        }
       }
       return;
     }
@@ -7888,8 +8449,8 @@ void Metal4GraphicsSystem::OnResolve(const ResolveInfo& info) {
           rreq.clear_depth_word = info.depth_clear_value.raw;
           dispatched = impl_->edram_rov_engine.EncodeRovResolveDepthToGuest(rreq);
           if (dreq.clear_after_resolve) {
-            notify_clear_surface(make_depth_surf(eff_h));
-            if (dreq.rect_x == 0U && dreq.rect_y == 0U) {
+            if (is_full_depth_rect(dreq.rect_x, dreq.rect_y, dreq.rect_width, dreq.rect_height)) {
+              notify_clear_surface(make_depth_surf(eff_h));
               queue_depth_clear(/*already_in_rov=*/dispatched, eff_h);
             }
           }
@@ -7972,8 +8533,8 @@ void Metal4GraphicsSystem::OnResolve(const ResolveInfo& info) {
           if (do_depth_clear) {
             encode_rov_clear_rect(/*clear_c=*/false, /*clear_d=*/true, creq.rect_x, creq.rect_y,
                                   creq.rect_width, creq.rect_height);
-            notify_clear_surface(make_depth_surf(eff_h));
-            if (creq.rect_x == 0U && creq.rect_y == 0U) {
+            if (is_full_depth_rect(creq.rect_x, creq.rect_y, creq.rect_width, creq.rect_height)) {
+              notify_clear_surface(make_depth_surf(eff_h));
               queue_depth_clear(/*already_in_rov=*/true, eff_h);
             }
           }
@@ -7992,8 +8553,8 @@ void Metal4GraphicsSystem::OnResolve(const ResolveInfo& info) {
           }
         }
         if (do_depth_clear) {
-          notify_clear_surface(make_depth_surf(eff_h));
-          if (creq.rect_x == 0U && creq.rect_y == 0U) {
+          if (is_full_depth_rect(creq.rect_x, creq.rect_y, creq.rect_width, creq.rect_height)) {
+            notify_clear_surface(make_depth_surf(eff_h));
             queue_depth_clear(/*already_in_rov=*/true, eff_h);
           }
         }
@@ -8059,8 +8620,17 @@ void Metal4GraphicsSystem::OnResolve(const ResolveInfo& info) {
         dispatched = impl_->edram_manager.ResolveDepthToGuestRam(dreq, &impl_->barrier_tracker);
       }
       if (do_depth_clear) {
-        notify_clear_surface(make_depth_surf(eff_h));
-        queue_depth_clear(/*already_in_rov=*/false, eff_h);
+        if (is_full_depth_rect(dreq.rect_x, dreq.rect_y, dreq.rect_width, dreq.rect_height)) {
+          notify_clear_surface(make_depth_surf(eff_h));
+          queue_depth_clear(/*already_in_rov=*/false, eff_h);
+        } else if (!dispatched && impl_->EnsureFrameActiveLocked()) {
+          // Sub-rect depth clear without a dispatched ResolveDepthToGuestRam: clear ONLY the
+          // bounded rect in GPU depth_tex, preserving surrounding depth/stencil pixels!
+          (void)impl_->edram_manager.ClearDepthRect(
+              info.source_depth_info.depth_base(), src_msaa, dreq.rect_x, dreq.rect_y,
+              dreq.rect_width, dreq.rect_height, dreq.clear_depth_value, dreq.clear_stencil_value,
+              &impl_->barrier_tracker);
+        }
       }
       if (do_color_clear) {
         notify_clear_surface(make_color_surf(eff_h));
@@ -8137,9 +8707,17 @@ void Metal4GraphicsSystem::OnResolve(const ResolveInfo& info) {
       }
     }
     if (do_depth_clear) {
-      notify_clear_surface(make_depth_surf(eff_h));
       impl_->EndRenderEncoderLocked();
-      queue_depth_clear(/*already_in_rov=*/false, eff_h);
+      if (is_full_depth_rect(creq.rect_x, creq.rect_y, creq.rect_width, creq.rect_height)) {
+        notify_clear_surface(make_depth_surf(eff_h));
+        queue_depth_clear(/*already_in_rov=*/false, eff_h);
+      } else if (impl_->EnsureFrameActiveLocked()) {
+        // Sub-rect depth clear: preserve surrounding depth/stencil pixels via rect-bounded clear!
+        (void)impl_->edram_manager.ClearDepthRect(
+            info.source_depth_info.depth_base(), src_msaa, creq.rect_x, creq.rect_y,
+            creq.rect_width, creq.rect_height, decode_depth_clear(),
+            info.depth_clear_value.stencil_clear(), &impl_->barrier_tracker);
+      }
     }
     finalize_readback_sync(resolved_in_tile, creq.rect_width, creq.rect_height,
                            creq.dest_base_bytes, creq.dest_format);
@@ -8854,20 +9432,35 @@ bool Metal4GraphicsSystem::DispatchComputeMemExport(std::uint64_t vs_hash,
   // Upload system constants, VS float constants, and 1344-byte fetch+memexport constants.
   PopulateSystemConstants(regs, /*base_vertex=*/0, impl_->edram_rt_width, impl_->edram_rt_height,
                           GetConfiguredHalfPixelOffset(), &impl_->cached_sys_layout);
-  const ConstantRingSlice sys_slice =
-      impl_->context.AllocateConstants(sizeof(ucode::XelloSystemConstantsLayout), 256U);
   const auto vs_raw = regs.VsConstantsRaw();
-  const ConstantRingSlice vs_slice = impl_->context.AllocateConstants(vs_raw.size_bytes(), 256U);
   PackFetchConstants(regs, &impl_->cached_fetch_layout);
   impl_->PopulateMemExportStreamsLocked(regs, &impl_->cached_fetch_layout);
-  const ConstantRingSlice fetch_slice =
-      impl_->context.AllocateConstants(sizeof(ucode::XelloFetchConstantsLayout), 256U);
-  if (!sys_slice.valid() || !vs_slice.valid() || !fetch_slice.valid()) {
+  ConstantRingSlice sys_slice{};
+  ConstantRingSlice vs_slice{};
+  ConstantRingSlice fetch_slice{};
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    sys_slice = impl_->context.AllocateConstants(sizeof(ucode::XelloSystemConstantsLayout), 256U);
+    vs_slice = impl_->context.AllocateConstants(vs_raw.size_bytes(), 256U);
+    fetch_slice = impl_->context.AllocateConstants(sizeof(ucode::XelloFetchConstantsLayout), 256U);
+    if (sys_slice.valid() && vs_slice.valid() && fetch_slice.valid()) {
+      std::memcpy(sys_slice.cpu_ptr, &impl_->cached_sys_layout, sizeof(impl_->cached_sys_layout));
+      std::memcpy(vs_slice.cpu_ptr, vs_raw.data(), vs_raw.size_bytes());
+      std::memcpy(fetch_slice.cpu_ptr, &impl_->cached_fetch_layout,
+                  sizeof(impl_->cached_fetch_layout));
+      break;
+    }
+    if (attempt == 0) {
+      impl_->constant_ring_flushes.fetch_add(1U, std::memory_order_relaxed);
+      (void)impl_->FlushFrameLocked(/*perform_readback=*/false, /*wait_for_gpu=*/false);
+      if (impl_->EnsureFrameActiveLocked()) {
+        continue;
+      }
+    }
+    impl_->constant_ring_drops.fetch_add(1U, std::memory_order_relaxed);
+    XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                   "DispatchComputeMemExport: constant ring exhausted after flush");
     return false;
   }
-  std::memcpy(sys_slice.cpu_ptr, &impl_->cached_sys_layout, sizeof(impl_->cached_sys_layout));
-  std::memcpy(vs_slice.cpu_ptr, vs_raw.data(), vs_raw.size_bytes());
-  std::memcpy(fetch_slice.cpu_ptr, &impl_->cached_fetch_layout, sizeof(impl_->cached_fetch_layout));
 
   id<MTL4CommandBuffer> cmd_buf = impl_->context.impl()->ActiveCommandBuffer();
   id<MTL4ComputeCommandEncoder> comp_enc = [cmd_buf computeCommandEncoder];
@@ -8877,9 +9470,8 @@ bool Metal4GraphicsSystem::DispatchComputeMemExport(std::uint64_t vs_hash,
   comp_enc.label = @"Xello-ComputeMemExport";
 
   impl_->barrier_tracker.BeginEncoder(EncoderDomain::kCompute);
-  const BarrierRecord read_bar = impl_->barrier_tracker.PlanReadBarrier(
-      ResourceDomain::kGuestRam, GpuStage::kDispatch, /*aliased_read=*/true);
-  EmitBarrierOnEncoder(comp_enc, read_bar);
+  (void)EmitReadBarriersOnEncoder(comp_enc, &impl_->barrier_tracker, ResourceDomain::kGuestRam,
+                                  GpuStage::kDispatch, /*aliased_read=*/true);
 
   id<MTL4ArgumentTable> comp_tbl = impl_->context.impl()->compute_argument_table;
   [comp_tbl setAddress:sys_slice.gpu_address atIndex:ucode::system_constants_buffer_index];
@@ -9096,6 +9688,10 @@ Metal4GraphicsStats Metal4GraphicsSystem::Stats() const noexcept {
     stats.front_and_back_culled_draws =
         impl_->front_and_back_culled_draws.load(std::memory_order_relaxed);
     stats.strip_index_promotions = impl_->strip_index_promotions.load(std::memory_order_relaxed);
+    stats.constant_ring_flushes = impl_->constant_ring_flushes.load(std::memory_order_relaxed);
+    stats.constant_ring_drops = impl_->constant_ring_drops.load(std::memory_order_relaxed);
+    stats.index_cache_hits = impl_->index_cache_hits.load(std::memory_order_relaxed);
+    stats.index_cache_misses = impl_->index_cache_misses.load(std::memory_order_relaxed);
     stats.shader_loads = impl_->shader_loads.load(std::memory_order_relaxed);
     stats.tier_a_passes = impl_->tier_a_passes.load(std::memory_order_relaxed);
     stats.tier_b_passes = impl_->tier_b_passes.load(std::memory_order_relaxed);

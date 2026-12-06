@@ -193,3 +193,41 @@ TEST_CASE("MmioRegistry supports 8/16/32/64-bit BE lane synthesis and native typ
   CHECK(last_write_width == 8U);
   CHECK(last_write_val == 0xCAFEBABE12345678ULL);
 }
+
+TEST_CASE("[P2-MEM-11] Non-typed MMIO Read32/Write32 align unaligned addresses to & ~3U",
+          "[memory][mmio][sprint13]") {
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+  auto& mmio = mem.mmio_registry();
+
+  constexpr std::uint32_t kBase = 0x7FC82000U;
+  std::uint32_t last_read_addr = 0U;
+  std::uint32_t last_write_addr = 0U;
+  std::uint32_t reg_value = 0x11223344U;
+
+  REQUIRE(mmio.RegisterRange(
+      kBase, 0x100U,
+      [&](std::uint32_t addr) -> std::uint32_t {
+        last_read_addr = addr;
+        return reg_value;
+      },
+      [&](std::uint32_t addr, std::uint32_t val) {
+        last_write_addr = addr;
+        reg_value = val;
+      },
+      "align32_mmio"));
+
+  for (const std::uint32_t off : {0U, 1U, 2U, 3U}) {
+    const std::uint32_t unaligned = kBase + 0x10U + off;
+    const std::uint32_t aligned = kBase + 0x10U;
+    std::uint32_t out = 0U;
+    REQUIRE(mmio.Read32(unaligned, &out));
+    CHECK(last_read_addr == aligned);
+    CHECK(out == reg_value);
+
+    const std::uint32_t written = 0xA0B0C0D0U + off;
+    REQUIRE(mmio.Write32(unaligned, written));
+    CHECK(last_write_addr == aligned);
+    CHECK(reg_value == written);
+  }
+}

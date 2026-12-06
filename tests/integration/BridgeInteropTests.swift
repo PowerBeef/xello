@@ -17,7 +17,7 @@ nonisolated final class BridgeInteropTests: XCTestCase {
     XCTAssertFalse(version?.isEmpty ?? true)
     XCTAssertNotNil(buildConfig)
     XCTAssertFalse(buildConfig?.isEmpty ?? true)
-    XCTAssertEqual(xello_module_count(), 15)
+    XCTAssertEqual(xello_module_count(), 16)
   }
 
   func testBridgeEngineLifecycle() {
@@ -71,13 +71,14 @@ nonisolated final class BridgeInteropTests: XCTestCase {
     XCTAssertTrue(capabilities.shaderLibraryLoaded)
     XCTAssertTrue(capabilities.hasPresentBlitVertex)
     XCTAssertTrue(capabilities.hasPresentBlitFragment)
-    XCTAssertEqual(capabilities.telemetry.moduleCount, 15)
+    XCTAssertEqual(capabilities.telemetry.moduleCount, 16)
     XCTAssertTrue(capabilities.telemetry.jitWriteProtectSupported)
 
     let summary =
       "Verified \(capabilities.deviceName) | tier=\(capabilities.gpuTierDescription) "
       + "| apple10=\(capabilities.supportsApple10) apple11=\(capabilities.supportsApple11) "
       + "| afp=\(capabilities.telemetry.hasFeatAFP) cssc=\(capabilities.telemetry.hasFeatCSSC) "
+      + "| rpres=\(capabilities.telemetry.hasFeatRPRES) "
       + "| topology=\(capabilities.telemetry.coreTopologyDescription)"
     XCTAssertFalse(summary.isEmpty)
   }
@@ -319,13 +320,15 @@ nonisolated final class BridgeInteropTests: XCTestCase {
   }
 
   @MainActor
-  func testBug15ActiveSessionRuntimeOverrideAndDirectOpenProfileResolution() throws {
+  func testBug15ActiveSessionRuntimeOverrideAndDirectOpenProfileResolution() async throws {
     let dir = FileManager.default.temporaryDirectory
       .appendingPathComponent("xello-bug15-\(UUID().uuidString)", isDirectory: true)
     let userDir = dir.appendingPathComponent("user_profiles", isDirectory: true)
     let bundledDir = dir.appendingPathComponent("bundled_profiles", isDirectory: true)
+    let discDir = dir.appendingPathComponent("disc", isDirectory: true)
     try FileManager.default.createDirectory(at: userDir, withIntermediateDirectories: true)
     try FileManager.default.createDirectory(at: bundledDir, withIntermediateDirectories: true)
+    try SyntheticDiscFixtureBuilder.writeLoopingDisc(to: discDir)
     defer { try? FileManager.default.removeItem(at: dir) }
 
     try "title_id = \"4D530919\"\n[cvars.gpu]\nhdr_edr = true\n".write(
@@ -333,22 +336,12 @@ nonisolated final class BridgeInteropTests: XCTestCase {
       atomically: true,
       encoding: .utf8
     )
-    XCTAssertEqual(
-      EmulatorSession.resolveProfilesDirectory(
-        forTitleID: 0x4D53_0919,
-        userProfilesDir: userDir.path,
-        bundledProfilesDir: bundledDir.path
-      ),
-      userDir.path
+    let layered = EmulatorSession.resolveLayeredProfileDirectories(
+      bundledProfilesDir: bundledDir.path,
+      userProfilesDir: userDir.path
     )
-    XCTAssertEqual(
-      EmulatorSession.resolveProfilesDirectory(
-        forTitleID: 0x1122_3344,
-        userProfilesDir: userDir.path,
-        bundledProfilesDir: bundledDir.path
-      ),
-      bundledDir.path
-    )
+    XCTAssertEqual(layered.bundled, bundledDir.path)
+    XCTAssertEqual(layered.userOverlay, userDir.path)
     XCTAssertFalse(SessionState.idle.isActive)
     XCTAssertTrue(SessionState.running.isActive)
 
@@ -364,12 +357,21 @@ nonisolated final class BridgeInteropTests: XCTestCase {
     )
     defer { session.shutdownSynchronously() }
 
-    session.sessionState = .running
+    session.launchPackage(at: discDir.path, titleID: 0x584D_0099, fallbackTitle: "Bug15")
+    try await SyntheticDiscFixtureBuilder.waitForRunning(session)
+    XCTAssertEqual(session.sessionState, .running)
     session.updateReadbackMode(.fast)
+    XCTAssertEqual(session.effectiveReadbackMode, .fast)
     XCTAssertEqual(session.bridgeReadbackMode, .fast)
-    session.sessionState = .idle
+    XCTAssertEqual(session.preferences.readbackMode, .auto)
+    XCTAssertFalse(session.preferences.hasExplicitReadbackMode)
+
+    session.stop()
+    try await SyntheticDiscFixtureBuilder.waitForStopped(session)
+    XCTAssertEqual(session.effectiveReadbackMode, .auto)
     session.updateReadbackMode(.auto)
     XCTAssertEqual(session.bridgeReadbackMode, .auto)
+    XCTAssertTrue(session.preferences.hasExplicitReadbackMode)
   }
 
   func testSprint5BridgeRuntimeOverrideAndStopReset() throws {

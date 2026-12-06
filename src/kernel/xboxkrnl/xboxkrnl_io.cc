@@ -6,6 +6,8 @@
 #include "xello/kernel/xboxkrnl.h"
 #include "xello/kernel/xevent.h"
 #include "xello/kernel/xfile.h"
+#include "xello/kernel/xmutant.h"
+#include "xello/kernel/xsemaphore.h"
 #include "xello/kernel/xthread.h"
 #include "xello/memory/memory.h"
 #include "xello/vfs/vfs_device.h"
@@ -197,28 +199,14 @@ class DirectoryVfsFile final : public vfs::VfsFile {
   return vfs::VfsFileAccess::kReadOnly;
 }
 
-void UpdateDispatcherHeaderSignal(memory::Memory* mem, const XObject& obj,
-                                  std::int32_t signal_state) noexcept {
-  const std::uint32_t guest_ptr = obj.guest_object_ptr();
-  if (mem == nullptr || !mem->IsInitialized() || guest_ptr == 0U) {
-    return;
-  }
-  if (mem->shadow_page_table().LoadAddress(guest_ptr + 4U).IsWritable()) {
-    mem->Write<std::uint32_t>(guest_ptr + offsetof(GuestDispatcherHeader, signal_state),
-                              static_cast<std::uint32_t>(signal_state));
-  }
-}
-
 void ResetAsyncIoTargets(KernelState& ks, XFile& xfile, std::uint32_t event_handle) {
-  memory::Memory* mem = ks.memory();
   xfile.ResetIoEvent();
-  UpdateDispatcherHeaderSignal(mem, xfile, 0);
+  xfile.SyncGuestSignalState(0);
 
   const std::uint32_t clean_handle = event_handle & ~1U;
   if (clean_handle != 0U && event_handle != x_invalid_handle_value) {
     if (ObjectRef<XEvent> ev = ks.object_table().LookupObject<XEvent>(clean_handle); ev) {
       (void)ev->Reset();
-      UpdateDispatcherHeaderSignal(mem, *ev, 0);
     }
   }
 }
@@ -240,12 +228,11 @@ void CompleteFileIoOperation(KernelState& ks, XboxkrnlState& krnl_state, XFile& 
   std::atomic_thread_fence(std::memory_order_release);
 
   xfile.SignalIoEvent();
-  UpdateDispatcherHeaderSignal(mem, xfile, 1);
+  xfile.SyncGuestSignalState(1);
 
   const std::uint32_t clean_handle = event_handle & ~1U;
   if (clean_handle != 0U && event_handle != x_invalid_handle_value) {
     if (ObjectRef<XEvent> ev = ks.object_table().LookupObject<XEvent>(clean_handle); ev) {
-      UpdateDispatcherHeaderSignal(mem, *ev, 1);
       (void)ev->Set();
     }
   }
@@ -559,6 +546,7 @@ void CreateOrOpenFileImpl(KernelState& ks, cpu::ppc::PPCContext& ctx, std::uint3
 
   std::size_t struct_size = 0x20U;
   std::uint8_t disp_type = 0U;
+  std::int32_t initial_signal_state = obj->IsSignaled() ? 1 : 0;
   switch (obj->type()) {
     case ObjectType::kFile:
       struct_size = 0x60U;  // X_FILE_OBJECT
@@ -571,14 +559,18 @@ void CreateOrOpenFileImpl(KernelState& ks, cpu::ppc::PPCContext& ctx, std::uint3
     case ObjectType::kMutant:
       struct_size = 0x28U;  // X_KMUTANT
       disp_type = 2U;
+      initial_signal_state =
+          1 - static_cast<std::int32_t>(static_cast<const XMutant*>(obj)->recursion_count());
       break;
     case ObjectType::kSemaphore:
       struct_size = 0x20U;  // X_KSEMAPHORE
       disp_type = 5U;
+      initial_signal_state = static_cast<const XSemaphore*>(obj)->current_count();
       break;
     case ObjectType::kEvent:
       struct_size = 0x18U;  // X_KEVENT
       disp_type = 1U;
+      initial_signal_state = static_cast<const XEvent*>(obj)->QueryState();
       break;
     default:
       struct_size = 0x20U;
@@ -596,7 +588,7 @@ void CreateOrOpenFileImpl(KernelState& ks, cpu::ppc::PPCContext& ctx, std::uint3
     hdr.absolute = 0U;
     hdr.size = static_cast<std::uint8_t>(struct_size / 4U);
     hdr.inserted = 0U;
-    hdr.signal_state = obj->IsSignaled() ? 1 : 0;
+    hdr.signal_state = initial_signal_state;
     hdr.wait_list_flink = stub_ptr + 8U;
     hdr.wait_list_blink = stub_ptr + 8U;
     mem->CopyToGuest(stub_ptr, &hdr, sizeof(hdr));

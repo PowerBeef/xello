@@ -26,14 +26,14 @@ namespace xello::gpu::ucode {
 // =============================================================================
 //
 // Buffer bindings in MTL4ArgumentTable (vertex, fragment, mesh & compute stages):
-//   [[buffer(0)]] constant XelloSystemConstants& sys    (368 bytes, 16-byte aligned)
+//   [[buffer(0)]] constant XelloSystemConstants& sys    (384 bytes, 16-byte aligned)
 //   [[buffer(1)]] constant float4* float_consts          (256 x float4 per stage)
 //   [[buffer(2)]] constant XelloFetchConstants& fetch_consts (1344 bytes: vfetch + tfetch +
 //   memexport)
 //   [[buffer(3)]] device [const] uint32_t* guest_ram     (zero-copy 512 MiB UMA buffer;
 //                                                         automatically non-const when memexport
 //                                                         active)
-//   [[buffer(4)]] constant XelloRovOmParams& rov_params (Tier-B ROV fragment shaders only, 112 B)
+//   [[buffer(4)]] constant XelloRovOmParams& rov_params (Tier-B ROV fragment shaders only, 128 B)
 //   [[buffer(5)]] device uint32_t* edram_rov_buffer [[raster_order_group(0)]]
 //                                                        (Tier-B ROV 10 MiB raw eDRAM buffer)
 //   [[buffer(6)]] constant XelloMeshDrawParams& mesh_params (GAP-07 mesh VS entry only, 64 B)
@@ -317,6 +317,7 @@ inline constexpr std::uint32_t tess_flag_index32 = 1U << 1U;
 inline constexpr std::uint32_t tess_flag_adaptive_guest_factors = 1U << 2U;
 inline constexpr std::uint32_t tess_flag_immediate_data = 1U << 3U;
 inline constexpr std::uint32_t tess_flag_patch_index_from_ib = 1U << 4U;
+inline constexpr std::uint32_t tess_flag_cp_indexed_patches = 1U << 5U;
 
 struct alignas(16) XelloTessDrawParamsLayout {
   std::uint32_t patch_topology = tess_topo_triangle;  // tess_topo_*
@@ -364,10 +365,17 @@ struct alignas(16) XelloTessObjectPayloadLayout {
   float clamped_inside_v = 1.0F;
   std::uint32_t interior_tg_count = 1U;
   std::uint32_t total_mesh_tgs = 1U;
+
+  // Authentic ATI Xenos R500 CP-indexed patch indices (up to 4 CPs per patch in r[1]).
+  std::array<std::uint32_t, 4U> cp_indices = {0U, 0U, 0U, 0U};
+  std::uint32_t is_cp_indexed = 0U;
+  std::uint32_t pad0 = 0U;
+  std::uint32_t pad1 = 0U;
+  std::uint32_t pad2 = 0U;
 };
 
-static_assert(sizeof(XelloTessObjectPayloadLayout) == 80U,
-              "XelloTessObjectPayloadLayout size must match MSL struct layout (80 bytes).");
+static_assert(sizeof(XelloTessObjectPayloadLayout) == 112U,
+              "XelloTessObjectPayloadLayout size must match MSL struct layout (112 bytes).");
 
 // 6-bit Xenos memexport element formats (matching Xenos ColorFormat / VertexFormat codes).
 enum class MemExportFormat : std::uint8_t {

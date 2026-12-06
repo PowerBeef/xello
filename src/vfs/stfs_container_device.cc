@@ -151,15 +151,15 @@ class StfsHashTableCache {
  public:
   StfsHashTableCache(IStfsBackingReader* reader, std::uint64_t package_size,
                      std::uint64_t base_offset, std::uint32_t table_size_shift,
-                     bool root_active_index, std::uint32_t total_data_blocks)
+                     bool root_active_index, std::uint64_t total_allocated_blocks)
       : reader_(reader),
         package_size_(package_size),
         base_offset_(base_offset),
         table_size_shift_(table_size_shift),
         root_active_index_(root_active_index) {
-    if (total_data_blocks <= StfsContainerDevice::kBlocksPerHashTable) {
+    if (total_allocated_blocks <= StfsContainerDevice::kBlocksPerHashTable) {
       hash_levels_ = 1U;
-    } else if (total_data_blocks <= StfsContainerDevice::kBlocksPerL1Table) {
+    } else if (total_allocated_blocks <= StfsContainerDevice::kBlocksPerL1Table) {
       hash_levels_ = 2U;
     } else {
       hash_levels_ = 3U;
@@ -167,18 +167,19 @@ class StfsHashTableCache {
   }
 
   [[nodiscard]] std::uint32_t DataBlockToBackingBlock(std::uint32_t block) const noexcept {
-    std::uint32_t base = ((block + StfsContainerDevice::kBlocksPerHashTable) /
+    const auto blk64 = static_cast<std::uint64_t>(block);
+    std::uint64_t base = ((blk64 + StfsContainerDevice::kBlocksPerHashTable) /
                           StfsContainerDevice::kBlocksPerHashTable)
                          << table_size_shift_;
-    if (block >= StfsContainerDevice::kBlocksPerHashTable) {
-      base += ((block + StfsContainerDevice::kBlocksPerL1Table) /
+    if (blk64 >= StfsContainerDevice::kBlocksPerHashTable) {
+      base += ((blk64 + StfsContainerDevice::kBlocksPerL1Table) /
                StfsContainerDevice::kBlocksPerL1Table)
               << table_size_shift_;
-      if (block >= StfsContainerDevice::kBlocksPerL1Table) {
-        base += (1U << table_size_shift_);
+      if (blk64 >= StfsContainerDevice::kBlocksPerL1Table) {
+        base += (1ULL << table_size_shift_);
       }
     }
-    return block + base;
+    return static_cast<std::uint32_t>(blk64 + base);
   }
 
   [[nodiscard]] bool ReadL0Entry(std::uint32_t data_block, StfsHashEntry* out_entry) {
@@ -454,15 +455,15 @@ std::string_view StfsContainerDevice::FormatName() const noexcept {
 
 std::uint32_t StfsContainerDevice::DataBlockToBackingBlock(
     std::uint32_t data_block) const noexcept {
-  std::uint32_t base = ((data_block + kBlocksPerHashTable) / kBlocksPerHashTable)
-                       << table_size_shift_;
-  if (data_block >= kBlocksPerHashTable) {
-    base += ((data_block + kBlocksPerL1Table) / kBlocksPerL1Table) << table_size_shift_;
-    if (data_block >= kBlocksPerL1Table) {
-      base += (1U << table_size_shift_);
+  const auto blk64 = static_cast<std::uint64_t>(data_block);
+  std::uint64_t base = ((blk64 + kBlocksPerHashTable) / kBlocksPerHashTable) << table_size_shift_;
+  if (blk64 >= kBlocksPerHashTable) {
+    base += ((blk64 + kBlocksPerL1Table) / kBlocksPerL1Table) << table_size_shift_;
+    if (blk64 >= kBlocksPerL1Table) {
+      base += (1ULL << table_size_shift_);
     }
   }
-  return data_block + base;
+  return static_cast<std::uint32_t>(blk64 + base);
 }
 
 std::uint64_t StfsContainerDevice::DataBlockToFileOffset(std::uint32_t data_block) const noexcept {
@@ -556,17 +557,18 @@ VfsStatus StfsContainerDevice::Mount() {
   table_size_shift_ = header_info_.read_only_format ? 0U : 1U;
   package_size_ = file_size;
 
-  std::uint32_t total_blocks =
-      header_info_.total_allocated_blocks + header_info_.total_unallocated_blocks;
-  if (total_blocks == 0U) {
-    total_blocks =
-        static_cast<std::uint32_t>((file_size - header_info_.aligned_header_size) / kBlockSize);
+  // Authentic STFS hash-tree depth depends strictly on total_allocated_blocks (64-bit, never
+  // inflated by total_unallocated_blocks).
+  auto allocated_blocks = static_cast<std::uint64_t>(header_info_.total_allocated_blocks);
+  if (allocated_blocks == 0ULL) {
+    allocated_blocks = (file_size - header_info_.aligned_header_size) / kBlockSize;
   }
   const std::uint64_t max_data_blocks = (file_size - header_info_.aligned_header_size) / kBlockSize;
   const std::uint32_t max_possible_blocks = static_cast<std::uint32_t>(max_data_blocks) + 1U;
 
   StfsHashTableCache hash_cache(backing_reader_.get(), file_size, header_info_.aligned_header_size,
-                                table_size_shift_, header_info_.root_active_index, total_blocks);
+                                table_size_shift_, header_info_.root_active_index,
+                                allocated_blocks);
 
   // Read file table blocks (following L0 next_block chain with cycle guard).
   std::vector<std::byte> file_table_bytes;

@@ -122,15 +122,62 @@ void HleThunkDispatcher::TraceHleCall(std::uint32_t hle_id, cpu::ppc::PPCContext
 // Guest String Helpers
 // ============================================================================
 
+namespace {
+
+[[nodiscard]] bool IsRangeAccessible(const memory::Memory& memory, std::uint32_t guest_addr,
+                                     std::size_t byte_size, bool require_write) noexcept {
+  if (!memory.IsInitialized() || guest_addr == 0U || byte_size == 0U) {
+    return false;
+  }
+  const std::uint64_t end =
+      static_cast<std::uint64_t>(guest_addr) + static_cast<std::uint64_t>(byte_size);
+  if (end > 0x100000000ULL || memory::Memory::OverlapsMmioWindow(guest_addr, byte_size)) {
+    return false;
+  }
+  constexpr std::uint64_t k_page_size = memory::guest_page_size_4k;
+  constexpr std::uint64_t k_page_mask = ~(k_page_size - 1ULL);
+  const std::uint64_t first_page = static_cast<std::uint64_t>(guest_addr) & k_page_mask;
+  const std::uint64_t last_page = (end - 1ULL) & k_page_mask;
+  const auto& spt = memory.shadow_page_table();
+  for (std::uint64_t page = first_page; page <= last_page; page += k_page_size) {
+    const auto entry = spt.LoadAddress(static_cast<std::uint32_t>(page));
+    if (!entry.IsReadable()) {
+      return false;
+    }
+    if (require_write && !entry.IsWritable()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
 std::string ReadGuestString(const memory::Memory& memory, std::uint32_t guest_addr,
                             std::size_t max_len) {
   if (guest_addr == 0U || !memory.IsInitialized() || max_len == 0U) {
     return {};
   }
+  constexpr std::uint64_t k_page_mask =
+      ~(static_cast<std::uint64_t>(memory::guest_page_size_4k) - 1ULL);
+  std::uint64_t validated_page = ~0ULL;
   std::string out;
   for (std::size_t i = 0U; i < max_len; ++i) {
+    const std::uint64_t addr64 =
+        static_cast<std::uint64_t>(guest_addr) + static_cast<std::uint64_t>(i);
+    if (addr64 >= 0x100000000ULL) {
+      break;
+    }
+    const std::uint64_t page = addr64 & k_page_mask;
+    if (page != validated_page) {
+      if (!IsRangeAccessible(memory, static_cast<std::uint32_t>(addr64), 1U,
+                             /*require_write=*/false)) {
+        break;
+      }
+      validated_page = page;
+    }
     const auto ch =
-        static_cast<char>(memory.Read<std::uint8_t>(guest_addr + static_cast<std::uint32_t>(i)));
+        static_cast<char>(memory.Read<std::uint8_t>(static_cast<std::uint32_t>(addr64)));
     if (ch == '\0') {
       break;
     }
@@ -140,7 +187,8 @@ std::string ReadGuestString(const memory::Memory& memory, std::uint32_t guest_ad
 }
 
 std::string ReadGuestAnsiString(const memory::Memory& memory, std::uint32_t ansi_string_guest_ptr) {
-  if (ansi_string_guest_ptr == 0U || !memory.IsInitialized()) {
+  if (ansi_string_guest_ptr == 0U || !memory.IsInitialized() ||
+      !IsRangeAccessible(memory, ansi_string_guest_ptr, 8U, /*require_write=*/false)) {
     return {};
   }
   // X_ANSI_STRING: be<uint16_t> length, be<uint16_t> maximum_length, be<uint32_t> buffer
@@ -149,14 +197,31 @@ std::string ReadGuestAnsiString(const memory::Memory& memory, std::uint32_t ansi
   if (length == 0U || buffer_ptr == 0U) {
     return {};
   }
-  std::string out(length, '\0');
-  memory.CopyFromGuest(out.data(), buffer_ptr, length);
+  if (IsRangeAccessible(memory, buffer_ptr, length, /*require_write=*/false)) {
+    std::string out(length, '\0');
+    memory.CopyFromGuest(out.data(), buffer_ptr, length);
+    return out;
+  }
+  // Safely read accessible prefix page-by-page without faulting on unmapped/MMIO tail pages.
+  std::string out;
+  out.reserve(length);
+  for (std::size_t i = 0U; i < length; ++i) {
+    const std::uint64_t addr64 =
+        static_cast<std::uint64_t>(buffer_ptr) + static_cast<std::uint64_t>(i);
+    if (addr64 >= 0x100000000ULL ||
+        !IsRangeAccessible(memory, static_cast<std::uint32_t>(addr64), 1U,
+                           /*require_write=*/false)) {
+      break;
+    }
+    out.push_back(static_cast<char>(memory.Read<std::uint8_t>(static_cast<std::uint32_t>(addr64))));
+  }
   return out;
 }
 
 std::string ReadGuestUnicodeString(const memory::Memory& memory,
                                    std::uint32_t unicode_string_guest_ptr) {
-  if (unicode_string_guest_ptr == 0U || !memory.IsInitialized()) {
+  if (unicode_string_guest_ptr == 0U || !memory.IsInitialized() ||
+      !IsRangeAccessible(memory, unicode_string_guest_ptr, 8U, /*require_write=*/false)) {
     return {};
   }
   // X_UNICODE_STRING: be<uint16_t> length_bytes, be<uint16_t> max_bytes, be<uint32_t> buffer
@@ -166,12 +231,29 @@ std::string ReadGuestUnicodeString(const memory::Memory& memory,
     return {};
   }
 
+  constexpr std::uint64_t k_page_mask =
+      ~(static_cast<std::uint64_t>(memory::guest_page_size_4k) - 1ULL);
+  std::uint64_t validated_page = ~0ULL;
   const std::size_t code_units = length_bytes / 2U;
   std::string out;
   out.reserve(code_units);
   for (std::size_t i = 0U; i < code_units; ++i) {
-    const auto cu = static_cast<std::uint32_t>(
-        memory.Read<std::uint16_t>(buffer_ptr + static_cast<std::uint32_t>(i * 2U)));
+    const std::uint64_t addr64 =
+        static_cast<std::uint64_t>(buffer_ptr) + static_cast<std::uint64_t>(i * 2U);
+    if (addr64 + 2ULL > 0x100000000ULL) {
+      break;
+    }
+    const std::uint64_t first_page = addr64 & k_page_mask;
+    const std::uint64_t last_page = (addr64 + 1ULL) & k_page_mask;
+    if (first_page != validated_page || last_page != validated_page) {
+      if (!IsRangeAccessible(memory, static_cast<std::uint32_t>(addr64), 2U,
+                             /*require_write=*/false)) {
+        break;
+      }
+      validated_page = last_page;
+    }
+    const auto cu =
+        static_cast<std::uint32_t>(memory.Read<std::uint16_t>(static_cast<std::uint32_t>(addr64)));
     if (cu == 0U) {
       break;
     }
@@ -195,11 +277,41 @@ std::size_t WriteGuestString(memory::Memory& memory, std::uint32_t guest_addr,
     return 0U;
   }
   const std::size_t copy_len = std::min(text.size(), max_bytes - 1U);
-  if (copy_len > 0U) {
-    memory.CopyToGuest(guest_addr, text.data(), copy_len);
+  if (IsRangeAccessible(memory, guest_addr, copy_len + 1U, /*require_write=*/true)) {
+    if (copy_len > 0U) {
+      memory.CopyToGuest(guest_addr, text.data(), copy_len);
+    }
+    memory.Write<std::uint8_t>(guest_addr + static_cast<std::uint32_t>(copy_len), 0U);
+    return copy_len;
   }
-  memory.Write<std::uint8_t>(guest_addr + static_cast<std::uint32_t>(copy_len), 0U);
-  return copy_len;
+  if (!IsRangeAccessible(memory, guest_addr, 1U, /*require_write=*/true)) {
+    return 0U;
+  }
+  // Write only into contiguous writable pages, reserving the final writable byte for NUL.
+  std::size_t writable_bytes = 0U;
+  constexpr std::uint64_t k_page_size = memory::guest_page_size_4k;
+  while (writable_bytes < copy_len + 1U) {
+    const std::uint64_t addr64 =
+        static_cast<std::uint64_t>(guest_addr) + static_cast<std::uint64_t>(writable_bytes);
+    if (addr64 >= 0x100000000ULL ||
+        !IsRangeAccessible(memory, static_cast<std::uint32_t>(addr64), 1U,
+                           /*require_write=*/true)) {
+      break;
+    }
+    const std::uint64_t page_rem = k_page_size - (addr64 & (k_page_size - 1ULL));
+    const std::size_t step =
+        std::min<std::size_t>((copy_len + 1U) - writable_bytes, static_cast<std::size_t>(page_rem));
+    writable_bytes += step;
+  }
+  if (writable_bytes == 0U) {
+    return 0U;
+  }
+  const std::size_t safe_copy = std::min(copy_len, writable_bytes - 1U);
+  if (safe_copy > 0U) {
+    memory.CopyToGuest(guest_addr, text.data(), safe_copy);
+  }
+  memory.Write<std::uint8_t>(guest_addr + static_cast<std::uint32_t>(safe_copy), 0U);
+  return safe_copy;
 }
 
 // ============================================================================

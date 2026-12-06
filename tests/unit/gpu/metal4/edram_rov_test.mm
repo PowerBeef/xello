@@ -2491,4 +2491,190 @@ TEST_CASE(
   restore_mode();
 }
 
+TEST_CASE("Sprint 13: Tier-A k_2_10_10_10 and k_2_10_10_10_AS_16_16_16_16 share one surface "
+          "across pass split and reopen-for-resolve",
+          "[gpu][metal4][edram][sprint13]") {
+  // CPU-only invariant: canonical 32-bpp eDRAM aliases share identical FormatId() and tile count.
+  EdramSurfaceDesc s_base{};
+  s_base.active = true;
+  s_base.edram_base = 0U;
+  s_base.pitch_pixels = 80U;
+  s_base.height_pixels = 32U;
+  s_base.msaa_samples = MsaaSamples::k1X;
+  s_base.color_format = ColorRenderTargetFormat::k_2_10_10_10;
+  EdramSurfaceDesc s_as16 = s_base;
+  s_as16.color_format = ColorRenderTargetFormat::k_2_10_10_10_AS_16_16_16_16;
+  CHECK(s_base.FormatId() == s_as16.FormatId());
+  CHECK(s_base.TileCount() == s_as16.TileCount());
+
+  if (!RequireLiveMetal4Device()) {
+    SKIP("Live Metal 4.1 device unavailable in sandboxed ctest.");
+  }
+
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+
+  RegisterEdramModeCVar();
+  auto& cvars = xello::base::CVarRegistry::Instance();
+  const auto prev_mode = cvars.Get<std::string>("gpu.edram_mode").value_or("auto");
+  const auto restore_mode = [&]() {
+    (void)cvars.Set<std::string>("gpu.edram_mode", prev_mode,
+                                 xello::base::CVarSource::kRuntimeOverride);
+  };
+  REQUIRE(
+      cvars.Set<std::string>("gpu.edram_mode", "auto", xello::base::CVarSource::kRuntimeOverride));
+
+  Metal4GraphicsConfig cfg{};
+  cfg.default_width = 160U;
+  cfg.default_height = 64U;
+  cfg.enable_vblank_thread = false;
+  cfg.start_command_processor_thread = false;
+  cfg.enable_mmio_hooks = false;
+  cfg.enable_readback_capture = false;
+  cfg.enable_tier_b_rov = true;
+  cfg.edram_config.prefer_memoryless_transient = false;
+
+  Metal4GraphicsSystem gpu(cfg);
+  REQUIRE(gpu.Initialize(&mem));
+
+  constexpr std::array<std::uint32_t, 27U> k_xdk_pos_col_vs = {
+      0x30052003U, 0x00001200U, 0xC4000000U, 0x00001005U, 0x00001200U, 0xC2000000U, 0x00001006U,
+      0x10071200U, 0x22000000U, 0x30081000U, 0x00393A88U, 0x00000007U, 0x00080000U, 0x40263688U,
+      0x00000300U, 0xC80F8000U, 0x00000000U, 0xE2000000U, 0xC80F803EU, 0x00000000U, 0xE2010100U,
+      0xC8000000U, 0x00000000U, 0xE2000000U, 0x00000000U, 0x00000000U, 0x00000000U,
+  };
+  constexpr std::array<std::uint32_t, 9U> k_xdk_passthrough_ps = {
+      0x00000000U, 0x1001C400U, 0x22000000U, 0xC80F8000U, 0x00000000U,
+      0xE2000000U, 0x00000000U, 0x00000000U, 0x00000000U,
+  };
+  gpu.OnShaderLoad(ShaderType::kVertex, 0x73000U, k_xdk_pos_col_vs);
+  gpu.OnShaderLoad(ShaderType::kPixel, 0x74000U, k_xdk_passthrough_ps);
+
+  struct V7 {
+    float x, y, z, r, g, b, a;
+  };
+  RegisterFile& regs = gpu.command_processor()->register_file();
+  regs.Reset();
+  gpu.NotifyEdramFullClear();
+
+  constexpr std::uint32_t k_w = 80U;
+  constexpr std::uint32_t k_h = 32U;
+  RbSurfaceInfo si{};
+  si.set_surface_pitch(k_w);
+  si.set_msaa_samples(MsaaSamples::k1X);
+  regs.Write(Register::kRbSurfaceInfo, si.raw);
+  regs.Write(Register::kRbModeControl, static_cast<std::uint32_t>(EdramMode::kColorDepth));
+  regs.Write(Register::kRbColorMask, 0x0000000FU);
+  regs.Write(Register::kRbDepthControl, 0x00000000U);
+  regs.Write(Register::kPaScWindowScissorTl, 0U);
+  regs.Write(Register::kPaScWindowScissorBr, (k_h << 16U) | k_w);
+  regs.Write(Register::kPaScScreenScissorTl, 0U);
+  regs.Write(Register::kPaScScreenScissorBr, (k_h << 16U) | k_w);
+  regs.Write(Register::kPaClVteCntl, 0x0000043FU);
+  regs.Write(Register::kPaClClipCntl, 0x00010000U);
+  regs.Write(Register::kPaSuScModeCntl, 0x00000000U);
+  regs.Write(Register::kPaClVportXScale, std::bit_cast<std::uint32_t>(40.0F));
+  regs.Write(Register::kPaClVportXOffset, std::bit_cast<std::uint32_t>(40.0F));
+  regs.Write(Register::kPaClVportYScale, std::bit_cast<std::uint32_t>(-16.0F));
+  regs.Write(Register::kPaClVportYOffset, std::bit_cast<std::uint32_t>(16.0F));
+  regs.Write(Register::kPaClVportZScale, std::bit_cast<std::uint32_t>(1.0F));
+  regs.Write(Register::kPaClVportZOffset, std::bit_cast<std::uint32_t>(0.0F));
+
+  RbColorInfo ci_base{};
+  ci_base.set_color_base(0U);
+  ci_base.set_color_format(ColorRenderTargetFormat::k_2_10_10_10);
+  RbColorInfo ci_as16{};
+  ci_as16.set_color_base(0U);
+  ci_as16.set_color_format(ColorRenderTargetFormat::k_2_10_10_10_AS_16_16_16_16);
+
+  // Quad 0 [0..5]: Fullscreen RED (1, 0, 0, 1).
+  // Quad 1 [6..11]: Right-half GREEN (0, 1, 0, 1).
+  constexpr std::uint32_t k_vb_phys = 0x00480000U;
+  const std::array<V7, 12U> verts = {{
+      {-1.0F, 1.0F, 0.5F, 1.0F, 0.0F, 0.0F, 1.0F},
+      {1.0F, 1.0F, 0.5F, 1.0F, 0.0F, 0.0F, 1.0F},
+      {-1.0F, -1.0F, 0.5F, 1.0F, 0.0F, 0.0F, 1.0F},
+      {1.0F, 1.0F, 0.5F, 1.0F, 0.0F, 0.0F, 1.0F},
+      {1.0F, -1.0F, 0.5F, 1.0F, 0.0F, 0.0F, 1.0F},
+      {-1.0F, -1.0F, 0.5F, 1.0F, 0.0F, 0.0F, 1.0F},
+      {0.0F, 1.0F, 0.5F, 0.0F, 1.0F, 0.0F, 1.0F},
+      {1.0F, 1.0F, 0.5F, 0.0F, 1.0F, 0.0F, 1.0F},
+      {0.0F, -1.0F, 0.5F, 0.0F, 1.0F, 0.0F, 1.0F},
+      {1.0F, 1.0F, 0.5F, 0.0F, 1.0F, 0.0F, 1.0F},
+      {1.0F, -1.0F, 0.5F, 0.0F, 1.0F, 0.0F, 1.0F},
+      {0.0F, -1.0F, 0.5F, 0.0F, 1.0F, 0.0F, 1.0F},
+  }};
+  auto* v_dst = reinterpret_cast<std::uint32_t*>(mem.TranslatePhysical(k_vb_phys));
+  const auto* v_src = reinterpret_cast<const std::uint32_t*>(verts.data());
+  for (std::size_t i = 0U; i < verts.size() * 7U; ++i) {
+    v_dst[i] = GpuEndianSwap32(v_src[i], Endian::k8in32);
+  }
+  regs.Write(Register::kSqFetchConstBase, k_vb_phys | 3U);
+  regs.Write(static_cast<Register>(static_cast<std::uint32_t>(Register::kSqFetchConstBase) + 1U),
+             static_cast<std::uint32_t>(Endian::k8in32) |
+                 (static_cast<std::uint32_t>(verts.size() * 7U) << 2U));
+
+  // Clear c0(base=0) before drawing.
+  ResolveInfo clr{};
+  clr.copy_control.set_copy_command(CopyCommand::kNull);
+  clr.copy_control.set_color_clear_enable(true);
+  clr.clear_color = 0x00000000U;
+  clr.surface_info = si;
+  clr.source_color_info = ci_base;
+  clr.window_scissor = ScissorRect{.left = 0U, .top = 0U, .right = k_w, .bottom = k_h};
+  gpu.OnResolve(clr);
+
+  // Pass 1: Draw fullscreen RED with k_2_10_10_10.
+  regs.Write(Register::kRbColorInfo, ci_base.raw);
+  DrawCallInfo d0{.primitive_type = PrimitiveType::kTriangleList,
+                  .index_source = IndexSource::kAutoIndex,
+                  .index_count = 6U,
+                  .base_vertex = 0};
+  gpu.OnDraw(d0);
+
+  // Pass 2: Overlay right-half GREEN with k_2_10_10_10_AS_16_16_16_16 (Fable II UI pattern).
+  regs.Write(Register::kRbColorInfo, ci_as16.raw);
+  DrawCallInfo d1 = d0;
+  d1.base_vertex = 6;
+  gpu.OnDraw(d1);
+
+  // Force encoder close so OnResolve exercises ReopenTierARenderEncoderForResolveLocked with
+  // source_color_info.color_format() == k_2_10_10_10!
+  gpu.OnFlushPendingWork();
+
+  constexpr std::uint32_t k_res_phys = 0x00490000U;
+  std::memset(mem.TranslatePhysical(k_res_phys), 0, 0x8000U);
+  ResolveInfo res{};
+  res.copy_control.set_copy_src_select(0U);
+  res.copy_dest_base_phys = k_res_phys;
+  res.copy_dest_pitch.set_copy_dest_pitch(k_w);
+  res.copy_dest_pitch.set_copy_dest_height(k_h);
+  res.copy_dest_info.set_copy_dest_format(ColorFormat::k_8_8_8_8);
+  res.copy_dest_info.set_copy_dest_endian(Endian::kNone);
+  res.surface_info = si;
+  res.source_color_info = ci_base;
+  res.window_scissor = ScissorRect{.left = 0U, .top = 0U, .right = k_w, .bottom = k_h};
+  gpu.OnResolve(res);
+  gpu.FlushAndWaitForIdle();
+
+  const auto* out_u32 = reinterpret_cast<const std::uint32_t*>(mem.TranslatePhysical(k_res_phys));
+  const std::uint32_t pitch_aligned = xello::base::AlignUp(k_w, 32U);
+  const std::uint32_t px_left = out_u32[TiledOffset2D(16U, 16U, pitch_aligned, 4U) >> 2U];
+  const std::uint32_t px_right = out_u32[TiledOffset2D(60U, 16U, pitch_aligned, 4U) >> 2U];
+
+  // Left half retains Pass 1 RED (k_2_10_10_10), right half shows Pass 2 GREEN
+  // (k_2_10_10_10_AS_16_16_16_16), both stayed in Tier-A with zero ROV escalations!
+  CHECK((px_left & 0xFFU) >= 250U);
+  CHECK(((px_left >> 8U) & 0xFFU) <= 5U);
+  CHECK(((px_left >> 16U) & 0xFFU) <= 5U);
+
+  CHECK((px_right & 0xFFU) <= 5U);
+  CHECK(((px_right >> 8U) & 0xFFU) >= 250U);
+  CHECK(((px_right >> 16U) & 0xFFU) <= 5U);
+  CHECK(gpu.Stats().tier_b_passes == 0U);
+
+  gpu.Shutdown();
+  restore_mode();
+}
+
 }  // namespace xello::gpu::metal4

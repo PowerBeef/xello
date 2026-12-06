@@ -4,7 +4,7 @@
 
 Instead of porting an older x86-64 desktop emulator or routing graphics through translation layers like MoltenVK, SPIR-V, or DXIL, Xello is designed from scratch around how Apple Silicon actually works: unified memory, Tile-Based Deferred Rendering (TBDR), ARM64 NEON, Efficiency-core background compilation, and native `MTL4*` Metal 4.1 execution. It runs retail Xbox 360 software with zero proprietary firmware or BIOS dumps required.
 
-> **Early Development Status:** Xello is under active development. All 8 discs (7 titles) in our local retail test suite currently boot and render clean 1280x720 output on Apple Silicon, with live 3D hero creation, interactive menus, and persistent saves working on early titles. We are intentionally holding our first public `v1.0` macOS release until at least **80% (40 of 50 titles)** in our multi-engine compatibility manifest ([docs/COMPATIBILITY_MATRIX.toml](docs/COMPATIBILITY_MATRIX.toml)) reach playable status.
+> **Early Development Status:** Xello is under active development. All 10 local retail titles (11 packages) in our retail test suite currently boot and render clean 1280x720 output on Apple Silicon with zero guest crashes and zero per-game hacks in core code, with live 3D gameplay, interactive menus, persistent saves, and multi-disc swapping working across multiple engines. We are intentionally holding our first public `v1.0` macOS release until at least **80% (40 of 50 titles)** in our multi-engine compatibility manifest ([docs/COMPATIBILITY_MATRIX.toml](docs/COMPATIBILITY_MATRIX.toml)) reach certified playable status.
 
 ---
 
@@ -45,18 +45,18 @@ Most cross-platform console emulators treat macOS as a secondary target, layerin
 | :--- | :--- |
 | **Xenon PPC64 CPU & JIT/AOT** | Full PPC64 + VMX128 frontend, SSA HIR optimizer (register-resident big-endian `REV` elimination, cross-call ABI register promotion, `f32` fusion, `O(1)` jump tables, loop-hoisted `FPCR` tracking), unified `A64HirInstructionLowerer<RelocPolicy>` serving both Tier-1 `MAP_JIT` and persistent Tier-2 `.xlaot` AOT caches, `0x7F` fastmem MMIO trampoline, 128-byte LL/SC + `FEAT_LSE` atomics, and `.pdata` SEH `RtlUnwind`. |
 | **512 MiB UMA Memory** | Zero-copy 512 MiB shared RAM buffer, `mach_vm_remap` physical mirrors (`0xA0000000` / `0xC0000000`), branchless `+0x1000` `0xE0000000` mapping, 4 KiB shadow-page permissions, `O(1)` TLSF guest allocator, `MADV_FREE` virtual reclamation, and 128 KiB dirty tracking with `FEAT_CRC32`. |
-| **Xenos GPU & Metal 4.1** | Pure `MTL4*` command queue, triple-buffered allocators, bindless `MTL4ArgumentTable` + `MTLTextureViewPool`, direct R500 UCODE -> MSL 4.1 compiler with `TowardZero` rounding, Two-Tier eDRAM (TBDR + bit-exact ROV), multi-tile Predicated Tiling, FP32 HDR constant & dual-source `SRC1` blending, dynamic cubemaps, `20e4` depth-as-color ROV, Object+Mesh shaders for `kRectangleList`/`kQuadList`/point sprites/tessellation, `MEMEXPORT`, 3D LUTs, Bink 256-byte linear planes, PWL-to-sRGB/EDR presentation, `MTL4FX*` upscaling (`1x`/`2x`/`3x`), and 120 Hz ProMotion VRR. |
-| **Kernel HLE, VFS & Storage** | Clean-room `xboxkrnl.exe`, `xam.xex`, and `xbdm.xex` implementation (480+ exports) with zero firmware required: XEX2 AES/LZX loading, `DllMain` & PE TLS callbacks, unified negative-offset multi-module DLL TLS, lock-free guest-RAM critical sections, async overlapped file I/O with APC/IOCP completion, streaming RSA/SHA/AES/RC4 crypto, XAM profiles/storage/atomic STFS saves, and five VFS backends (XGD3, XGD2, XISO, `.zar` ZArchive, STFS/PIRS in-place relaunch, GOD/SVOD). |
-| **Audio (APU)** | 320-context XMA/XMA2 hardware decoder (stress-tested at 64 concurrent voices) with cross-buffer loop wrapping and 128-sample subframe trim, crystal-locked 48 kHz CoreAudio AUHAL output, `vDSP` multi-rate resampling and 5.1-to-stereo downmix, and lock-free SPSC ring buffers. |
-| **Input & Networking** | 4-player `GameController` XInput support with hot-plug and analog deadzone calibration, `VK_PAD_*` menu keystrokes, 60 Hz dual-motor `GCDeviceHaptics`, macOS 27 Guide button routing, keyboard fallback, and native `Network.framework` + Bonjour (`_xello-syslink._udp`) System Link LAN auto-discovery, directed subnet broadcast, QoS payloads, and UDP/TCP/WSA async packet routing. |
-| **macOS App & Testing** | Native Swift 6.4.2 / macOS 27 Liquid Glass app (`XelloApp`) with game library, per-title settings and patch toggles, non-glass gameplay HUD overlay (0% gameplay glass GPU overhead), deterministic playtest harness (`xello-cli --stage=playtest`), and 7 clean-room hardware micro-test ROM goldens (`--verify-golden` auto-selecting Metal 4.1 on supported Macs). |
+| **Xenos GPU & Metal 4.1** | Pure `MTL4*` command queue, triple-buffered allocators, bindless `MTL4ArgumentTable` + `MTLTextureViewPool`, direct R500 UCODE -> MSL 4.1 compiler with `TowardZero` rounding, Two-Tier eDRAM (TBDR + bit-exact ROV), multi-tile Predicated Tiling, FP32 HDR constant & dual-source `SRC1` blending, dynamic cubemaps, `20e4` depth-as-color ROV, Object+Mesh shaders for `kRectangleList`/`kQuadList`/point sprites/guest domain tessellation, `MEMEXPORT`, 3D LUTs, Bink 256-byte linear planes, PWL-to-sRGB/EDR presentation, bounded 16 GiB UMA LRU residency eviction, `MTL4FX*` upscaling (`1x`/`2x`/`3x`), Apple M5/M6 MXFP8/MXFP4 `MTLTensor` neural optical flow for `MTL4FXFrameInterpolator`, and 120 Hz ProMotion VRR. |
+| **Kernel HLE, VFS & Storage** | Clean-room `xboxkrnl.exe`, `xam.xex`, and `xbdm.xex` implementation (480+ exports, 382 `xboxkrnl` exports covering 98.23% of the 10-title retail corpus) with zero firmware required: XEX2 AES/LZX loading, `DllMain` & PE TLS callbacks, unified negative-offset multi-module DLL TLS, FIFO-fair lock-free guest-RAM critical sections, async overlapped file I/O with APC/IOCP completion, streaming RSA/SHA/MD5/DES/AES/RC4 crypto, XAM profiles/storage/atomic `content/<XUID>/<TitleID>/00000001/` STFS saves, live multi-disc swapping, `0x000B0000` Title Update VFS overlays (`OverlayDevice`), and five VFS backends (XGD3, XGD2, XISO, `.zar` ZArchive, STFS/PIRS in-place relaunch, GOD/SVOD). |
+| **Audio (APU)** | 320-context lock-free XMA1/XMA2 hardware decoder with retail little-endian XMA MMIO, cross-buffer loop wrapping, and 128-sample subframe trim, crystal-locked 48 kHz CoreAudio AUHAL output, 5-rate `vDSP` resampling and 5.1-to-stereo downmix, and lock-free SPSC ring buffers. |
+| **Input & Networking** | 4-player `GameController` XInput support with hot-plug, raw 1:1 zero-deadzone passthrough by default (with optional 0%-25% anti-drift deadzone sliders), `VK_PAD_*` menu keystrokes, 60 Hz dual-motor `GCDeviceHaptics`, macOS 27 Guide button routing, keyboard fallback, and native `Network.framework` + Bonjour (`_xello-syslink._udp`) System Link LAN auto-discovery, directed subnet broadcast, QoS payloads, and UDP/TCP/WSA async packet routing across Xello's 16 acyclic C++23 core targets. |
+| **macOS App & Testing** | Single-window native Swift 6.4.2 / macOS 27 Liquid Glass app (`XelloApp`) with game library, compatibility matrix badges, Save/DLC/Title-Update management, per-title settings and patch toggles, non-glass gameplay HUD overlay (0% gameplay glass GPU overhead), deterministic playtest harness (`xello-cli --stage=playtest`), and 10 clean-room hardware micro-test ROM goldens (`--verify-golden` auto-selecting Metal 4.1 on supported Macs). |
 
 ### What Is Still Ahead
 
 We are actively working through Phase II to graduate commercial 3D titles into full, sustained 30/60 FPS playable status:
-- Adding bounded 16 GiB UMA LRU residency eviction for long 30+ minute open-world streaming sessions, plus live multi-disc runtime swapping and full save round-trips.
-- Expanding sustained 30/60 FPS performance tuning across Apple M3 through M6 Macs and growing clean-room hardware micro-ROM goldens to 10 suites.
-- Broadening compatibility across all 12 engine families in [docs/COMPATIBILITY_MATRIX.toml](docs/COMPATIBILITY_MATRIX.toml) to hit our `>= 80%` playable v1.0 release bar.
+- Advancing all 10 local retail titles from menus and early 3D gameplay through automated 15-minute `Playable` rubric certification soaks.
+- Broadening raw-accuracy compatibility across all 12 engine families in [docs/COMPATIBILITY_MATRIX.toml](docs/COMPATIBILITY_MATRIX.toml) (rotating titles through our local workspace while persisting per-title certification records) to hit our `>= 80%` (`40/50`) playable v1.0 release bar.
+- Executing final Developer ID signing, Apple notarization, and Gatekeeper stapling once the `>= 40/50` playable release gate is satisfied.
 
 ---
 
@@ -91,7 +91,7 @@ ctest --preset macos-arm64-debug --output-on-failure
 # Run live Apple Silicon Metal 4.1 GPU tests
 XELLO_REQUIRE_GPU=1 ./build/macos-arm64-debug/bin/xello-tests "[gpu][metal4]"
 
-# Run the 7 clean-room hardware micro-test ROM goldens (no game files needed)
+# Run the 10 clean-room hardware micro-test ROM goldens (no game files needed)
 ./build/macos-arm64-debug/bin/xello-cli --headless --verify-golden --gpu=metal4
 ```
 
@@ -122,7 +122,7 @@ xcodebuild -project Xello.xcodeproj -scheme XelloApp -configuration Debug build
 - [Clean-Room Research Corpus](docs/research/README.md): 8 technical dossiers covering Xbox 360 hardware, PPC-to-ARM64 translation, D3D9-to-Metal 4.1, and macOS 27 APIs
 - [Product & Liquid Glass Design Specs](docs/PRODUCT.md) ([DESIGN.md](docs/DESIGN.md)): macOS 27 `Operate` vs. `Experience` UI design contract
 - [Playtest Harness](tests/playtest/README.md), [Real-Hardware Reference Specs](tests/playtest/reference_specs/README.md), and [Hardware Micro-Test ROMs](tests/hw_fixtures/README.md)
-- [Engineering Audits](docs/audits/audit-sprint8-6df75e7.md) ([Sprint 7](docs/audits/audit-sprint7-1f2b258.md), [Sprint 5](docs/audits/audit-sprint5-5b79c46.md)) and [Contributor / Agent Handbook](AGENTS.md)
+- [Engineering Audits](docs/audits/README.md) ([Sprint 12](docs/audits/audit-sprint12-c1a7bbd.md), [Sprint 11](docs/audits/audit-sprint11-6e5c936.md), [Sprint 10](docs/audits/audit-sprint10-23f8f20.md)) and [Contributor / Agent Handbook](AGENTS.md)
 - [Third-Party Licenses](packaging/THIRD_PARTY_LICENSES.md)
 
 ---
@@ -131,6 +131,6 @@ xcodebuild -project Xello.xcodeproj -scheme XelloApp -configuration Debug build
 
 All clean-room Xello source code is licensed under the **BSD 3-Clause License**. See [LICENSE](LICENSE) for details.
 
-Permissive third-party dependencies (`xbyak_aarch64`, `tlsf`, `zarchive`, `zstd`, `spdlog`, and `tomlplusplus`) are pinned as Git submodules under `third_party/` and statically linked into `libxello_core.a` (with `Catch2` linked strictly into `xello-tests`).
+Permissive third-party dependencies (`xbyak_aarch64` under Apache-2.0, `zarchive` under MIT-0, `tlsf` and `zstd` under BSD-3-Clause, and `spdlog` and `tomlplusplus` under MIT) are pinned as Git submodules under `third_party/` and statically linked into `libxello_core.a` (with `Catch2` under BSL-1.0 linked strictly into `xello-tests`).
 
 LGPL-2.1 dependencies (`libmspack` for XEX2 LZX decompression and a minimal XMA/XMA2-only `ffmpeg-xma` build for audio decoding) are dynamically linked and packaged strictly as standalone, Team-ID-signed `.dylib` binaries inside `Xello.app/Contents/Frameworks/` (documented in [packaging/THIRD_PARTY_LICENSES.md](packaging/THIRD_PARTY_LICENSES.md)) to maintain LGPL-2.1 compliance alongside macOS Hardened Runtime Library Validation.

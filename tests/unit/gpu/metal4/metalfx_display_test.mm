@@ -56,10 +56,6 @@ TEST_CASE("Presentation shader POD parameter layouts match MSL 4.1 contracts",
   STATIC_REQUIRE(offsetof(shaders::PresentBlitParams, sdr_white_nits) == 16U);
   STATIC_REQUIRE(offsetof(shaders::PresentBlitParams, uv_offset_x) == 32U);
   STATIC_REQUIRE(offsetof(shaders::PresentBlitParams, src_width) == 48U);
-
-  STATIC_REQUIRE(sizeof(shaders::OpticalFlowResearchParams) == 32U);
-  STATIC_REQUIRE(alignof(shaders::OpticalFlowResearchParams) == 16U);
-  STATIC_REQUIRE(offsetof(shaders::OpticalFlowResearchParams, motion_scale_x) == 16U);
 }
 
 TEST_CASE("MetalFX CVars register defaults and support typed overrides",

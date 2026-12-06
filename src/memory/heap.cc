@@ -144,6 +144,17 @@ VirtualHeap::VirtualHeap(std::uint32_t heap_base, std::uint32_t heap_size, std::
   }
 }
 
+VirtualHeap::~VirtualHeap() {
+  std::scoped_lock lock(mutex_);
+  for (const auto& [_, alias_ptr] : guarded_host_aliases_) {
+    if (alias_ptr != nullptr) {
+      (void)::mach_vm_deallocate(mach_task_self(), reinterpret_cast<mach_vm_address_t>(alias_ptr),
+                                 host_page_size_16k);
+    }
+  }
+  guarded_host_aliases_.clear();
+}
+
 std::uint32_t VirtualHeap::AllocatedPageCount() const noexcept {
   std::scoped_lock lock(mutex_);
   return allocated_pages_;
@@ -154,8 +165,11 @@ std::size_t VirtualHeap::MetadataBytes() const noexcept {
   // Approximate per-node overhead of std::map (3 pointers + color + value).
   constexpr std::size_t map_node_estimate =
       sizeof(std::pair<const std::uint32_t, AllocationRecord>) + (4U * sizeof(void*));
+  constexpr std::size_t alias_node_estimate =
+      sizeof(std::pair<const std::uint32_t, std::uint8_t*>) + (2U * sizeof(void*));
   return sizeof(VirtualHeap) + (allocated_bitmap_.capacity() * sizeof(std::uint64_t)) +
-         (allocations_.size() * map_node_estimate);
+         (allocations_.size() * map_node_estimate) +
+         (guarded_host_aliases_.size() * alias_node_estimate);
 }
 
 bool VirtualHeap::ContainsAddress(std::uint32_t guest_address) const noexcept {
@@ -427,6 +441,154 @@ bool VirtualHeap::IsScribbleHeapEnabled() const noexcept {
   return scribble_heap_;
 }
 
+bool VirtualHeap::SetGuardPage(std::uint32_t guest_address, std::uint32_t size, bool guard) {
+  if (size == 0U || !ContainsAddress(guest_address) || shadow_table_ == nullptr) {
+    return false;
+  }
+  const std::uint64_t start_4k = static_cast<std::uint64_t>(guest_address) &
+                                 ~static_cast<std::uint64_t>(guest_page_size_4k - 1U);
+  const std::uint64_t raw_end = static_cast<std::uint64_t>(guest_address) + size;
+  const std::uint64_t end_4k =
+      (raw_end + guest_page_size_4k - 1ULL) & ~static_cast<std::uint64_t>(guest_page_size_4k - 1U);
+  const std::uint64_t heap_end = static_cast<std::uint64_t>(heap_base_) + heap_size_;
+  if (start_4k < heap_base_ || end_4k > heap_end || end_4k <= start_4k) {
+    return false;
+  }
+
+  const auto first_4k = static_cast<std::uint32_t>(start_4k >> guest_page_shift_4k);
+  const auto count_4k = static_cast<std::uint32_t>((end_4k - start_4k) >> guest_page_shift_4k);
+
+  std::scoped_lock lock(mutex_);
+  for (std::uint32_t i = 0U; i < count_4k; ++i) {
+    if (!shadow_table_->Load(first_4k + i).IsAllocated()) {
+      return false;
+    }
+  }
+  for (std::uint32_t i = 0U; i < count_4k; ++i) {
+    (void)shadow_table_->UpdateEntry(
+        first_4k + i, [guard](ShadowPageEntry& entry) noexcept { entry.SetGuard(guard); });
+  }
+  SyncHostProtectionRangeLocked(static_cast<std::uint32_t>(start_4k),
+                                static_cast<std::uint32_t>(end_4k - start_4k));
+  return true;
+}
+
+bool VirtualHeap::ConsumeGuardPage(std::uint32_t guest_address) {
+  if (!ContainsAddress(guest_address) || shadow_table_ == nullptr) {
+    return false;
+  }
+  const std::uint32_t page = guest_address >> guest_page_shift_4k;
+  std::scoped_lock lock(mutex_);
+  const ShadowPageEntry cur = shadow_table_->Load(page);
+  if (!cur.IsGuard()) {
+    return false;
+  }
+  // Permanent null-page guard (`protect_zero = true`, page 0 with kNoAccess) is NOT one-shot.
+  if (heap_base_ == 0U && page == 0U && protect_zero_ && cur.Access() == PageAccess::kNoAccess) {
+    return false;
+  }
+  (void)shadow_table_->UpdateEntry(page,
+                                   [](ShadowPageEntry& entry) noexcept { entry.SetGuard(false); });
+  SyncHostProtectionRangeLocked(page << guest_page_shift_4k, guest_page_size_4k);
+  return true;
+}
+
+bool VirtualHeap::ReadGuardedBytes(std::uint32_t guest_address, void* dst,
+                                   std::size_t size) const noexcept {
+  if (size == 0U || dst == nullptr || virtual_membase_ == nullptr ||
+      !ContainsAddress(guest_address)) {
+    return false;
+  }
+  const std::uint64_t heap_end = static_cast<std::uint64_t>(heap_base_) + heap_size_;
+  if (static_cast<std::uint64_t>(guest_address) + size > heap_end) {
+    return false;
+  }
+  auto* out = static_cast<std::uint8_t*>(dst);
+  std::uint64_t cur = guest_address;
+  std::size_t rem = size;
+
+  std::scoped_lock lock(mutex_);
+  while (rem > 0U) {
+    const auto host_page_idx = static_cast<std::uint32_t>(cur >> host_page_shift_16k);
+    const auto host_page_off = static_cast<std::size_t>(cur & (host_page_size_16k - 1U));
+    const std::size_t chunk =
+        std::min(rem, static_cast<std::size_t>(host_page_size_16k) - host_page_off);
+    if (const auto it = guarded_host_aliases_.find(host_page_idx);
+        it != guarded_host_aliases_.end() && it->second != nullptr) {
+      std::memcpy(out, it->second + host_page_off, chunk);
+    } else {
+      std::memcpy(out, virtual_membase_ + cur, chunk);
+    }
+    out += chunk;
+    cur += chunk;
+    rem -= chunk;
+  }
+  return true;
+}
+
+bool VirtualHeap::WriteGuardedBytes(std::uint32_t guest_address, const void* src,
+                                    std::size_t size) noexcept {
+  if (size == 0U || src == nullptr || virtual_membase_ == nullptr ||
+      !ContainsAddress(guest_address)) {
+    return false;
+  }
+  const std::uint64_t heap_end = static_cast<std::uint64_t>(heap_base_) + heap_size_;
+  if (static_cast<std::uint64_t>(guest_address) + size > heap_end) {
+    return false;
+  }
+  const auto* in = static_cast<const std::uint8_t*>(src);
+  std::uint64_t cur = guest_address;
+  std::size_t rem = size;
+
+  std::scoped_lock lock(mutex_);
+  while (rem > 0U) {
+    const auto host_page_idx = static_cast<std::uint32_t>(cur >> host_page_shift_16k);
+    const auto host_page_off = static_cast<std::size_t>(cur & (host_page_size_16k - 1U));
+    const std::size_t chunk =
+        std::min(rem, static_cast<std::size_t>(host_page_size_16k) - host_page_off);
+    if (const auto it = guarded_host_aliases_.find(host_page_idx);
+        it != guarded_host_aliases_.end() && it->second != nullptr) {
+      std::memcpy(it->second + host_page_off, in, chunk);
+    } else {
+      std::memcpy(virtual_membase_ + cur, in, chunk);
+    }
+    in += chunk;
+    cur += chunk;
+    rem -= chunk;
+  }
+  return true;
+}
+
+bool VirtualHeap::FillGuardedBytes(std::uint32_t guest_address, std::uint8_t value,
+                                   std::size_t size) noexcept {
+  if (size == 0U || virtual_membase_ == nullptr || !ContainsAddress(guest_address)) {
+    return false;
+  }
+  const std::uint64_t heap_end = static_cast<std::uint64_t>(heap_base_) + heap_size_;
+  if (static_cast<std::uint64_t>(guest_address) + size > heap_end) {
+    return false;
+  }
+  std::uint64_t cur = guest_address;
+  std::size_t rem = size;
+
+  std::scoped_lock lock(mutex_);
+  while (rem > 0U) {
+    const auto host_page_idx = static_cast<std::uint32_t>(cur >> host_page_shift_16k);
+    const auto host_page_off = static_cast<std::size_t>(cur & (host_page_size_16k - 1U));
+    const std::size_t chunk =
+        std::min(rem, static_cast<std::size_t>(host_page_size_16k) - host_page_off);
+    if (const auto it = guarded_host_aliases_.find(host_page_idx);
+        it != guarded_host_aliases_.end() && it->second != nullptr) {
+      std::memset(it->second + host_page_off, value, chunk);
+    } else {
+      std::memset(virtual_membase_ + cur, value, chunk);
+    }
+    cur += chunk;
+    rem -= chunk;
+  }
+  return true;
+}
+
 bool VirtualHeap::IsRangeFreeLocked(std::uint32_t first_page,
                                     std::uint32_t page_count) const noexcept {
   if (page_count == 0U || first_page > total_pages_ || page_count > (total_pages_ - first_page)) {
@@ -528,23 +690,85 @@ void VirtualHeap::CommitAllocationLocked(std::uint32_t first_page, std::uint32_t
   const std::uint32_t count_4k = byte_size >> guest_page_shift_4k;
   shadow_table_->SetRange(first_4k, count_4k, entry);
 
-  // Temporarily grant host RW across covered 16 KiB host pages inside virtual_membase_ so we can
-  // cleanly zero or 0xCD-scribble newly allocated pages regardless of final guest ReadOnly perms.
+  // Temporarily grant host RW across unguarded 16 KiB host pages so we can zero or 0xCD-scribble
+  // newly allocated pages regardless of final guest ReadOnly perms. For any 16 KiB host page
+  // containing a guarded 4 KiB sibling sub-page (e.g. protect_zero or PAGE_GUARD), write through
+  // its permanently-RW Mach VM alias so virtual_membase_ NEVER drops VM_PROT_NONE!
   if (scribble_heap_ || zero_or_scribble) {
-    const std::uint64_t host_start = static_cast<std::uint64_t>(guest_start) &
-                                     ~static_cast<std::uint64_t>(host_page_size_16k - 1U);
-    const std::uint64_t host_end =
-        (static_cast<std::uint64_t>(guest_start) + byte_size + host_page_size_16k - 1ULL) &
-        ~static_cast<std::uint64_t>(host_page_size_16k - 1U);
-    const auto host_addr = reinterpret_cast<mach_vm_address_t>(virtual_membase_ + host_start);
-    const auto host_len = static_cast<mach_vm_size_t>(host_end - host_start);
-    (void)::mach_vm_protect(mach_task_self(), host_addr, host_len, FALSE,
-                            VM_PROT_READ | VM_PROT_WRITE);
     const int fill_byte = scribble_heap_ ? static_cast<int>(scribble_byte) : 0;
-    std::memset(virtual_membase_ + guest_start, fill_byte, byte_size);
+    std::uint32_t cur = guest_start;
+    std::uint32_t rem = byte_size;
+    while (rem > 0U) {
+      const std::uint32_t host_page_off = cur & (host_page_size_16k - 1U);
+      const std::uint32_t chunk = std::min(rem, host_page_size_16k - host_page_off);
+      const std::uint32_t host_page_base = cur & ~(host_page_size_16k - 1U);
+      const std::uint32_t host_page_idx = host_page_base >> host_page_shift_16k;
+      if (shadow_table_->HasGuardedSubPageInHostPage16K(host_page_base)) {
+        if (std::uint8_t* alias = EnsureGuardedHostAliasLocked(host_page_idx); alias != nullptr) {
+          std::memset(alias + host_page_off, fill_byte, chunk);
+        }
+      } else {
+        const auto host_addr =
+            reinterpret_cast<mach_vm_address_t>(virtual_membase_ + host_page_base);
+        (void)::mach_vm_protect(mach_task_self(), host_addr, host_page_size_16k, FALSE,
+                                VM_PROT_READ | VM_PROT_WRITE);
+        std::memset(virtual_membase_ + cur, fill_byte, chunk);
+      }
+      cur += chunk;
+      rem -= chunk;
+    }
   }
 
   SyncHostProtectionRangeLocked(guest_start, byte_size);
+}
+
+std::uint8_t* VirtualHeap::EnsureGuardedHostAliasLocked(
+    std::uint32_t host_page_16k_index) noexcept {
+  if (const auto it = guarded_host_aliases_.find(host_page_16k_index);
+      it != guarded_host_aliases_.end()) {
+    return it->second;
+  }
+  if (virtual_membase_ == nullptr) {
+    return nullptr;
+  }
+  const std::uint64_t offset = static_cast<std::uint64_t>(host_page_16k_index)
+                               << host_page_shift_16k;
+  const auto src_addr = reinterpret_cast<mach_vm_address_t>(virtual_membase_ + offset);
+  mach_vm_address_t alias = 0U;
+  vm_prot_t cur_prot = VM_PROT_NONE;
+  vm_prot_t max_prot = VM_PROT_NONE;
+  kern_return_t kr =
+      ::mach_vm_remap(mach_task_self(), &alias, host_page_size_16k, 0U, VM_FLAGS_ANYWHERE,
+                      mach_task_self(), src_addr, FALSE, &cur_prot, &max_prot, VM_INHERIT_NONE);
+  if (kr != KERN_SUCCESS || alias == 0U) {
+    return nullptr;
+  }
+  kr = ::mach_vm_protect(mach_task_self(), alias, host_page_size_16k, FALSE,
+                         VM_PROT_READ | VM_PROT_WRITE);
+  if (kr != KERN_SUCCESS) {
+    (void)::mach_vm_deallocate(mach_task_self(), alias, host_page_size_16k);
+    return nullptr;
+  }
+  auto* const alias_ptr =
+      reinterpret_cast<std::uint8_t*>(alias);  // NOLINT(performance-no-int-to-ptr)
+  try {
+    guarded_host_aliases_.emplace(host_page_16k_index, alias_ptr);
+  } catch (...) {
+    (void)::mach_vm_deallocate(mach_task_self(), alias, host_page_size_16k);
+    return nullptr;
+  }
+  return alias_ptr;
+}
+
+void VirtualHeap::ReleaseGuardedHostAliasLocked(std::uint32_t host_page_16k_index) noexcept {
+  if (const auto it = guarded_host_aliases_.find(host_page_16k_index);
+      it != guarded_host_aliases_.end()) {
+    if (it->second != nullptr) {
+      (void)::mach_vm_deallocate(mach_task_self(), reinterpret_cast<mach_vm_address_t>(it->second),
+                                 host_page_size_16k);
+    }
+    guarded_host_aliases_.erase(it);
+  }
 }
 
 void VirtualHeap::SyncHostProtectionRangeLocked(std::uint32_t guest_start,
@@ -561,11 +785,19 @@ void VirtualHeap::SyncHostProtectionRangeLocked(std::uint32_t guest_start,
 
   for (std::uint64_t offset = host_start; offset < host_end; offset += host_page_size_16k) {
     const auto guest_host_page = static_cast<std::uint32_t>(offset);
+    const std::uint32_t host_page_idx = guest_host_page >> host_page_shift_16k;
     shadow_table_->UpdateHostPage16KMixedFlags(guest_host_page);
+    const bool has_guard = shadow_table_->HasGuardedSubPageInHostPage16K(guest_host_page);
+    if (has_guard) {
+      (void)EnsureGuardedHostAliasLocked(host_page_idx);
+    }
     const PageAccess union_access = shadow_table_->ComputeHostPage16KUnion(guest_host_page);
     const vm_prot_t prot = ToHostVmProt(union_access);
     const auto host_addr = reinterpret_cast<mach_vm_address_t>(virtual_membase_ + offset);
     (void)::mach_vm_protect(mach_task_self(), host_addr, host_page_size_16k, FALSE, prot);
+    if (!has_guard) {
+      ReleaseGuardedHostAliasLocked(host_page_idx);
+    }
   }
 }
 

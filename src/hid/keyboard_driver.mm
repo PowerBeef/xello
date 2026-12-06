@@ -94,6 +94,8 @@ struct KeyboardDriver::Impl : public std::enable_shared_from_this<KeyboardDriver
 
   // Objective-C ARC objects guarded by `mutex` (snapshot under lock, use outside).
   id appkit_monitor = nil;
+  id resign_active_observer = nil;
+  id resign_key_observer = nil;
   id gc_kb_connect_observer = nil;
   id gc_kb_disconnect_observer = nil;
   NSOperationQueue* notification_queue = nil;
@@ -256,7 +258,7 @@ struct KeyboardDriver::Impl : public std::enable_shared_from_this<KeyboardDriver
       if (is_enabled) {
         emitted_count = keystroke_synth.ProcessGamepadState(
             0U, gamepad, kb_mapping.trigger_threshold, now_ns, emitted.data(), emitted.size(),
-            /*include_triggers_and_sticks=*/false);
+            /*include_triggers_and_sticks=*/true);
       } else {
         keystroke_synth.Reset();
       }
@@ -290,13 +292,28 @@ struct KeyboardDriver::Impl : public std::enable_shared_from_this<KeyboardDriver
     return true;
   }
 
+  void ResetAllKeys() {
+    for (auto& word : key_bits) {
+      word.store(0U, std::memory_order_release);
+    }
+    RecomputeAndPublish();
+  }
+
   bool HandleNSEvent(NSEvent* event) {
     if (event == nil) {
       return false;
     }
     const NSEventType type = event.type;
-    if (type == NSEventTypeKeyDown || type == NSEventTypeKeyUp) {
-      return SetKeyState(event.keyCode, type == NSEventTypeKeyDown);
+    if (type == NSEventTypeKeyDown) {
+      // Ignore Command-modified shortcuts (e.g. Cmd+F fullscreen, Cmd+Tab, Cmd+H) because macOS
+      // swallows the matching KeyUp, which would otherwise stick the mapped trigger/button.
+      if ((event.modifierFlags & NSEventModifierFlagCommand) != 0U) {
+        return false;
+      }
+      return SetKeyState(event.keyCode, true);
+    }
+    if (type == NSEventTypeKeyUp) {
+      return SetKeyState(event.keyCode, false);
     }
     if (type == NSEventTypeFlagsChanged) {
       const NSEventModifierFlags flags = event.modifierFlags;
@@ -389,6 +406,8 @@ bool KeyboardDriver::Initialize() {
   @autoreleasepool {
     std::weak_ptr<Impl> weak_impl = impl_;
     id monitor = nil;
+    id resign_active_obs = nil;
+    id resign_key_obs = nil;
     NSOperationQueue* notif_queue = nil;
     id conn_obs = nil;
     id disc_obs = nil;
@@ -407,6 +426,29 @@ bool KeyboardDriver::Initialize() {
                                          return event;
                                        }];
     }
+
+    // Clear all held keyboard keys whenever the app resigns active or the window loses key focus
+    // (Cmd+Tab, Mission Control, Cmd+F fullscreen transition) so no button/trigger ever sticks.
+    resign_active_obs = [NSNotificationCenter.defaultCenter
+        addObserverForName:NSApplicationDidResignActiveNotification
+                    object:nil
+                     queue:nil
+                usingBlock:^(NSNotification* /*note*/) {
+                  if (auto self = weak_impl.lock();
+                      self != nullptr && self->alive.load(std::memory_order_acquire)) {
+                    self->ResetAllKeys();
+                  }
+                }];
+    resign_key_obs = [NSNotificationCenter.defaultCenter
+        addObserverForName:NSWindowDidResignKeyNotification
+                    object:nil
+                     queue:nil
+                usingBlock:^(NSNotification* /*note*/) {
+                  if (auto self = weak_impl.lock();
+                      self != nullptr && self->alive.load(std::memory_order_acquire)) {
+                    self->ResetAllKeys();
+                  }
+                }];
 
     if (cfg_copy.enable_gc_keyboard) {
       notif_queue = [[NSOperationQueue alloc] init];
@@ -447,6 +489,8 @@ bool KeyboardDriver::Initialize() {
         aborted = true;
       } else {
         impl_->appkit_monitor = monitor;
+        impl_->resign_active_observer = resign_active_obs;
+        impl_->resign_key_observer = resign_key_obs;
         impl_->notification_queue = notif_queue;
         impl_->gc_kb_connect_observer = conn_obs;
         impl_->gc_kb_disconnect_observer = disc_obs;
@@ -456,6 +500,12 @@ bool KeyboardDriver::Initialize() {
     if (aborted) {
       if (monitor != nil) {
         [NSEvent removeMonitor:monitor];
+      }
+      if (resign_active_obs != nil) {
+        [NSNotificationCenter.defaultCenter removeObserver:resign_active_obs];
+      }
+      if (resign_key_obs != nil) {
+        [NSNotificationCenter.defaultCenter removeObserver:resign_key_obs];
       }
       if (conn_obs != nil) {
         [NSNotificationCenter.defaultCenter removeObserver:conn_obs];
@@ -489,6 +539,8 @@ void KeyboardDriver::Shutdown() {
 
   @autoreleasepool {
     id monitor = nil;
+    id resign_active_obs = nil;
+    id resign_key_obs = nil;
     id conn_obs = nil;
     id disc_obs = nil;
     NSOperationQueue* notif_q = nil;
@@ -497,6 +549,10 @@ void KeyboardDriver::Shutdown() {
       std::scoped_lock lock(impl_->mutex);
       monitor = impl_->appkit_monitor;
       impl_->appkit_monitor = nil;
+      resign_active_obs = impl_->resign_active_observer;
+      impl_->resign_active_observer = nil;
+      resign_key_obs = impl_->resign_key_observer;
+      impl_->resign_key_observer = nil;
       conn_obs = impl_->gc_kb_connect_observer;
       impl_->gc_kb_connect_observer = nil;
       disc_obs = impl_->gc_kb_disconnect_observer;
@@ -507,6 +563,12 @@ void KeyboardDriver::Shutdown() {
 
     if (monitor != nil) {
       [NSEvent removeMonitor:monitor];
+    }
+    if (resign_active_obs != nil) {
+      [NSNotificationCenter.defaultCenter removeObserver:resign_active_obs];
+    }
+    if (resign_key_obs != nil) {
+      [NSNotificationCenter.defaultCenter removeObserver:resign_key_obs];
     }
     if (conn_obs != nil) {
       [NSNotificationCenter.defaultCenter removeObserver:conn_obs];
@@ -558,12 +620,7 @@ bool KeyboardDriver::HandleGCKeyCode(std::int64_t gc_key_code, bool pressed) {
   return SetKeyState(mac_vk, pressed);
 }
 
-void KeyboardDriver::ResetAllKeys() {
-  for (auto& word : impl_->key_bits) {
-    word.store(0U, std::memory_order_release);
-  }
-  impl_->RecomputeAndPublish();
-}
+void KeyboardDriver::ResetAllKeys() { impl_->ResetAllKeys(); }
 
 bool KeyboardDriver::IsKeyPressed(std::uint16_t mac_key_code) const noexcept {
   return impl_->TestKeyBit(mac_key_code);
@@ -673,11 +730,13 @@ RawGamepadSample KeyboardDriver::SampleCurrentState() const noexcept {
 }
 
 bool KeyboardDriver::DispatchSyntheticAppKitKeyEventForTesting(std::uint16_t mac_key_code,
-                                                               bool key_down) {
+                                                               bool key_down,
+                                                               bool command_modifier) {
   @autoreleasepool {
+    const NSEventModifierFlags mods = command_modifier ? NSEventModifierFlagCommand : 0;
     NSEvent* event = [NSEvent keyEventWithType:(key_down ? NSEventTypeKeyDown : NSEventTypeKeyUp)
                                       location:NSZeroPoint
-                                 modifierFlags:0
+                                 modifierFlags:mods
                                      timestamp:0.0
                                   windowNumber:0
                                        context:nil
@@ -686,6 +745,14 @@ bool KeyboardDriver::DispatchSyntheticAppKitKeyEventForTesting(std::uint16_t mac
                                      isARepeat:NO
                                        keyCode:mac_key_code];
     return HandleAppKitKeyEvent((__bridge const void*)event);
+  }
+}
+
+void KeyboardDriver::PostResignNotificationForTesting(bool window_resign) {
+  @autoreleasepool {
+    NSNotificationName name =
+        window_resign ? NSWindowDidResignKeyNotification : NSApplicationDidResignActiveNotification;
+    [NSNotificationCenter.defaultCenter postNotificationName:name object:nil];
   }
 }
 

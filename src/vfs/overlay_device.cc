@@ -101,6 +101,30 @@ class OverlayEntry final : public VfsEntry {
 
   ~OverlayEntry() override = default;
 
+  [[nodiscard]] std::uint64_t size() const noexcept override {
+    if (target_entry_ != nullptr) {
+      return target_entry_->size();
+    }
+    return VfsEntry::size();
+  }
+
+  [[nodiscard]] std::uint64_t allocation_size() const noexcept override {
+    if (target_entry_ != nullptr) {
+      return target_entry_->allocation_size();
+    }
+    return VfsEntry::allocation_size();
+  }
+
+  [[nodiscard]] VfsTimestamps timestamps() const noexcept override {
+    if (target_entry_ != nullptr) {
+      return target_entry_->timestamps();
+    }
+    if (!layer_dirs_.empty() && layer_dirs_.front() != nullptr) {
+      return layer_dirs_.front()->timestamps();
+    }
+    return VfsEntry::timestamps();
+  }
+
   void PopulateMergedChildren(std::size_t depth = 0U) {
     if (!is_directory() || depth > k_max_overlay_depth || layer_dirs_.empty()) {
       return;
@@ -354,6 +378,15 @@ std::uint32_t OverlayDevice::total_allocation_units() const noexcept {
   for (const auto& layer : std::views::reverse(layers_)) {
     if (layer != nullptr && layer->total_allocation_units() > 0U) {
       return layer->total_allocation_units();
+    }
+  }
+  return 0U;
+}
+
+std::uint32_t OverlayDevice::available_allocation_units() const noexcept {
+  for (const auto& layer : std::views::reverse(layers_)) {
+    if (layer != nullptr) {
+      return layer->available_allocation_units();
     }
   }
   return 0U;

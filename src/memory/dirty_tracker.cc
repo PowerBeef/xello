@@ -27,6 +27,13 @@ namespace {
 #endif
 
 [[nodiscard]] inline std::uint64_t LoadUnalignedU64(const std::uint8_t* ptr) noexcept {
+#if XELLO_HAS_TSAN
+  if ((reinterpret_cast<std::uintptr_t>(ptr) & (alignof(std::uint64_t) - 1U)) == 0U) {
+    // Concurrent lock-free guest-RAM page hashing intentionally races with guest stores (whose
+    // trailing dirty-byte mark triggers re-scan); use relaxed atomic loads under TSan.
+    return __atomic_load_n(reinterpret_cast<const std::uint64_t*>(ptr), __ATOMIC_RELAXED);
+  }
+#endif
   std::uint64_t value = 0U;
   std::memcpy(&value, ptr, sizeof(value));
   return value;
@@ -273,7 +280,14 @@ PageAccess ShadowPageTable::ComputeHostPage16KUnion(std::uint32_t guest_address)
   PageAccess combined = PageAccess::kNoAccess;
   for (std::uint32_t i = 0U; i < 4U; ++i) {
     const ShadowPageEntry entry = Load(base_sub_page + i);
-    if (entry.IsAllocated() && !entry.IsGuard()) {
+    // [P1-MEM-06]: Any guarded 4 KiB sub-page (PAGE_GUARD or protect_zero) restricts the entire
+    // 16 KiB host page to VM_PROT_NONE (intersection) so guarded accesses always trap in hardware
+    // while valid sibling 4 KiB sub-pages are serviced transparently through the RW alias &
+    // FastmemMmioTrampoline.
+    if (entry.IsGuard()) {
+      return PageAccess::kNoAccess;
+    }
+    if (entry.IsAllocated()) {
       // Only R/W contribute to host OS protections; X is purely logical in ShadowPageEntry.
       if (entry.IsReadable()) {
         combined = CombinePageAccess(combined, PageAccess::kReadOnly);
@@ -284,6 +298,19 @@ PageAccess ShadowPageTable::ComputeHostPage16KUnion(std::uint32_t guest_address)
     }
   }
   return combined;
+}
+
+bool ShadowPageTable::HasGuardedSubPageInHostPage16K(std::uint32_t guest_address) const noexcept {
+  if (!entries_) {
+    return false;
+  }
+  const std::uint32_t base_sub_page = (guest_address >> guest_page_shift_4k) & ~3U;
+  for (std::uint32_t i = 0U; i < 4U; ++i) {
+    if (Load(base_sub_page + i).IsGuard()) {
+      return true;
+    }
+  }
+  return false;
 }
 
 bool ShadowPageTable::HasMixedSubPageState(std::uint32_t guest_address) const noexcept {

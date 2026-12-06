@@ -521,7 +521,13 @@ void XMAReleaseContext(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       return;
     }
     (void)decoder->ClearContext(*idx);
-    (void)decoder->BindContextGuestPtr(*idx, 0U);
+    // Rebind slot `*idx` back to its canonical guest context-table address so subsequent
+    // XMAEnableContext/XMAIsInputBuffer* lookups via context array offsets remain valid.
+    const std::uint32_t rebound_va =
+        (state->xma_context_table_va != 0U)
+            ? (state->xma_context_table_va + (*idx * xma_guest_context_bytes))
+            : 0U;
+    (void)decoder->BindContextGuestPtr(*idx, rebound_va);
     if (XmaContextRecord* rec = FindXmaContextLocked(*state, context_ptr); rec != nullptr) {
       rec->allocated = false;
       rec->enabled = false;

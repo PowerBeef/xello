@@ -6,6 +6,7 @@
 #include "xello/gpu/common/graphics_system.h"
 #include "xello/kernel/xboxkrnl.h"
 #include "xello/kernel/xobject.h"
+#include "xello/memory/memory.h"
 
 #include <array>
 #include <atomic>
@@ -274,5 +275,66 @@ void WriteGuestIoStatus(memory::Memory& mem, std::uint32_t io_status_ptr, std::u
                         std::uint32_t information);
 void UnregisterFallbackXenosMmio(KernelState& ks, const std::shared_ptr<XboxkrnlState>& state);
 void UnregisterFallbackXmaMmio(KernelState& ks, const std::shared_ptr<XboxkrnlState>& state);
+
+[[nodiscard]] inline bool IsGuestRangeMapped(const memory::Memory& mem, std::uint32_t guest_addr,
+                                             std::uint32_t size) noexcept {
+  if (!mem.IsInitialized() || size == 0U) {
+    return false;
+  }
+  const std::uint64_t end =
+      static_cast<std::uint64_t>(guest_addr) + static_cast<std::uint64_t>(size);
+  if (end > 0x100000000ULL || memory::Memory::OverlapsMmioWindow(guest_addr, size)) {
+    return false;
+  }
+  std::uint64_t page = static_cast<std::uint64_t>(guest_addr) & ~0xFFFULL;
+  while (page < end) {
+    if (mem.shadow_page_table().LoadAddress(static_cast<std::uint32_t>(page)).Access() ==
+        memory::PageAccess::kNoAccess) {
+      return false;
+    }
+    page += memory::guest_page_size_4k;
+  }
+  return true;
+}
+
+[[nodiscard]] inline bool IsGuestRangeReadable(const memory::Memory& mem, std::uint32_t guest_addr,
+                                               std::uint32_t size) noexcept {
+  if (!mem.IsInitialized() || guest_addr == 0U || size == 0U) {
+    return false;
+  }
+  const std::uint64_t end =
+      static_cast<std::uint64_t>(guest_addr) + static_cast<std::uint64_t>(size);
+  if (end > 0x100000000ULL || memory::Memory::OverlapsMmioWindow(guest_addr, size)) {
+    return false;
+  }
+  std::uint64_t page = static_cast<std::uint64_t>(guest_addr) & ~0xFFFULL;
+  while (page < end) {
+    if (!mem.shadow_page_table().LoadAddress(static_cast<std::uint32_t>(page)).IsReadable()) {
+      return false;
+    }
+    page += memory::guest_page_size_4k;
+  }
+  return true;
+}
+
+[[nodiscard]] inline bool IsGuestRangeWritable(const memory::Memory& mem, std::uint32_t guest_addr,
+                                               std::uint32_t size) noexcept {
+  if (!mem.IsInitialized() || guest_addr == 0U || size == 0U) {
+    return false;
+  }
+  const std::uint64_t end =
+      static_cast<std::uint64_t>(guest_addr) + static_cast<std::uint64_t>(size);
+  if (end > 0x100000000ULL || memory::Memory::OverlapsMmioWindow(guest_addr, size)) {
+    return false;
+  }
+  std::uint64_t page = static_cast<std::uint64_t>(guest_addr) & ~0xFFFULL;
+  while (page < end) {
+    if (!mem.shadow_page_table().LoadAddress(static_cast<std::uint32_t>(page)).IsWritable()) {
+      return false;
+    }
+    page += memory::guest_page_size_4k;
+  }
+  return true;
+}
 
 }  // namespace xello::kernel::xboxkrnl

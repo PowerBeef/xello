@@ -69,6 +69,8 @@ inline constexpr std::int32_t sd_receive = 0;
 inline constexpr std::int32_t sd_send = 1;
 inline constexpr std::int32_t sd_both = 2;
 
+inline constexpr std::int32_t msg_peek = 0x0002;
+
 // Winsock WSAEventSelect network event bitmask constants.
 inline constexpr std::uint32_t fd_read_event = 0x00000001U;
 inline constexpr std::uint32_t fd_write_event = 0x00000002U;

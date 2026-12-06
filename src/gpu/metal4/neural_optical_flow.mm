@@ -1173,20 +1173,13 @@ NeuralOpticalFlowEncodeResult NeuralOpticalFlowEstimator::Encode(
 
     if (barrier_tracker != nullptr) {
       barrier_tracker->BeginEncoder(EncoderDomain::kCompute);
-      const BarrierRecord rt_bar = barrier_tracker->PlanReadBarrier(
-          ResourceDomain::kRenderTarget, GpuStage::kDispatch, /*aliased_read=*/false);
-      const BarrierRecord tex_bar = barrier_tracker->PlanReadBarrier(
-          ResourceDomain::kTextureCache, GpuStage::kDispatch, /*aliased_read=*/false);
-      bool emitted = false;
-      if (!rt_bar.IsNoOp()) {
-        EmitBarrierOnEncoder(enc, rt_bar);
-        emitted = true;
-      }
-      if (!tex_bar.IsNoOp()) {
-        EmitBarrierOnEncoder(enc, tex_bar);
-        emitted = true;
-      }
-      if (!emitted) {
+      const std::size_t rt_cnt = EmitReadBarriersOnEncoder(
+          enc, barrier_tracker, ResourceDomain::kRenderTarget, GpuStage::kDispatch,
+          /*aliased_read=*/false);
+      const std::size_t tex_cnt = EmitReadBarriersOnEncoder(
+          enc, barrier_tracker, ResourceDomain::kTextureCache, GpuStage::kDispatch,
+          /*aliased_read=*/false);
+      if (rt_cnt == 0U && tex_cnt == 0U) {
         [enc barrierAfterQueueStages:(MTLStageFragment | MTLStageDispatch | MTLStageBlit)
                         beforeStages:MTLStageDispatch
                    visibilityOptions:MTL4VisibilityOptionDevice];

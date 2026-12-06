@@ -27,6 +27,84 @@ constexpr hir::Vec128 k_lvsl_base =
 constexpr hir::Vec128 k_lvsr_base = hir::Vec128::FromBytes(
     {19U, 18U, 17U, 16U, 23U, 22U, 21U, 20U, 27U, 26U, 25U, 24U, 31U, 30U, 29U, 28U});
 
+// Maps Xello's REV32 Vec128 storage into linear host byte order {B[0], B[1], ..., B[15]} so
+// little-endian 8/4/2/1-byte host stores write exact big-endian guest bytes without byte swaps.
+constexpr hir::Vec128 k_rev32_to_linear =
+    hir::Vec128::FromBytes({3U, 2U, 1U, 0U, 7U, 6U, 5U, 4U, 11U, 10U, 9U, 8U, 15U, 14U, 13U, 12U});
+
+// Linear indices 16..31 used to compute `16 + k - sh` for stvrx* right-tail extraction.
+constexpr hir::Vec128 k_linear_plus_16 = hir::Vec128::FromBytes(
+    {16U, 17U, 18U, 19U, 20U, 21U, 22U, 23U, 24U, 25U, 26U, 27U, 28U, 29U, 30U, 31U});
+
+// [P0-PPC-03]: Emits exact byte-granular 8/4/2/1-byte stores for `count32` in [1..15] bytes from
+// linear byte vector `raw = {src[0], src[1], ..., src[15]}` into `[base_ea, base_ea + count32)`.
+// Never reads or writes bytes outside `[base_ea, base_ea + count32)`, eliminating the non-atomic
+// 16-byte RMW race against concurrent threads touching adjacent bytes in the same 16B line!
+void EmitLinearByteGranularStore(hir::HIRBuilder& b, hir::HIRValue* base_ea, hir::HIRValue* raw,
+                                 hir::HIRValue* count32) {
+  hir::HIRValue* lo64 = b.VecExtract(raw, 0U, hir::VecLaneType::kUint64);
+  hir::HIRValue* hi64 = b.VecExtract(raw, 1U, hir::VecLaneType::kUint64);
+  hir::HIRValue* zero32 = b.LoadConstantUint32(0U);
+
+  // Bit 3: 8 bytes at offset 0.
+  {
+    hir::HIRLabel* skip8 = b.NewLabel("stvx_skip8");
+    hir::HIRValue* has8 = b.CompareNe(b.And(count32, b.LoadConstantUint32(8U)), zero32);
+    b.BranchFalse(has8, skip8);
+    b.Store(base_ea, lo64, hir::MemFlags::kNone);
+    b.Branch(skip8);
+    b.MarkLabel(skip8);
+  }
+
+  // Bit 2: 4 bytes at off4 = count & 8 (0 or 8).
+  {
+    hir::HIRLabel* skip4 = b.NewLabel("stvx_skip4");
+    hir::HIRValue* has4 = b.CompareNe(b.And(count32, b.LoadConstantUint32(4U)), zero32);
+    b.BranchFalse(has4, skip4);
+    hir::HIRValue* off4 = b.And(count32, b.LoadConstantUint32(8U));
+    hir::HIRValue* in_hi = b.CompareNe(off4, zero32);
+    hir::HIRValue* word64 = b.Select(in_hi, hi64, lo64);
+    hir::HIRValue* val32 = b.Truncate(word64, hir::TypeName::kInt32);
+    b.Store(b.Add(base_ea, off4), val32, hir::MemFlags::kNone);
+    b.Branch(skip4);
+    b.MarkLabel(skip4);
+  }
+
+  // Bit 1: 2 bytes at off2 = count & 12 (0, 4, 8, or 12).
+  {
+    hir::HIRLabel* skip2 = b.NewLabel("stvx_skip2");
+    hir::HIRValue* has2 = b.CompareNe(b.And(count32, b.LoadConstantUint32(2U)), zero32);
+    b.BranchFalse(has2, skip2);
+    hir::HIRValue* off2 = b.And(count32, b.LoadConstantUint32(12U));
+    hir::HIRValue* in_hi = b.CompareNe(b.And(off2, b.LoadConstantUint32(8U)), zero32);
+    hir::HIRValue* word64 = b.Select(in_hi, hi64, lo64);
+    hir::HIRValue* shift64 =
+        b.ZeroExtend(b.Shl(b.And(off2, b.LoadConstantUint32(7U)), b.LoadConstantUint8(3U)),
+                     hir::TypeName::kInt64);
+    hir::HIRValue* val16 = b.Truncate(b.Shr(word64, shift64), hir::TypeName::kInt16);
+    b.Store(b.Add(base_ea, off2), val16, hir::MemFlags::kNone);
+    b.Branch(skip2);
+    b.MarkLabel(skip2);
+  }
+
+  // Bit 0: 1 byte at off1 = count & 14 (0, 2, 4, 6, 8, 10, 12, or 14).
+  {
+    hir::HIRLabel* skip1 = b.NewLabel("stvx_skip1");
+    hir::HIRValue* has1 = b.CompareNe(b.And(count32, b.LoadConstantUint32(1U)), zero32);
+    b.BranchFalse(has1, skip1);
+    hir::HIRValue* off1 = b.And(count32, b.LoadConstantUint32(14U));
+    hir::HIRValue* in_hi = b.CompareNe(b.And(off1, b.LoadConstantUint32(8U)), zero32);
+    hir::HIRValue* word64 = b.Select(in_hi, hi64, lo64);
+    hir::HIRValue* shift64 =
+        b.ZeroExtend(b.Shl(b.And(off1, b.LoadConstantUint32(7U)), b.LoadConstantUint8(3U)),
+                     hir::TypeName::kInt64);
+    hir::HIRValue* val8 = b.Truncate(b.Shr(word64, shift64), hir::TypeName::kInt8);
+    b.Store(b.Add(base_ea, off1), val8, hir::MemFlags::kNone);
+    b.Branch(skip1);
+    b.MarkLabel(skip1);
+  }
+}
+
 [[nodiscard]] constexpr hir::Vec128 MakeSplatU16(std::uint16_t v) noexcept {
   const std::uint32_t pair = static_cast<std::uint32_t>(v) | (static_cast<std::uint32_t>(v) << 16U);
   return hir::Vec128::SplatU32(pair);
@@ -102,17 +180,20 @@ void EmitVmxBoundsCompareFp(PpcEmitContext& ctx, const DecodedInstr& instr) {
   hir::HIRValue* vb = ctx.LoadVr(instr.vb);
   hir::HIRValue* neg_vb = b.VecNeg(vb, hir::VecLaneType::kFloat32);
 
-  // Bit 31 (0x80000000) = !(va <= vb) -> va > vb | unordered (for normal bounds: va > vb).
-  // Bit 30 (0x40000000) = !(va >= -vb) -> -vb > va.
-  hir::HIRValue* gt_hi = b.VecAnd(b.VecCompareGt(va, vb, hir::VecLaneType::kFloat32),
-                                  b.LoadConstantVec128(hir::Vec128::SplatU32(0x80000000U)));
-  hir::HIRValue* lt_lo = b.VecAnd(b.VecCompareGt(neg_vb, va, hir::VecLaneType::kFloat32),
-                                  b.LoadConstantVec128(hir::Vec128::SplatU32(0x40000000U)));
-  hir::HIRValue* res = b.VecOr(gt_hi, lt_lo);
+  // [P1-PPC-04]: PowerISA v2.02 / VMX128 `vcmpbfp[.]` & `vcmpbfp128[.]` IEEE-754 bounds check:
+  //   Bit 31 (0x80000000) = !(va <= vb)  == 0x80000000 & ~(vb >= va)
+  //   Bit 30 (0x40000000) = !(va >= -vb) == 0x40000000 & ~(va >= -vb)
+  // Ordered `>=` evaluates false on NaN in either operand, producing 0xC0000000 (out-of-bounds)
+  // and clearing CR6 bit 2 (mask 0x02).
+  hir::HIRValue* hi_bit = b.VecAndNot(b.LoadConstantVec128(hir::Vec128::SplatU32(0x80000000U)),
+                                      b.VecCompareGe(vb, va, hir::VecLaneType::kFloat32));
+  hir::HIRValue* lo_bit = b.VecAndNot(b.LoadConstantVec128(hir::Vec128::SplatU32(0x40000000U)),
+                                      b.VecCompareGe(va, neg_vb, hir::VecLaneType::kFloat32));
+  hir::HIRValue* res = b.VecOr(hi_bit, lo_bit);
   ctx.StoreVr(instr.vd, res);
 
   if (instr.rc_bit) {
-    // vcmpbfp. sets CR6 bit 1 (0x2 = all lanes 0, i.e., all in-bounds) and clears all other bits.
+    // vcmpbfp. sets CR6 bit 2 (0x2 = all lanes 0, i.e., all in-bounds) and clears all other bits.
     hir::HIRValue* cr6_raw = b.VecCompareCr6(res, hir::VecLaneType::kUint32);
     hir::HIRValue* cr6 = b.And(cr6_raw, b.LoadConstantUint8(0x02U));
     ctx.StoreCrField(6U, b.ZeroExtend(cr6, hir::TypeName::kInt32));
@@ -697,55 +778,85 @@ bool EmitVmx128Instruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
     case PpcOpcode::kLvrxl:
     case PpcOpcode::kLvrx128:
     case PpcOpcode::kLvrxl128: {
+      // [P0-PPC-03]: When (ea & 0xF) == 0, lvrx* returns {0,0,0,0} WITHOUT issuing any memory load
+      // so paired `lvlx(p) + lvrx(p + 16)` at a 16B-aligned page boundary never faults on the next
+      // (potentially PROT_NONE / unmapped) page!
       hir::HIRValue* ea = ctx.ComputeEaX32(instr.ra, instr.rb);
+      hir::HIRValue* sh = b.And(b.Truncate(ea, hir::TypeName::kInt8), b.LoadConstantUint8(0x0FU));
+      hir::HIRValue* is_zero = b.CompareEq(sh, b.LoadConstantUint8(0U));
+      hir::HIRLabel* zero_lbl = b.NewLabel("lvrx_zero");
+      hir::HIRLabel* done_lbl = b.NewLabel("lvrx_done");
+      b.BranchTrue(is_zero, zero_lbl);
+
       hir::HIRValue* ea_aligned = b.And(ea, b.LoadConstantUint32(~15U));
       hir::HIRValue* mem_v = b.Load(ea_aligned, hir::TypeName::kVec128, hir::MemFlags::kBigEndian);
-      hir::HIRValue* sh = b.And(b.Truncate(ea, hir::TypeName::kInt8), b.LoadConstantUint8(0x0FU));
       hir::HIRValue* ppc_idx =
           b.VecAdd(b.LoadConstantVec128(k_lvsl_base), b.VecSplat(sh, hir::VecLaneType::kUint8),
                    hir::VecLaneType::kUint8);
       hir::HIRValue* ctrl = b.VecXor(ppc_idx, b.LoadConstantVec128(hir::Vec128::SplatU8(0x03U)));
       ctx.StoreVr(instr.vd, b.VecPermute(b.LoadConstantVec128(hir::Vec128::Zero()), mem_v, ctrl));
+      b.Branch(done_lbl);
+
+      b.MarkLabel(zero_lbl);
+      ctx.StoreVr(instr.vd, b.LoadConstantVec128(hir::Vec128::Zero()));
+      b.Branch(done_lbl);
+
+      b.MarkLabel(done_lbl);
       return true;
     }
     case PpcOpcode::kStvlx:
     case PpcOpcode::kStvlxl:
     case PpcOpcode::kStvlx128:
     case PpcOpcode::kStvlxl128: {
+      // [P0-PPC-03]: Write exact `16 - sh` bytes to `[ea, (ea & ~15) + 16)` via byte-granular
+      // 8/4/2/1-byte stores (or a single 16B store when sh == 0) with ZERO 16B RMW so adjacent
+      // bytes written concurrently by other threads in `[ea & ~15, ea)` can never be clobbered!
       hir::HIRValue* ea = ctx.ComputeEaX32(instr.ra, instr.rb);
-      hir::HIRValue* ea_aligned = b.And(ea, b.LoadConstantUint32(~15U));
-      hir::HIRValue* old_mem =
-          b.Load(ea_aligned, hir::TypeName::kVec128, hir::MemFlags::kBigEndian);
       hir::HIRValue* vs = ctx.LoadVr(instr.vd);
-      hir::HIRValue* sh = b.And(b.Truncate(ea, hir::TypeName::kInt8), b.LoadConstantUint8(0x0FU));
-      hir::HIRValue* sh_splat = b.VecSplat(sh, hir::VecLaneType::kUint8);
-      hir::HIRValue* ctrl =
-          b.VecXor(b.VecSub(b.LoadConstantVec128(k_lvsr_base), sh_splat, hir::VecLaneType::kUint8),
-                   b.LoadConstantVec128(hir::Vec128::SplatU8(0x03U)));
-      hir::HIRValue* shifted = b.VecPermute(b.LoadConstantVec128(hir::Vec128::Zero()), vs, ctrl);
-      hir::HIRValue* keep_old =
-          b.VecCompareGt(sh_splat, b.LoadConstantVec128(k_lvsl_base), hir::VecLaneType::kUint8);
-      b.Store(ea_aligned, b.VecSelect(keep_old, old_mem, shifted), hir::MemFlags::kBigEndian);
+      hir::HIRValue* sh32 = b.And(ea, b.LoadConstantUint32(0x0FU));
+      hir::HIRValue* is_aligned = b.CompareEq(sh32, b.LoadConstantUint32(0U));
+      hir::HIRLabel* aligned_lbl = b.NewLabel("stvlx_aligned");
+      hir::HIRLabel* done_lbl = b.NewLabel("stvlx_done");
+      b.BranchTrue(is_aligned, aligned_lbl);
+
+      hir::HIRValue* raw = b.VecPermute(vs, b.LoadConstantVec128(hir::Vec128::Zero()),
+                                        b.LoadConstantVec128(k_rev32_to_linear));
+      hir::HIRValue* count32 = b.Sub(b.LoadConstantUint32(16U), sh32);
+      EmitLinearByteGranularStore(b, ea, raw, count32);
+      b.Branch(done_lbl);
+
+      b.MarkLabel(aligned_lbl);
+      b.Store(ea, vs, hir::MemFlags::kBigEndian);
+      b.Branch(done_lbl);
+
+      b.MarkLabel(done_lbl);
       return true;
     }
     case PpcOpcode::kStvrx:
     case PpcOpcode::kStvrxl:
     case PpcOpcode::kStvrx128:
     case PpcOpcode::kStvrxl128: {
+      // [P0-PPC-03]: When (ea & 0xF) == 0, perform ZERO memory reads or writes (page-boundary
+      // safe!). Otherwise write exact `sh` bytes `B[16 - sh .. 15]` into `[ea & ~15, ea)` via
+      // byte-granular 8/4/2/1-byte stores with ZERO 16B RMW!
       hir::HIRValue* ea = ctx.ComputeEaX32(instr.ra, instr.rb);
+      hir::HIRValue* sh32 = b.And(ea, b.LoadConstantUint32(0x0FU));
+      hir::HIRValue* is_zero = b.CompareEq(sh32, b.LoadConstantUint32(0U));
+      hir::HIRLabel* done_lbl = b.NewLabel("stvrx_done");
+      b.BranchTrue(is_zero, done_lbl);
+
       hir::HIRValue* ea_aligned = b.And(ea, b.LoadConstantUint32(~15U));
-      hir::HIRValue* old_mem =
-          b.Load(ea_aligned, hir::TypeName::kVec128, hir::MemFlags::kBigEndian);
       hir::HIRValue* vs = ctx.LoadVr(instr.vd);
-      hir::HIRValue* sh = b.And(b.Truncate(ea, hir::TypeName::kInt8), b.LoadConstantUint8(0x0FU));
-      hir::HIRValue* sh_splat = b.VecSplat(sh, hir::VecLaneType::kUint8);
-      hir::HIRValue* ctrl =
-          b.VecXor(b.VecSub(b.LoadConstantVec128(k_lvsr_base), sh_splat, hir::VecLaneType::kUint8),
-                   b.LoadConstantVec128(hir::Vec128::SplatU8(0x03U)));
-      hir::HIRValue* shifted = b.VecPermute(vs, b.LoadConstantVec128(hir::Vec128::Zero()), ctrl);
-      hir::HIRValue* take_vs =
-          b.VecCompareGt(sh_splat, b.LoadConstantVec128(k_lvsl_base), hir::VecLaneType::kUint8);
-      b.Store(ea_aligned, b.VecSelect(take_vs, shifted, old_mem), hir::MemFlags::kBigEndian);
+      hir::HIRValue* sh8 = b.Truncate(sh32, hir::TypeName::kInt8);
+      hir::HIRValue* ppc_idx =
+          b.VecSub(b.LoadConstantVec128(k_linear_plus_16),
+                   b.VecSplat(sh8, hir::VecLaneType::kUint8), hir::VecLaneType::kUint8);
+      hir::HIRValue* ctrl = b.VecXor(ppc_idx, b.LoadConstantVec128(hir::Vec128::SplatU8(0x03U)));
+      hir::HIRValue* raw = b.VecPermute(vs, b.LoadConstantVec128(hir::Vec128::Zero()), ctrl);
+      EmitLinearByteGranularStore(b, ea_aligned, raw, sh32);
+      b.Branch(done_lbl);
+
+      b.MarkLabel(done_lbl);
       return true;
     }
 

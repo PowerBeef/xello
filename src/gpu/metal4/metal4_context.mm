@@ -93,12 +93,15 @@ MTLPixelFormat MapXenosColorRenderTargetFormat(ColorRenderTargetFormat fmt) noex
     case ColorRenderTargetFormat::k_8_8_8_8_GAMMA:
       return MTLPixelFormatRGBA16Float;
     case ColorRenderTargetFormat::k_2_10_10_10:
+    case ColorRenderTargetFormat::k_2_10_10_10_AS_16_16_16_16:
+      // Xenos k_2_10_10_10_AS_16_16_16_16 is bit-identical 32-bpp 2:10:10:10 UNORM in eDRAM
+      // (matching EdramSurfaceDesc::FormatId()); keeping the same MTLPixelFormat ensures Tier-A
+      // passes alternating between k_2_10_10_10 and k_2_10_10_10_AS_16_16_16_16 share one surface.
       return MTLPixelFormatRGB10A2Unorm;
     case ColorRenderTargetFormat::k_2_10_10_10_FLOAT:
+    case ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16:
     case ColorRenderTargetFormat::k_16_16_16_16:
     case ColorRenderTargetFormat::k_16_16_16_16_FLOAT:
-    case ColorRenderTargetFormat::k_2_10_10_10_AS_16_16_16_16:
-    case ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16:
       return MTLPixelFormatRGBA16Float;
     case ColorRenderTargetFormat::k_16_16:
     case ColorRenderTargetFormat::k_16_16_FLOAT:
@@ -675,7 +678,7 @@ bool Metal4Context::Initialize(xello::memory::Memory* memory, const Metal4Contex
       impl_->guest_ram_cpu_ptr = backing;
     }
 
-    // 5. Shared constant/index staging ring buffer (default 16 MiB, sliced across 3 frame slots).
+    // 5. Shared constant/index staging ring buffer (default 64 MiB, sliced across 3 frame slots).
     const std::size_t total_ring_bytes = xello::base::AlignUp(
         std::max(config.constant_ring_bytes, k_min_constant_ring_bytes),
         static_cast<std::size_t>(max_frames_in_flight) * k_constant_ring_alignment);

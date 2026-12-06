@@ -19,6 +19,9 @@ final class AppPreferences {
     static let audioForceStereo = "xello.audio.forceStereo"
     static let audioMuted = "xello.audio.muted"
     static let rumbleEnabled = "xello.input.rumbleEnabled"
+    static let leftDeadzonePercent = "xello.input.leftDeadzonePercent"
+    static let rightDeadzonePercent = "xello.input.rightDeadzonePercent"
+    static let triggerThresholdPercent = "xello.input.triggerThresholdPercent"
     static let aotCacheEnabled = "xello.system.aotCacheEnabled"
     static let shaderCacheEnabled = "xello.system.shaderCacheEnabled"
     static let licenseMask = "xello.system.licenseMask"
@@ -73,6 +76,42 @@ final class AppPreferences {
     didSet { defaults.set(rumbleEnabled, forKey: Key.rumbleEnabled) }
   }
 
+  /// Optional anti-drift left thumbstick deadzone percentage (`0...25`; `0` = raw 1:1 Xbox 360 stick).
+  var leftDeadzonePercent: Int {
+    didSet {
+      let clamped = Self.clampDeadzonePercent(leftDeadzonePercent)
+      if clamped != leftDeadzonePercent {
+        leftDeadzonePercent = clamped
+        return
+      }
+      defaults.set(clamped, forKey: Key.leftDeadzonePercent)
+    }
+  }
+
+  /// Optional anti-drift right thumbstick deadzone percentage (`0...25`; `0` = raw 1:1 Xbox 360 stick).
+  var rightDeadzonePercent: Int {
+    didSet {
+      let clamped = Self.clampDeadzonePercent(rightDeadzonePercent)
+      if clamped != rightDeadzonePercent {
+        rightDeadzonePercent = clamped
+        return
+      }
+      defaults.set(clamped, forKey: Key.rightDeadzonePercent)
+    }
+  }
+
+  /// Optional anti-drift analog trigger threshold percentage (`0...25`; `0` = raw 1:1 trigger).
+  var triggerThresholdPercent: Int {
+    didSet {
+      let clamped = Self.clampDeadzonePercent(triggerThresholdPercent)
+      if clamped != triggerThresholdPercent {
+        triggerThresholdPercent = clamped
+        return
+      }
+      defaults.set(clamped, forKey: Key.triggerThresholdPercent)
+    }
+  }
+
   var aotCacheEnabled: Bool {
     didSet { defaults.set(aotCacheEnabled, forKey: Key.aotCacheEnabled) }
   }
@@ -123,6 +162,15 @@ final class AppPreferences {
     audioForceStereo = defaults.bool(forKey: Key.audioForceStereo)
     audioMuted = defaults.bool(forKey: Key.audioMuted)
     rumbleEnabled = defaults.object(forKey: Key.rumbleEnabled) as? Bool ?? true
+    leftDeadzonePercent = Self.clampDeadzonePercent(
+      defaults.object(forKey: Key.leftDeadzonePercent) as? Int ?? 0
+    )
+    rightDeadzonePercent = Self.clampDeadzonePercent(
+      defaults.object(forKey: Key.rightDeadzonePercent) as? Int ?? 0
+    )
+    triggerThresholdPercent = Self.clampDeadzonePercent(
+      defaults.object(forKey: Key.triggerThresholdPercent) as? Int ?? 0
+    )
     aotCacheEnabled = defaults.object(forKey: Key.aotCacheEnabled) as? Bool ?? true
     shaderCacheEnabled = defaults.object(forKey: Key.shaderCacheEnabled) as? Bool ?? true
     if let rawMask = defaults.object(forKey: Key.licenseMask) as? Int {
@@ -158,6 +206,11 @@ final class AppPreferences {
   var hasExplicitAudioForceStereo: Bool { defaults.object(forKey: Key.audioForceStereo) != nil }
   var hasExplicitAudioMuted: Bool { defaults.object(forKey: Key.audioMuted) != nil }
   var hasExplicitRumbleEnabled: Bool { defaults.object(forKey: Key.rumbleEnabled) != nil }
+  var hasExplicitLeftDeadzone: Bool { defaults.object(forKey: Key.leftDeadzonePercent) != nil }
+  var hasExplicitRightDeadzone: Bool { defaults.object(forKey: Key.rightDeadzonePercent) != nil }
+  var hasExplicitTriggerThreshold: Bool {
+    defaults.object(forKey: Key.triggerThresholdPercent) != nil
+  }
   var hasExplicitAotCacheEnabled: Bool { defaults.object(forKey: Key.aotCacheEnabled) != nil }
   var hasExplicitShaderCacheEnabled: Bool { defaults.object(forKey: Key.shaderCacheEnabled) != nil }
   var hasExplicitLicenseMask: Bool { defaults.object(forKey: Key.licenseMask) != nil }
@@ -203,6 +256,24 @@ final class AppPreferences {
     if hasExplicitRumbleEnabled {
       handle.setRumbleEnabled(rumbleEnabled, isRuntimeOverride: isRuntime)
     }
+    if hasExplicitLeftDeadzone {
+      handle.setLeftDeadzone(
+        Self.stickRawThreshold(forPercent: leftDeadzonePercent),
+        isRuntimeOverride: isRuntime
+      )
+    }
+    if hasExplicitRightDeadzone {
+      handle.setRightDeadzone(
+        Self.stickRawThreshold(forPercent: rightDeadzonePercent),
+        isRuntimeOverride: isRuntime
+      )
+    }
+    if hasExplicitTriggerThreshold {
+      handle.setTriggerThreshold(
+        Self.triggerRawThreshold(forPercent: triggerThresholdPercent),
+        isRuntimeOverride: isRuntime
+      )
+    }
     if hasExplicitAotCacheEnabled {
       handle.setAotCacheEnabled(aotCacheEnabled, isRuntimeOverride: isRuntime)
     }
@@ -213,4 +284,45 @@ final class AppPreferences {
       handle.setNetworkMode(networkMode, isRuntimeOverride: isRuntime)
     }
   }
+
+  nonisolated static let maxDeadzonePercent = 25
+
+  nonisolated static func clampDeadzonePercent(_ percent: Int) -> Int {
+    min(max(percent, 0), Self.maxDeadzonePercent)
+  }
+
+  nonisolated static func stickRawThreshold(forPercent percent: Int) -> UInt32 {
+    let clamped = Self.clampDeadzonePercent(percent)
+    if clamped == 0 { return 0 }
+    return min(UInt32((Double(clamped) / 100.0 * 32_767.0).rounded()), 32_766)
+  }
+
+  nonisolated static func triggerRawThreshold(forPercent percent: Int) -> UInt32 {
+    let clamped = Self.clampDeadzonePercent(percent)
+    if clamped == 0 { return 0 }
+    return min(UInt32((Double(clamped) / 100.0 * 255.0).rounded()), 254)
+  }
+}
+
+/// Ephemeral per-session runtime overrides set while a title is active so mid-game Settings
+/// tweaks never mutate persistent global `UserDefaults` defaults (`[P0-BRG-02]`).
+nonisolated struct SessionSettingOverrides: Equatable, Sendable {
+  var upscalerMode: UpscalerMode?
+  var frameInterpolationEnabled: Bool?
+  var neuralOpticalFlowEnabled: Bool?
+  var hdrEdrEnabled: Bool?
+  var targetFps: TargetFpsOption?
+  var edramMode: EdramMode?
+  var readbackMode: ReadbackMode?
+  var resolutionScale: ResolutionScaleOption?
+  var audioForceStereo: Bool?
+  var audioMuted: Bool?
+  var rumbleEnabled: Bool?
+  var leftDeadzonePercent: Int?
+  var rightDeadzonePercent: Int?
+  var triggerThresholdPercent: Int?
+  var aotCacheEnabled: Bool?
+  var shaderCacheEnabled: Bool?
+  var licenseMask: LicenseMaskOption?
+  var networkMode: NetworkModeOption?
 }

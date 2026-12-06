@@ -13,7 +13,9 @@ infinite_loop_subframe_end = 2
 finite_loop_count = 2
 finite_loop_subframe_start = 1
 finite_loop_subframe_end = 1
-expected_crc32 = "0x93107F1C"
+# Sprint #13 [P0-APU-01]: Zero-holdback single-stream AV_CODEC_ID_WMAPRO decode eliminates the
+# legacy 9-frame FFmpeg AVAudioFifo holdback (exact 0x1C00 PCM samples in 0x13 frames / 9 loops).
+expected_crc32 = "0x8E714219"
 
 [[checks]]
 word_index = 0
@@ -23,12 +25,12 @@ expected = "0x000000FF"
 [[checks]]
 word_index = 1
 name = "inf_cross_buffer_loops_taken"
-expected = "0x0000000E"
+expected = "0x00000009"
 
 [[checks]]
 word_index = 2
 name = "inf_frames_decoded"
-expected = "0x0000001C"
+expected = "0x00000013"
 
 [[checks]]
 word_index = 3

@@ -17,7 +17,7 @@ This directory hosts reusable, generic `.playtest.toml` scripts and real-hardwar
 | [deep_gameplay_push.playtest.toml](templates/deep_gameplay_push.playtest.toml) | `120,000 ms` | **Deep Multi-Bink, Multi-Layer Menu & 3D Gameplay Push:** title-agnostic progression riding multi-Bink intros (`settle_non_black_swaps = 20`, `forbid_geometry_explosion = true`), navigating nested menus (`START`, `A`, `DPAD_DOWN`, `DPAD_UP`), and executing 3 sustained gameplay input waves (sticks, triggers, bumpers, face buttons) capturing `title_screen`, `main_menu`, `opening_scene`, `early_gameplay`, and `heavy_lighting_stress` with steady-state hitch & RSS slope gates. |
 | [gameplay_input_sweep.playtest.toml](templates/gameplay_input_sweep.playtest.toml) | `12,000 ms` | Analog stick (`LX/LY`, `RX/RY`), trigger (`LT/RT`), bumper, and face-button sweep with frametime, RSS & AUHAL underrun gates. |
 | [soak_streaming_stability.playtest.toml](templates/soak_streaming_stability.playtest.toml) | `60,000 ms` | **Streaming & UMA residency soak (`--playtest-max-ms=1800000` for 30-min soak; stops cleanly at `--playtest-max-ms` cap):** multi-stage menu + controller/camera streaming sweep with periodic `capture` (`settle_non_black_swaps = 15`, `forbid_geometry_explosion = true`) and `assert_perf` enforcing `max_rss_mib = 3584.0` (`<= 3.5 GiB`), `max_hitches_100ms = 0` (steady-state post-warmup), `max_audio_underruns = 0`, and `max_rss_slope_mib_per_min = 5.0` at 10/20/30-min checkpoints. |
-| [playable_soak.playtest.toml](templates/playable_soak.playtest.toml) | `900,000 ms` | **15-Minute `Playable` Rubric Certification Soak (`docs/COMPATIBILITY_MATRIX.toml`):** title-agnostic boot -> menus -> 3D gameplay -> 5/10/15-min combat/traversal/save checkpoints enforcing all 5 objective `Playable` criteria (`forbid_flat_occlusion_band = true`, `forbid_geometry_explosion = true`, `max_rss_mib = 3584.0`, `max_hitches_100ms = 0`, `max_audio_underruns = 0`, `max_rss_slope_mib_per_min = 5.0`), evaluated by `PlaytestHarness::EvaluatePlayableRubric()`. |
+| [playable_soak.playtest.toml](templates/playable_soak.playtest.toml) | `900,000 ms` | **15-Minute `Playable` Rubric Certification Soak (`docs/COMPATIBILITY_MATRIX.toml`):** title-agnostic boot -> menus -> 3D gameplay -> 5/10/15-min wall-clock soak intervals (no 30-FPS `wait_swaps` early-exit caps on Stages 5–7 so 60-FPS titles sustain `>= 900,000 ms`) enforcing all 5 objective `Playable` criteria (`forbid_flat_occlusion_band = true`, `forbid_geometry_explosion = true`, real `auhal` audio with `max_audio_underruns = 0`, `max_rss_mib = 3584.0`, `max_hitches_100ms = 0`, `max_rss_slope_mib_per_min = 5.0`), evaluated by `PlaytestHarness::EvaluatePlayableRubric()` and emitting `.local-baselines/certifications/<TITLE_ID>.playable.json` on pass. |
 | [multi_disc_swap_probe.playtest.toml](templates/multi_disc_swap_probe.playtest.toml) | `30,000 ms` | **Multi-disc VFS hot-swap probe (`action = "swap_disc"`, `disc_path = "{DISC2}"`):** boots Disc 1, captures initial state, atomically swaps `\Device\Cdrom0` to `--playtest-disc2`, pumps post-swap frames, and asserts clean rendering + `0` underruns/crashes. |
 
 ---
@@ -63,18 +63,29 @@ xello-cli --stage=playtest \
   --playtest-golden-dir=/path/to/golden_pngs \
   --playtest-out=.local-baselines/playtest/my_run
 
-# 4. Read-only corpus sweep (--smoke selects one anchor title; --full tests all titles)
-xello-cli --stage=playtest --games-dir=./games --smoke --playtest-max-ms=8000
+# 4. Read-only corpus sweep (--smoke selects one anchor title; --full tests all titles;
+#    auto-discovers tests/playtest/reference_specs/<TITLE_ID>.reference.toml incl. alias IDs
+#    and defaults to --audio=auhal; add --apu.mute=true for silent speaker runs)
+xello-cli --stage=playtest --games-dir=./games --audio=auhal --apu.mute=true --smoke --playtest-max-ms=8000
 
-# 5. 30-minute streaming & UMA residency soak (<= 3.5 GiB RSS, 0 hitches > 100 ms, 0 AUHAL underruns)
+# 5. 15-minute Playable rubric certification soak (emits .local-baselines/certifications/<TITLE_ID>.playable.json on pass)
 xello-cli --stage=playtest \
   --title="./games/<TITLE_ISO_OR_DIR>" \
+  --audio=auhal \
+  --apu.mute=true \
+  --playtest-script=tests/playtest/templates/playable_soak.playtest.toml \
+  --playtest-out=.local-baselines/playtest/playable_soak_15m
+
+# 6. 30-minute streaming & UMA residency soak (<= 3.5 GiB RSS, 0 hitches > 100 ms, 0 AUHAL underruns)
+xello-cli --stage=playtest \
+  --title="./games/<TITLE_ISO_OR_DIR>" \
+  --audio=auhal \
   --playtest-script=tests/playtest/templates/soak_streaming_stability.playtest.toml \
   --playtest-ref-spec=tests/playtest/reference_specs/<TITLE_ID>.reference.toml \
   --playtest-max-ms=1800000 \
   --playtest-out=.local-baselines/playtest/soak_30m
 
-# 6. Multi-disc hot-swap probe (Disc 1 -> Disc 2 live VFS swap via {DISC2})
+# 7. Multi-disc hot-swap probe (Disc 1 -> Disc 2 live VFS swap via {DISC2})
 xello-cli --stage=playtest \
   --title="./games/<DISC1_ISO_OR_DIR>" \
   --playtest-disc2="./games/<DISC2_ISO_OR_DIR>" \
@@ -90,11 +101,12 @@ xello-cli --stage=playtest \
 | `--games-dir=<dir>` | — | Read-only title corpus directory (auto-discovers sibling `dlc/`). |
 | `--playtest-script=<path.toml>` | Built-in probe | Declarative `.playtest.toml` input & assertion script. |
 | `--playtest-disc2=<path>` | — | Secondary disc path (`.iso`, `.zar`, STFS/PIRS, GOD/SVOD, or directory) substituted for `disc_path = "{DISC2}"` during `swap_disc` steps. |
-| `--playtest-ref-spec=<path.reference.toml>` | — | Real Xbox 360 hardware reference spec ([reference_specs/README.md](reference_specs/README.md)). |
-| `--playtest-out=<dir>` | `.local-baselines/playtest` | Output directory for `playtest_report.json`, `frames/*.png`, diff heatmaps, and `.gputrace`. |
+| `--playtest-ref-spec=<path.reference.toml>` | Auto-discovered | Real Xbox 360 hardware reference spec ([reference_specs/README.md](reference_specs/README.md)). When omitted, `xello-cli` auto-discovers `tests/playtest/reference_specs/<TITLE_ID>.reference.toml` per title (including alias Title IDs such as `5841144C -> 43430840`). |
+| `--playtest-out=<dir>` | `.local-baselines/playtest` | Output directory for `playtest_report.json`, `frames/*.png`, diff heatmaps, and `.gputrace`. When `EvaluatePlayableRubric()` passes on a retail title, also writes `.local-baselines/certifications/<TITLE_ID>.playable.json`. |
 | `--playtest-golden-dir=<dir>` | — | Directory containing golden reference `.png` images referenced by `golden_file`. |
 | `--playtest-max-ms=<ms>` | Script `default_max_ms` (`8000`) | Maximum playtest wall-clock duration in milliseconds. |
 | `--playtest-gpu=metal4\|null` | `metal4` | Graphics backend. Explicitly requesting `metal4` when no live Metal 4.1 GPU is available (e.g. inside a GPU-restricted sandbox) hard-fails with a diagnostic error rather than silently running `null`; pass `null` explicitly for headless CI. |
+| `--audio=auhal\|null` | `auhal` | Audio backend for `--stage=playtest`. Defaults to live 48 kHz CoreAudio AUHAL + XMA2 (`auhal`); pair with `--apu.mute=true` for silent speaker runs while keeping full AUHAL DAC pacing and XMA2 decode active. Passing `--audio=null` is smoke-only and cannot pass `EvaluatePlayableRubric()` Criterion 4. |
 | `--playtest-ab-tier-a` | off | Runs each target twice (`gpu.edram_mode="auto"` into `<out>/auto` vs. `"tier_a"` into `<out>/tier_a`), compares corresponding captures via `FrameQualityAnalyzer::CompareTierFrames()`, prints a concise `[A/B Tier-A vs Auto]` verdict, and records `"ab_tier_comparison"` in the JSON report. |
 | `--playtest-swap-checkpoints=<N,M,...>` | — | Synthesizes a multi-swap progression script on the fly (e.g. `45,95,145,220,300,400`) capturing lossless PNGs at each cumulative `VdSwap` checkpoint without writing a custom `.playtest.toml`. |
 | `--playtest-capture-gputrace-on-error` | off | Schedules an Xcode `.gputrace` capture automatically on the first visual error. |
@@ -163,7 +175,7 @@ Every `playtest_report.json` includes a zero-runtime-overhead `"diagnostics"` ob
 1. **Probe Deep Boot (`45 / 95 / 145`), Extended Bink/Menus (`45 / 120 / 240 / 400`), & Menu-to-Gameplay (`45 / 120 / 240 / 320 / 420 / 560`):** Run `xello-cli --stage=playtest` with [deep_boot_progression.playtest.toml](templates/deep_boot_progression.playtest.toml), [extended_bink_and_menu.playtest.toml](templates/extended_bink_and_menu.playtest.toml), [menu_to_gameplay.playtest.toml](templates/menu_to_gameplay.playtest.toml), or `--playtest-swap-checkpoints=45,95,145,240,400`. Short 2-swap probes miss post-load logos, PIRS relaunches, Bink intro movies, and interactive storage/menu transitions.
 2. **Inspect Per-Channel RGBA, Black-Floor Pedestal & Gamma/sRGB Fidelity:** Every captured frame in `playtest_report.json` records `r_mean`/`g_mean`/`b_mean`/`a_mean`, `r_max`/`g_max`/`b_max`/`a_max`, and `unique_colors_5bit`. Check both `[warning/dead_color_channel]` (catches `SQ_TEX_3` `[12:1]` swizzle / `RB_COLOR_MASK` / `vupkd3d128` defects) AND dark-scene RGB minima/midtone luminance (catches lifted PWL `RGB(3,3,3)` pedestals `SHOT-01` or linear-in-sRGB ~3× crushed logos `SHOT-02`!).
 3. **Visually Inspect Captured PNGs Directly:** Always view `<playtest-out>/frames/frame_NNNNNN_swap_*.png` directly (e.g. via `read_file` or macOS Preview) alongside numeric metrics—never trust `non_black_ratio` alone without visual confirmation.
-4. **Verify Offline Clean-Room Hardware Micro-ROMs First (`--verify-golden`):** Before debugging retail visual regressions, run `xello-cli --headless --verify-golden` (`7/7` BSD-3-Clause hardware fixtures in [tests/hw_fixtures/README.md](../hw_fixtures/README.md), `< 15 ms` on Profile) to rule out VMX128, LL/SC, eDRAM, UCODE, or XMA2 regressions instantly.
+4. **Verify Offline Clean-Room Hardware Micro-ROMs First (`--verify-golden`):** Before debugging retail visual regressions, run `xello-cli --headless --verify-golden` (`10/10` BSD-3-Clause hardware fixtures in [tests/hw_fixtures/README.md](../hw_fixtures/README.md), `< 30 ms` on Release, or `--gpu=metal4` for live Metal 4.1 parity) to rule out VMX128, LL/SC, eDRAM, UCODE, tessellation, cube-array, kernel SEH, or XMA2 regressions instantly.
 5. **Bisect `auto` vs. `tier_a` in One Command (`--playtest-ab-tier-a`):** Whenever a frame exhibits white flashes, 2×-wide tile stretching, or missing geometry, run `--playtest-ab-tier-a --playtest-max-ms=10000`:
    - **`auto` broken, `tier_a` clean** → bug is isolated to Tier-B ROV (`edram_rov_om.metal`), 32/64-bpp tile stride, or cross-tier `pending_clears` / PWL sync (`edram_manager.mm`).
    - **Both `auto` and `tier_a` broken identically** → bug is upstream in PPC/VMX128 CPU math, UCODE→MSL translation, `SQ_TEX` bitfields, or `PA_CL_VTE_CNTL` viewport state.

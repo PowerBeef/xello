@@ -47,6 +47,7 @@ nonisolated struct HostBridgeTelemetry: Equatable, Sendable {
   let hasFeatFRINTTS: Bool
   let hasFeatAFP: Bool
   let hasFeatCSSC: Bool
+  let hasFeatRPRES: Bool
   let jitWriteProtectSupported: Bool
 
   var memorySizeGiB: Double {
@@ -137,6 +138,7 @@ nonisolated enum HardwareCheck {
       hasFeatFRINTTS: raw.has_feat_frintts != 0,
       hasFeatAFP: raw.has_feat_afp != 0,
       hasFeatCSSC: raw.has_feat_cssc != 0,
+      hasFeatRPRES: raw.has_feat_rpres != 0,
       jitWriteProtectSupported: raw.jit_write_protect_supported != 0
     )
   }

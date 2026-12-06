@@ -301,6 +301,30 @@ struct Xex2RawPeExportTable {
 };
 static_assert(sizeof(Xex2RawPeExportTable) == 8U);
 
+struct Xex2RawDeltaPatchDescriptor {
+  xello::base::be<std::uint32_t> size;
+  xello::base::be<std::uint32_t> target_version_value;
+  xello::base::be<std::uint32_t> source_version_value;
+  std::uint8_t digest_source[20];
+  std::uint8_t image_key_source[16];
+  xello::base::be<std::uint32_t> size_of_target_headers;
+  xello::base::be<std::uint32_t> delta_headers_source_offset;
+  xello::base::be<std::uint32_t> delta_headers_source_size;
+  xello::base::be<std::uint32_t> delta_headers_target_offset;
+  xello::base::be<std::uint32_t> delta_image_source_offset;
+  xello::base::be<std::uint32_t> delta_image_source_size;
+  xello::base::be<std::uint32_t> delta_image_target_offset;
+};
+static_assert(sizeof(Xex2RawDeltaPatchDescriptor) == 0x4CU);
+
+struct Xex2RawDeltaPatchChunk {
+  xello::base::be<std::uint32_t> old_addr;
+  xello::base::be<std::uint32_t> new_addr;
+  xello::base::be<std::uint16_t> uncompressed_len;
+  xello::base::be<std::uint16_t> compressed_len;
+};
+static_assert(sizeof(Xex2RawDeltaPatchChunk) == 12U);
+
 // ============================================================================
 // Parsed Host-Endian Structures
 // ============================================================================
@@ -427,11 +451,28 @@ struct Xex2PeExportTable {
   std::uint32_t size = 0U;
 };
 
+struct Xex2DeltaPatchDescriptor {
+  std::uint32_t size = 0U;
+  Xex2Version target_version{};
+  Xex2Version source_version{};
+  std::array<std::uint8_t, 20> digest_source{};
+  std::array<std::uint8_t, 16> image_key_source{};
+  std::uint32_t size_of_target_headers = 0U;
+  std::uint32_t delta_headers_source_offset = 0U;
+  std::uint32_t delta_headers_source_size = 0U;
+  std::uint32_t delta_headers_target_offset = 0U;
+  std::uint32_t delta_image_source_offset = 0U;
+  std::uint32_t delta_image_source_size = 0U;
+  std::uint32_t delta_image_target_offset = 0U;
+  std::vector<std::byte> header_patch_data;
+};
+
 struct Xex2ParsedHeaders {
   Xex2Header header{};
   Xex2SecurityInfo security_info{};
   std::vector<Xex2OptHeader> opt_headers;
   Xex2FileFormatInfo file_format{};
+  std::optional<Xex2DeltaPatchDescriptor> delta_patch_descriptor;
   std::optional<Xex2ExecutionInfo> execution_info;
   std::optional<Xex2TlsInfo> tls_info;
   Xex2ImportLibraries import_libraries{};

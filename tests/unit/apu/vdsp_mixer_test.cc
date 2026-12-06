@@ -179,15 +179,16 @@ TEST_CASE("VdspMixer ITU-R BS.775 5.1 -> stereo downmix, guest conversions, and 
   REQUIRE(written == xello::apu::xaudio_frame_samples);
 
   constexpr float inv_sqrt2 = 0.7071067811865475F;
+  constexpr float norm_no_lfe = VdspMixer::DownmixNormGain(0.0F);
   double sig_power = 0.0;
   double err_power = 0.0;
   for (std::uint32_t i = 0U; i < written; ++i) {
     const double phase = two_pi * 1000.0 * static_cast<double>(i) / sample_rate;
-    const float ref_l =
-        (0.4F + (inv_sqrt2 * 0.2F) + (inv_sqrt2 * 0.15F)) * static_cast<float>(std::sin(phase));
-    const float ref_r = (0.3F * static_cast<float>(std::cos(phase))) +
-                        (inv_sqrt2 * 0.2F * static_cast<float>(std::sin(phase))) +
-                        (inv_sqrt2 * 0.15F * static_cast<float>(std::cos(phase)));
+    const float ref_l = norm_no_lfe * (0.4F + (inv_sqrt2 * 0.2F) + (inv_sqrt2 * 0.15F)) *
+                        static_cast<float>(std::sin(phase));
+    const float ref_r = norm_no_lfe * ((0.3F * static_cast<float>(std::cos(phase))) +
+                                       (inv_sqrt2 * 0.2F * static_cast<float>(std::sin(phase))) +
+                                       (inv_sqrt2 * 0.15F * static_cast<float>(std::cos(phase))));
     const double el = static_cast<double>(stereo_out[i * 2U]) - ref_l;
     const double er = static_cast<double>(stereo_out[(i * 2U) + 1U]) - ref_r;
     sig_power += (static_cast<double>(ref_l) * ref_l) + (static_cast<double>(ref_r) * ref_r);
@@ -196,12 +197,26 @@ TEST_CASE("VdspMixer ITU-R BS.775 5.1 -> stereo downmix, guest conversions, and 
   const double snr_db = (err_power > 0.0) ? (10.0 * std::log10(sig_power / err_power)) : 140.0;
   CHECK(snr_db > 100.0);
 
+  // Full-scale 5.1 input downmixed to 2.0 MUST stay <= 1.0 without hard-clipping distortion.
+  AudioFrame full_scale{};
+  for (std::uint32_t ch = 0U; ch < xello::apu::xaudio_channels; ++ch) {
+    for (std::uint32_t i = 0U; i < xello::apu::xaudio_frame_samples; ++i) {
+      full_scale.ChannelData(ch)[i] = 1.0F;
+    }
+  }
+  std::array<float, xello::apu::xaudio_frame_samples * 2U> full_stereo{};
+  REQUIRE(mixer.ProcessFrame(full_scale, full_stereo.data(), xello::apu::xaudio_frame_samples, cfg,
+                             1.0) == xello::apu::xaudio_frame_samples);
+  CHECK(full_stereo[0U] == Catch::Approx(1.0F).margin(1e-4F));
+  CHECK(full_stereo[1U] == Catch::Approx(1.0F).margin(1e-4F));
+
   // 2. Optional LFE fold-in + master_gain + mute + 5.1 passthrough + clipping.
   cfg.lfe_downmix_gain = 0.25F;
   cfg.master_gain = 0.5F;
   REQUIRE(mixer.ProcessFrame(frame, stereo_out.data(), xello::apu::xaudio_frame_samples, cfg,
                              1.0) == xello::apu::xaudio_frame_samples);
-  CHECK(stereo_out[0U] == Catch::Approx(0.5F * (0.25F * 0.5F)).margin(1e-4F));
+  CHECK(stereo_out[0U] ==
+        Catch::Approx(0.5F * VdspMixer::DownmixNormGain(0.25F) * (0.25F * 0.5F)).margin(1e-4F));
 
   cfg.mute = true;
   REQUIRE(mixer.ProcessFrame(frame, stereo_out.data(), xello::apu::xaudio_frame_samples, cfg,
@@ -345,7 +360,8 @@ TEST_CASE("VdspMixer drift micro-resampler achieves > 60 dB SNR and low THD on 1
     for (std::size_t k = 0U; k < n; ++k) {
       const std::size_t idx = skip + k;
       const double src_pos = (static_cast<double>(idx) * ratio) - 2.0;
-      const double ref = amp * std::sin(two_pi * freq_hz * src_pos / sample_rate);
+      const double ref = amp * static_cast<double>(VdspMixer::DownmixNormGain(0.0F)) *
+                         std::sin(two_pi * freq_hz * src_pos / sample_rate);
       const double diff = static_cast<double>(out_left[idx]) - ref;
       sig_pow += ref * ref;
       err_pow += diff * diff;
@@ -541,10 +557,12 @@ TEST_CASE("VdspMixer unity-to-fractional transition continuity and empty-reservo
     mixer.PushReservoirFrame(live);
     mixer.RenderFromReservoir(out.data(), 256U, cfg, 1.0);
 
-    // Steady-state samples (after 2-sample history warm-up) must match exact live signal.
+    // Steady-state samples (after 2-sample history warm-up) must match exact live signal
+    // scaled by the normalized 5.1 -> 2.0 ITU-R BS.775-3 downmix gain.
+    constexpr float norm_gain = VdspMixer::DownmixNormGain(0.0F);
     for (std::uint32_t i = 4U; i < 250U; ++i) {
-      CHECK(out[i * 2U] == Catch::Approx(0.6F).margin(0.01F));
-      CHECK(out[(i * 2U) + 1U] == Catch::Approx(-0.4F).margin(0.01F));
+      CHECK(out[i * 2U] == Catch::Approx(0.6F * norm_gain).margin(0.01F));
+      CHECK(out[(i * 2U) + 1U] == Catch::Approx(-0.4F * norm_gain).margin(0.01F));
     }
   }
 }

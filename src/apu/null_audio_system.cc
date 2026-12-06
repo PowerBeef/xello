@@ -137,6 +137,24 @@ std::string_view NullAudioSystem::BackendName() const noexcept {
   return "null";
 }
 
+void NullAudioSystem::SetMuted(bool muted) noexcept {
+  muted_.store(muted, std::memory_order_release);
+}
+
+bool NullAudioSystem::IsMuted() const noexcept {
+  return muted_.load(std::memory_order_acquire);
+}
+
+void NullAudioSystem::SetForceStereo(bool force_stereo) noexcept {
+  force_stereo_.store(force_stereo, std::memory_order_release);
+  speaker_config_.store(force_stereo ? stereo_speaker_config : config_.speaker_config,
+                        std::memory_order_release);
+}
+
+bool NullAudioSystem::IsForceStereo() const noexcept {
+  return force_stereo_.load(std::memory_order_acquire);
+}
+
 void NullAudioSystem::StartPumpThread() {
   std::scoped_lock lock(pump_mutex_);
   if (pump_running_) {

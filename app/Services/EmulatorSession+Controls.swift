@@ -8,6 +8,92 @@ import UniformTypeIdentifiers
 import XelloBridge
 
 extension EmulatorSession {
+  // MARK: - Live Bridge Readback & Effective Session-Scoped Settings Accessors
+
+  var bridgeEdramMode: EdramMode { engineBox?.withHandle { $0.edramMode } ?? .auto }
+  var bridgeReadbackMode: ReadbackMode { engineBox?.withHandle { $0.readbackMode } ?? .auto }
+  var bridgeLicenseMask: UInt32 {
+    engineBox?.withHandle { $0.licenseMask } ?? LicenseMaskOption.fullRetail.rawValue
+  }
+  var bridgeResolutionScale: ResolutionScaleOption {
+    engineBox?.withHandle { $0.resolutionScale } ?? .scale1x
+  }
+  var bridgeRumbleEnabled: Bool { engineBox?.withHandle { $0.rumbleEnabled } ?? true }
+  var bridgeLeftDeadzone: UInt32 { engineBox?.withHandle { $0.leftDeadzone } ?? 0 }
+  var bridgeRightDeadzone: UInt32 { engineBox?.withHandle { $0.rightDeadzone } ?? 0 }
+  var bridgeTriggerThreshold: UInt32 { engineBox?.withHandle { $0.triggerThreshold } ?? 0 }
+  var bridgeAotCacheEnabled: Bool { engineBox?.withHandle { $0.aotCacheEnabled } ?? true }
+  var bridgeShaderCacheEnabled: Bool { engineBox?.withHandle { $0.shaderCacheEnabled } ?? true }
+  var bridgeNetworkMode: NetworkModeOption { engineBox?.withHandle { $0.networkMode } ?? .offline }
+  var bridgeNeuralOpticalFlowEnabled: Bool {
+    engineBox?.withHandle { $0.neuralOpticalFlowEnabled } ?? false
+  }
+  var discSwapGeneration: UInt64 { engineBox?.withHandle { $0.discSwapGeneration } ?? 0 }
+
+  var effectiveUpscalerMode: UpscalerMode {
+    runtimeOverrides.upscalerMode ?? preferences.upscalerMode
+  }
+  var effectiveFrameInterpolationEnabled: Bool {
+    runtimeOverrides.frameInterpolationEnabled ?? preferences.frameInterpolationEnabled
+  }
+  var effectiveNeuralOpticalFlowEnabled: Bool {
+    runtimeOverrides.neuralOpticalFlowEnabled ?? preferences.neuralOpticalFlowEnabled
+  }
+  var effectiveHdrEdrEnabled: Bool {
+    runtimeOverrides.hdrEdrEnabled ?? preferences.hdrEdrEnabled
+  }
+  var effectiveTargetFps: TargetFpsOption {
+    runtimeOverrides.targetFps ?? preferences.targetFps
+  }
+  var effectiveEdramMode: EdramMode {
+    runtimeOverrides.edramMode ?? preferences.edramMode
+  }
+  var effectiveReadbackMode: ReadbackMode {
+    runtimeOverrides.readbackMode ?? preferences.readbackMode
+  }
+  var effectiveResolutionScale: ResolutionScaleOption {
+    runtimeOverrides.resolutionScale ?? preferences.resolutionScale
+  }
+  var effectiveAudioForceStereo: Bool {
+    runtimeOverrides.audioForceStereo ?? preferences.audioForceStereo
+  }
+  var effectiveAudioMuted: Bool {
+    runtimeOverrides.audioMuted ?? preferences.audioMuted
+  }
+  var effectiveRumbleEnabled: Bool {
+    runtimeOverrides.rumbleEnabled ?? preferences.rumbleEnabled
+  }
+  var effectiveLeftDeadzonePercent: Int {
+    runtimeOverrides.leftDeadzonePercent ?? preferences.leftDeadzonePercent
+  }
+  var effectiveRightDeadzonePercent: Int {
+    runtimeOverrides.rightDeadzonePercent ?? preferences.rightDeadzonePercent
+  }
+  var effectiveTriggerThresholdPercent: Int {
+    runtimeOverrides.triggerThresholdPercent ?? preferences.triggerThresholdPercent
+  }
+  var effectiveAotCacheEnabled: Bool {
+    runtimeOverrides.aotCacheEnabled ?? preferences.aotCacheEnabled
+  }
+  var effectiveShaderCacheEnabled: Bool {
+    runtimeOverrides.shaderCacheEnabled ?? preferences.shaderCacheEnabled
+  }
+  var effectiveLicenseMask: LicenseMaskOption {
+    runtimeOverrides.licenseMask ?? preferences.licenseMask
+  }
+  var effectiveNetworkMode: NetworkModeOption {
+    runtimeOverrides.networkMode ?? preferences.networkMode
+  }
+
+  func setSettingsPresented(_ presented: Bool) {
+    isSettingsPresented = presented
+    updateTelemetryPollingState()
+    if presented {
+      refreshTelemetry()
+      refreshCacheFootprintAsync()
+    }
+  }
+
   // MARK: - Compatibility Matrix, Neural Optical Flow & Rumble Test
 
   func loadCompatibilityMatrixAsync(bundle: Bundle = .main) {
@@ -20,8 +106,13 @@ extension EmulatorSession {
   }
 
   func updateNeuralOpticalFlow(_ enabled: Bool) {
-    preferences.neuralOpticalFlowEnabled = enabled
     let isRuntime = sessionState.isActive
+    if isRuntime {
+      runtimeOverrides.neuralOpticalFlowEnabled = enabled
+    } else {
+      preferences.neuralOpticalFlowEnabled = enabled
+      runtimeOverrides.neuralOpticalFlowEnabled = nil
+    }
     _ = engineBox?.withHandle { $0.setNeuralOpticalFlow(enabled, isRuntimeOverride: isRuntime) }
     refreshTelemetry()
   }
@@ -29,7 +120,7 @@ extension EmulatorSession {
   @discardableResult
   func testControllerRumble(userIndex: UInt32) -> Bool {
     rumbleTestFeedback = nil
-    guard preferences.rumbleEnabled else {
+    guard effectiveRumbleEnabled else {
       rumbleTestFeedback = "Enable Dual-Motor Controller Rumble above to test haptics."
       return false
     }
@@ -131,6 +222,7 @@ extension EmulatorSession {
       togglePauseResume()
       return
     }
+    guard sessionState == .running && !isPausedOverlayMounted else { return }
     _ = engineBox?.withHandle { $0.setKeyboardKey(macKeyCode: macKeyCode, pressed: pressed) }
   }
 

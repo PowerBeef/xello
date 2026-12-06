@@ -5,8 +5,11 @@ import Foundation
 
 nonisolated struct TitleSaveDataSummary: Equatable, Sendable {
   let titleIDHex: String
+  /// Canonical XAM save path (`content/<XUID>/<TitleID>/00000001/`).
   let saveDirectory: URL
   let xamSaveDirectories: [URL]
+  /// Optional legacy `saves/<TitleID>/` folder read strictly for export compatibility if pre-existing.
+  let legacySaveDirectory: URL?
   let fileCount: Int
   let totalBytes: UInt64
   let formattedSize: String
@@ -16,6 +19,7 @@ nonisolated struct TitleSaveDataSummary: Equatable, Sendable {
     titleIDHex: String,
     saveDirectory: URL,
     xamSaveDirectories: [URL],
+    legacySaveDirectory: URL? = nil,
     fileCount: Int,
     totalBytes: UInt64,
     lastModified: Date?
@@ -23,6 +27,7 @@ nonisolated struct TitleSaveDataSummary: Equatable, Sendable {
     self.titleIDHex = titleIDHex
     self.saveDirectory = saveDirectory
     self.xamSaveDirectories = xamSaveDirectories
+    self.legacySaveDirectory = legacySaveDirectory
     self.fileCount = fileCount
     self.totalBytes = totalBytes
     self.formattedSize = ByteCountFormatter.string(
@@ -34,13 +39,11 @@ nonisolated struct TitleSaveDataSummary: Equatable, Sendable {
 
   var hasSaveData: Bool { fileCount > 0 }
 
+  /// Always prefers real XAM `content/<XUID>/<TitleID>/00000001/` directories over any legacy folder.
   var preferredRevealURL: URL {
     let fm = FileManager.default
-    if fm.fileExists(atPath: saveDirectory.path) {
-      return saveDirectory
-    }
-    if let firstXam = xamSaveDirectories.first(where: { fm.fileExists(atPath: $0.path) }) {
-      return firstXam
+    if let existingXam = xamSaveDirectories.first(where: { fm.fileExists(atPath: $0.path) }) {
+      return existingXam
     }
     return saveDirectory
   }
@@ -49,6 +52,7 @@ nonisolated struct TitleSaveDataSummary: Equatable, Sendable {
 nonisolated enum InstalledContentKind: String, CaseIterable, Equatable, Hashable, Sendable {
   case dlc = "00000002"
   case titleUpdate = "000B0000"
+  case other = "other"
 
   var displayLabel: String {
     switch self {
@@ -56,6 +60,8 @@ nonisolated enum InstalledContentKind: String, CaseIterable, Equatable, Hashable
       return "DLC"
     case .titleUpdate:
       return "Title Update"
+    case .other:
+      return "STFS Content"
     }
   }
 }
@@ -80,8 +86,19 @@ nonisolated struct StfsHeaderInspection: Equatable, Sendable {
     String(format: "%08X", titleID)
   }
 
+  var contentTypeHex: String {
+    String(format: "%08X", contentType)
+  }
+
   var inferredKind: InstalledContentKind {
-    contentType == 0x000B_0000 ? .titleUpdate : .dlc
+    switch contentType {
+    case 0x000B_0000:
+      return .titleUpdate
+    case 0x0000_0002:
+      return .dlc
+    default:
+      return .other
+    }
   }
 }
 
@@ -90,6 +107,7 @@ nonisolated struct InstalledContentPackage: Identifiable, Equatable, Hashable, S
   let fileName: String
   let displayName: String
   let kind: InstalledContentKind
+  let contentTypeHex: String
   let magicTag: String
   let sizeBytes: UInt64
   let formattedSize: String
@@ -99,6 +117,7 @@ nonisolated struct InstalledContentPackage: Identifiable, Equatable, Hashable, S
     fileName: String,
     displayName: String,
     kind: InstalledContentKind,
+    contentTypeHex: String? = nil,
     magicTag: String,
     sizeBytes: UInt64,
     path: URL
@@ -106,6 +125,7 @@ nonisolated struct InstalledContentPackage: Identifiable, Equatable, Hashable, S
     self.fileName = fileName
     self.displayName = displayName
     self.kind = kind
+    self.contentTypeHex = (contentTypeHex ?? kind.rawValue).uppercased()
     self.magicTag = magicTag
     self.sizeBytes = sizeBytes
     self.formattedSize = ByteCountFormatter.string(
@@ -131,9 +151,12 @@ nonisolated struct TitleContentSummary: Equatable, Sendable {
 
 nonisolated enum SaveAndContentError: Error, LocalizedError, Equatable, Sendable {
   case invalidTitleID
+  case invalidContentType(String)
   case noSaveDataToExport
   case sourceNotReadable(String)
   case invalidStfsHeader(String)
+  case unsupportedSvodPackage(String)
+  case titleIDMismatch(packageTitleID: String, expectedTitleID: String)
   case exportFailed(String)
   case installFailed(String)
 
@@ -141,12 +164,18 @@ nonisolated enum SaveAndContentError: Error, LocalizedError, Equatable, Sendable
     switch self {
     case .invalidTitleID:
       return "Title ID is missing or invalid."
+    case .invalidContentType(let hex):
+      return "Invalid Xbox 360 content type '\(hex)'."
     case .noSaveDataToExport:
       return "No save files exist for this title yet."
     case .sourceNotReadable(let name):
       return "Could not read '\(name)'. Verify the file exists and is readable."
     case .invalidStfsHeader(let name):
-      return "'\(name)' is not a valid Xbox 360 STFS package (expected CON, PIRS, or LIVE header)."
+      return "'\(name)' is not a valid Xbox 360 STFS package (expected CON, PIRS, or LIVE STFS header)."
+    case .unsupportedSvodPackage(let name):
+      return "'\(name)' is an SVOD/GOD container, not an installable STFS DLC or Title Update package."
+    case .titleIDMismatch(let packageTitleID, let expectedTitleID):
+      return "Package Title ID '\(packageTitleID)' does not match selected title '\(expectedTitleID)'."
     case .exportFailed(let detail):
       return "Save backup export failed: \(detail)"
     case .installFailed(let detail):

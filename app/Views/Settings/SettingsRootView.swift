@@ -45,12 +45,12 @@ struct SettingsRootView: View {
           .accessibilityIdentifier(AccessibilityID.settingsTabSystem)
       }
     }
-    .frame(width: 560, height: 480)
+    .frame(width: 560, height: 540)
     .onAppear {
-      session.refreshTelemetry()
-      session.refreshCacheFootprintAsync()
+      session.setSettingsPresented(true)
     }
     .onDisappear {
+      session.setSettingsPresented(false)
       if session.isInExperienceMode && !session.isPausedOverlayMounted {
         session.requestViewportFocus()
       }

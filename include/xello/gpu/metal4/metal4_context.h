@@ -37,7 +37,9 @@ struct Metal4HardwareCapabilities {
 // Configuration for Metal4Context initialization.
 struct Metal4ContextConfig {
   // Total size of the shared constant/index staging ring buffer (divided across frames-in-flight).
-  std::size_t constant_ring_bytes = 16ULL * 1024ULL * 1024ULL;
+  // Sprint #13 P0-GPU-01: 64 MiB total (~21.33 MiB per frame slot) prevents mid-frame ring
+  // exhaustion on heavy retail frames with thousands of draw calls.
+  std::size_t constant_ring_bytes = 64ULL * 1024ULL * 1024ULL;
   // Number of lightweight texture descriptor slots in MTLTextureViewPool.
   // Default 16,384: slot 0 fallback + 8,192 persistent + 3 x 2,730 per-frame transient slots.
   std::uint32_t texture_view_pool_capacity = 16384U;

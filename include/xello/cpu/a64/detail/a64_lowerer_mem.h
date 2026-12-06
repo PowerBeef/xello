@@ -925,26 +925,37 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitMemInstr(const hir::HIRInstr* in
         EmitMrsCntvct(cg.x17);             // host_now
         cg.ldr(cg.x16, ptr(t0.X(), 16U));  // base_host_counter
         cg.subs(cg.x17, cg.x17, cg.x16);
-        cg.csel(cg.x17, cg.x17, cg.xzr, HI);      // delta = max(host_now - base, 0)
-        cg.ldp(cg.x16, t2.X(), ptr(t0.X(), 24));  // x16 = acc_133_lo, t2 = acc_133_hi
+        cg.csel(cg.x17, cg.x17, cg.xzr, HI);  // delta = max(host_now - base, 0)
+
+        // Compute 128-bit ((acc_133 + delta * 133) >> 6) -> x16 while preserving t0 = &fast_inline_
+        // and t1 = seq_before for the pre- and post-LDUMAXAL generation guard ([P1-BASE-07]).
+        EmitLoadImm64(cg.x16, base::guest_tick_ratio_num);  // 133
+        cg.umulh(t2.X(), cg.x17, cg.x16);                   // t2 = hi(delta * 133)
+        cg.mul(cg.x17, cg.x17, cg.x16);                     // x17 = lo(delta * 133)
+        cg.ldr(cg.x16, ptr(t0.X(), 24U));                   // acc_133_lo
+        cg.adds(cg.x17, cg.x17, cg.x16);                    // x17 = lo(sum), C = carry
+        cg.ldr(cg.x16, ptr(t0.X(), 32U));                   // acc_133_hi (does not touch flags)
+        cg.adc(cg.x16, t2.X(), cg.x16);                     // x16 = hi(sum)
+        cg.extr(cg.x16, cg.x16, cg.x17, base::guest_tick_ratio_shift);  // x16 = ticks (>> 6)
 
         cg.dmb(ISHLD);
-        cg.ldr(t0.X(), ptr(t0.X()));  // seq2
-        cg.cmp(t1.X(), t0.X());
+        cg.ldr(t2.X(), ptr(t0.X()));  // seq2
+        cg.cmp(t1.X(), t2.X());
         EmitCondBranch(NE, cold_clock);
 
-        EmitLoadImm64(t0.X(), base::guest_tick_ratio_num);  // 133
-        cg.mul(t1.X(), cg.x17, t0.X());
-        cg.umulh(t0.X(), cg.x17, t0.X());
-        cg.adds(t1.X(), t1.X(), cg.x16);
-        cg.adc(t0.X(), t0.X(), t2.X());
-        cg.extr(cg.x16, t0.X(), t1.X(), base::guest_tick_ratio_shift);  // >> 6
-
-        policy_.EmitLoadHelperAddr(*this, static_cast<std::uint8_t>(t0.Idx()),
+        policy_.EmitLoadHelperAddr(*this, static_cast<std::uint8_t>(t2.Idx()),
                                    LowererHelperId::kClockLastTicksPtr);
-        cg.ldumaxal(cg.x16, t1.X(), ptr(t0.X()));
-        cg.cmp(cg.x16, t1.X());
-        cg.csel(cg.x16, cg.x16, t1.X(), HI);
+        // [P1-BASE-07]: Verify seq == seq_before right before and after LDUMAXAL so a racing
+        // GuestClock::Reset() can never have its monotonic floor poisoned by a pre-Reset tick!
+        cg.ldar(cg.x17, ptr(t0.X()));
+        cg.cmp(cg.x17, t1.X());
+        EmitCondBranch(NE, cold_clock);
+        cg.ldumaxal(cg.x16, cg.x17, ptr(t2.X()));
+        cg.cmp(cg.x16, cg.x17);
+        cg.csel(cg.x16, cg.x16, cg.x17, HI);
+        cg.ldar(cg.x17, ptr(t0.X()));
+        cg.cmp(cg.x17, t1.X());
+        EmitCondBranch(NE, cold_clock);
 
         BindFastLabel(join_commit);
       }

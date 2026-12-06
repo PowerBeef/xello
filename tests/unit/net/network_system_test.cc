@@ -1599,3 +1599,259 @@ TEST_CASE(
   peer_b->Shutdown();
   mem->Shutdown();
 }
+
+TEST_CASE(
+    "Sprint13 [P1-NET-01..03][P2-NET-04]: Socket cap, XNetCleanup port 3074 rebind, QoS guard, "
+    "peer cap, 24-bit MAC, MSG_PEEK/WSAEMSGSIZE, port pinning, key check, and Select WSAENOTSOCK",
+    "[net][syslink][sprint13]") {
+  // 1. [P1-NET-02] Socket cap (<= 256 -> WSAEMFILE) & XNetCleanup full reset + port 3074 rebind.
+  SECTION("Socket cap enforces <= 256 (WSAEMFILE) and XNetCleanup resets all state & port 3074") {
+    auto [peer_a, peer_b] = MacNetworkSystem::CreateLocalLoopbackPair(3074U);
+    REQUIRE(peer_a->XNetStartup() == 0U);
+
+    // Fill all 256 guest sockets; 257th MUST fail with WSAEMFILE.
+    std::vector<std::uint32_t> handles;
+    handles.reserve(256U);
+    for (std::size_t i = 0U; i < 256U; ++i) {
+      const std::uint32_t s = peer_a->Socket(af_inet, sock_dgram, ipproto_udp);
+      REQUIRE(s != invalid_socket);
+      handles.push_back(s);
+    }
+    CHECK(peer_a->Socket(af_inet, sock_dgram, ipproto_udp) == invalid_socket);
+    CHECK(peer_a->GetLastError() == wsa_emfile);
+
+    // Bind socket 0 to port 3074, register a key + QoS listener + peer inaddr, and park a waiter.
+    REQUIRE(peer_a->Bind(handles[0], SocketAddress{
+                                         .family = static_cast<std::uint16_t>(af_inet),
+                                         .port = 3074U,
+                                         .ipv4 = inaddr_any,
+                                     }) == 0);
+    XnKid kid{};
+    XnKey key{};
+    REQUIRE(peer_a->CreateKey(&kid, &key) == 0U);
+    REQUIRE(peer_a->RegisterKey(kid, key) == 0U);
+    REQUIRE(peer_a->QosListen(kid, std::span<const std::uint8_t>{}, 10000000U,
+                              xnet_qos_listen_enable) == 0U);
+    XnAddr addr_b{};
+    (void)peer_b->GetTitleXnAddr(&addr_b);
+    std::uint32_t mapped_b = 0U;
+    REQUIRE(peer_a->XnAddrToInAddr(addr_b, kid, &mapped_b) == 0U);
+
+    std::atomic<std::int32_t> waiter_rc{99};
+    std::thread blocked_reader([&]() {
+      std::array<std::uint8_t, 32> buf{};
+      waiter_rc.store(peer_a->RecvFrom(handles[0], buf, 0, nullptr), std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+    // XNetCleanup() drops refcount 1 -> 0: closes ALL 256 sockets, wakes waiter, clears keys/QoS!
+    REQUIRE(peer_a->XNetCleanup() == 0U);
+    blocked_reader.join();
+    CHECK(waiter_rc.load(std::memory_order_acquire) == socket_error);
+
+    // Old handles are gone (WSAENOTSOCK), registered key is cleared (WSAEINVAL), and title 2 can
+    // immediately allocate & rebind UDP port 3074 cleanly!
+    CHECK(peer_a->CloseSocket(handles[0]) == socket_error);
+    CHECK(peer_a->GetLastError() == wsa_enotsock);
+    CHECK(peer_a->XnAddrToInAddr(addr_b, kid, &mapped_b) == static_cast<std::uint32_t>(wsa_einval));
+
+    REQUIRE(peer_a->XNetStartup() == 0U);
+    const std::uint32_t s_relaunch = peer_a->Socket(af_inet, sock_dgram, ipproto_udp);
+    REQUIRE(s_relaunch != invalid_socket);
+    CHECK(peer_a->Bind(s_relaunch, SocketAddress{
+                                       .family = static_cast<std::uint16_t>(af_inet),
+                                       .port = 3074U,
+                                       .ipv4 = inaddr_any,
+                                   }) == 0);
+    CHECK(peer_a->CloseSocket(s_relaunch) == 0);
+
+    peer_a->Shutdown();
+    peer_b->Shutdown();
+  }
+
+  // 2. [P1-NET-03] MSG_PEEK (TCP & UDP) and UDP WSAEMSGSIZE prefix copy.
+  SECTION("UDP and TCP MSG_PEEK plus UDP WSAEMSGSIZE prefix copy") {
+    auto [peer_a, peer_b] = MacNetworkSystem::CreateLocalLoopbackPair(3074U);
+
+    // 2a. UDP MSG_PEEK + WSAEMSGSIZE.
+    const std::uint32_t ua = peer_a->Socket(af_inet, sock_dgram, ipproto_udp);
+    const std::uint32_t ub = peer_b->Socket(af_inet, sock_dgram, ipproto_udp);
+    REQUIRE(ua != invalid_socket);
+    REQUIRE(ub != invalid_socket);
+    REQUIRE(peer_a->Bind(
+                ua, SocketAddress{static_cast<std::uint16_t>(af_inet), 3074U, inaddr_any}) == 0);
+    REQUIRE(peer_b->Bind(
+                ub, SocketAddress{static_cast<std::uint16_t>(af_inet), 3074U, inaddr_any}) == 0);
+
+    const std::string payload = "ABCDEFGHIJ";  // 10 bytes
+    REQUIRE(peer_a->SendTo(
+                ua,
+                std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(payload.data()),
+                                              payload.size()),
+                0,
+                SocketAddress{static_cast<std::uint16_t>(af_inet), 3074U, inaddr_broadcast}) == 10);
+
+    // Oversized peek into 4-byte buffer: copies "ABCD", returns SOCKET_ERROR + WSAEMSGSIZE,
+    // AND leaves full 10-byte datagram queued!
+    std::array<std::uint8_t, 4> small_buf{};
+    SocketAddress from{};
+    CHECK(peer_b->RecvFrom(ub, small_buf, xello::net::msg_peek, &from) == socket_error);
+    CHECK(peer_b->GetLastError() == wsa_emsgsize);
+    CHECK(std::string_view(reinterpret_cast<const char*>(small_buf.data()), 4U) == "ABCD");
+
+    // Full peek into 16-byte buffer succeeds (returns 10) AND leaves datagram queued!
+    std::array<std::uint8_t, 16> full_buf{};
+    CHECK(peer_b->RecvFrom(ub, full_buf, xello::net::msg_peek, &from) == 10);
+    CHECK(std::string_view(reinterpret_cast<const char*>(full_buf.data()), 10U) == payload);
+
+    // Non-peek read into 5-byte buffer copies "ABCDE", returns SOCKET_ERROR + WSAEMSGSIZE,
+    // AND consumes/discards the datagram!
+    std::array<std::uint8_t, 5> trunc_buf{};
+    CHECK(peer_b->RecvFrom(ub, trunc_buf, 0, &from) == socket_error);
+    CHECK(peer_b->GetLastError() == wsa_emsgsize);
+    CHECK(std::string_view(reinterpret_cast<const char*>(trunc_buf.data()), 5U) == "ABCDE");
+
+    // Queue is now empty (non-blocking returns WSAEWOULDBLOCK).
+    std::uint32_t nb = 1U;
+    REQUIRE(peer_b->IoctlSocket(ub, fionbio, &nb) == 0);
+    CHECK(peer_b->RecvFrom(ub, full_buf, 0, &from) == socket_error);
+    CHECK(peer_b->GetLastError() == wsa_ewouldblock);
+
+    // 2b. TCP MSG_PEEK leaves stream bytes intact for subsequent non-peek Recv.
+    const std::uint32_t srv = peer_a->Socket(af_inet, sock_stream, ipproto_tcp);
+    const std::uint32_t cli = peer_b->Socket(af_inet, sock_stream, ipproto_tcp);
+    REQUIRE(srv != invalid_socket);
+    REQUIRE(cli != invalid_socket);
+    REQUIRE(peer_a->Bind(
+                srv, SocketAddress{static_cast<std::uint16_t>(af_inet), 3100U, inaddr_any}) == 0);
+    REQUIRE(peer_a->Listen(srv, 4) == 0);
+    XnAddr addr_a{};
+    (void)peer_a->GetTitleXnAddr(&addr_a);
+    REQUIRE(peer_b->Connect(
+                cli, SocketAddress{static_cast<std::uint16_t>(af_inet), 3100U, addr_a.ina}) == 0);
+    const std::uint32_t acc = peer_a->Accept(srv, nullptr);
+    REQUIRE(acc != invalid_socket);
+    const std::string tcp_msg = "HELLO_TCP";
+    REQUIRE(peer_b->Send(cli,
+                         std::span<const std::uint8_t>(
+                             reinterpret_cast<const std::uint8_t*>(tcp_msg.data()), tcp_msg.size()),
+                         0) == static_cast<std::int32_t>(tcp_msg.size()));
+    std::array<std::uint8_t, 5> tcp_peek{};
+    CHECK(peer_a->Recv(acc, tcp_peek, xello::net::msg_peek) == 5);
+    CHECK(std::string_view(reinterpret_cast<const char*>(tcp_peek.data()), 5U) == "HELLO");
+    std::array<std::uint8_t, 16> tcp_full{};
+    CHECK(peer_a->Recv(acc, tcp_full, 0) == static_cast<std::int32_t>(tcp_msg.size()));
+    CHECK(std::string_view(reinterpret_cast<const char*>(tcp_full.data()), tcp_msg.size()) ==
+          tcp_msg);
+
+    peer_a->Shutdown();
+    peer_b->Shutdown();
+  }
+
+  // 3. [P1-NET-01][P2-NET-04] Bonjour peer cap <= 64, self-VIP rejection, 24-bit MAC entropy,
+  //    published_port pinning to 3074, XnAddrToInAddr key verification, and Select WSAENOTSOCK.
+  SECTION("Peer cap <= 64, self-VIP rejection, 24-bit MAC, port pinning, key check, Select error") {
+    MacNetworkConfig cfg{};
+    cfg.apply_cvar_overrides = false;
+    cfg.mode = NetworkMode::kSystemLink;
+    cfg.system_link_port = 3074U;
+    cfg.bonjour_enabled = false;
+    cfg.enable_host_sockets = false;
+    cfg.service_name = "Xello-Sprint13-Test";
+    MacNetworkSystem net(cfg);
+    REQUIRE(net.Initialize());
+
+    // Self-VIP peer MUST be rejected.
+    XnAddr local_xna{};
+    (void)net.GetTitleXnAddr(&local_xna);
+    net.RegisterSystemLinkPeer(SystemLinkPeer{
+        .service_name = "Spoofed-Self",
+        .host_address = "192.168.1.99",
+        .port = 3074U,
+        .virtual_ipv4 = local_xna.ina,
+    });
+    CHECK(net.DiscoverSystemLinkPeers().empty());
+
+    // Register 80 distinct peers -> MUST cap bonjour_peers at 64!
+    for (std::uint32_t i = 1U; i <= 80U; ++i) {
+      const std::uint32_t vip = virtual_subnet_prefix | (0x0200U + i);
+      if (vip == local_xna.ina) {
+        continue;
+      }
+      net.RegisterSystemLinkPeer(SystemLinkPeer{
+          .service_name = "Peer-" + std::to_string(i),
+          .host_address = "192.168.1." + std::to_string((i % 200U) + 10U),
+          .port = 3074U,
+          .virtual_ipv4 = vip,
+      });
+    }
+    CHECK(net.DiscoverSystemLinkPeers().size() == 64U);
+
+    // 24-bit MAC entropy: mac[3] is no longer hardcoded to 0x58 while OUI stays 00:50:F2.
+    bool saw_non_0x58_byte3 = false;
+    for (int i = 0; i < 16; ++i) {
+      MacNetworkConfig mcfg{};
+      mcfg.apply_cvar_overrides = false;
+      mcfg.mode = NetworkMode::kSystemLink;
+      mcfg.bonjour_enabled = false;
+      mcfg.enable_host_sockets = false;
+      MacNetworkSystem tmp(mcfg);
+      REQUIRE(tmp.Initialize());
+      XnAddr tmp_xna{};
+      (void)tmp.GetTitleXnAddr(&tmp_xna);
+      CHECK(tmp_xna.ab_enet[0] == 0x00U);
+      CHECK(tmp_xna.ab_enet[1] == 0x50U);
+      CHECK(tmp_xna.ab_enet[2] == 0xF2U);
+      if (tmp_xna.ab_enet[3] != 0x58U) {
+        saw_non_0x58_byte3 = true;
+      }
+      tmp.Shutdown();
+    }
+    CHECK(saw_non_0x58_byte3);
+
+    // published_port pinning: binding 3074 pins published_port=3074; subsequent ephemeral (port 0)
+    // and secondary non-preferred (port 4000) UDP binds MUST NOT overwrite 3074!
+    const std::uint32_t s3074 = net.Socket(af_inet, sock_dgram, ipproto_udp);
+    const std::uint32_t seph = net.Socket(af_inet, sock_dgram, ipproto_udp);
+    const std::uint32_t s4000 = net.Socket(af_inet, sock_dgram, ipproto_udp);
+    REQUIRE(s3074 != invalid_socket);
+    REQUIRE(seph != invalid_socket);
+    REQUIRE(s4000 != invalid_socket);
+    REQUIRE(net.Bind(s3074,
+                     SocketAddress{static_cast<std::uint16_t>(af_inet), 3074U, inaddr_any}) == 0);
+    CHECK(net.published_port() == 3074U);
+    REQUIRE(net.Bind(seph, SocketAddress{static_cast<std::uint16_t>(af_inet), 0U, inaddr_any}) ==
+            0);
+    CHECK(net.published_port() == 3074U);
+    REQUIRE(net.Bind(s4000,
+                     SocketAddress{static_cast<std::uint16_t>(af_inet), 4000U, inaddr_any}) == 0);
+    CHECK(net.published_port() == 3074U);
+
+    // XnAddrToInAddr MUST reject unregistered XNKID with WSAEINVAL and accept once registered.
+    XnAddr remote_xna{};
+    remote_xna.ina = virtual_subnet_prefix | 0x0505U;
+    remote_xna.ab_enet = {0x00U, 0x50U, 0xF2U, 0x11U, 0x22U, 0x33U};
+    XnKid unreg_kid = {0x81U, 0x02U, 0x03U, 0x04U, 0x05U, 0x06U, 0x07U, 0x08U};
+    XnKey reg_key = {0xAAU};
+    std::uint32_t resolved_vip = 0U;
+    CHECK(net.XnAddrToInAddr(remote_xna, unreg_kid, &resolved_vip) ==
+          static_cast<std::uint32_t>(wsa_einval));
+    REQUIRE(net.RegisterKey(unreg_kid, reg_key) == 0U);
+    CHECK(net.XnAddrToInAddr(remote_xna, unreg_kid, &resolved_vip) == 0U);
+    CHECK(resolved_vip == remote_xna.ina);
+
+    // Select MUST return SOCKET_ERROR + WSAENOTSOCK when any fd_set contains an invalid handle!
+    SelectFdSet bad_read{};
+    bad_read.sockets = {s3074, 0x123456U};
+    CHECK(net.Select(&bad_read, nullptr, nullptr, 0) == socket_error);
+    CHECK(net.GetLastError() == wsa_enotsock);
+
+    REQUIRE(net.CloseSocket(s4000) == 0);
+    SelectFdSet closed_write{};
+    closed_write.sockets = {s4000};
+    CHECK(net.Select(nullptr, &closed_write, nullptr, 0) == socket_error);
+    CHECK(net.GetLastError() == wsa_enotsock);
+
+    net.Shutdown();
+  }
+}

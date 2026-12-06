@@ -1,0 +1,29 @@
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Declarative baseline per-TitleID compatibility profile for Fable II (Rev 2) (Lionhead Engine).
+
+title_name = "Fable II (Rev 2)"
+title_id = "4D5307F1"
+notes = """Lionhead Engine (Lionhead Studios / Microsoft Game Studios):
+- Native 1120x720 2x MSAA sub-HD framebuffer with 7e3 FP10 HDR storybook bloom, dynamic character morphing, and automatic Tier-A/Tier-B eDRAM management.
+- Clean-room hardware-accurate baseline defaults (zero title-specific hacks)."""
+
+[engine]
+family = "Lionhead Engine"
+developer = "Lionhead Studios"
+uses_memexport = false
+uses_edram_aliasing = true
+uses_7e3_hdr = true
+
+[cvars.gpu]
+edram_mode = "auto"
+readback_mode = "auto"
+clear_memory_page_state = false
+
+[cvars.memory]
+protect_zero = true
+scribble_heap = false
+
+[cvars.apu]
+force_stereo = false

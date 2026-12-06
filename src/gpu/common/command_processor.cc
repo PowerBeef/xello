@@ -1040,34 +1040,37 @@ std::uint32_t CommandProcessor::ExecutePacketType3(std::uint32_t header,
       break;
 
     case Pm4Opcode::kDrawIndx:
-      ExecuteDrawIndx(payload);
+      ExecuteDrawIndx(payload, predicate);
       break;
 
     case Pm4Opcode::kDrawIndx2:
-      ExecuteDrawIndx2(payload);
+      ExecuteDrawIndx2(payload, predicate);
       break;
 
     case Pm4Opcode::kDrawIndxBin:
-      ExecuteDrawIndxBin(payload);
+      ExecuteDrawIndxBin(payload, predicate);
       break;
 
     case Pm4Opcode::kDrawIndx2Bin:
-      ExecuteDrawIndx2Bin(payload);
+      ExecuteDrawIndx2Bin(payload, predicate);
       break;
 
     case Pm4Opcode::kSetBinMask:
       if (payload.size() >= 2U) {
         std::scoped_lock lock(ring_mutex_);
-        bin_mask_ = (static_cast<std::uint64_t>(payload[0]) << 32U) |
-                    static_cast<std::uint64_t>(payload[1]);
+        // Xenos PM4_SET_BIN_MASK (0x50): word 0 = LO, word 1 = HI (matches DRAW_INDX_BIN &
+        // SET_BIN_MASK_LO/HI).
+        bin_mask_ = static_cast<std::uint64_t>(payload[0]) |
+                    (static_cast<std::uint64_t>(payload[1]) << 32U);
       }
       break;
 
     case Pm4Opcode::kSetBinSelect:
       if (payload.size() >= 2U) {
         std::scoped_lock lock(ring_mutex_);
-        bin_select_ = (static_cast<std::uint64_t>(payload[0]) << 32U) |
-                      static_cast<std::uint64_t>(payload[1]);
+        // Xenos PM4_SET_BIN_SELECT (0x51): word 0 = LO, word 1 = HI.
+        bin_select_ = static_cast<std::uint64_t>(payload[0]) |
+                      (static_cast<std::uint64_t>(payload[1]) << 32U);
       }
       break;
 
@@ -2047,7 +2050,7 @@ void CommandProcessor::ExecuteImLoadImmediate(std::span<const std::uint32_t> pay
   CommitInstructionMemoryLoad(shader_type, 0U, start_dwords, payload.subspan(2U, word_count));
 }
 
-void CommandProcessor::ExecuteDrawIndx(std::span<const std::uint32_t> payload) {
+void CommandProcessor::ExecuteDrawIndx(std::span<const std::uint32_t> payload, bool predicated) {
   if (payload.size() < 2U) {
     return;
   }
@@ -2140,10 +2143,10 @@ void CommandProcessor::ExecuteDrawIndx(std::span<const std::uint32_t> payload) {
     info.index_count = (payload[2] != 0U) ? payload[2] : initiator.num_indices();
   }
 
-  DispatchDrawOrResolve(info);
+  DispatchDrawOrResolve(info, predicated);
 }
 
-void CommandProcessor::ExecuteDrawIndx2(std::span<const std::uint32_t> payload) {
+void CommandProcessor::ExecuteDrawIndx2(std::span<const std::uint32_t> payload, bool predicated) {
   if (payload.empty()) {
     return;
   }
@@ -2198,10 +2201,10 @@ void CommandProcessor::ExecuteDrawIndx2(std::span<const std::uint32_t> payload) 
     info.index_endian = reg_dma_size.swap_mode();
   }
 
-  DispatchDrawOrResolve(info);
+  DispatchDrawOrResolve(info, predicated);
 }
 
-void CommandProcessor::ExecuteDrawIndxBin(std::span<const std::uint32_t> payload) {
+void CommandProcessor::ExecuteDrawIndxBin(std::span<const std::uint32_t> payload, bool predicated) {
   // Xenos PM4_DRAW_INDX_BIN (0x34):
   //   [0] viz_query_info
   //   [1] draw_initiator
@@ -2232,10 +2235,11 @@ void CommandProcessor::ExecuteDrawIndxBin(std::span<const std::uint32_t> payload
   for (std::size_t i = 4U; i < payload.size(); ++i) {
     bin_draw_scratch_.push_back(payload[i]);
   }
-  ExecuteDrawIndx(bin_draw_scratch_);
+  ExecuteDrawIndx(bin_draw_scratch_, predicated);
 }
 
-void CommandProcessor::ExecuteDrawIndx2Bin(std::span<const std::uint32_t> payload) {
+void CommandProcessor::ExecuteDrawIndx2Bin(std::span<const std::uint32_t> payload,
+                                           bool predicated) {
   // Xenos PM4_DRAW_INDX_2_BIN (0x35):
   //   [0] draw_initiator
   //   [1] bin_mask_lo
@@ -2264,7 +2268,7 @@ void CommandProcessor::ExecuteDrawIndx2Bin(std::span<const std::uint32_t> payloa
   for (std::size_t i = 3U; i < payload.size(); ++i) {
     bin_draw_scratch_.push_back(payload[i]);
   }
-  ExecuteDrawIndx2(bin_draw_scratch_);
+  ExecuteDrawIndx2(bin_draw_scratch_, predicated);
 }
 
 void CommandProcessor::ExecuteXeSwap(std::span<const std::uint32_t> payload) {
@@ -2300,7 +2304,7 @@ void CommandProcessor::ExecuteXeSwap(std::span<const std::uint32_t> payload) {
   }
 }
 
-void CommandProcessor::DispatchDrawOrResolve(const DrawCallInfo& draw_info) {
+void CommandProcessor::DispatchDrawOrResolve(const DrawCallInfo& draw_info, bool predicated) {
   const EdramMode mode = register_file_.rb_mode_control().edram_mode();
   ICommandBackend* backend = backend_.load(std::memory_order_acquire);
 
@@ -2317,7 +2321,7 @@ void CommandProcessor::DispatchDrawOrResolve(const DrawCallInfo& draw_info) {
   }
 
   bool skip_predicated = false;
-  {
+  if (predicated) {
     std::scoped_lock lock(ring_mutex_);
     skip_predicated = predication_active_ && predication_skip_;
   }

@@ -13,7 +13,10 @@
 #include "xello/cpu/ppc/ppc_frontend.h"
 #include "xello/memory/memory.h"
 
+#include "../equivalence_classes.h"
+
 #include <array>
+#include <atomic>
 #include <bit>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -1544,25 +1547,28 @@ TEST_CASE(
     };
     (void)fx.CompilePpc(helper_a, 0x82080100U);
 
-    // Caller at 0x82080000: bl .+4 -> read PC into r21, bl helper_a, bctrl helper_b, sc 3
-    const std::array<std::uint32_t, 8> caller = {
-        EncB(4, false, true),            // 0x00: bl .+4 (PIC idiom)
-        EncSpr(21U, 8U, 339U),           // 0x04: mflr r21 -> 0x82080004!
-        EncB(0xF8, false, true),         // 0x08: bl 0x82080100 (r3: 10 -> 10*3+7+10 = 47)
-        EncD(15U, 9U, 0U, 0x8208),       // 0x0C: lis r9, 0x8208
-        EncD(24U, 9U, 9U, 0x0200),       // 0x10: ori r9, r9, 0x0200
-        EncSpr(9U, 9U, 467U),            // 0x14: mtctr r9
-        k_bctrl,                         // 0x18: bctrl (r3: 47 -> 47*3+7 = 148)
-        (17U << 26U) | (3U << 5U) | 2U,  // 0x1C: sc 3 (r3: 148 -> 648)
+    // Caller at 0x82080000: saves entry LR in r22, bl .+4 -> read PC into r21, bl helper_a,
+    // bctrl helper_b, sc 3, restores entry LR before blr (valid PPC64 ABI; otherwise blr would
+    // jump back to post-bctrl PC 0x82080020 and hit [P0-CPU-01] brk #0xF001!).
+    const std::array<std::uint32_t, 11> caller = {
+        EncSpr(22U, 8U, 339U),           // 0x00: mflr r22 (save entry LR)
+        EncB(4, false, true),            // 0x04: bl .+4 (PIC idiom)
+        EncSpr(21U, 8U, 339U),           // 0x08: mflr r21 -> 0x82080008!
+        EncB(0xF4, false, true),         // 0x0C: bl 0x82080100 (r3: 10 -> 10*3+7+10 = 47)
+        EncD(15U, 9U, 0U, 0x8208),       // 0x10: lis r9, 0x8208
+        EncD(24U, 9U, 9U, 0x0200),       // 0x14: ori r9, r9, 0x0200
+        EncSpr(9U, 9U, 467U),            // 0x18: mtctr r9
+        k_bctrl,                         // 0x1C: bctrl (r3: 47 -> 47*3+7 = 148)
+        (17U << 26U) | (3U << 5U) | 2U,  // 0x20: sc 3 (r3: 148 -> 648)
+        EncSpr(22U, 8U, 467U),           // 0x24: mtlr r22 (restore entry LR)
+        k_blr,                           // 0x28: blr
     };
-    std::vector<std::uint32_t> caller_vec(caller.begin(), caller.end());
-    caller_vec.push_back(k_blr);
-    (void)fx.CompilePpc(caller_vec, 0x82080000U);
+    (void)fx.CompilePpc(caller, 0x82080000U);
 
     PPCContext ctx{};
     ctx.r[3] = 10ULL;
     REQUIRE(fx.backend.Execute(&ctx, 0x82080000U));
-    CHECK(ctx.r[21] == 0x82080004ULL);
+    CHECK(ctx.r[21] == 0x82080008ULL);
     CHECK(ctx.r[3] == 648ULL);
     CHECK(syscall_seen == 0x53430003ULL);
   }
@@ -3242,4 +3248,389 @@ TEST_CASE("BUG-03: dynamic LR blr/bclr dispatches computed jumps, unwinders, and
   }
 
   CHECK(fx.backend.code_cache().AuditAllCommittedCode().IsClean());
+}
+
+TEST_CASE("[P1-PPC-04] vcmpbfp[.] and vcmpbfp128[.] IEEE-754 NaN lanes report 0xC0000000 and CR6=0",
+          "[cpu][ppc][a64][vmx128][sprint13]") {
+  PpcE2eHarness fx;
+
+  const std::uint32_t vcmpbfp_pc =
+      fx.CompilePpc(std::array<std::uint32_t, 2>{EncVx(3U, 1U, 2U, 966U), k_blr});
+  const std::uint32_t vcmpbfp_rc_pc =
+      fx.CompilePpc(std::array<std::uint32_t, 2>{EncVx(3U, 1U, 2U, 966U | 1024U), k_blr});
+  const std::uint32_t vcmpbfp128_pc =
+      fx.CompilePpc(std::array<std::uint32_t, 2>{EncVx128P6(67U, 65U, 66U, 6U), k_blr});
+  const std::uint32_t vcmpbfp128_rc_pc =
+      fx.CompilePpc(std::array<std::uint32_t, 2>{EncVx128P6(67U, 65U, 66U, 7U), k_blr});
+
+  for (const auto& tc : xello::cpu::oracle::k_vcmpbfp_equivalence_vectors) {
+    INFO("vcmpbfp equivalence case: " << tc.label);
+    const auto ref = xello::cpu::oracle::RefVcmpbfp(tc.va_bits, tc.vb_bits);
+    const std::uint8_t expected_cr6 = ref.cr6;
+
+    // 1. AltiVec vcmpbfp (Rc=0) and vcmpbfp. (Rc=1)
+    for (const bool rc : {false, true}) {
+      PPCContext ctx{};
+      ctx.cr_fields[6] = 0xFU;
+      for (std::size_t i = 0U; i < 4U; ++i) {
+        ctx.v[1].u32[i] = tc.va_bits[i];
+        ctx.v[2].u32[i] = tc.vb_bits[i];
+      }
+      REQUIRE(fx.backend.Execute(&ctx, rc ? vcmpbfp_rc_pc : vcmpbfp_pc));
+      for (std::size_t i = 0U; i < 4U; ++i) {
+        CHECK(ctx.v[3].u32[i] == ref.vd[i]);
+      }
+      if (rc) {
+        CHECK(ctx.cr_fields[6] == expected_cr6);
+      } else {
+        CHECK(ctx.cr_fields[6] == 0xFU);  // Rc=0 must leave CR6 untouched
+      }
+    }
+
+    // 2. VMX128 vcmpbfp128 (Rc=0) and vcmpbfp128. (Rc=1) on high registers v65..v67
+    for (const bool rc : {false, true}) {
+      PPCContext ctx{};
+      ctx.cr_fields[6] = 0xFU;
+      for (std::size_t i = 0U; i < 4U; ++i) {
+        ctx.v[65].u32[i] = tc.va_bits[i];
+        ctx.v[66].u32[i] = tc.vb_bits[i];
+      }
+      REQUIRE(fx.backend.Execute(&ctx, rc ? vcmpbfp128_rc_pc : vcmpbfp128_pc));
+      for (std::size_t i = 0U; i < 4U; ++i) {
+        CHECK(ctx.v[67].u32[i] == ref.vd[i]);
+      }
+      if (rc) {
+        CHECK(ctx.cr_fields[6] == expected_cr6);
+      } else {
+        CHECK(ctx.cr_fields[6] == 0xFU);
+      }
+    }
+  }
+}
+
+TEST_CASE("[P0-PPC-03] VMX128 lvrx*/stvrx*/stvlx* page-boundary guard and zero-RMW 6-thread safety",
+          "[cpu][ppc][a64][vmx128][sprint13]") {
+  A64BackendConfig cfg{};
+  cfg.install_exception_handler = true;
+  PpcE2eHarness fx(cfg);
+
+  // Allocate a single 16 KiB host page at 0x40080000..0x40083FFF; the immediately following host
+  // page 0x40084000..0x40087FFF is UNALLOCATED (VM_PROT_NONE)!
+  constexpr std::uint32_t k_page_base = 0x40080000U;
+  constexpr std::uint32_t k_page_end = 0x40084000U;  // Unallocated PROT_NONE boundary!
+  REQUIRE(fx.mem.AllocateAt(k_page_base, 0x4000U, PageAccess::kReadWrite));
+
+  // 1. All 16 opcodes right at the page boundary (ea == k_page_end, where (ea & 0xF) == 0):
+  //    - lvrx / lvrxl / lvrx128 / lvrxl128 MUST return {0,0,0,0} with ZERO load (no fault!)
+  //    - stvrx / stvrxl / stvrx128 / stvrxl128 MUST perform ZERO writes (no fault!)
+  //    - Paired lvlx*(k_page_end - 16) + lvrx*(k_page_end) and stvlx*(k_page_end - 16) +
+  //      stvrx*(k_page_end) MUST succeed cleanly with zero faults!
+  struct PairOpcodes {
+    const char* name;
+    std::uint32_t lvlx_insn;
+    std::uint32_t lvrx_insn;
+    std::uint32_t stvlx_insn;
+    std::uint32_t stvrx_insn;
+    std::uint32_t vd_l;
+    std::uint32_t vd_r;
+    std::uint32_t vs;
+  };
+  const std::array<PairOpcodes, 4> k_pairs = {{
+      {"AltiVec lvlx/lvrx/stvlx/stvrx", EncX(31U, 1U, 3U, 4U, 519U), EncX(31U, 2U, 3U, 5U, 551U),
+       EncX(31U, 6U, 3U, 4U, 647U), EncX(31U, 6U, 3U, 5U, 679U), 1U, 2U, 6U},
+      {"AltiVec lvlxl/lvrxl/stvlxl/stvrxl", EncX(31U, 1U, 3U, 4U, 775U),
+       EncX(31U, 2U, 3U, 5U, 807U), EncX(31U, 6U, 3U, 4U, 903U), EncX(31U, 6U, 3U, 5U, 935U), 1U,
+       2U, 6U},
+      {"VMX128 lvlx128/lvrx128/stvlx128/stvrx128", EncVx128Ls(97U, 3U, 4U, 16U),
+       EncVx128Ls(98U, 3U, 5U, 17U), EncVx128Ls(99U, 3U, 4U, 20U), EncVx128Ls(99U, 3U, 5U, 21U),
+       97U, 98U, 99U},
+      {"VMX128 lvlxl128/lvrxl128/stvlxl128/stvrxl128", EncVx128Ls(101U, 3U, 4U, 24U),
+       EncVx128Ls(102U, 3U, 5U, 25U), EncVx128Ls(103U, 3U, 4U, 28U), EncVx128Ls(103U, 3U, 5U, 29U),
+       101U, 102U, 103U},
+  }};
+
+  for (const auto& p : k_pairs) {
+    INFO("Page-boundary pair: " << p.name);
+    const std::uint32_t fn_pc = fx.CompilePpc(
+        std::array<std::uint32_t, 5>{p.stvlx_insn, p.stvrx_insn, p.lvlx_insn, p.lvrx_insn, k_blr});
+
+    PPCContext ctx{};
+    ctx.r[3] = k_page_end - 16U;
+    ctx.r[4] = 0ULL;   // ea_l = k_page_end - 16 (last 16B of valid page)
+    ctx.r[5] = 16ULL;  // ea_r = k_page_end (FIRST BYTE OF PROT_NONE PAGE!)
+    ctx.v[p.vs].u32[0] = 0x11223344U;
+    ctx.v[p.vs].u32[1] = 0x55667788U;
+    ctx.v[p.vs].u32[2] = 0x99AABBCCU;
+    ctx.v[p.vs].u32[3] = 0xDDEEFF00U;
+    // Pre-seed vd_r with non-zero sentinel to prove lvrx*(k_page_end) explicitly zeroes it!
+    ctx.v[p.vd_r].u32[0] = 0xDEADBEEFU;
+    ctx.v[p.vd_r].u32[1] = 0xDEADBEEFU;
+    ctx.v[p.vd_r].u32[2] = 0xDEADBEEFU;
+    ctx.v[p.vd_r].u32[3] = 0xDEADBEEFU;
+
+    GuestFaultRecord fault{};
+    REQUIRE(fx.backend.ExecuteGuarded(&ctx, fn_pc, &fault));
+    CHECK(fault.kind == GuestFaultKind::kNone);
+    // Stored bytes at k_page_end - 16 match vs in big-endian word order.
+    CHECK(fx.mem.Read<std::uint32_t>(k_page_end - 16U) == 0x11223344U);
+    CHECK(fx.mem.Read<std::uint32_t>(k_page_end - 12U) == 0x55667788U);
+    CHECK(fx.mem.Read<std::uint32_t>(k_page_end - 8U) == 0x99AABBCCU);
+    CHECK(fx.mem.Read<std::uint32_t>(k_page_end - 4U) == 0xDDEEFF00U);
+    // Loaded vd_l matches vs, and vd_r == {0, 0, 0, 0}.
+    for (std::size_t i = 0U; i < 4U; ++i) {
+      CHECK(ctx.v[p.vd_l].u32[i] == ctx.v[p.vs].u32[i]);
+      CHECK(ctx.v[p.vd_r].u32[i] == 0U);
+    }
+  }
+
+  // 2. Byte-exact verification of stvlx* and stvrx* across ALL 16 alignments (0..15) for all 8
+  //    store opcodes, verifying untouched prefix/suffix bytes in the 16B line are preserved!
+  constexpr std::uint32_t k_line_va = k_page_base + 0x100U;
+  const std::array<std::uint8_t, 16> k_src_bytes = {
+      0x10U, 0x21U, 0x32U, 0x43U, 0x54U, 0x65U, 0x76U, 0x87U,
+      0x98U, 0xA9U, 0xBAU, 0xCBU, 0xDCU, 0xEDU, 0xFEU, 0x0FU,
+  };
+  const std::array<std::uint8_t, 16> k_bg_bytes = {
+      0xA0U, 0xA1U, 0xA2U, 0xA3U, 0xA4U, 0xA5U, 0xA6U, 0xA7U,
+      0xA8U, 0xA9U, 0xAAU, 0xABU, 0xACU, 0xADU, 0xAEU, 0xAFU,
+  };
+  auto load_be_vec = [&](const std::array<std::uint8_t, 16>& bytes) {
+    xello::cpu::ppc::Vec128 v{};
+    for (std::size_t w = 0U; w < 4U; ++w) {
+      v.u32[w] = (static_cast<std::uint32_t>(bytes[(w * 4U) + 0U]) << 24U) |
+                 (static_cast<std::uint32_t>(bytes[(w * 4U) + 1U]) << 16U) |
+                 (static_cast<std::uint32_t>(bytes[(w * 4U) + 2U]) << 8U) |
+                 static_cast<std::uint32_t>(bytes[(w * 4U) + 3U]);
+    }
+    return v;
+  };
+  const xello::cpu::ppc::Vec128 src_vec = load_be_vec(k_src_bytes);
+
+  for (const auto& p : k_pairs) {
+    const std::uint32_t stvl_pc = fx.CompilePpc(std::array<std::uint32_t, 2>{p.stvlx_insn, k_blr});
+    const std::uint32_t stvr_pc = fx.CompilePpc(std::array<std::uint32_t, 2>{p.stvrx_insn, k_blr});
+
+    for (std::uint32_t sh = 0U; sh < 16U; ++sh) {
+      // stvlx*(k_line_va + sh): writes 16 - sh bytes [k_src_bytes[0 .. 15-sh]] to [sh .. 15],
+      // preserving [0 .. sh-1] untouched!
+      fx.mem.CopyToGuest(k_line_va, k_bg_bytes.data(), 16U);
+      PPCContext ctx_l{};
+      ctx_l.r[3] = k_line_va;
+      ctx_l.r[4] = sh;
+      ctx_l.v[p.vs] = src_vec;
+      REQUIRE(fx.backend.Execute(&ctx_l, stvl_pc));
+      std::array<std::uint8_t, 16> got_l{};
+      fx.mem.CopyFromGuest(got_l.data(), k_line_va, 16U);
+      for (std::uint32_t i = 0U; i < 16U; ++i) {
+        const std::uint8_t expected = (i < sh) ? k_bg_bytes[i] : k_src_bytes[i - sh];
+        CHECK(got_l[i] == expected);
+      }
+
+      // stvrx*(k_line_va + sh): writes sh bytes [k_src_bytes[16-sh .. 15]] to [0 .. sh-1],
+      // preserving [sh .. 15] untouched (and writing 0 bytes when sh == 0)!
+      fx.mem.CopyToGuest(k_line_va, k_bg_bytes.data(), 16U);
+      PPCContext ctx_r{};
+      ctx_r.r[3] = k_line_va;
+      ctx_r.r[5] = sh;
+      ctx_r.v[p.vs] = src_vec;
+      REQUIRE(fx.backend.Execute(&ctx_r, stvr_pc));
+      std::array<std::uint8_t, 16> got_r{};
+      fx.mem.CopyFromGuest(got_r.data(), k_line_va, 16U);
+      for (std::uint32_t i = 0U; i < 16U; ++i) {
+        const std::uint8_t expected = (i < sh) ? k_src_bytes[16U - sh + i] : k_bg_bytes[i];
+        CHECK(got_r[i] == expected);
+      }
+    }
+  }
+
+  // 3. 6-thread concurrent stvlx*/stvrx* stress test inside the SAME 16-byte line:
+  //    Under the old buggy 16B Load->VecSelect->Store RMW, concurrent threads clobbered adjacent
+  //    bytes almost immediately. With exact byte-granular 8/4/2/1-byte stores, 6 threads writing
+  //    disjoint slices inside the same 16B line (plus paired stvrx*/stvlx* on adjacent lines)
+  //    MUST have ZERO clobbering across 6,000 iterations per thread!
+  constexpr std::uint32_t k_shared_l0 = k_page_base + 0x200U;  // 6 threads share this 16B line!
+  constexpr std::uint32_t k_shared_l1 = k_page_base + 0x210U;  // stvrx128 [0..6] vs stvlx [7..15]
+  constexpr std::uint32_t k_shared_l2 = k_page_base + 0x220U;  // stvrxl [0..4] vs stvlxl128 [5..15]
+  fx.mem.ZeroGuest(k_shared_l0, 48U);
+
+  const std::uint32_t stvrx_pc =
+      fx.CompilePpc(std::array<std::uint32_t, 2>{EncX(31U, 6U, 3U, 4U, 679U), k_blr});
+  const std::uint32_t stvlx128_pc =
+      fx.CompilePpc(std::array<std::uint32_t, 2>{EncVx128Ls(99U, 3U, 4U, 20U), k_blr});
+  const std::uint32_t stvrx128_pc =
+      fx.CompilePpc(std::array<std::uint32_t, 2>{EncVx128Ls(99U, 3U, 4U, 21U), k_blr});
+  const std::uint32_t stvlx_pc =
+      fx.CompilePpc(std::array<std::uint32_t, 2>{EncX(31U, 6U, 3U, 4U, 647U), k_blr});
+  const std::uint32_t stvrxl_pc =
+      fx.CompilePpc(std::array<std::uint32_t, 2>{EncX(31U, 6U, 3U, 4U, 935U), k_blr});
+  const std::uint32_t stvlxl128_pc =
+      fx.CompilePpc(std::array<std::uint32_t, 2>{EncVx128Ls(99U, 3U, 4U, 28U), k_blr});
+  const std::uint32_t stb_pc =
+      fx.CompilePpc(std::array<std::uint32_t, 2>{EncD(38U, 5U, 3U, 0), k_blr});
+  const std::uint32_t sth_pc =
+      fx.CompilePpc(std::array<std::uint32_t, 2>{EncD(44U, 5U, 3U, 0), k_blr});
+  const std::uint32_t stw_pc =
+      fx.CompilePpc(std::array<std::uint32_t, 2>{EncD(36U, 5U, 3U, 0), k_blr});
+
+  constexpr std::uint32_t k_iters = 6000U;
+  std::atomic<bool> go{false};
+  std::atomic<std::uint32_t> clobbers{0U};
+
+  auto fill_vec_byte = [](std::uint8_t b) {
+    const std::uint32_t w = (static_cast<std::uint32_t>(b) << 24U) |
+                            (static_cast<std::uint32_t>(b) << 16U) |
+                            (static_cast<std::uint32_t>(b) << 8U) | static_cast<std::uint32_t>(b);
+    xello::cpu::ppc::Vec128 v{};
+    v.u32[0] = w;
+    v.u32[1] = w;
+    v.u32[2] = w;
+    v.u32[3] = w;
+    return v;
+  };
+
+  std::vector<std::thread> threads;
+  threads.reserve(6U);
+
+  // Thread 0: stvrx(L0 + 3) -> bytes [0..2] of L0 AND stvrx128(L1 + 7) -> bytes [0..6] of L1
+  threads.emplace_back([&]() {
+    PPCContext ctx{};
+    while (!go.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    for (std::uint32_t i = 1U; i <= k_iters; ++i) {
+      const auto tag = static_cast<std::uint8_t>((i & 0x7FU) | 0x80U);
+      ctx.r[3] = k_shared_l0;
+      ctx.r[4] = 3ULL;
+      ctx.v[6] = fill_vec_byte(tag);
+      (void)fx.backend.Execute(&ctx, stvrx_pc);
+
+      ctx.r[3] = k_shared_l1;
+      ctx.r[4] = 7ULL;
+      ctx.v[99] = fill_vec_byte(tag);
+      (void)fx.backend.Execute(&ctx, stvrx128_pc);
+      if (fx.mem.Read<std::uint8_t>(k_shared_l0 + 0U) != tag ||
+          fx.mem.Read<std::uint8_t>(k_shared_l0 + 2U) != tag ||
+          fx.mem.Read<std::uint8_t>(k_shared_l1 + 0U) != tag ||
+          fx.mem.Read<std::uint8_t>(k_shared_l1 + 6U) != tag) {
+        clobbers.fetch_add(1U, std::memory_order_relaxed);
+      }
+    }
+  });
+
+  // Thread 1: stb at L0 + 3 AND stvlx(L1 + 7) -> bytes [7..15] of L1
+  threads.emplace_back([&]() {
+    PPCContext ctx{};
+    while (!go.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    for (std::uint32_t i = 1U; i <= k_iters; ++i) {
+      const auto tag = static_cast<std::uint8_t>((i & 0x7FU) | 0x01U);
+      ctx.r[3] = k_shared_l0 + 3U;
+      ctx.r[5] = tag;
+      (void)fx.backend.Execute(&ctx, stb_pc);
+
+      ctx.r[3] = k_shared_l1;
+      ctx.r[4] = 7ULL;
+      ctx.v[6] = fill_vec_byte(tag);
+      (void)fx.backend.Execute(&ctx, stvlx_pc);
+      if (fx.mem.Read<std::uint8_t>(k_shared_l0 + 3U) != tag ||
+          fx.mem.Read<std::uint8_t>(k_shared_l1 + 7U) != tag ||
+          fx.mem.Read<std::uint8_t>(k_shared_l1 + 15U) != tag) {
+        clobbers.fetch_add(1U, std::memory_order_relaxed);
+      }
+    }
+  });
+
+  // Thread 2: stw at L0 + 4..7
+  threads.emplace_back([&]() {
+    PPCContext ctx{};
+    while (!go.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    for (std::uint32_t i = 1U; i <= k_iters; ++i) {
+      const std::uint32_t val = 0x20000000U | i;
+      ctx.r[3] = k_shared_l0 + 4U;
+      ctx.r[5] = val;
+      (void)fx.backend.Execute(&ctx, stw_pc);
+      if (fx.mem.Read<std::uint32_t>(k_shared_l0 + 4U) != val) {
+        clobbers.fetch_add(1U, std::memory_order_relaxed);
+      }
+    }
+  });
+
+  // Thread 3: sth at L0 + 8..9 AND stvrxl(L2 + 5) -> bytes [0..4] of L2
+  threads.emplace_back([&]() {
+    PPCContext ctx{};
+    while (!go.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    for (std::uint32_t i = 1U; i <= k_iters; ++i) {
+      const auto hval = static_cast<std::uint16_t>(0x3000U | (i & 0x0FFFU));
+      const auto tag = static_cast<std::uint8_t>((i & 0x7FU) | 0x80U);
+      ctx.r[3] = k_shared_l0 + 8U;
+      ctx.r[5] = hval;
+      (void)fx.backend.Execute(&ctx, sth_pc);
+
+      ctx.r[3] = k_shared_l2;
+      ctx.r[4] = 5ULL;
+      ctx.v[6] = fill_vec_byte(tag);
+      (void)fx.backend.Execute(&ctx, stvrxl_pc);
+      if (fx.mem.Read<std::uint16_t>(k_shared_l0 + 8U) != hval ||
+          fx.mem.Read<std::uint8_t>(k_shared_l2 + 0U) != tag ||
+          fx.mem.Read<std::uint8_t>(k_shared_l2 + 4U) != tag) {
+        clobbers.fetch_add(1U, std::memory_order_relaxed);
+      }
+    }
+  });
+
+  // Thread 4: sth at L0 + 10..11 AND stvlxl128(L2 + 5) -> bytes [5..15] of L2
+  threads.emplace_back([&]() {
+    PPCContext ctx{};
+    while (!go.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    for (std::uint32_t i = 1U; i <= k_iters; ++i) {
+      const auto hval = static_cast<std::uint16_t>(0x4000U | (i & 0x0FFFU));
+      const auto tag = static_cast<std::uint8_t>((i & 0x7FU) | 0x01U);
+      ctx.r[3] = k_shared_l0 + 10U;
+      ctx.r[5] = hval;
+      (void)fx.backend.Execute(&ctx, sth_pc);
+
+      ctx.r[3] = k_shared_l2;
+      ctx.r[4] = 5ULL;
+      ctx.v[99] = fill_vec_byte(tag);
+      (void)fx.backend.Execute(&ctx, stvlxl128_pc);
+      if (fx.mem.Read<std::uint16_t>(k_shared_l0 + 10U) != hval ||
+          fx.mem.Read<std::uint8_t>(k_shared_l2 + 5U) != tag ||
+          fx.mem.Read<std::uint8_t>(k_shared_l2 + 15U) != tag) {
+        clobbers.fetch_add(1U, std::memory_order_relaxed);
+      }
+    }
+  });
+
+  // Thread 5: stvlx128(L0 + 12) -> bytes [12..15] of L0
+  threads.emplace_back([&]() {
+    PPCContext ctx{};
+    while (!go.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    for (std::uint32_t i = 1U; i <= k_iters; ++i) {
+      const auto tag = static_cast<std::uint8_t>((i & 0x7FU) | 0x80U);
+      ctx.r[3] = k_shared_l0;
+      ctx.r[4] = 12ULL;
+      ctx.v[99] = fill_vec_byte(tag);
+      (void)fx.backend.Execute(&ctx, stvlx128_pc);
+      if (fx.mem.Read<std::uint8_t>(k_shared_l0 + 12U) != tag ||
+          fx.mem.Read<std::uint8_t>(k_shared_l0 + 15U) != tag) {
+        clobbers.fetch_add(1U, std::memory_order_relaxed);
+      }
+    }
+  });
+
+  go.store(true, std::memory_order_release);
+  for (auto& t : threads) {
+    t.join();
+  }
+
+  CHECK(clobbers.load(std::memory_order_relaxed) == 0U);
 }

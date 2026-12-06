@@ -60,6 +60,8 @@ bool AuhalAudioSystem::Initialize(xello::memory::Memory* memory) {
 
   ring_buffer_.Reset(true);
   ring_buffer_.SetMaxQueuedFrames(effective_max_q);
+  speaker_config_.store(effective_force_stereo ? stereo_speaker_config : config_.speaker_config,
+                        std::memory_order_release);
 
   // 1. Start CoreAudio AUHAL driver (auto-falls back to headless if no audio device exists).
   AuhalDriverConfig drv_cfg{};
@@ -151,6 +153,8 @@ bool AuhalAudioSystem::IsMuted() const noexcept {
 
 void AuhalAudioSystem::SetForceStereo(bool force_stereo) noexcept {
   driver_.SetForceStereo(force_stereo);
+  speaker_config_.store(force_stereo ? stereo_speaker_config : config_.speaker_config,
+                        std::memory_order_release);
 }
 
 bool AuhalAudioSystem::IsForceStereo() const noexcept {
@@ -173,7 +177,7 @@ void AuhalAudioSystem::SyncFromCVars() noexcept {
   }
   if (cvars_.force_stereo.IsValid() &&
       cvars_.force_stereo.Source() != xello::base::CVarSource::kDefault) {
-    driver_.SetForceStereo(cvars_.force_stereo.Get());
+    SetForceStereo(cvars_.force_stereo.Get());
   }
   if (cvars_.mute.IsValid() && cvars_.mute.Source() != xello::base::CVarSource::kDefault) {
     driver_.SetMuted(cvars_.mute.Get());

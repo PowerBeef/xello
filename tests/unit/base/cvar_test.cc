@@ -547,3 +547,128 @@ TEST_CASE("CVarEntry::ResetToDefault notifies change callbacks safely only on va
   CHECK(callback_hits == 2);
   CHECK(readback.Source() == CVarSource::kDefault);
 }
+
+TEST_CASE("CVarEntry layered storage and ClearLayer preserve lower layers and clear pending maps",
+          "[base][cvar]") {
+  using namespace xello::base;
+
+  CVarRegistry reg;
+  auto edram = reg.Register<std::string>("gpu", "edram_mode", std::string("auto"), "eDRAM mode");
+  auto scale = reg.Register<std::int64_t>("gpu", "resolution_scale", 1, "Resolution scale");
+  auto mute = reg.Register<bool>("apu", "mute", false, "Mute audio");
+
+  int edram_cb_hits = 0;
+  std::string last_cb_val;
+  CVarSource last_cb_src = CVarSource::kDefault;
+  edram.AddChangeCallback([&](const CVarSnapshot& snap) {
+    ++edram_cb_hits;
+    last_cb_val = std::get<std::string>(snap.value);
+    last_cb_src = snap.source;
+    // Callback must be safe to re-enter CVarRegistry::Find() without deadlocking.
+    const auto found = reg.Find("gpu.edram_mode");
+    REQUIRE(found.has_value());
+    CHECK(std::get<std::string>(found->value) == last_cb_val);
+  });
+
+  // 1. Populate all 6 layers (kDefault tier -> kGlobalToml -> kProfileToml -> kEnv -> kCli ->
+  //    kRuntimeOverride) and verify strict precedence at each step.
+  REQUIRE(edram.Set("tier_a", CVarSource::kDefault));
+  CHECK(edram.Get() == "tier_a");
+  CHECK(edram.Source() == CVarSource::kDefault);
+  CHECK(edram_cb_hits == 1);
+
+  REQUIRE(edram.Set("tier_b", CVarSource::kGlobalToml));
+  REQUIRE(scale.Set(2, CVarSource::kGlobalToml));
+  CHECK(edram.Get() == "tier_b");
+  CHECK(edram.Source() == CVarSource::kGlobalToml);
+  CHECK(edram_cb_hits == 2);
+
+  REQUIRE(edram.Set("auto", CVarSource::kProfileToml));
+  REQUIRE(mute.Set(true, CVarSource::kProfileToml));
+  CHECK(edram.Get() == "auto");
+  CHECK(edram.Source() == CVarSource::kProfileToml);
+  CHECK(edram_cb_hits == 3);
+
+  // Updating kGlobalToml while kProfileToml is active records into layers[kGlobalToml] without
+  // clobbering active kProfileToml (returns false because kGlobalToml did not become effective).
+  CHECK_FALSE(edram.Set("tier_a", CVarSource::kGlobalToml));
+  CHECK(edram.Get() == "auto");
+  CHECK(edram.Source() == CVarSource::kProfileToml);
+  CHECK(edram_cb_hits == 3);
+
+  REQUIRE(edram.Set("tier_b", CVarSource::kEnv));
+  CHECK(edram.Get() == "tier_b");
+  CHECK(edram.Source() == CVarSource::kEnv);
+
+  REQUIRE(edram.Set("tier_a", CVarSource::kCli));
+  CHECK(edram.Get() == "tier_a");
+  CHECK(edram.Source() == CVarSource::kCli);
+
+  REQUIRE(edram.Set("auto", CVarSource::kRuntimeOverride));
+  CHECK(edram.Get() == "auto");
+  CHECK(edram.Source() == CVarSource::kRuntimeOverride);
+
+  // 2. Peel layers off from highest to lowest via ClearLayer(); every lower layer must survive
+  //    intact and become effective deterministically.
+  CHECK(reg.ClearLayer(CVarSource::kRuntimeOverride) == 1U);
+  CHECK(edram.Get() == "tier_a");
+  CHECK(edram.Source() == CVarSource::kCli);
+
+  CHECK(reg.ClearLayer(CVarSource::kCli) == 1U);
+  CHECK(edram.Get() == "tier_b");
+  CHECK(edram.Source() == CVarSource::kEnv);
+
+  CHECK(reg.ClearLayer(CVarSource::kEnv) == 1U);
+  CHECK(edram.Get() == "auto");
+  CHECK(edram.Source() == CVarSource::kProfileToml);
+
+  // Clearing kProfileToml removes Title A's profile (both edram & mute) while preserving
+  // kGlobalToml (including the updated edram="tier_a" and scale=2)!
+  CHECK(reg.ClearLayer(CVarSource::kProfileToml) == 2U);
+  CHECK(edram.Get() == "tier_a");
+  CHECK(edram.Source() == CVarSource::kGlobalToml);
+  CHECK(last_cb_val == "tier_a");
+  CHECK(last_cb_src == CVarSource::kGlobalToml);
+  CHECK(scale.Get() == 2);
+  CHECK(scale.Source() == CVarSource::kGlobalToml);
+  CHECK_FALSE(mute.Get());
+  CHECK(mute.Source() == CVarSource::kDefault);
+
+  // Clearing kGlobalToml falls back to kDefault tier override ("tier_a" -> no value change, so no
+  // spurious callback!) then clearing kDefault falls back to original registration default
+  // ("auto").
+  const int hits_before_clear_global = edram_cb_hits;
+  CHECK(reg.ClearLayer(CVarSource::kGlobalToml) == 2U);
+  CHECK(edram.Get() == "tier_a");
+  CHECK(edram.Source() == CVarSource::kDefault);
+  CHECK(edram_cb_hits == hits_before_clear_global);
+  CHECK(scale.Get() == 1);
+
+  CHECK(reg.ClearLayer(CVarSource::kDefault) == 1U);
+  CHECK(edram.Get() == "auto");
+  CHECK(edram.Source() == CVarSource::kDefault);
+  CHECK(edram_cb_hits == hits_before_clear_global + 1);
+
+  // 3. ClearLayer(kProfileToml) MUST also purge pending_profile_toml_ for late-registered CVars
+  //    while leaving pending_global_toml_ intact!
+  const auto glob_res =
+      reg.LoadTomlString("[late]\nsetting = \"from_global\"\n", CVarSource::kGlobalToml);
+  REQUIRE(glob_res.ok);
+  const auto prof_res =
+      reg.LoadTomlString("[late]\nsetting = \"from_profile\"\n", CVarSource::kProfileToml);
+  REQUIRE(prof_res.ok);
+  CHECK(reg.ClearLayer(CVarSource::kProfileToml) == 0U);
+
+  auto late = reg.Register<std::string>("late", "setting", std::string("from_default"));
+  CHECK(late.Get() == "from_global");
+  CHECK(late.Source() == CVarSource::kGlobalToml);
+
+  // 4. ClearEntryLayer clears only one entry's layer without touching sibling keys.
+  REQUIRE(edram.Set("tier_b", CVarSource::kRuntimeOverride));
+  REQUIRE(scale.Set(3, CVarSource::kRuntimeOverride));
+  CHECK(reg.ClearEntryLayer("gpu.edram_mode", CVarSource::kRuntimeOverride));
+  CHECK(edram.Get() == "auto");
+  CHECK(edram.Source() == CVarSource::kDefault);
+  CHECK(scale.Get() == 3);
+  CHECK(scale.Source() == CVarSource::kRuntimeOverride);
+}

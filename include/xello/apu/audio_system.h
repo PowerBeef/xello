@@ -29,6 +29,7 @@ inline constexpr std::uint32_t xaudio_frame_bytes =
     xaudio_frame_floats * static_cast<std::uint32_t>(sizeof(float));
 inline constexpr std::uint32_t default_audio_frame_interval_us =
     5333U;                                                            // 256 / 48000 s (~5.333 ms)
+inline constexpr std::uint32_t stereo_speaker_config = 0x00000001U;   // Xbox 360 Stereo (2.0)
 inline constexpr std::uint32_t default_speaker_config = 0x00010001U;  // Standard Xbox 360 config
 
 // Snapshot of real-time APU performance, latency, and XMA2 hardware decode telemetry.
@@ -134,6 +135,12 @@ class NullAudioSystem final : public IAudioSystem {
   [[nodiscard]] std::uint64_t frames_submitted() const noexcept override;
   [[nodiscard]] std::string_view BackendName() const noexcept override;
 
+  void SetMuted(bool muted) noexcept override;
+  [[nodiscard]] bool IsMuted() const noexcept override;
+
+  void SetForceStereo(bool force_stereo) noexcept override;
+  [[nodiscard]] bool IsForceStereo() const noexcept override;
+
   // Pump & diagnostic helpers for headless execution and deterministic testing.
   void StartPumpThread();
   void StopPumpThread() noexcept;
@@ -164,6 +171,8 @@ class NullAudioSystem final : public IAudioSystem {
   NullAudioConfig config_{};
   xello::memory::Memory* memory_ = nullptr;
   std::atomic<bool> initialized_{false};
+  std::atomic<bool> muted_{false};
+  std::atomic<bool> force_stereo_{false};
   std::atomic<std::uint32_t> speaker_config_{default_speaker_config};
   std::atomic<std::uint64_t> frames_submitted_{0U};
   std::atomic<std::uint64_t> callbacks_invoked_{0U};

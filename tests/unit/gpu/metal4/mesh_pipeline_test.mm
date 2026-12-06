@@ -879,20 +879,20 @@ void ConfigureTessVfc0(RegisterFile& regs, std::uint32_t phys_addr, std::uint32_
   ConfigureTessVfc(regs, 0U, phys_addr, size_dwords, endian);
 }
 
-// Guest domain VS reading 48-byte stride patch records (pos_origin + extent + patch_color) via
-// vfetch r0.x, computing oPos = origin + (u*extent.x, v*extent.y, 0, 0) + c[0], and exporting
-// color (modulated by c[1] when bool b[0]==true) into interpolator oInterp7 (proving > interp3!).
+// Guest domain VS using authentic ATI Xenos R500 QuadPatch ABI:
+//   r0 = (u, v, 0, 0) BARYCENTRIC, r1 = (QUADID, patch_index, 0, 0).
+// Reads 48-byte stride patch records (pos_origin + extent + patch_color) via vfetch r1.y,
+// computes oPos = origin + (u*extent.x, v*extent.y, 0, 0) + c[0], and exports color (modulated by
+// c[1] when bool b[0]==true) into interpolator oInterp7 (proving > interp3!).
 std::vector<std::uint32_t> BuildGuestDomain48BInterp7VsUcode() {
-  constexpr std::uint8_t k_swiz_yzwx =
-      ucode::EncodeAluSwizzle({ucode::SwizzleChannel::kY, ucode::SwizzleChannel::kZ,
-                               ucode::SwizzleChannel::kW, ucode::SwizzleChannel::kX});
   const std::uint16_t vf_swiz =
       ucode::EncodeFetchDstSwizzle({ucode::SwizzleChannel::kX, ucode::SwizzleChannel::kY,
                                     ucode::SwizzleChannel::kZ, ucode::SwizzleChannel::kW});
   TessTestUcodeBuilder b;
   const std::uint32_t vf0 = b.AddVFetch(ucode::VertexFetchInstruction{
-      .src_reg = 0U,
-      .dst_reg = 1U,
+      .src_reg = 1U,
+      .src_swiz = 1U,  // r1.y = QuadPatch INDEX
+      .dst_reg = 2U,
       .dst_swiz = vf_swiz,
       .const_index = 0U,
       .const_index_sel = 0U,
@@ -901,8 +901,9 @@ std::vector<std::uint32_t> BuildGuestDomain48BInterp7VsUcode() {
       .offset = 0,
   });
   (void)b.AddVFetch(ucode::VertexFetchInstruction{
-      .src_reg = 0U,
-      .dst_reg = 2U,
+      .src_reg = 1U,
+      .src_swiz = 1U,
+      .dst_reg = 3U,
       .dst_swiz = vf_swiz,
       .const_index = 0U,
       .const_index_sel = 0U,
@@ -912,8 +913,9 @@ std::vector<std::uint32_t> BuildGuestDomain48BInterp7VsUcode() {
       .offset = 4,
   });
   (void)b.AddVFetch(ucode::VertexFetchInstruction{
-      .src_reg = 0U,
-      .dst_reg = 3U,
+      .src_reg = 1U,
+      .src_swiz = 1U,
+      .dst_reg = 4U,
       .dst_swiz = vf_swiz,
       .const_index = 0U,
       .const_index_sel = 0U,
@@ -923,19 +925,20 @@ std::vector<std::uint32_t> BuildGuestDomain48BInterp7VsUcode() {
       .offset = 8,
   });
 
+  // r5 = r0.xyzw * r3 (extent) + r2 (origin) -> (origin.x + u*extent.x, origin.y + v*extent.y, ...)
   const std::uint32_t alu_pos = b.AddAlu(ucode::AluInstruction{
       .vector_opc = ucode::AluVectorOpcode::kMulAdd,
-      .vector_dest = 4U,
+      .vector_dest = 5U,
       .vector_write_mask = 0xFU,
-      .src_reg = {0U, 2U, 1U},
-      .src_swiz = {k_swiz_yzwx, 0x00U, 0x00U},
+      .src_reg = {0U, 3U, 2U},
+      .src_swiz = {0x00U, 0x00U, 0x00U},
   });
   (void)b.AddAlu(ucode::AluInstruction{
       .vector_opc = ucode::AluVectorOpcode::kAdd,
       .vector_dest = static_cast<std::uint8_t>(ucode::export_position),
       .vector_write_mask = 0xFU,
       .export_data = true,
-      .src_reg = {4U, 0U, 0U},
+      .src_reg = {5U, 0U, 0U},
       .src_is_const = {false, true, false},
   });
 
@@ -944,7 +947,7 @@ std::vector<std::uint32_t> BuildGuestDomain48BInterp7VsUcode() {
       .vector_dest = 7U,
       .vector_write_mask = 0xFU,
       .export_data = true,
-      .src_reg = {3U, 1U, 0U},
+      .src_reg = {4U, 1U, 0U},
       .src_is_const = {false, true, false},
   });
   const std::uint32_t alu_c_false = b.AddAlu(ucode::AluInstruction{
@@ -952,7 +955,7 @@ std::vector<std::uint32_t> BuildGuestDomain48BInterp7VsUcode() {
       .vector_dest = 7U,
       .vector_write_mask = 0xFU,
       .export_data = true,
-      .src_reg = {3U, 3U, 0U},
+      .src_reg = {4U, 4U, 0U},
   });
 
   b.AddCf(ucode::ControlFlowInstruction{
@@ -1016,8 +1019,8 @@ std::vector<std::uint32_t> BuildReadInterp7PsUcode() {
   return b.Build();
 }
 
-// Guest domain VS exporting each tessellated quad vertex (patch_index, u, v, w) + c[1] into guest
-// RAM via eA/eM0 memexport at slot = round(u * c[0].x) + round(v * c[0].y) * c[0].z!
+// Guest domain VS using authentic Xenos QuadPatch ABI (r0=(u,v,0,0), r1=(QUADID,patch_index,0,0))
+// exporting (u, v, QUADID, patch_index + 0.5) via eA/eM0 memexport at slot = u*N + v*N*(N+1)!
 std::vector<std::uint32_t> BuildGuestDomainMemExportVsUcode() {
   constexpr std::uint8_t k_swiz_xxxx =
       ucode::EncodeAluSwizzle({ucode::SwizzleChannel::kX, ucode::SwizzleChannel::kX,
@@ -1028,36 +1031,44 @@ std::vector<std::uint32_t> BuildGuestDomainMemExportVsUcode() {
   constexpr std::uint8_t k_swiz_zzzz =
       ucode::EncodeAluSwizzle({ucode::SwizzleChannel::kZ, ucode::SwizzleChannel::kZ,
                                ucode::SwizzleChannel::kZ, ucode::SwizzleChannel::kZ});
-  constexpr std::uint8_t k_swiz_yzwx =
-      ucode::EncodeAluSwizzle({ucode::SwizzleChannel::kY, ucode::SwizzleChannel::kZ,
-                               ucode::SwizzleChannel::kW, ucode::SwizzleChannel::kX});
+  constexpr std::uint8_t k_swiz_xyxy =
+      ucode::EncodeAluSwizzle({ucode::SwizzleChannel::kX, ucode::SwizzleChannel::kY,
+                               ucode::SwizzleChannel::kX, ucode::SwizzleChannel::kY});
 
   TessTestUcodeBuilder b;
-  // r1 = r0.yzwx * c[0]  -> r1.x = u * N, r1.y = v * N
+  // r2 = r0 * c[0]  -> r2.x = u * N, r2.y = v * N
   const std::uint32_t a0 = b.AddAlu(ucode::AluInstruction{
       .vector_opc = ucode::AluVectorOpcode::kMul,
-      .vector_dest = 1U,
+      .vector_dest = 2U,
       .vector_write_mask = 0xFU,
       .src_reg = {0U, 0U, 0U},
       .src_is_const = {false, true, false},
-      .src_swiz = {k_swiz_yzwx, 0x00U, 0x00U},
   });
-  // r2 = r1.yyyy * c[0].zzzz + r1.xxxx  -> linear vertex index [0..24]
+  // r3 = r2.yyyy * c[0].zzzz + r2.xxxx  -> linear vertex index [0..24]
   (void)b.AddAlu(ucode::AluInstruction{
       .vector_opc = ucode::AluVectorOpcode::kMulAdd,
-      .vector_dest = 2U,
+      .vector_dest = 3U,
       .vector_write_mask = 0xFU,
-      .src_reg = {1U, 0U, 1U},
+      .src_reg = {2U, 0U, 2U},
       .src_is_const = {false, true, false},
       .src_swiz = {k_swiz_yyyy, k_swiz_zzzz, k_swiz_xxxx},
   });
-  // r3 = r0 + c[1] -> payload (patch_index + c1.x, u + c1.y, v + c1.z, w + c1.w)
+  // r4.xy = r0.xy + c[1].xy  -> (u + c1.x, v + c1.y)
   (void)b.AddAlu(ucode::AluInstruction{
       .vector_opc = ucode::AluVectorOpcode::kAdd,
-      .vector_dest = 3U,
-      .vector_write_mask = 0xFU,
+      .vector_dest = 4U,
+      .vector_write_mask = 0x3U,
       .src_reg = {0U, 1U, 0U},
       .src_is_const = {false, true, false},
+  });
+  // r4.zw = r1.xy + c[1].zw  -> (QUADID + c1.z, patch_index + c1.w)
+  (void)b.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kAdd,
+      .vector_dest = 4U,
+      .vector_write_mask = 0xCU,
+      .src_reg = {1U, 1U, 0U},
+      .src_is_const = {false, true, false},
+      .src_swiz = {k_swiz_xyxy, 0x00U, 0x00U},
   });
 
   const std::uint32_t m0 = b.AddAlu(ucode::AluInstruction{
@@ -1065,7 +1076,7 @@ std::vector<std::uint32_t> BuildGuestDomainMemExportVsUcode() {
       .vector_dest = static_cast<std::uint8_t>(ucode::export_mem_addr),
       .vector_write_mask = 0xFU,
       .export_data = true,
-      .src_reg = {2U, 10U, 0U},
+      .src_reg = {3U, 10U, 0U},
       .src_is_const = {false, true, false},
       .src_swiz = {k_swiz_xxxx, 0x00U, 0x00U},
   });
@@ -1074,13 +1085,13 @@ std::vector<std::uint32_t> BuildGuestDomainMemExportVsUcode() {
       .vector_dest = static_cast<std::uint8_t>(ucode::export_mem_data_first),
       .vector_write_mask = 0xFU,
       .export_data = true,
-      .src_reg = {3U, 3U, 0U},
+      .src_reg = {4U, 4U, 0U},
   });
 
   b.AddCf(ucode::ControlFlowInstruction{
       .opcode = ucode::ControlFlowOpcode::kExec,
       .address = a0,
-      .count = 3U,
+      .count = 4U,
   });
   b.AddCf(ucode::ControlFlowInstruction{
       .opcode = ucode::ControlFlowOpcode::kAlloc,
@@ -1284,8 +1295,9 @@ TEST_CASE("Sprint 11: Live Metal 4.1 Guest Domain-Shader Tessellation (xenos_dom
   regs.Write(Register::kVgtHosMaxTessLevel, std::bit_cast<std::uint32_t>(5.5F));
   DrawCallInfo line_draw{};
   line_draw.primitive_type = PrimitiveType::kLinePatch;
+  line_draw.major_mode = MajorMode::kImplicit;
   line_draw.index_source = IndexSource::kAutoIndex;
-  line_draw.index_count = 2U;
+  line_draw.index_count = 1U;
   gpu.OnDraw(line_draw);
   gpu.OnFlushPendingWork();
   CHECK(gpu.Stats().pipelines.compiled_guest_tess_psos >= 2U);
@@ -1300,7 +1312,7 @@ TEST_CASE("Sprint 11: Live Metal 4.1 Guest Domain-Shader Tessellation (xenos_dom
 
   gpu.OnShaderLoad(ShaderType::kVertex, 0x00102000U, BuildGuestDomainMemExportVsUcode());
   WriteVsFloat4Const(regs, 0U, {4.0F, 4.0F, 5.0F, 0.0F});
-  WriteVsFloat4Const(regs, 1U, {10.0F, 0.0F, 0.0F, 0.5F});
+  WriteVsFloat4Const(regs, 1U, {0.0F, 0.0F, 10.0F, 0.5F});
   const ucode::MemExportStreamDesc cs_stream{
       .base_address_bytes = k_cs_out_phys,
       .max_elements = 25U,
@@ -1318,6 +1330,7 @@ TEST_CASE("Sprint 11: Live Metal 4.1 Guest Domain-Shader Tessellation (xenos_dom
 
   DrawCallInfo cs_tess_draw{};
   cs_tess_draw.primitive_type = PrimitiveType::kQuadPatch;
+  cs_tess_draw.major_mode = MajorMode::kImplicit;
   cs_tess_draw.index_source = IndexSource::kDma;
   cs_tess_draw.index_format = IndexFormat::kInt32;
   cs_tess_draw.index_endian = Endian::k8in32;
@@ -1330,10 +1343,14 @@ TEST_CASE("Sprint 11: Live Metal 4.1 Guest Domain-Shader Tessellation (xenos_dom
   for (std::uint32_t iv = 0U; iv <= 4U; ++iv) {
     for (std::uint32_t iu = 0U; iu <= 4U; ++iu) {
       const std::uint32_t slot = iv * 5U + iu;
+      const float exp_u = static_cast<float>(iu) * 0.25F;
+      const float exp_v = static_cast<float>(iv) * 0.25F;
+      const float exp_quad_id = static_cast<float>((exp_v > 0.5F) ? ((exp_u > 0.5F) ? 2U : 3U)
+                                                                  : ((exp_u > 0.5F) ? 1U : 0U));
       const Float4 got = ReadGuestFloat4(mem, k_cs_out_phys + slot * 16U, Endian::k8in32);
-      CHECK(got.x == Approx(10.0F).margin(1e-5F));
-      CHECK(got.y == Approx(static_cast<float>(iu) * 0.25F).margin(1e-5F));
-      CHECK(got.z == Approx(static_cast<float>(iv) * 0.25F).margin(1e-5F));
+      CHECK(got.x == Approx(exp_u).margin(1e-5F));
+      CHECK(got.y == Approx(exp_v).margin(1e-5F));
+      CHECK(got.z == Approx(10.0F + exp_quad_id).margin(1e-5F));
       CHECK(got.w == Approx(0.5F).margin(1e-5F));
     }
   }
@@ -1364,8 +1381,9 @@ TEST_CASE("Sprint 11: Live Metal 4.1 Guest Domain-Shader Tessellation (xenos_dom
 
     DrawCallInfo rov_quad{};
     rov_quad.primitive_type = PrimitiveType::kQuadPatch;
+    rov_quad.major_mode = MajorMode::kImplicit;
     rov_quad.index_source = IndexSource::kAutoIndex;
-    rov_quad.index_count = 4U;
+    rov_quad.index_count = 1U;
     gpu.OnDraw(rov_quad);
     gpu.OnFlushPendingWork();
 

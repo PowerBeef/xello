@@ -1637,12 +1637,12 @@ TEST_CASE("PM4 predicated tiling 64-bit SET_BIN_MASK/SELECT and Reset semantics"
   push_ib({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 2U, /*predicate=*/true), draw_init.raw, 3U});
   // Unpredicated register write still executes.
   push_ib({Pm4MakeType0Header(RegIndex(Register::kScratchReg0), 1U), 0xABCD1234U});
-  // Switch bin_select to 0x00010000_00000000 (big-endian word 0 = hi, word 1 = lo) -> matches!
-  push_ib({Pm4MakeType3Header(Pm4Opcode::kSetBinSelect, 2U), 0x00010000U, 0x00000000U});
+  // Switch bin_select to 0x00010000_00000000 (word 0 = lo, word 1 = hi) -> matches!
+  push_ib({Pm4MakeType3Header(Pm4Opcode::kSetBinSelect, 2U), 0x00000000U, 0x00010000U});
   // Draw #2: predicated -> executes!
   push_ib({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 2U, /*predicate=*/true), draw_init.raw, 6U});
-  // Switch bin_mask low bits off & high bits off -> disjoint again!
-  push_ib({Pm4MakeType3Header(Pm4Opcode::kSetBinMask, 2U), 0x00000000U, 0x00000008U});
+  // Switch bin_mask to 0x00000000_00000008 (word 0 = lo, word 1 = hi) -> disjoint again!
+  push_ib({Pm4MakeType3Header(Pm4Opcode::kSetBinMask, 2U), 0x00000008U, 0x00000000U});
   // Draw #3 (PM4_DRAW_INDX): predicated -> skipped!
   push_ib(
       {Pm4MakeType3Header(Pm4Opcode::kDrawIndx, 3U, /*predicate=*/true), 0U, draw_init.raw, 9U});
@@ -1653,9 +1653,9 @@ TEST_CASE("PM4 predicated tiling 64-bit SET_BIN_MASK/SELECT and Reset semantics"
     ring_cmds.insert(ring_cmds.end(), words.begin(), words.end());
   };
   push_ring({Pm4MakeType0Header(RegIndex(Register::kRbModeControl), 1U), draw_mode.raw});
-  // Set 64-bit bin_mask = 0x00010000_00000000 and bin_select = 0x00020000_00000000 in ring buffer.
-  push_ring({Pm4MakeType3Header(Pm4Opcode::kSetBinMask, 2U), 0x00010000U, 0x00000000U});
-  push_ring({Pm4MakeType3Header(Pm4Opcode::kSetBinSelect, 2U), 0x00020000U, 0x00000000U});
+  // Set 64-bit bin_mask = 0x00010000_00000000 and bin_select = 0x00020000_00000000 (LO, HI).
+  push_ring({Pm4MakeType3Header(Pm4Opcode::kSetBinMask, 2U), 0x00000000U, 0x00010000U});
+  push_ring({Pm4MakeType3Header(Pm4Opcode::kSetBinSelect, 2U), 0x00000000U, 0x00020000U});
   push_ring({Pm4MakeType3Header(Pm4Opcode::kIndirectBuffer, 2U), ib_addr,
              static_cast<std::uint32_t>(ib_cmds.size())});
 
@@ -1737,8 +1737,8 @@ TEST_CASE("PM4_COND_EXEC executes and skips accurately in ring buffer and indire
 
   // Bin-predicated COND_EXEC with disjoint bin_mask & bin_select skips its body even though
   // condition word in guest RAM is non-zero!
-  push_ib({Pm4MakeType3Header(Pm4Opcode::kSetBinMask, 2U), 0U, 0x1U});
-  push_ib({Pm4MakeType3Header(Pm4Opcode::kSetBinSelect, 2U), 0U, 0x2U});
+  push_ib({Pm4MakeType3Header(Pm4Opcode::kSetBinMask, 2U), 0x1U, 0U});
+  push_ib({Pm4MakeType3Header(Pm4Opcode::kSetBinSelect, 2U), 0x2U, 0U});
   push_ib({Pm4MakeType3Header(Pm4Opcode::kCondExec, 2U, /*predicate=*/true), cond_phys + 4U, 2U});
   push_ib({Pm4MakeType0Header(RegIndex(Register::kScratchReg5), 1U), 0xBAD00005U});
   push_ib({Pm4MakeType3Header(Pm4Opcode::kSetBinMask, 2U), 0xFFFFFFFFU, 0xFFFFFFFFU});
@@ -1922,28 +1922,35 @@ TEST_CASE("PM4_VIZ_QUERY, PM4_EVENT_WRITE_ZPD, and PM4_SET_PREDICATION guest RAM
   push({Pm4MakeType3Header(Pm4Opcode::kEventWriteZpd, 2U), 0x16U,
         (query_phys + 0x60U) | static_cast<std::uint32_t>(Endian::k8in32)});
 
-  // 5. PM4_SET_PREDICATION (DRAW_VISIBLE): occluded slot (+0x80 == 0) skips scene draw,
-  //    while eDRAM resolve (kCopy) still runs; CONTINUE with visible slot (+0x84) unskips;
-  //    DRAW_NOT_VISIBLE with visible slot (+0x84) skips; kClear restores normal drawing.
+  // 5. PM4_SET_PREDICATION (DRAW_VISIBLE): occluded slot (+0x80 == 0) skips PREDICATED scene draws
+  //    (Type-3 header bit 0 == 1) while unpredicated draws (predicate == 0) and eDRAM resolves
+  //    (kCopy) still run; CONTINUE with visible slot (+0x84) unskips; DRAW_NOT_VISIBLE with
+  //    visible slot (+0x84) skips predicated draws; kClear restores normal drawing.
   push({Pm4MakeType0Header(RegIndex(Register::kRbModeControl), 1U), draw_mode.raw});
   push({Pm4MakeType3Header(Pm4Opcode::kSetPredication, 2U), query_phys + 0x80U,
         Pm4MakePredicationControl(Pm4PredicationOp::kZPass, /*draw_visible=*/true, false)});
-  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 2U), draw_init.raw, 3U});  // skipped!
+  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 2U, /*predicate=*/true), draw_init.raw,
+        3U});  // predicated -> skipped!
+  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 2U, /*predicate=*/false), draw_init.raw,
+        9U});  // unpredicated -> runs!
   push({Pm4MakeType0Header(RegIndex(Register::kRbModeControl), 1U), copy_mode.raw});
   push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 2U), draw_init.raw, 3U});  // resolve runs!
   push({Pm4MakeType0Header(RegIndex(Register::kRbModeControl), 1U), draw_mode.raw});
-  // CONTINUE with visible result (+0x84) -> visible, draw #1 executes!
+  // CONTINUE with visible result (+0x84) -> visible, predicated draw executes!
   push({Pm4MakeType3Header(Pm4Opcode::kSetPredication, 2U), query_phys + 0x84U,
         Pm4MakePredicationControl(Pm4PredicationOp::kZPass, /*draw_visible=*/true, true)});
-  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 2U), draw_init.raw, 12U});  // executes!
-  // DRAW_NOT_VISIBLE against visible result (+0x84) -> skipped!
+  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 2U, /*predicate=*/true), draw_init.raw,
+        12U});  // executes!
+  // DRAW_NOT_VISIBLE against visible result (+0x84) -> predicated draw skipped!
   push({Pm4MakeType3Header(Pm4Opcode::kSetPredication, 2U), query_phys + 0x84U,
         Pm4MakePredicationControl(Pm4PredicationOp::kZPass, /*draw_visible=*/false, false)});
-  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 2U), draw_init.raw, 15U});  // skipped!
-  // Clear predication -> draw #2 executes!
+  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 2U, /*predicate=*/true), draw_init.raw,
+        15U});  // skipped!
+  // Clear predication -> predicated draw executes!
   push({Pm4MakeType3Header(Pm4Opcode::kSetPredication, 2U), 0U,
         Pm4MakePredicationControl(Pm4PredicationOp::kClear, false, false)});
-  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 2U), draw_init.raw, 18U});  // executes!
+  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 2U, /*predicate=*/true), draw_init.raw,
+        18U});  // executes!
 
   WriteBufferWords(mem, ib_addr, cmds);
   REQUIRE(cp.ExecuteIndirectBuffer(ib_addr, static_cast<std::uint32_t>(cmds.size())));
@@ -1977,9 +1984,10 @@ TEST_CASE("PM4_VIZ_QUERY, PM4_EVENT_WRITE_ZPD, and PM4_SET_PREDICATION guest RAM
 
   // Verify SET_PREDICATION draws, resolves, and telemetry stats.
   const auto draws = backend.Draws();
-  REQUIRE(draws.size() == 2U);
-  CHECK(draws[0].index_count == 12U);
-  CHECK(draws[1].index_count == 18U);
+  REQUIRE(draws.size() == 3U);
+  CHECK(draws[0].index_count == 9U);
+  CHECK(draws[1].index_count == 12U);
+  CHECK(draws[2].index_count == 18U);
   CHECK(backend.Resolves().size() == 1U);
   CHECK_FALSE(cp.predication_active());
   CHECK_FALSE(cp.predication_skip());
@@ -1987,7 +1995,7 @@ TEST_CASE("PM4_VIZ_QUERY, PM4_EVENT_WRITE_ZPD, and PM4_SET_PREDICATION guest RAM
   const CommandProcessorStats stats = cp.Stats();
   CHECK(stats.viz_queries_executed == 3U);
   CHECK(stats.zpd_events_written == 2U);
-  CHECK(stats.draws_dispatched == 2U);
+  CHECK(stats.draws_dispatched == 3U);
   CHECK(stats.resolves_dispatched == 1U);
   CHECK(stats.bin_predicated_draws_skipped == 2U);
 }
@@ -2070,7 +2078,7 @@ TEST_CASE("Track 4 hardening: CRIT-08 PM4 flush/timeout/DMA safety & HIGH-01 Reg
         Pm4MakeType3Header(Pm4Opcode::kSetPredication, 2U),
         k_sync_phys + 0x10U,
         Pm4MakePredicationControl(Pm4PredicationOp::kZPass, /*draw_visible=*/true, false),
-        Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 2U),
+        Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 2U, /*predicate=*/true),
         auto_init.raw,
         6U,
         Pm4MakeType3Header(Pm4Opcode::kSetPredication, 2U),
@@ -2833,10 +2841,11 @@ TEST_CASE("Sprint 3 Track 1: SQ_TEX_0..5 bitfields, PA_CL_UCP_0..5, SQ_INTERPOLA
     push({Pm4MakeType3Header(Pm4Opcode::kLoadAluConstant, 3U),
           alu_phys | static_cast<std::uint32_t>(Endian::k8in32), 0U, 1U});
 
-    // 4. PM4_DRAW_INDX_BIN (0x34) & PM4_DRAW_INDX_2_BIN (0x35) with bin_select = 0x4.
+    // 4. PM4_DRAW_INDX_BIN (0x34) & PM4_DRAW_INDX_2_BIN (0x35) with bin_select = 0x4 (LO, HI).
     push({Pm4MakeType0Header(RegIndex(Register::kRbModeControl), 1U),
           static_cast<std::uint32_t>(EdramMode::kColorDepth)});
-    push({Pm4MakeType3Header(Pm4Opcode::kSetBinSelect, 2U), 0U, 0x00000004U});
+    push({Pm4MakeType3Header(Pm4Opcode::kSetBinMask, 2U), 0x00000004U, 0U});
+    push({Pm4MakeType3Header(Pm4Opcode::kSetBinSelect, 2U), 0x00000004U, 0U});
     // Disjoint bin_mask (0x1) -> skipped!
     push({Pm4MakeType3Header(Pm4Opcode::kDrawIndxBin, 4U), 0U,
           (3U << 16U) | static_cast<std::uint32_t>(PrimitiveType::kTriangleList), 0x00000001U, 0U});
@@ -3601,6 +3610,110 @@ TEST_CASE(
   // Verify trailing D3D9 patch pointer at +0x08..+0x0F was NOT clobbered.
   CHECK(mem.Read<std::uint32_t>(report_va + 0x08U) == 0x11223344U);
   CHECK(mem.Read<std::uint32_t>(report_va + 0x0CU) == 0x80ABCDEFU);
+}
+
+TEST_CASE(
+    "Sprint #13 P0-GPU-03: PM4_SET_BIN_MASK/SELECT LO|HI order with DRAW_INDX_BIN and "
+    "Type-3 predicate bit gating under PM4_SET_PREDICATION",
+    "[gpu][pm4][sprint13]") {
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+  RecordingCommandBackend backend;
+  CommandProcessor cp(&mem, &backend);
+
+  const std::uint32_t ib_addr =
+      mem.AllocatePhysical(0x4000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+  const std::uint32_t pred_va =
+      mem.AllocatePhysical(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+  REQUIRE(ib_addr != 0U);
+  REQUIRE(pred_va != 0U);
+  const std::uint32_t pred_phys = xello::memory::Memory::PhysicalMirrorToPhysical(pred_va);
+
+  // Occluded ZPass slot (0 samples passed).
+  mem.Write<std::uint32_t>(pred_va + 0x00U, 0U);
+
+  RbModeControl draw_mode{};
+  draw_mode.set_edram_mode(EdramMode::kColorDepth);
+  VgtDrawInitiator tri_init{};
+  tri_init.set_prim_type(PrimitiveType::kTriangleList);
+  tri_init.set_source_select(IndexSource::kAutoIndex);
+
+  std::vector<std::uint32_t> cmds;
+  auto push = [&](std::initializer_list<std::uint32_t> words) {
+    cmds.insert(cmds.end(), words.begin(), words.end());
+  };
+
+  push({Pm4MakeType0Header(RegIndex(Register::kRbModeControl), 1U), draw_mode.raw});
+
+  // 1. PM4_SET_BIN_MASK & PM4_SET_BIN_SELECT use LO in word 0, HI in word 1 (matching
+  //    kSetBinMaskLo/Hi and kDrawIndxBin).
+  push({Pm4MakeType3Header(Pm4Opcode::kSetBinMask, 2U), 0x11223344U, 0x55667788U});
+  push({Pm4MakeType3Header(Pm4Opcode::kSetBinSelect, 2U), 0x00000010U, 0x00000000U});
+  // Verify DRAW_INDX_BIN with matching low bit (0x10, 0x0) executes and disjoint high bit skips.
+  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndxBin, 4U), 0U,
+        (3U << 16U) | static_cast<std::uint32_t>(PrimitiveType::kTriangleList), 0x00000010U, 0U});
+  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndxBin, 4U), 0U,
+        (6U << 16U) | static_cast<std::uint32_t>(PrimitiveType::kTriangleList), 0U, 0x00000010U});
+
+  // Switch bin_select to high bit 36 (lo=0, hi=0x10) and verify DRAW_INDX_2_BIN matches high word.
+  push({Pm4MakeType3Header(Pm4Opcode::kSetBinSelect, 2U), 0x00000000U, 0x00000010U});
+  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2Bin, 3U),
+        (9U << 16U) | static_cast<std::uint32_t>(PrimitiveType::kTriangleList), 0U, 0x00000010U});
+  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2Bin, 3U),
+        (12U << 16U) | static_cast<std::uint32_t>(PrimitiveType::kTriangleList), 0x00000010U, 0U});
+
+  // Restore all-ones bin_mask & bin_select for predication gating tests.
+  push({Pm4MakeType3Header(Pm4Opcode::kSetBinMask, 2U), 0xFFFFFFFFU, 0xFFFFFFFFU});
+  push({Pm4MakeType3Header(Pm4Opcode::kSetBinSelect, 2U), 0xFFFFFFFFU, 0xFFFFFFFFU});
+
+  // 2. Active PM4_SET_PREDICATION (predication_skip_ == true):
+  //    ONLY draws with Type-3 predicate bit == 1 are skipped; predicate == 0 draws MUST execute!
+  push({Pm4MakeType3Header(Pm4Opcode::kSetPredication, 2U), pred_phys,
+        Pm4MakePredicationControl(Pm4PredicationOp::kZPass, /*draw_visible=*/true, false)});
+  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx, 3U, /*predicate=*/true), 0U, tri_init.raw,
+        15U});  // skipped
+  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx, 3U, /*predicate=*/false), 0U, tri_init.raw,
+        18U});  // executes!
+  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 2U, /*predicate=*/true), tri_init.raw,
+        21U});  // skipped
+  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 2U, /*predicate=*/false), tri_init.raw,
+        24U});  // executes!
+  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndxBin, 4U, /*predicate=*/true), 0U,
+        (27U << 16U) | static_cast<std::uint32_t>(PrimitiveType::kTriangleList), 1U,
+        0U});  // skipped
+  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndxBin, 4U, /*predicate=*/false), 0U,
+        (30U << 16U) | static_cast<std::uint32_t>(PrimitiveType::kTriangleList), 1U,
+        0U});  // executes!
+  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2Bin, 3U, /*predicate=*/true),
+        (33U << 16U) | static_cast<std::uint32_t>(PrimitiveType::kTriangleList), 1U,
+        0U});  // skipped
+  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2Bin, 3U, /*predicate=*/false),
+        (36U << 16U) | static_cast<std::uint32_t>(PrimitiveType::kTriangleList), 1U,
+        0U});  // executes!
+
+  // Final check of SET_BIN_MASK / SET_BIN_SELECT exact 64-bit values (LO in word 0, HI in word 1).
+  push({Pm4MakeType3Header(Pm4Opcode::kSetBinMask, 2U), 0x89ABCDEFU, 0x01234567U});
+  push({Pm4MakeType3Header(Pm4Opcode::kSetBinSelect, 2U), 0xFEDCBA98U, 0x76543210U});
+
+  WriteBufferWords(mem, ib_addr, cmds);
+  REQUIRE(cp.ExecuteIndirectBuffer(ib_addr, static_cast<std::uint32_t>(cmds.size())));
+
+  CHECK(cp.bin_mask() == 0x0123456789ABCDEFULL);
+  CHECK(cp.bin_select() == 0x76543210FEDCBA98ULL);
+
+  const auto draws = backend.Draws();
+  REQUIRE(draws.size() == 6U);
+  CHECK(draws[0].index_count == 3U);   // DRAW_INDX_BIN low match
+  CHECK(draws[1].index_count == 9U);   // DRAW_INDX_2_BIN high match
+  CHECK(draws[2].index_count == 18U);  // unpredicated DRAW_INDX
+  CHECK(draws[3].index_count == 24U);  // unpredicated DRAW_INDX_2
+  CHECK(draws[4].index_count == 30U);  // unpredicated DRAW_INDX_BIN
+  CHECK(draws[5].index_count == 36U);  // unpredicated DRAW_INDX_2_BIN
+
+  const CommandProcessorStats stats = cp.Stats();
+  CHECK(stats.draws_dispatched == 6U);
+  CHECK(stats.bin_predicated_draws_skipped == 6U);
+  CHECK(stats.predicated_packets_skipped == 6U);
 }
 
 }  // namespace xello::gpu

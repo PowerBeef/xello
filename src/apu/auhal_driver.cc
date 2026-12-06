@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <dispatch/dispatch.h>
 #include <new>
 #include <os/object.h>
 #include <os/workgroup.h>
@@ -29,6 +30,9 @@ struct AuhalDriver::CoreAudioHandles {
   bool buffer_frame_size_modified = false;
   bool unit_initialized = false;
   bool unit_started = false;
+  bool nominal_rate_listener_installed = false;
+  bool stream_cfg_listener_installed = false;
+  bool device_alive_listener_installed = false;
 };
 
 struct AuhalRenderTrampoline {
@@ -135,10 +139,30 @@ struct AuhalRenderTrampoline {
                                         void* in_client_data) noexcept {
     auto* driver = static_cast<AuhalDriver*>(in_client_data);
     if (driver != nullptr) {
-      driver->HandleDefaultDeviceChanged();
+      driver->EnqueueReconfigureFromListener(/*force_reconfig=*/false);
     }
     return noErr;
   }
+
+  static OSStatus DevicePropertyListener(AudioObjectID /*in_object_id*/,
+                                         UInt32 /*in_number_addresses*/,
+                                         const AudioObjectPropertyAddress* /*in_addresses*/,
+                                         void* in_client_data) noexcept {
+    auto* driver = static_cast<AuhalDriver*>(in_client_data);
+    if (driver != nullptr) {
+      driver->EnqueueReconfigureFromListener(/*force_reconfig=*/true);
+    }
+    return noErr;
+  }
+
+  static void HotplugWorkerThunk(void* context) noexcept {
+    auto* driver = static_cast<AuhalDriver*>(context);
+    if (driver != nullptr) {
+      driver->DrainHotplugWorker();
+    }
+  }
+
+  static void NoopDrainThunk(void* /*context*/) noexcept {}
 };
 
 namespace {
@@ -289,6 +313,16 @@ AuhalDriver::AuhalDriver(SpscAudioRingBuffer* ring_buffer) noexcept : ring_buffe
 
 AuhalDriver::~AuhalDriver() {
   Stop();
+  dispatch_queue_t q = nullptr;
+  {
+    std::scoped_lock lock(hotplug_inflight_mutex_);
+    q = static_cast<dispatch_queue_t>(hotplug_queue_);
+    hotplug_queue_ = nullptr;
+  }
+  if (q != nullptr) {
+    dispatch_sync_f(q, nullptr, &AuhalRenderTrampoline::NoopDrainThunk);
+    dispatch_release(q);
+  }
 }
 
 bool AuhalDriver::Start(const AuhalDriverConfig& config) {
@@ -305,6 +339,7 @@ bool AuhalDriver::Start(const AuhalDriverConfig& config) {
   frames_rendered_.store(0U, std::memory_order_relaxed);
   render_callbacks_.store(0U, std::memory_order_relaxed);
   last_resample_ratio_.store(1.0, std::memory_order_relaxed);
+  device_epoch_.fetch_add(1U, std::memory_order_acq_rel);
   mixer_.Reset();
 
   if (config.headless_only) {
@@ -361,6 +396,7 @@ bool AuhalDriver::StartHeadless(const AuhalDriverConfig& config) {
   frames_rendered_.store(0U, std::memory_order_relaxed);
   render_callbacks_.store(0U, std::memory_order_relaxed);
   last_resample_ratio_.store(1.0, std::memory_order_relaxed);
+  device_epoch_.fetch_add(1U, std::memory_order_acq_rel);
   mixer_.Reset();
 
   headless_.store(true, std::memory_order_release);
@@ -376,10 +412,26 @@ void AuhalDriver::Stop() noexcept {
     std::scoped_lock lock(hw_lifecycle_mutex_);
     TeardownHardwareLocked();
   }
+  // Ensure any listener invocation that raced right before per-device listener removal has exited.
+  {
+    std::unique_lock lock(hotplug_inflight_mutex_);
+    hotplug_inflight_cv_.wait(lock, [this]() { return hotplug_callbacks_in_flight_ == 0U; });
+  }
   headless_.store(false, std::memory_order_release);
 }
 
+void AuhalDriver::EnsureHotplugQueueLocked() noexcept {
+  if (hotplug_queue_ == nullptr) {
+    dispatch_queue_t q = dispatch_queue_create("com.xello.auhal.hotplug", DISPATCH_QUEUE_SERIAL);
+    hotplug_queue_ = static_cast<void*>(q);
+  }
+}
+
 void AuhalDriver::InstallDefaultDeviceListener() noexcept {
+  {
+    std::scoped_lock lock(hotplug_inflight_mutex_);
+    EnsureHotplugQueueLocked();
+  }
   if (hotplug_listener_installed_.exchange(true, std::memory_order_acq_rel)) {
     return;
   }
@@ -405,30 +457,73 @@ void AuhalDriver::RemoveDefaultDeviceListener() noexcept {
     (void)AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &default_dev_addr,
                                             &AuhalRenderTrampoline::DefaultDeviceListener, this);
   }
-  // Wait for any in-flight CoreAudio property listener callback to drain before tearing down.
+  // Wait for any queued or in-flight serial hotplug worker task to drain before tearing down.
   std::unique_lock lock(hotplug_inflight_mutex_);
+  hotplug_reconfig_pending_ = false;
+  hotplug_force_reconfig_ = false;
   hotplug_inflight_cv_.wait(lock, [this]() { return hotplug_callbacks_in_flight_ == 0U; });
 }
 
-void AuhalDriver::HandleDefaultDeviceChanged() noexcept {
-  struct InFlightGuard {
-    AuhalDriver* self = nullptr;
-    explicit InFlightGuard(AuhalDriver* driver) noexcept : self(driver) {
-      std::scoped_lock lock(self->hotplug_inflight_mutex_);
-      ++self->hotplug_callbacks_in_flight_;
+void AuhalDriver::EnqueueReconfigureFromListener(bool force_reconfig) noexcept {
+  if (hotplug_stopping_.load(std::memory_order_acquire) ||
+      !running_.load(std::memory_order_acquire)) {
+    return;
+  }
+  dispatch_queue_t q = nullptr;
+  bool should_dispatch = false;
+  {
+    std::scoped_lock lock(hotplug_inflight_mutex_);
+    if (hotplug_stopping_.load(std::memory_order_acquire) ||
+        !running_.load(std::memory_order_acquire)) {
+      return;
     }
-    ~InFlightGuard() noexcept {
-      {
-        std::scoped_lock lock(self->hotplug_inflight_mutex_);
-        --self->hotplug_callbacks_in_flight_;
-      }
-      self->hotplug_inflight_cv_.notify_all();
+    EnsureHotplugQueueLocked();
+    q = static_cast<dispatch_queue_t>(hotplug_queue_);
+    if (q == nullptr) {
+      return;
     }
-    InFlightGuard(const InFlightGuard&) = delete;
-    InFlightGuard& operator=(const InFlightGuard&) = delete;
-  };
+    hotplug_reconfig_pending_ = true;
+    if (force_reconfig) {
+      hotplug_force_reconfig_ = true;
+    }
+    if (!hotplug_worker_scheduled_) {
+      hotplug_worker_scheduled_ = true;
+      ++hotplug_callbacks_in_flight_;
+      should_dispatch = true;
+    }
+  }
+  if (should_dispatch) {
+    // Dispatch asynchronously onto our dedicated serial queue so CoreAudio's HAL notification
+    // thread is NEVER blocked on AudioOutputUnitStop / AudioComponentInstanceDispose.
+    dispatch_async_f(q, this, &AuhalRenderTrampoline::HotplugWorkerThunk);
+  }
+}
 
-  InFlightGuard guard(this);
+void AuhalDriver::DrainHotplugWorker() noexcept {
+  for (;;) {
+    bool force_reconfig = false;
+    {
+      std::scoped_lock lock(hotplug_inflight_mutex_);
+      if (!hotplug_reconfig_pending_ || hotplug_stopping_.load(std::memory_order_acquire) ||
+          !running_.load(std::memory_order_acquire)) {
+        hotplug_reconfig_pending_ = false;
+        hotplug_force_reconfig_ = false;
+        hotplug_worker_scheduled_ = false;
+        if (hotplug_callbacks_in_flight_ > 0U) {
+          --hotplug_callbacks_in_flight_;
+        }
+        hotplug_inflight_cv_.notify_all();
+        return;
+      }
+      hotplug_reconfig_pending_ = false;
+      force_reconfig = hotplug_force_reconfig_;
+      hotplug_force_reconfig_ = false;
+    }
+    HandleDefaultDeviceChanged(force_reconfig);
+  }
+}
+
+void AuhalDriver::HandleDefaultDeviceChanged(bool force_reconfig) noexcept {
   if (hotplug_stopping_.load(std::memory_order_acquire) ||
       !running_.load(std::memory_order_acquire)) {
     return;
@@ -446,18 +541,24 @@ void AuhalDriver::HandleDefaultDeviceChanged() noexcept {
         AudioObjectGetPropertyData(kAudioObjectSystemObject, &default_dev_addr, 0U, nullptr,
                                    &dev_size, &new_device_id) == noErr &&
         new_device_id != kAudioObjectUnknown;
+    const bool device_alive =
+        has_new_device &&
+        (QueryDeviceUInt32Property(new_device_id, kAudioDevicePropertyDeviceIsAlive,
+                                   kAudioObjectPropertyScopeGlobal, 1U) != 0U);
 
     std::scoped_lock lock(hw_lifecycle_mutex_);
     if (hotplug_stopping_.load(std::memory_order_acquire) ||
         !running_.load(std::memory_order_acquire)) {
       return;
     }
-    if (has_new_device && hw_ != nullptr && hw_->device_id == new_device_id && hw_->unit_started) {
+    if (!force_reconfig && device_alive && hw_ != nullptr && hw_->device_id == new_device_id &&
+        hw_->unit_started) {
       return;
     }
 
     TeardownHardwareLocked();
     mixer_.Reset();
+    device_epoch_.fetch_add(1U, std::memory_order_acq_rel);
 
     AuhalDriverConfig reconfig = last_config_;
     reconfig.mute = muted_.load(std::memory_order_acquire);
@@ -465,11 +566,11 @@ void AuhalDriver::HandleDefaultDeviceChanged() noexcept {
     reconfig.master_gain = master_gain_.load(std::memory_order_acquire);
     reconfig.headless_only = false;
 
-    if (has_new_device && TryStartHardwareLocked(reconfig)) {
+    if (device_alive && TryStartHardwareLocked(reconfig)) {
       headless_.store(false, std::memory_order_release);
       XELLO_LOG_INFO(xello::base::LogCategory::kApu,
-                     "AuhalDriver: reconfigured for new default output device id={}",
-                     static_cast<std::uint32_t>(new_device_id));
+                     "AuhalDriver: reconfigured output device id={} (force={})",
+                     static_cast<std::uint32_t>(new_device_id), force_reconfig);
     } else {
       headless_.store(true, std::memory_order_release);
       XELLO_LOG_WARN(xello::base::LogCategory::kApu,
@@ -478,6 +579,80 @@ void AuhalDriver::HandleDefaultDeviceChanged() noexcept {
     }
   } catch (...) {
     headless_.store(true, std::memory_order_release);
+  }
+}
+
+void AuhalDriver::InstallDevicePropertyListenersLocked(CoreAudioHandles* handles) noexcept {
+  if (handles == nullptr || handles->device_id == kAudioObjectUnknown) {
+    return;
+  }
+  const AudioObjectPropertyAddress rate_addr{
+      .mSelector = kAudioDevicePropertyNominalSampleRate,
+      .mScope = kAudioObjectPropertyScopeGlobal,
+      .mElement = kAudioObjectPropertyElementMain,
+  };
+  if (AudioObjectAddPropertyListener(handles->device_id, &rate_addr,
+                                     &AuhalRenderTrampoline::DevicePropertyListener,
+                                     this) == noErr) {
+    handles->nominal_rate_listener_installed = true;
+  }
+
+  const AudioObjectPropertyAddress stream_addr{
+      .mSelector = kAudioDevicePropertyStreamConfiguration,
+      .mScope = kAudioDevicePropertyScopeOutput,
+      .mElement = kAudioObjectPropertyElementMain,
+  };
+  if (AudioObjectAddPropertyListener(handles->device_id, &stream_addr,
+                                     &AuhalRenderTrampoline::DevicePropertyListener,
+                                     this) == noErr) {
+    handles->stream_cfg_listener_installed = true;
+  }
+
+  const AudioObjectPropertyAddress alive_addr{
+      .mSelector = kAudioDevicePropertyDeviceIsAlive,
+      .mScope = kAudioObjectPropertyScopeGlobal,
+      .mElement = kAudioObjectPropertyElementMain,
+  };
+  if (AudioObjectAddPropertyListener(handles->device_id, &alive_addr,
+                                     &AuhalRenderTrampoline::DevicePropertyListener,
+                                     this) == noErr) {
+    handles->device_alive_listener_installed = true;
+  }
+}
+
+void AuhalDriver::RemoveDevicePropertyListenersLocked(CoreAudioHandles* handles) noexcept {
+  if (handles == nullptr || handles->device_id == kAudioObjectUnknown) {
+    return;
+  }
+  if (handles->nominal_rate_listener_installed) {
+    const AudioObjectPropertyAddress rate_addr{
+        .mSelector = kAudioDevicePropertyNominalSampleRate,
+        .mScope = kAudioObjectPropertyScopeGlobal,
+        .mElement = kAudioObjectPropertyElementMain,
+    };
+    (void)AudioObjectRemovePropertyListener(handles->device_id, &rate_addr,
+                                            &AuhalRenderTrampoline::DevicePropertyListener, this);
+    handles->nominal_rate_listener_installed = false;
+  }
+  if (handles->stream_cfg_listener_installed) {
+    const AudioObjectPropertyAddress stream_addr{
+        .mSelector = kAudioDevicePropertyStreamConfiguration,
+        .mScope = kAudioDevicePropertyScopeOutput,
+        .mElement = kAudioObjectPropertyElementMain,
+    };
+    (void)AudioObjectRemovePropertyListener(handles->device_id, &stream_addr,
+                                            &AuhalRenderTrampoline::DevicePropertyListener, this);
+    handles->stream_cfg_listener_installed = false;
+  }
+  if (handles->device_alive_listener_installed) {
+    const AudioObjectPropertyAddress alive_addr{
+        .mSelector = kAudioDevicePropertyDeviceIsAlive,
+        .mScope = kAudioObjectPropertyScopeGlobal,
+        .mElement = kAudioObjectPropertyElementMain,
+    };
+    (void)AudioObjectRemovePropertyListener(handles->device_id, &alive_addr,
+                                            &AuhalRenderTrampoline::DevicePropertyListener, this);
+    handles->device_alive_listener_installed = false;
   }
 }
 
@@ -578,6 +753,18 @@ bool AuhalDriver::TryStartHardwareLocked(const AuhalDriverConfig& config) {
     return false;
   }
 
+  // Declare explicit ITU-R BS.775 / SMPTE 5.1 channel order (FL, FR, C, LFE, BL, BR) on >= 6-ch
+  // sinks so CoreAudio maps surround speakers cleanly without channel scrambling.
+  if (selected_channels >= xaudio_channels) {
+    AudioChannelLayout layout{};
+    layout.mChannelLayoutTag = kAudioChannelLayoutTag_MPEG_5_1_A;
+    if (AudioUnitSetProperty(handles->audio_unit, kAudioUnitProperty_AudioChannelLayout,
+                             kAudioUnitScope_Input, 0U, &layout, sizeof(layout)) != noErr) {
+      XELLO_LOG_WARN(xello::base::LogCategory::kApu,
+                     "AuhalDriver: could not set MPEG_5_1_A channel layout on 5.1 AUHAL input bus");
+    }
+  }
+
   // 8. Explicitly set MaximumFramesPerSlice so CoreAudio never drops large BT/AirPlay slices.
   UInt32 max_frames_per_slice = std::max<UInt32>(mixer_max_block_frames, hw_buf_frames);
   if (AudioUnitSetProperty(handles->audio_unit, kAudioUnitProperty_MaximumFramesPerSlice,
@@ -615,6 +802,7 @@ bool AuhalDriver::TryStartHardwareLocked(const AuhalDriverConfig& config) {
     return false;
   }
   handles->unit_started = true;
+  InstallDevicePropertyListenersLocked(handles);
 
   XELLO_LOG_INFO(xello::base::LogCategory::kApu,
                  "AuhalDriver started: {} Hz, {} ch, hw_buf={} frames ({:.2f} ms), workgroup={}",
@@ -625,6 +813,7 @@ bool AuhalDriver::TryStartHardwareLocked(const AuhalDriverConfig& config) {
 
 void AuhalDriver::TeardownHardwareLocked() noexcept {
   if (hw_ != nullptr) {
+    RemoveDevicePropertyListenersLocked(hw_);
     const AudioDeviceID dev_id = hw_->device_id;
     const UInt32 saved_buf_frames = hw_->saved_buffer_frame_size;
     const bool restore_buf = hw_->buffer_frame_size_modified;
@@ -765,17 +954,24 @@ bool AuhalDriver::JoinDeviceWorkgroup(WorkgroupJoinToken* out_token) const noexc
     return false;
   }
   out_token->joined = false;
+  out_token->workgroup = nullptr;
   std::scoped_lock lock(hw_lifecycle_mutex_);
   if (device_workgroup_ == nullptr) {
     return false;
   }
+  // Retain the exact os_workgroup_t joined into the token so LeaveDeviceWorkgroup leaves and
+  // releases that exact instance even if a hot-swap replaces or destroys device_workgroup_.
+  void* retained_wg = os_retain(device_workgroup_);
+  auto* wg = static_cast<os_workgroup_t>(retained_wg);
   auto* token_ptr = reinterpret_cast<os_workgroup_join_token_t>(out_token->storage.data());
   std::memset(token_ptr, 0, sizeof(os_workgroup_join_token_s));
-  const int err = os_workgroup_join(static_cast<os_workgroup_t>(device_workgroup_), token_ptr);
+  const int err = os_workgroup_join(wg, token_ptr);
   if (err == 0) {
+    out_token->workgroup = retained_wg;
     out_token->joined = true;
     return true;
   }
+  os_release(retained_wg);
   return false;
 }
 
@@ -783,14 +979,30 @@ void AuhalDriver::LeaveDeviceWorkgroup(WorkgroupJoinToken* token) const noexcept
   if (token == nullptr || !token->joined) {
     return;
   }
-  std::scoped_lock lock(hw_lifecycle_mutex_);
-  if (device_workgroup_ == nullptr) {
-    token->joined = false;
+  void* retained_wg = token->workgroup;
+  token->workgroup = nullptr;
+  token->joined = false;
+  if (retained_wg == nullptr) {
     return;
   }
   auto* token_ptr = reinterpret_cast<os_workgroup_join_token_t>(token->storage.data());
-  os_workgroup_leave(static_cast<os_workgroup_t>(device_workgroup_), token_ptr);
-  token->joined = false;
+  os_workgroup_leave(static_cast<os_workgroup_t>(retained_wg), token_ptr);
+  os_release(retained_wg);
+}
+
+void AuhalDriver::ConfigureSimulatedHardwareForTest(bool live_hw_mode,
+                                                    std::uint64_t initial_frames) noexcept {
+  frames_rendered_.store(initial_frames, std::memory_order_release);
+  headless_.store(!live_hw_mode, std::memory_order_release);
+  device_epoch_.fetch_add(1U, std::memory_order_acq_rel);
+}
+
+void AuhalDriver::AdvanceSimulatedFramesRenderedForTest(std::uint64_t delta_frames) noexcept {
+  frames_rendered_.fetch_add(delta_frames, std::memory_order_acq_rel);
+}
+
+void AuhalDriver::BumpDeviceEpochForTest() noexcept {
+  device_epoch_.fetch_add(1U, std::memory_order_acq_rel);
 }
 
 double AuhalDriver::hardware_buffer_latency_ms() const noexcept {

@@ -100,13 +100,13 @@ class VfsEntry : public std::enable_shared_from_this<VfsEntry> {
     return HasAttribute(attributes(), VfsAttributes::kReadOnly);
   }
 
-  [[nodiscard]] std::uint64_t size() const noexcept {
+  [[nodiscard]] virtual std::uint64_t size() const noexcept {
     return size_.load(std::memory_order_acquire);
   }
-  [[nodiscard]] std::uint64_t allocation_size() const noexcept {
+  [[nodiscard]] virtual std::uint64_t allocation_size() const noexcept {
     return allocation_size_.load(std::memory_order_acquire);
   }
-  [[nodiscard]] VfsTimestamps timestamps() const noexcept {
+  [[nodiscard]] virtual VfsTimestamps timestamps() const noexcept {
     return VfsTimestamps{
         .create_timestamp = create_timestamp_.load(std::memory_order_acquire),
         .access_timestamp = access_timestamp_.load(std::memory_order_acquire),
@@ -151,6 +151,10 @@ class VfsEntry : public std::enable_shared_from_this<VfsEntry> {
   std::shared_ptr<VfsEntry> AddChildIfMissing(std::shared_ptr<VfsEntry> child,
                                               bool* out_inserted = nullptr);
   bool RemoveChild(const VfsEntry* child);
+
+  // Updates parent pointer, relative path, and leaf name in-place while the owning device holds
+  // exclusive tree synchronization.
+  void RelocateLocked(VfsEntry* new_parent, std::string new_path);
 
   void set_attributes(VfsAttributes attributes) noexcept {
     attributes_.store(attributes, std::memory_order_release);

@@ -34,17 +34,63 @@ inline void RegisterHleOrdinal(KernelState& ks, std::string_view library, std::u
   (void)ks.hle_dispatcher().RegisterHandler(library, ordinal, name, handler);
 }
 
-// Reads a NUL-terminated UTF-16BE string from guest RAM into UTF-8.
+// Validates that `[guest_addr, guest_addr + byte_size)` is mapped readable (and writable when
+// `require_write == true`) across every covered 4 KiB guest page, excluding MMIO (0x7F000000..).
+[[nodiscard]] inline bool IsGuestRangeAccessible(const memory::Memory& memory,
+                                                 std::uint32_t guest_addr, std::size_t byte_size,
+                                                 bool require_write) noexcept {
+  if (!memory.IsInitialized() || guest_addr == 0U || byte_size == 0U) {
+    return false;
+  }
+  const std::uint64_t end =
+      static_cast<std::uint64_t>(guest_addr) + static_cast<std::uint64_t>(byte_size);
+  if (end > 0x100000000ULL || memory::Memory::OverlapsMmioWindow(guest_addr, byte_size)) {
+    return false;
+  }
+  constexpr std::uint64_t guest_page_size = 0x1000ULL;
+  constexpr std::uint64_t guest_page_mask = ~(guest_page_size - 1ULL);
+  const std::uint64_t first_page = static_cast<std::uint64_t>(guest_addr) & guest_page_mask;
+  const std::uint64_t last_page = (end - 1ULL) & guest_page_mask;
+  const auto& spt = memory.shadow_page_table();
+  for (std::uint64_t page = first_page; page <= last_page; page += guest_page_size) {
+    const auto entry = spt.LoadAddress(static_cast<std::uint32_t>(page));
+    if (!entry.IsReadable()) {
+      return false;
+    }
+    if (require_write && !entry.IsWritable()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Reads a NUL-terminated UTF-16BE string from guest RAM into UTF-8 with page-by-page bounds checks.
 [[nodiscard]] inline std::string ReadGuestUtf16BeString(const memory::Memory& memory,
                                                         std::uint32_t guest_addr,
                                                         std::size_t max_chars = 1024U) {
   if (guest_addr == 0U || !memory.IsInitialized() || max_chars == 0U) {
     return {};
   }
+  constexpr std::uint64_t k_page_mask = ~0xFFFULL;
+  std::uint64_t validated_page = ~0ULL;
   std::string out;
   for (std::size_t i = 0U; i < max_chars; ++i) {
-    const auto cu = static_cast<std::uint32_t>(
-        memory.Read<std::uint16_t>(guest_addr + static_cast<std::uint32_t>(i * 2U)));
+    const std::uint64_t addr64 =
+        static_cast<std::uint64_t>(guest_addr) + static_cast<std::uint64_t>(i * 2U);
+    if (addr64 + 2ULL > 0x100000000ULL) {
+      break;
+    }
+    const std::uint64_t first_page = addr64 & k_page_mask;
+    const std::uint64_t last_page = (addr64 + 1ULL) & k_page_mask;
+    if (first_page != validated_page || last_page != validated_page) {
+      if (!IsGuestRangeAccessible(memory, static_cast<std::uint32_t>(addr64), 2U,
+                                  /*require_write=*/false)) {
+        break;
+      }
+      validated_page = last_page;
+    }
+    const auto cu =
+        static_cast<std::uint32_t>(memory.Read<std::uint16_t>(static_cast<std::uint32_t>(addr64)));
     if (cu == 0U) {
       break;
     }
@@ -129,36 +175,6 @@ inline std::size_t EncodeUtf16BeBuffer(base::be<std::uint16_t>* dst, std::size_t
   return written;
 }
 
-// Validates that `[guest_addr, guest_addr + byte_size)` is mapped readable (and writable when
-// `require_write == true`) across every covered 4 KiB guest page in the shadow page table.
-[[nodiscard]] inline bool IsGuestRangeAccessible(const memory::Memory& memory,
-                                                 std::uint32_t guest_addr, std::size_t byte_size,
-                                                 bool require_write) noexcept {
-  if (!memory.IsInitialized() || guest_addr == 0U || byte_size == 0U) {
-    return false;
-  }
-  const std::uint64_t end =
-      static_cast<std::uint64_t>(guest_addr) + static_cast<std::uint64_t>(byte_size);
-  if (end > 0x100000000ULL) {
-    return false;
-  }
-  constexpr std::uint64_t guest_page_size = 0x1000ULL;
-  constexpr std::uint64_t guest_page_mask = ~(guest_page_size - 1ULL);
-  const std::uint64_t first_page = static_cast<std::uint64_t>(guest_addr) & guest_page_mask;
-  const std::uint64_t last_page = (end - 1ULL) & guest_page_mask;
-  const auto& spt = memory.shadow_page_table();
-  for (std::uint64_t page = first_page; page <= last_page; page += guest_page_size) {
-    const auto entry = spt.LoadAddress(static_cast<std::uint32_t>(page));
-    if (!entry.IsReadable()) {
-      return false;
-    }
-    if (require_write && !entry.IsWritable()) {
-      return false;
-    }
-  }
-  return true;
-}
-
 // Counts the number of non-NUL BMP UTF-16 code units EncodeUtf16BeBuffer will produce for `text`.
 [[nodiscard]] inline std::size_t CountUtf16BeCodeUnits(std::string_view text) noexcept {
   std::size_t count = 0U;
@@ -187,7 +203,11 @@ inline std::size_t WriteGuestUtf16BeString(memory::Memory& memory, std::uint32_t
   }
   std::vector<base::be<std::uint16_t>> buf(max_chars, base::be<std::uint16_t>{0U});
   const std::size_t count = EncodeUtf16BeBuffer(buf.data(), buf.size(), text);
-  memory.CopyToGuest(guest_addr, buf.data(), (count + 1U) * sizeof(std::uint16_t));
+  const std::size_t write_bytes = (count + 1U) * sizeof(std::uint16_t);
+  if (!IsGuestRangeAccessible(memory, guest_addr, write_bytes, /*require_write=*/true)) {
+    return 0U;
+  }
+  memory.CopyToGuest(guest_addr, buf.data(), write_bytes);
   return count;
 }
 

@@ -129,10 +129,12 @@ struct RawGamepadSample {
 };
 
 // Configurable deadzone, response curve, trigger threshold, and per-controller remapping policy.
+// Defaults to 0 (raw 1:1 Xbox 360 hardware parity so titles apply their own native deadzones
+// without double-deadzoning; users can explicitly configure non-zero values via CVars/Settings).
 struct GamepadMappingConfig {
-  std::int16_t left_deadzone = xinput_left_thumb_deadzone;
-  std::int16_t right_deadzone = xinput_right_thumb_deadzone;
-  std::uint8_t trigger_threshold = xinput_trigger_threshold;
+  std::int16_t left_deadzone = 0;
+  std::int16_t right_deadzone = 0;
+  std::uint8_t trigger_threshold = 0U;
   DeadzoneMode deadzone_mode = DeadzoneMode::kRadial;
   // Smooth power-law response curve exponents (1.0 = linear scaled radial; >1.0 yields finer
   // precision near the deadzone edge for racing steering & aiming while preserving exact 0 inside
@@ -208,7 +210,7 @@ void EnsureHidCVarsRegistered();
                                              std::int16_t outer_deadzone = 0) noexcept;
 
 [[nodiscard]] std::uint8_t NormalizeTrigger(
-    float raw_value, std::uint8_t threshold = xinput_trigger_threshold,
+    float raw_value, std::uint8_t threshold = 0U,
     float response_exponent = default_response_exponent) noexcept;
 
 [[nodiscard]] std::uint16_t RemapButtonsForControllerKind(

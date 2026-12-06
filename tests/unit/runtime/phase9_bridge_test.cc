@@ -7,10 +7,13 @@
 #include "xello/base/cvar.h"
 #include "xello/base/endian.h"
 #include "xello/bridge/xello_bridge.h"
+#include "xello/cpu/a64/a64_cpu_features.h"
 #include "xello/cpu/aot/aot_cache_manager.h"
 #include "xello/gpu/metal4/edram_rov.h"
 #include "xello/gpu/metal4/metal4_graphics_system.h"
 #include "xello/gpu/metal4/pipeline_cache.h"
+#include "xello/hid/gamepad_mapping.h"
+#include "xello/hid/mac_input_system.h"
 #include "xello/kernel/content_manager.h"
 #include "xello/kernel/kernel_state.h"
 #include "xello/kernel/xam.h"
@@ -706,6 +709,13 @@ title_id = "584D0009"
   ::unsetenv("XELLO_SUPPRESS_SYSTEM_SETTINGS_UI");
 
   xello_engine_destroy(engine);
+  auto& reset_cvars = xello::base::CVarRegistry::Instance();
+  reset_cvars.Register<bool>("apu", "mute", false).ResetToDefault();
+  reset_cvars.Register<bool>("apu", "force_stereo", false).ResetToDefault();
+  reset_cvars.Register<std::string>("gpu", "upscaler", std::string("spatial"), "").ResetToDefault();
+  reset_cvars.Register<bool>("gpu", "frame_interpolation", false).ResetToDefault();
+  reset_cvars.Register<bool>("gpu", "hdr_edr", true).ResetToDefault();
+  reset_cvars.Register<std::int64_t>("gpu", "target_fps", 120).ResetToDefault();
 }
 
 TEST_CASE("Phase 9 Bridge: eDRAM mode CVar, profile TOML read/write round-trip & cache clear",
@@ -780,12 +790,14 @@ TEST_CASE("Phase 9 Bridge: eDRAM mode CVar, profile TOML read/write round-trip &
   xello::cpu::aot::RegisterAotCVars();
   xello::gpu::metal4::RegisterShaderCacheCVars();
   auto& cvars = xello::base::CVarRegistry::Instance();
-  const std::string prev_aot_dir = cvars.Get<std::string>("cpu.aot_cache_dir").value_or("");
-  const std::string prev_shader_dir = cvars.Get<std::string>("gpu.shader_cache_dir").value_or("");
+  const auto prev_aot_snap = cvars.Find("cpu.aot_cache_dir");
+  const auto prev_shader_snap = cvars.Find("gpu.shader_cache_dir");
+  (void)cvars.ClearEntryLayer("cpu.aot_cache_dir", xello::base::CVarSource::kRuntimeOverride);
+  (void)cvars.ClearEntryLayer("gpu.shader_cache_dir", xello::base::CVarSource::kRuntimeOverride);
   (void)cvars.Set<std::string>("cpu.aot_cache_dir", aot_dir.string(),
-                               xello::base::CVarSource::kRuntimeOverride);
+                               xello::base::CVarSource::kGlobalToml);
   (void)cvars.Set<std::string>("gpu.shader_cache_dir", shader_dir.string(),
-                               xello::base::CVarSource::kRuntimeOverride);
+                               xello::base::CVarSource::kGlobalToml);
 
   REQUIRE(xello_engine_clear_caches(engine, 1U, 0U) == 0);
   CHECK_FALSE(fs::exists(aot_dir / "sample.xlaot"));
@@ -799,10 +811,20 @@ TEST_CASE("Phase 9 Bridge: eDRAM mode CVar, profile TOML read/write round-trip &
   CHECK(fs::exists(shader_dir / "keep.txt"));
 
   // Restore original cache directory CVars cleanly.
-  (void)cvars.Set<std::string>("cpu.aot_cache_dir", prev_aot_dir,
-                               xello::base::CVarSource::kRuntimeOverride);
-  (void)cvars.Set<std::string>("gpu.shader_cache_dir", prev_shader_dir,
-                               xello::base::CVarSource::kRuntimeOverride);
+  if (prev_aot_snap.has_value() && prev_aot_snap->source != xello::base::CVarSource::kDefault) {
+    (void)cvars.Set<std::string>("cpu.aot_cache_dir", std::get<std::string>(prev_aot_snap->value),
+                                 prev_aot_snap->source);
+  } else {
+    (void)cvars.ClearEntryLayer("cpu.aot_cache_dir", xello::base::CVarSource::kGlobalToml);
+  }
+  if (prev_shader_snap.has_value() &&
+      prev_shader_snap->source != xello::base::CVarSource::kDefault) {
+    (void)cvars.Set<std::string>("gpu.shader_cache_dir",
+                                 std::get<std::string>(prev_shader_snap->value),
+                                 prev_shader_snap->source);
+  } else {
+    (void)cvars.ClearEntryLayer("gpu.shader_cache_dir", xello::base::CVarSource::kGlobalToml);
+  }
 
   xello_engine_destroy(engine);
 }
@@ -1163,29 +1185,41 @@ edram_mode = "tier_a"
   CHECK(xello_engine_get_readback_mode(engine) == XELLO_READBACK_MODE_FULL);
   CHECK(xello_engine_get_license_mask(engine) == 0xFFFFFFFFU);
 
-  // 3. Explicit kRuntimeOverride DOES override per-title profile.
+  // 3. Explicit mid-game kRuntimeOverride DOES override per-title profile while running, and
+  //    [P0-BRG-02] clearing on Stop / Title switch restores kGlobalToml cleanly without promoting
+  //    the mid-game override!
+  const fs::path loop_xex_path = tmp.path() / "loop_prec.xex";
+  WriteBinaryFile(loop_xex_path, BuildSyntheticPhase9Xex(/*loop_forever=*/true, k_prof_tid));
+  REQUIRE(xello_engine_launch_title_async(engine, loop_xex_path.c_str(), bundled_dir.c_str(),
+                                          nullptr) == 0);
+  REQUIRE(WaitForState(engine, XELLO_SESSION_RUNNING, std::chrono::milliseconds(5000)));
+  CHECK(xello_engine_get_edram_mode(engine) == XELLO_EDRAM_MODE_TIER_B);
+  CHECK(xello_engine_get_readback_mode(engine) == XELLO_READBACK_MODE_FULL);
+  CHECK(xello_engine_get_license_mask(engine) == 0xFFFFFFFFU);
+
   REQUIRE(xello_engine_set_edram_mode_with_source(engine, XELLO_EDRAM_MODE_TIER_A,
                                                   XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
   REQUIRE(xello_engine_set_readback_mode_with_source(engine, XELLO_READBACK_MODE_FAST,
                                                      XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
   REQUIRE(xello_engine_set_license_mask_with_source(engine, 0U,
                                                     XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
-  REQUIRE(xello_engine_launch_title_async(engine, xex_path.c_str(), bundled_dir.c_str(), nullptr) ==
-          0);
-  REQUIRE(WaitForState(engine, XELLO_SESSION_IDLE, std::chrono::milliseconds(5000)));
   CHECK(xello_engine_get_edram_mode(engine) == XELLO_EDRAM_MODE_TIER_A);
   CHECK(xello_engine_get_readback_mode(engine) == XELLO_READBACK_MODE_FAST);
   CHECK(xello_engine_get_license_mask(engine) == 0U);
 
-  // 4. Returning to global config clears runtime override so profiles win again.
-  REQUIRE(xello_engine_set_edram_mode(engine, XELLO_EDRAM_MODE_AUTO) == 0);
-  REQUIRE(xello_engine_set_readback_mode(engine, XELLO_READBACK_MODE_AUTO) == 0);
-  REQUIRE(xello_engine_set_license_mask(engine, 0xFFFFFFFFU) == 0);
+  // 4. Stopping the session clears transient runtime overrides and restores kGlobalToml
+  //    (edram=TIER_A, readback=NONE, license=0), and launching again lets profiles win!
+  REQUIRE(xello_engine_stop(engine) == 0);
+  CHECK(xello_engine_get_edram_mode(engine) == XELLO_EDRAM_MODE_TIER_A);
+  CHECK(xello_engine_get_readback_mode(engine) == XELLO_READBACK_MODE_NONE);
+  CHECK(xello_engine_get_license_mask(engine) == 0U);
+
   REQUIRE(xello_engine_launch_title_async(engine, xex_path.c_str(), bundled_dir.c_str(), nullptr) ==
           0);
   REQUIRE(WaitForState(engine, XELLO_SESSION_IDLE, std::chrono::milliseconds(5000)));
   CHECK(xello_engine_get_edram_mode(engine) == XELLO_EDRAM_MODE_TIER_B);
   CHECK(xello_engine_get_readback_mode(engine) == XELLO_READBACK_MODE_FULL);
+  CHECK(xello_engine_get_license_mask(engine) == 0xFFFFFFFFU);
 
   // Reset global CVars cleanly for subsequent test cases.
   REQUIRE(xello_engine_set_edram_mode(engine, XELLO_EDRAM_MODE_AUTO) == 0);
@@ -1434,12 +1468,14 @@ TEST_CASE("Audit BUG-16: Lazy xello_engine_create, cache-clear IDLE guard & RUNN
   xello::cpu::aot::RegisterAotCVars();
   xello::gpu::metal4::RegisterShaderCacheCVars();
   auto& cvars = xello::base::CVarRegistry::Instance();
-  const std::string prev_aot_dir = cvars.Get<std::string>("cpu.aot_cache_dir").value_or("");
-  const std::string prev_shader_dir = cvars.Get<std::string>("gpu.shader_cache_dir").value_or("");
+  const auto prev_aot_snap = cvars.Find("cpu.aot_cache_dir");
+  const auto prev_shader_snap = cvars.Find("gpu.shader_cache_dir");
+  (void)cvars.ClearEntryLayer("cpu.aot_cache_dir", xello::base::CVarSource::kRuntimeOverride);
+  (void)cvars.ClearEntryLayer("gpu.shader_cache_dir", xello::base::CVarSource::kRuntimeOverride);
   (void)cvars.Set<std::string>("cpu.aot_cache_dir", aot_dir.string(),
-                               xello::base::CVarSource::kRuntimeOverride);
+                               xello::base::CVarSource::kGlobalToml);
   (void)cvars.Set<std::string>("gpu.shader_cache_dir", shader_dir.string(),
-                               xello::base::CVarSource::kRuntimeOverride);
+                               xello::base::CVarSource::kGlobalToml);
 
   // Also test canonical upscaler / hdr_edr profile keys + live RUNTIME_OVERRIDE (BUG-15).
   const fs::path prof_dir = tmp.path() / "profiles";
@@ -1500,10 +1536,20 @@ hdr_edr = false
   CHECK_FALSE(fs::exists(sentinel_shader));
 
   // Restore CVars cleanly.
-  (void)cvars.Set<std::string>("cpu.aot_cache_dir", prev_aot_dir,
-                               xello::base::CVarSource::kRuntimeOverride);
-  (void)cvars.Set<std::string>("gpu.shader_cache_dir", prev_shader_dir,
-                               xello::base::CVarSource::kRuntimeOverride);
+  if (prev_aot_snap.has_value() && prev_aot_snap->source != xello::base::CVarSource::kDefault) {
+    (void)cvars.Set<std::string>("cpu.aot_cache_dir", std::get<std::string>(prev_aot_snap->value),
+                                 prev_aot_snap->source);
+  } else {
+    (void)cvars.ClearEntryLayer("cpu.aot_cache_dir", xello::base::CVarSource::kGlobalToml);
+  }
+  if (prev_shader_snap.has_value() &&
+      prev_shader_snap->source != xello::base::CVarSource::kDefault) {
+    (void)cvars.Set<std::string>("gpu.shader_cache_dir",
+                                 std::get<std::string>(prev_shader_snap->value),
+                                 prev_shader_snap->source);
+  } else {
+    (void)cvars.ClearEntryLayer("gpu.shader_cache_dir", xello::base::CVarSource::kGlobalToml);
+  }
   REQUIRE(xello_engine_set_edram_mode(engine, XELLO_EDRAM_MODE_AUTO) == 0);
   REQUIRE(xello_engine_set_readback_mode(engine, XELLO_READBACK_MODE_AUTO) == 0);
   REQUIRE(xello_engine_set_upscaler_mode(engine, XELLO_UPSCALER_MODE_SPATIAL) == 0);
@@ -1651,7 +1697,7 @@ target_fps = 60
 
   auto& cvars = xello::base::CVarRegistry::Instance();
   struct CVarCleanupGuard {
-    ~CVarCleanupGuard() {
+    static void ResetAll() {
       auto& r = xello::base::CVarRegistry::Instance();
       r.Register<bool>("memory", "protect_zero", true).ResetToDefault();
       r.Register<bool>("memory", "scribble_heap", false).ResetToDefault();
@@ -1662,11 +1708,18 @@ target_fps = 60
       r.Register<std::int64_t>("gpu", "target_fps", 120).ResetToDefault();
       xello::base::GuestClock::Global().SetScale(1.0);
     }
+    CVarCleanupGuard() { ResetAll(); }
+    ~CVarCleanupGuard() { ResetAll(); }
   } cleanup;
 
   // 1. Run Emulator off-main thread to prove SyncRuntimeCVarsToSubsystems, SetHdrEdrEnabled,
   //    SetTargetFps, and PostProfileAppliedCallback work cleanly off-main without dispatch_sync!
   std::atomic<bool> callback_saw_profile{false};
+  double live_clock_scale = 0.0;
+  bool live_protect_zero = true;
+  bool live_scribble_heap = false;
+  bool live_force_stereo = false;
+  bool live_aot_enabled = true;
   std::thread worker([&]() {
     xello::runtime::Emulator emu;
     xello::runtime::EmulatorConfig cfg{};
@@ -1695,6 +1748,13 @@ target_fps = 60
     REQUIRE(rep.ok);
     REQUIRE_FALSE(rep.crashed);
 
+    // Snapshot profile-applied CVars BEFORE Shutdown() clears kProfileToml ([P0-RT-01]).
+    live_clock_scale = xello::base::GuestClock::Global().GetScale();
+    live_protect_zero = cvars.Get<bool>("memory.protect_zero").value_or(true);
+    live_scribble_heap = cvars.Get<bool>("memory.scribble_heap").value_or(false);
+    live_force_stereo = cvars.Get<bool>("apu.force_stereo").value_or(false);
+    live_aot_enabled = cvars.Get<bool>("cpu.aot_enabled").value_or(true);
+
     // Verify off-main SetHdrEdrEnabled & SetTargetFps update immediately without deadlock.
     emu.SetHdrEdrEnabled(true);
     emu.SetTargetFps(120U);
@@ -1709,11 +1769,17 @@ target_fps = 60
   worker.join();
 
   CHECK(callback_saw_profile.load(std::memory_order_acquire));
-  CHECK(xello::base::GuestClock::Global().GetScale() == 2.0);
-  CHECK(cvars.Get<bool>("memory.protect_zero").value_or(true) == false);
-  CHECK(cvars.Get<bool>("memory.scribble_heap").value_or(false) == true);
-  CHECK(cvars.Get<bool>("apu.force_stereo").value_or(false) == true);
-  CHECK(cvars.Get<bool>("cpu.aot_enabled").value_or(true) == false);
+  CHECK(live_clock_scale == 2.0);
+  CHECK(live_protect_zero == false);
+  CHECK(live_scribble_heap == true);
+  CHECK(live_force_stereo == true);
+  CHECK(live_aot_enabled == false);
+  // [P0-RT-01]: Shutdown() must cleanly clear kProfileToml so stale profile values never linger.
+  CHECK(xello::base::GuestClock::Global().GetScale() == 1.0);
+  CHECK(cvars.Get<bool>("memory.protect_zero").value_or(false) == true);
+  CHECK(cvars.Get<bool>("memory.scribble_heap").value_or(true) == false);
+  CHECK(cvars.Get<bool>("apu.force_stereo").value_or(true) == false);
+  CHECK(cvars.Get<bool>("cpu.aot_enabled").value_or(false) == true);
 
   // 2. Unconfigured XelloEngine leaves untouched CVars at kDefault (never promoted to kGlobalToml)
   //    across title launch and destroys cleanly without deadlock.
@@ -2700,4 +2766,285 @@ TEST_CASE(
       std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
           .count();
   CHECK(destroy_ms < 200);
+}
+
+TEST_CASE(
+    "Sprint #13 [P0-BRG-02]: Layered XelloEngine settings never promote runtime overrides to "
+    "kGlobalToml across Title A -> Title B switch or xello_engine_stop",
+    "[runtime][bridge][sprint13]") {
+  auto& cvars = xello::base::CVarRegistry::Instance();
+  struct CVarCleanupGuard {
+    xello::base::CVarRegistry& reg;
+    ~CVarCleanupGuard() {
+      (void)reg.ClearLayer(xello::base::CVarSource::kRuntimeOverride);
+      (void)reg.ClearLayer(xello::base::CVarSource::kProfileToml);
+      (void)reg.ClearLayer(xello::base::CVarSource::kGlobalToml);
+    }
+  } cleanup{cvars};
+  (void)cvars.ClearLayer(xello::base::CVarSource::kRuntimeOverride);
+  (void)cvars.ClearLayer(xello::base::CVarSource::kProfileToml);
+  (void)cvars.ClearLayer(xello::base::CVarSource::kGlobalToml);
+
+  ScopedTempDir tmp("sprint13_bridge_layered");
+  const fs::path prof_dir = tmp.path() / "profiles";
+  fs::create_directories(prof_dir);
+
+  constexpr std::uint32_t k_tid_a = 0x584D00C1U;
+  constexpr std::uint32_t k_tid_b = 0x584D00C2U;
+  const fs::path xex_a = tmp.path() / "title_a.xex";
+  const fs::path xex_b = tmp.path() / "title_b.xex";
+  WriteBinaryFile(xex_a, BuildSyntheticPhase9Xex(/*loop_forever=*/true, k_tid_a));
+  WriteBinaryFile(xex_b, BuildSyntheticPhase9Xex(/*loop_forever=*/true, k_tid_b));
+
+  WriteTextFile(prof_dir / "584D00C1.toml", R"(
+title_name = "Title A"
+title_id = "584D00C1"
+[cvars.gpu]
+edram_mode = "tier_b"
+resolution_scale = 2
+)");
+  WriteTextFile(prof_dir / "584D00C2.toml", R"(
+title_name = "Title B"
+title_id = "584D00C2"
+[cvars.gpu]
+edram_mode = "tier_a"
+readback_mode = "full"
+upscaler = "temporal"
+)");
+
+  XelloEngine* engine = xello_engine_create();
+  REQUIRE(engine != nullptr);
+
+  // Configure explicit global settings (leaving readback_mode intentionally unconfigured at global
+  // to verify unconfigured runtime overrides revert all the way back to kDefault!).
+  REQUIRE(xello_engine_set_edram_mode_with_source(engine, XELLO_EDRAM_MODE_AUTO,
+                                                  XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+  REQUIRE(xello_engine_set_upscaler_mode_with_source(engine, XELLO_UPSCALER_MODE_NONE,
+                                                     XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+  REQUIRE(xello_engine_set_resolution_scale_with_source(engine, 1U,
+                                                        XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+  REQUIRE(xello_engine_set_target_fps_with_source(engine, 60U, XELLO_CVAR_SOURCE_GLOBAL_CONFIG) ==
+          0);
+  REQUIRE(xello_engine_set_audio_muted_with_source(engine, 0U, XELLO_CVAR_SOURCE_GLOBAL_CONFIG) ==
+          0);
+  REQUIRE(xello_engine_set_audio_force_stereo_with_source(engine, 1U,
+                                                          XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+  REQUIRE(xello_engine_set_rumble_enabled_with_source(engine, 0U,
+                                                      XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+  REQUIRE(xello_engine_set_left_deadzone_with_source(engine, 4000U,
+                                                     XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+  REQUIRE(xello_engine_set_right_deadzone_with_source(engine, 5000U,
+                                                      XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+  REQUIRE(xello_engine_set_trigger_threshold_with_source(engine, 45U,
+                                                         XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+  REQUIRE(xello_engine_set_frame_interpolation_with_source(engine, 0U,
+                                                           XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+  REQUIRE(xello_engine_set_neural_optical_flow_with_source(engine, 0U,
+                                                           XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+  REQUIRE(xello_engine_set_hdr_edr_with_source(engine, 0U, XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+  REQUIRE(xello_engine_set_aot_cache_enabled_with_source(engine, 0U,
+                                                         XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+  REQUIRE(xello_engine_set_shader_cache_enabled_with_source(engine, 0U,
+                                                            XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+  REQUIRE(xello_engine_set_license_mask_with_source(engine, 0xFFFFFFFFU,
+                                                    XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+  REQUIRE(xello_engine_set_network_mode_with_source(engine, XELLO_NETWORK_MODE_OFFLINE,
+                                                    XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+
+  // 1. Launch Title A -> verify profile A applies, then tweak EVERY setting via kRuntimeOverride.
+  REQUIRE(xello_engine_launch_title_async(engine, xex_a.c_str(), prof_dir.c_str(), nullptr) == 0);
+  REQUIRE(WaitForState(engine, XELLO_SESSION_RUNNING, std::chrono::milliseconds(5000)));
+  CHECK(xello_engine_get_edram_mode(engine) == XELLO_EDRAM_MODE_TIER_B);
+  CHECK(xello_engine_get_resolution_scale(engine) == 2U);
+
+  REQUIRE(xello_engine_set_edram_mode_with_source(engine, XELLO_EDRAM_MODE_TIER_A,
+                                                  XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_readback_mode_with_source(engine, XELLO_READBACK_MODE_NONE,
+                                                     XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_upscaler_mode_with_source(engine, XELLO_UPSCALER_MODE_SPATIAL,
+                                                     XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_resolution_scale_with_source(engine, 3U,
+                                                        XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_target_fps_with_source(engine, 120U,
+                                                  XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_audio_muted_with_source(engine, 1U,
+                                                   XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_audio_force_stereo_with_source(engine, 0U,
+                                                          XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_rumble_enabled_with_source(engine, 1U,
+                                                      XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_left_deadzone_with_source(engine, 12000U,
+                                                     XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_right_deadzone_with_source(engine, 13000U,
+                                                      XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_trigger_threshold_with_source(engine, 90U,
+                                                         XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_frame_interpolation_with_source(
+              engine, 1U, XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_neural_optical_flow_with_source(
+              engine, 1U, XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_hdr_edr_with_source(engine, 1U, XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) ==
+          0);
+  REQUIRE(xello_engine_set_aot_cache_enabled_with_source(engine, 1U,
+                                                         XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_shader_cache_enabled_with_source(
+              engine, 1U, XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_license_mask_with_source(engine, 0U,
+                                                    XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+
+  CHECK(xello_engine_get_resolution_scale(engine) == 3U);
+  CHECK(xello_engine_get_left_deadzone(engine) == 12000U);
+  CHECK(xello_engine_get_readback_mode(engine) == XELLO_READBACK_MODE_NONE);
+
+  // 2. Switch DIRECTLY to Title B (without stopping first!): StartTitleSessionLocked MUST wipe
+  //    every runtime override from Title A so Title B's profile wins AND global values survive!
+  REQUIRE(xello_engine_launch_title_async(engine, xex_b.c_str(), prof_dir.c_str(), nullptr) == 0);
+  REQUIRE(WaitForState(engine, XELLO_SESSION_RUNNING, std::chrono::milliseconds(5000)));
+  CHECK(xello_engine_get_edram_mode(engine) == XELLO_EDRAM_MODE_TIER_A);
+  CHECK(xello_engine_get_readback_mode(engine) == XELLO_READBACK_MODE_FULL);
+  CHECK(cvars.Get<std::string>("gpu.upscaler").value_or("") == "temporal");
+  CHECK(xello_engine_get_resolution_scale(engine) == 1U);
+  CHECK(xello_engine_get_left_deadzone(engine) == 4000U);
+  CHECK(xello_engine_get_right_deadzone(engine) == 5000U);
+  CHECK(xello_engine_get_trigger_threshold(engine) == 45U);
+  CHECK(xello_engine_get_rumble_enabled(engine) == 0U);
+  CHECK(xello_engine_get_neural_optical_flow(engine) == 0U);
+  CHECK(xello_engine_get_aot_cache_enabled(engine) == 0U);
+  CHECK(xello_engine_get_shader_cache_enabled(engine) == 0U);
+  CHECK(xello_engine_get_license_mask(engine) == 0xFFFFFFFFU);
+
+  // 3. Stop session: Title B's profile clears, unconfigured readback reverts to AUTO (kDefault),
+  //    and ALL explicit global settings stay completely intact!
+  REQUIRE(xello_engine_stop(engine) == 0);
+  CHECK(xello_engine_get_edram_mode(engine) == XELLO_EDRAM_MODE_AUTO);
+  CHECK(xello_engine_get_readback_mode(engine) == XELLO_READBACK_MODE_AUTO);
+  CHECK(cvars.Get<std::string>("gpu.upscaler").value_or("") == "none");
+  CHECK(xello_engine_get_resolution_scale(engine) == 1U);
+  CHECK(xello_engine_get_left_deadzone(engine) == 4000U);
+  CHECK(xello_engine_get_right_deadzone(engine) == 5000U);
+  CHECK(xello_engine_get_trigger_threshold(engine) == 45U);
+  CHECK(xello_engine_get_rumble_enabled(engine) == 0U);
+  CHECK(xello_engine_get_aot_cache_enabled(engine) == 0U);
+  CHECK(xello_engine_get_shader_cache_enabled(engine) == 0U);
+
+  xello_engine_destroy(engine);
+}
+
+TEST_CASE(
+    "Sprint #13 Bridge APIs: deadzone/trigger bounds & live sync, user_profiles_dir overlay, "
+    "has_feat_rpres, xello_module_count == 16, pause convergence, and executable launch disc swap",
+    "[runtime][bridge][sprint13]") {
+  auto& cvars = xello::base::CVarRegistry::Instance();
+  struct CVarCleanupGuard {
+    xello::base::CVarRegistry& reg;
+    ~CVarCleanupGuard() {
+      (void)reg.ClearLayer(xello::base::CVarSource::kRuntimeOverride);
+      (void)reg.ClearLayer(xello::base::CVarSource::kProfileToml);
+      (void)reg.ClearLayer(xello::base::CVarSource::kGlobalToml);
+    }
+  } cleanup{cvars};
+  (void)cvars.ClearLayer(xello::base::CVarSource::kRuntimeOverride);
+  (void)cvars.ClearLayer(xello::base::CVarSource::kProfileToml);
+  (void)cvars.ClearLayer(xello::base::CVarSource::kGlobalToml);
+
+  // 1. Module count (16) and XelloHostTelemetry::has_feat_rpres parity.
+  CHECK(xello_module_count() == 16U);
+  XelloHostTelemetry host_t{};
+  REQUIRE(xello_query_host_telemetry(&host_t) == 0);
+  const bool expected_rpres = xello::cpu::a64::A64CpuFeatures::DetectHost().feat_rpres;
+  CHECK(host_t.has_feat_rpres == (expected_rpres ? 1U : 0U));
+  CHECK(host_t.reserved == 0U);
+
+  // 2. Null & out-of-range guards for deadzone / trigger / user_profiles_dir APIs.
+  CHECK(xello_engine_set_left_deadzone(nullptr, 0U) != 0);
+  CHECK(xello_engine_set_right_deadzone(nullptr, 0U) != 0);
+  CHECK(xello_engine_set_trigger_threshold(nullptr, 0U) != 0);
+  CHECK(xello_engine_get_left_deadzone(nullptr) == 0U);
+  CHECK(xello_engine_get_right_deadzone(nullptr) == 0U);
+  CHECK(xello_engine_get_trigger_threshold(nullptr) == 0U);
+  CHECK(xello_engine_set_user_profiles_dir(nullptr, "/tmp") != 0);
+
+  XelloEngine* engine = xello_engine_create();
+  REQUIRE(engine != nullptr);
+
+  CHECK(xello_engine_set_left_deadzone(engine, 32767U) != 0);
+  CHECK(xello_engine_set_right_deadzone(engine, 32767U) != 0);
+  CHECK(xello_engine_set_trigger_threshold(engine, 256U) != 0);
+
+  REQUIRE(xello_engine_set_left_deadzone(engine, 0U) == 0);
+  CHECK(xello_engine_get_left_deadzone(engine) == 0U);
+  REQUIRE(xello_engine_set_left_deadzone(engine, 32766U) == 0);
+  CHECK(xello_engine_get_left_deadzone(engine) == 32766U);
+  REQUIRE(xello_engine_set_right_deadzone_ex(engine, 6000U, 0U) == 0);
+  CHECK(xello_engine_get_right_deadzone(engine) == 6000U);
+  REQUIRE(xello_engine_set_trigger_threshold_ex(engine, 255U, 0U) == 0);
+  CHECK(xello_engine_get_trigger_threshold(engine) == 255U);
+
+  // Runtime override on deadzone must revert cleanly to global value on xello_engine_stop.
+  REQUIRE(xello_engine_set_left_deadzone_ex(engine, 1500U, 1U) == 0);
+  CHECK(xello_engine_get_left_deadzone(engine) == 1500U);
+  REQUIRE(xello_engine_stop(engine) == 0);
+  CHECK(xello_engine_get_left_deadzone(engine) == 32766U);
+
+  // 3. [P1-APP-06] Layered bundled + user_profiles_dir overlay via
+  // xello_engine_set_user_profiles_dir.
+  ScopedTempDir tmp("sprint13_bridge_extras");
+  const fs::path bundled_dir = tmp.path() / "bundled";
+  const fs::path user_dir = tmp.path() / "user";
+  const fs::path disc1 = tmp.path() / "disc1";
+  const fs::path disc2 = tmp.path() / "disc2";
+  fs::create_directories(bundled_dir);
+  fs::create_directories(user_dir);
+  fs::create_directories(disc1 / "sub");
+  fs::create_directories(disc2);
+
+  constexpr std::uint32_t k_overlay_tid = 0x584D00E1U;
+  WriteBinaryFile(disc1 / "sub" / "alt.xex",
+                  BuildSyntheticPhase9Xex(/*loop_forever=*/true, k_overlay_tid));
+  WriteTextFile(disc2 / "marker.txt", "disc2");
+  WriteTextFile(bundled_dir / "584D00E1.toml", R"(
+title_name = "Overlay Bundled"
+title_id = "584D00E1"
+[cvars.gpu]
+edram_mode = "tier_b"
+readback_mode = "full"
+)");
+  WriteTextFile(user_dir / "584D00E1.toml", R"(
+title_name = "Overlay User"
+title_id = "584D00E1"
+[cvars.gpu]
+edram_mode = "tier_a"
+)");
+
+  REQUIRE(xello_engine_set_user_profiles_dir(engine, user_dir.c_str()) == 0);
+
+  // 4. [P2-BRG-04] xello_engine_launch_executable_async routes through Emulator::LaunchTitle so
+  //    layered profiles, disc: symlink, and live xello_engine_swap_disc all work!
+  REQUIRE(xello_engine_launch_executable_async(engine, disc1.c_str(), "sub/alt.xex",
+                                               bundled_dir.c_str(), nullptr) == 0);
+  REQUIRE(WaitForState(engine, XELLO_SESSION_RUNNING, std::chrono::milliseconds(5000)));
+  CHECK(xello_engine_get_edram_mode(engine) == XELLO_EDRAM_MODE_TIER_A);
+  CHECK(xello_engine_get_readback_mode(engine) == XELLO_READBACK_MODE_FULL);
+
+  // Live disc swap succeeds on an executable-launched container!
+  REQUIRE(xello_engine_swap_disc(engine, disc2.c_str()) == 0);
+  CHECK(xello_engine_get_disc_swap_generation(engine) >= 1U);
+
+  // 5. [P2-BRG-03] Pause freezes guest clock & converges threads cleanly, then Resume unfreezes.
+  REQUIRE(xello_engine_pause(engine) == 0);
+  CHECK(xello_engine_get_session_state(engine) == XELLO_SESSION_PAUSED);
+  CHECK(xello::base::IsGuestClockPaused());
+  const std::uint64_t ticks_at_pause = xello::base::QueryGuestTickCount();
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  CHECK(xello::base::QueryGuestTickCount() == ticks_at_pause);
+
+  REQUIRE(xello_engine_resume(engine) == 0);
+  CHECK(xello_engine_get_session_state(engine) == XELLO_SESSION_RUNNING);
+  CHECK_FALSE(xello::base::IsGuestClockPaused());
+
+  REQUIRE(xello_engine_stop(engine) == 0);
+  CHECK(xello_engine_get_session_state(engine) == XELLO_SESSION_IDLE);
+  REQUIRE(xello_engine_set_user_profiles_dir(engine, nullptr) == 0);
+
+  xello_engine_destroy(engine);
 }

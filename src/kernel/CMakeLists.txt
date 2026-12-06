@@ -40,12 +40,14 @@ xello_add_library(xello-kernel
     xello::memory
     xello::vfs
     xello::cpu-ppc
+  PRIVATE_DEPS
+    xello::cpu-hir
     xello::cpu-a64
     xello::gpu-common
     xello::apu
     xello::hid
     xello::net
-  PRIVATE_DEPS
+    tomlplusplus::tomlplusplus
     mspack::mspack
 )
 

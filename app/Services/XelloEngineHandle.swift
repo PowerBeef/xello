@@ -288,7 +288,7 @@ nonisolated struct XelloEngineHandle: ~Copyable {
     return min(Int(written), ring.count)
   }
 
-  /// Computes frame-time summary directly over a non-escapable Span<Double> with true p99.
+  /// Computes frame-time summary directly over a non-escapable Span<Double> with zero-heap stack sort.
   static func summarizeFrameTimes(
     from ring: borrowing InlineArray<120, Double>,
     validCount: Int
@@ -299,20 +299,23 @@ nonisolated struct XelloEngineHandle: ~Copyable {
     }
     let roSpan: Span<Double> = ring.span
     var sum = 0.0
-    var samples: [Double] = []
-    samples.reserveCapacity(clamped)
+    var sorted: InlineArray<120, Double> = InlineArray(repeating: 0.0)
     for idx in 0..<clamped {
       let sample = roSpan[idx]
       sum += sample
-      samples.append(sample)
+      var pos = idx
+      while pos > 0 && sorted[pos - 1] > sample {
+        sorted[pos] = sorted[pos - 1]
+        pos -= 1
+      }
+      sorted[pos] = sample
     }
-    samples.sort()
     let p99Index = min(clamped - 1, max(0, Int(ceil(0.99 * Double(clamped))) - 1))
     return FrameTimingSummary(
       sampleCount: clamped,
       latestMs: roSpan[clamped - 1],
       averageMs: sum / Double(clamped),
-      p99Ms: samples[p99Index]
+      p99Ms: sorted[p99Index]
     )
   }
 
@@ -424,6 +427,11 @@ nonisolated struct XelloEngineHandle: ~Copyable {
       return body(nil)
     }
     return string.withCString { body($0) }
+  }
+
+  @discardableResult
+  func setUserProfilesDir(_ dir: String?) -> Bool {
+    Self.withOptionalCString(dir) { xello_engine_set_user_profiles_dir(rawPointer, $0) == 0 }
   }
 
   @discardableResult

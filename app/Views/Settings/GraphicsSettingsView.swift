@@ -15,7 +15,7 @@ struct GraphicsSettingsView: View {
         Picker(
           "MetalFX 4.1 Upscaler",
           selection: Binding(
-            get: { session.preferences.upscalerMode },
+            get: { session.effectiveUpscalerMode },
             set: { session.updateUpscalerMode($0) }
           )
         ) {
@@ -24,13 +24,13 @@ struct GraphicsSettingsView: View {
           }
         }
         .accessibilityIdentifier(AccessibilityID.settingsUpscalerPicker)
-        .accessibilityValue(session.preferences.upscalerMode.displayLabel)
+        .accessibilityValue(session.effectiveUpscalerMode.displayLabel)
 
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
           Toggle(
             "MetalFX Frame Interpolation",
             isOn: Binding(
-              get: { session.preferences.frameInterpolationEnabled },
+              get: { session.effectiveFrameInterpolationEnabled },
               set: { session.updateFrameInterpolation($0) }
             )
           )
@@ -49,7 +49,7 @@ struct GraphicsSettingsView: View {
         Picker(
           "Target Frame Rate (ProMotion VRR)",
           selection: Binding(
-            get: { session.preferences.targetFps },
+            get: { session.effectiveTargetFps },
             set: { session.updateTargetFps($0) }
           )
         ) {
@@ -64,7 +64,7 @@ struct GraphicsSettingsView: View {
         Toggle(
           "Native EDR / HDR Output",
           isOn: Binding(
-            get: { session.preferences.hdrEdrEnabled },
+            get: { session.effectiveHdrEdrEnabled },
             set: { session.updateHdrEdr($0) }
           )
         )
@@ -84,7 +84,7 @@ struct GraphicsSettingsView: View {
         Picker(
           "Internal Resolution Scale",
           selection: Binding(
-            get: { session.preferences.resolutionScale },
+            get: { session.effectiveResolutionScale },
             set: { session.updateResolutionScale($0) }
           )
         ) {
@@ -99,7 +99,7 @@ struct GraphicsSettingsView: View {
         Picker(
           "10 MiB eDRAM Mode",
           selection: Binding(
-            get: { session.preferences.edramMode },
+            get: { session.effectiveEdramMode },
             set: { session.updateEdramMode($0) }
           )
         ) {
@@ -108,7 +108,7 @@ struct GraphicsSettingsView: View {
           }
         }
         .accessibilityIdentifier(AccessibilityID.settingsEdramModePicker)
-        .accessibilityValue(session.preferences.edramMode.displayLabel)
+        .accessibilityValue(session.effectiveEdramMode.displayLabel)
 
         Text(
           "Auto runs memoryless Apple Silicon TBDR by default and escalates individual "
@@ -122,7 +122,7 @@ struct GraphicsSettingsView: View {
         Picker(
           "GPU Readback Mode",
           selection: Binding(
-            get: { session.preferences.readbackMode },
+            get: { session.effectiveReadbackMode },
             set: { session.updateReadbackMode($0) }
           )
         ) {
@@ -131,7 +131,7 @@ struct GraphicsSettingsView: View {
           }
         }
         .accessibilityIdentifier(AccessibilityID.settingsReadbackModePicker)
-        .accessibilityValue(session.preferences.readbackMode.displayLabel)
+        .accessibilityValue(session.effectiveReadbackMode.displayLabel)
 
         Text(
           "Controls GPU-to-CPU synchronization over zero-copy Apple Silicon unified memory. "
@@ -153,7 +153,7 @@ struct GraphicsSettingsView: View {
       Toggle(
         "Apple M5/M6 Neural Optical Flow",
         isOn: Binding(
-          get: { supported && session.preferences.neuralOpticalFlowEnabled },
+          get: { supported && session.effectiveNeuralOpticalFlowEnabled },
           set: { session.updateNeuralOpticalFlow($0) }
         )
       )

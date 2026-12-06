@@ -317,6 +317,31 @@ InputResult MacInputSystem::GetState(std::uint32_t user_index, XInputState* out_
   return result;
 }
 
+InputResult MacInputSystem::GetRawState(std::uint32_t user_index, XInputState* out_state) {
+  if (out_state == nullptr) {
+    return InputResult::kInvalidParameter;
+  }
+  if (user_index >= max_input_users) {
+    return InputResult::kDeviceNotConnected;
+  }
+
+  if (impl_->virtual_override_active[user_index].load(std::memory_order_acquire)) {
+    const GamepadSlotSnapshot snap = impl_->virtual_slots[user_index].ReadSnapshot();
+    if (snap.connected) {
+      *out_state = snap.state;
+      return InputResult::kSuccess;
+    }
+    return InputResult::kDeviceNotConnected;
+  }
+  if (impl_->gc_driver.IsControllerConnected(user_index)) {
+    return impl_->gc_driver.GetRawState(user_index, out_state);
+  }
+  if (user_index == 0U && impl_->keyboard_fallback_enabled.load(std::memory_order_acquire)) {
+    return impl_->keyboard_driver.GetState(out_state);
+  }
+  return InputResult::kDeviceNotConnected;
+}
+
 InputResult MacInputSystem::SetState(std::uint32_t user_index, const XInputVibration& vibration) {
   if (user_index >= max_input_users) {
     return InputResult::kDeviceNotConnected;
@@ -383,8 +408,12 @@ InputResult MacInputSystem::GetCapabilities(std::uint32_t user_index, std::uint3
 
 InputResult MacInputSystem::GetKeystroke(std::uint32_t user_index, std::uint32_t flags,
                                          XInputKeystroke* out_keystroke) {
-  (void)flags;
   if (out_keystroke == nullptr) {
+    return InputResult::kInvalidParameter;
+  }
+  const bool accept_gamepad = (flags == 0U) || ((flags & xinput_flag_gamepad) != 0U);
+  const bool accept_keyboard = (flags == 0U) || ((flags & xinput_flag_keyboard) != 0U);
+  if (!accept_gamepad && !accept_keyboard) {
     return InputResult::kInvalidParameter;
   }
 
@@ -396,18 +425,28 @@ InputResult MacInputSystem::GetKeystroke(std::uint32_t user_index, std::uint32_t
     return InputResult::kDeviceNotConnected;
   }
 
+  const auto is_gamepad_vk = [](std::uint16_t vk) noexcept {
+    return vk >= 0x5800U && vk <= 0x58FFU;
+  };
+
   {
     std::scoped_lock lock(impl_->state_mutex);
     for (auto it = impl_->keystroke_queue.begin(); it != impl_->keystroke_queue.end(); ++it) {
-      const bool matches = (user_index == user_index_any) ? (it->user_index < max_input_users &&
-                                                             IsUserConnected(it->user_index))
-                                                          : (it->user_index == user_index);
-      if (matches) {
+      const bool user_matches =
+          (user_index == user_index_any)
+              ? (it->user_index < max_input_users && IsUserConnected(it->user_index))
+              : (it->user_index == user_index);
+      const bool type_matches = is_gamepad_vk(it->virtual_key) ? accept_gamepad : accept_keyboard;
+      if (user_matches && type_matches) {
         *out_keystroke = *it;
         impl_->keystroke_queue.erase(it);
         return InputResult::kSuccess;
       }
     }
+  }
+
+  if (!accept_gamepad) {
+    return InputResult::kEmpty;
   }
 
   // No edge keystroke queued: synthesize due auto-repeat events (KEYDOWN | REPEAT) for held
@@ -453,7 +492,7 @@ void MacInputSystem::SetVirtualState(std::uint32_t user_index, const XInputGamep
     std::scoped_lock lock(impl_->state_mutex);
     count = impl_->virtual_keystroke_synth[user_index].ProcessGamepadState(
         static_cast<std::uint8_t>(user_index), gamepad, xinput_trigger_threshold, now_ns,
-        events.data(), events.size(), /*include_triggers_and_sticks=*/false);
+        events.data(), events.size(), /*include_triggers_and_sticks=*/true);
     for (std::size_t i = 0U; i < count; ++i) {
       impl_->EnqueueKeystrokeLocked(events[i]);
     }

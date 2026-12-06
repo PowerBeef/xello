@@ -1347,9 +1347,8 @@ bool EdramRovEngine::BeginRovRenderPass(const EdramRovDrawRequest& pass_setup) {
     impl_->barrier_tracker->BeginEncoder(EncoderDomain::kRender);
     const GpuStage consumer =
         use_imageblock ? (GpuStage::kTile | GpuStage::kFragment) : GpuStage::kFragment;
-    const BarrierRecord rd_bar = impl_->barrier_tracker->PlanReadBarrier(
-        ResourceDomain::kEdramBuffer, consumer, /*aliased_read=*/true);
-    EmitBarrierOnEncoder(enc, rd_bar);
+    (void)EmitReadBarriersOnEncoder(enc, impl_->barrier_tracker, ResourceDomain::kEdramBuffer,
+                                    consumer, /*aliased_read=*/true);
   }
 
   if (use_imageblock) {
@@ -1630,9 +1629,8 @@ bool EdramRovEngine::EncodeRovClear(const EdramRovClearRequest& request) {
 
   if (impl_->barrier_tracker != nullptr) {
     impl_->barrier_tracker->BeginEncoder(EncoderDomain::kCompute);
-    const BarrierRecord bar = impl_->barrier_tracker->PlanReadBarrier(
-        ResourceDomain::kEdramBuffer, GpuStage::kDispatch, /*aliased_read=*/true);
-    EmitBarrierOnEncoder(comp_enc, bar);
+    (void)EmitReadBarriersOnEncoder(comp_enc, impl_->barrier_tracker, ResourceDomain::kEdramBuffer,
+                                    GpuStage::kDispatch, /*aliased_read=*/true);
   }
 
   id<MTL4ArgumentTable> comp_tbl = impl_->context->impl()->compute_argument_table;
@@ -1720,9 +1718,8 @@ bool EdramRovEngine::EncodeRovResolveColorToGuest(const EdramRovColorResolveRequ
 
   if (impl_->barrier_tracker != nullptr) {
     impl_->barrier_tracker->BeginEncoder(EncoderDomain::kCompute);
-    const BarrierRecord edram_bar = impl_->barrier_tracker->PlanReadBarrier(
-        ResourceDomain::kEdramBuffer, GpuStage::kDispatch, /*aliased_read=*/true);
-    EmitBarrierOnEncoder(comp_enc, edram_bar);
+    (void)EmitReadBarriersOnEncoder(comp_enc, impl_->barrier_tracker, ResourceDomain::kEdramBuffer,
+                                    GpuStage::kDispatch, /*aliased_read=*/true);
   }
 
   id<MTL4ArgumentTable> comp_tbl = impl_->context->impl()->compute_argument_table;
@@ -1827,9 +1824,8 @@ bool EdramRovEngine::EncodeRovResolveDepthToGuest(const EdramRovDepthTransferReq
 
   if (impl_->barrier_tracker != nullptr) {
     impl_->barrier_tracker->BeginEncoder(EncoderDomain::kCompute);
-    const BarrierRecord edram_bar = impl_->barrier_tracker->PlanReadBarrier(
-        ResourceDomain::kEdramBuffer, GpuStage::kDispatch, /*aliased_read=*/true);
-    EmitBarrierOnEncoder(comp_enc, edram_bar);
+    (void)EmitReadBarriersOnEncoder(comp_enc, impl_->barrier_tracker, ResourceDomain::kEdramBuffer,
+                                    GpuStage::kDispatch, /*aliased_read=*/true);
   }
 
   id<MTL4ArgumentTable> comp_tbl = impl_->context->impl()->compute_argument_table;
@@ -1935,9 +1931,8 @@ bool EdramRovEngine::EncodeRovUploadColorFromGuest(const EdramRovColorUploadRequ
 
   if (impl_->barrier_tracker != nullptr) {
     impl_->barrier_tracker->BeginEncoder(EncoderDomain::kCompute);
-    const BarrierRecord ram_bar = impl_->barrier_tracker->PlanReadBarrier(
-        ResourceDomain::kGuestRam, GpuStage::kDispatch, /*aliased_read=*/true);
-    EmitBarrierOnEncoder(comp_enc, ram_bar);
+    (void)EmitReadBarriersOnEncoder(comp_enc, impl_->barrier_tracker, ResourceDomain::kGuestRam,
+                                    GpuStage::kDispatch, /*aliased_read=*/true);
   }
 
   id<MTL4ArgumentTable> comp_tbl = impl_->context->impl()->compute_argument_table;
@@ -2015,9 +2010,8 @@ bool EdramRovEngine::EncodeRovUploadDepthFromGuest(const EdramRovDepthTransferRe
 
   if (impl_->barrier_tracker != nullptr) {
     impl_->barrier_tracker->BeginEncoder(EncoderDomain::kCompute);
-    const BarrierRecord ram_bar = impl_->barrier_tracker->PlanReadBarrier(
-        ResourceDomain::kGuestRam, GpuStage::kDispatch, /*aliased_read=*/true);
-    EmitBarrierOnEncoder(comp_enc, ram_bar);
+    (void)EmitReadBarriersOnEncoder(comp_enc, impl_->barrier_tracker, ResourceDomain::kGuestRam,
+                                    GpuStage::kDispatch, /*aliased_read=*/true);
   }
 
   id<MTL4ArgumentTable> comp_tbl = impl_->context->impl()->compute_argument_table;

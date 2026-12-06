@@ -85,6 +85,24 @@ int32_t xello_engine_set_rumble_enabled_ex(XelloEngine* engine, uint8_t enabled,
                                            uint8_t is_runtime_override);
 uint8_t xello_engine_get_rumble_enabled(const XelloEngine* engine);
 int32_t xello_engine_test_controller_rumble(XelloEngine* engine, uint32_t user_index);
+int32_t xello_engine_set_left_deadzone(XelloEngine* engine, uint32_t deadzone);
+int32_t xello_engine_set_left_deadzone_with_source(XelloEngine* engine, uint32_t deadzone,
+                                                   XelloCVarSource source);
+int32_t xello_engine_set_left_deadzone_ex(XelloEngine* engine, uint32_t deadzone,
+                                          uint8_t is_runtime_override);
+uint32_t xello_engine_get_left_deadzone(const XelloEngine* engine);
+int32_t xello_engine_set_right_deadzone(XelloEngine* engine, uint32_t deadzone);
+int32_t xello_engine_set_right_deadzone_with_source(XelloEngine* engine, uint32_t deadzone,
+                                                    XelloCVarSource source);
+int32_t xello_engine_set_right_deadzone_ex(XelloEngine* engine, uint32_t deadzone,
+                                           uint8_t is_runtime_override);
+uint32_t xello_engine_get_right_deadzone(const XelloEngine* engine);
+int32_t xello_engine_set_trigger_threshold(XelloEngine* engine, uint32_t threshold);
+int32_t xello_engine_set_trigger_threshold_with_source(XelloEngine* engine, uint32_t threshold,
+                                                       XelloCVarSource source);
+int32_t xello_engine_set_trigger_threshold_ex(XelloEngine* engine, uint32_t threshold,
+                                              uint8_t is_runtime_override);
+uint32_t xello_engine_get_trigger_threshold(const XelloEngine* engine);
 int32_t xello_engine_set_aot_cache_enabled(XelloEngine* engine, uint8_t enabled);
 int32_t xello_engine_set_aot_cache_enabled_with_source(XelloEngine* engine, uint8_t enabled,
                                                        XelloCVarSource source);
@@ -156,6 +174,7 @@ int32_t xello_engine_read_profile_toml(const char* profiles_dir, uint32_t title_
                                        uint32_t buf_size);
 int32_t xello_engine_write_profile_toml(const char* profiles_dir, uint32_t title_id,
                                         const char* toml_utf8);
+int32_t xello_engine_set_user_profiles_dir(XelloEngine* engine, const char* path_utf8);
 int32_t xello_engine_set_patch_overrides_dir(XelloEngine* engine, const char* overrides_dir);
 int32_t xello_patches_list_for_title(const char* patches_dir, const char* overrides_dir,
                                      uint32_t title_id, XelloTitlePatchInfo* out_items,

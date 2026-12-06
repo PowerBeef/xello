@@ -236,6 +236,7 @@ bool XTimer::Initialize(TimerType timer_type, TimerWheel* timer_wheel) {
   while (!fast_state_.compare_exchange_weak(cur, (cur & k_fast_pin_mask) | desired_lower,
                                             std::memory_order_acq_rel, std::memory_order_relaxed)) {
   }
+  SyncGuestSignalState(0);
   armed_ = false;
   period_ms_ = 0U;
   dpc_routine_ = 0U;
@@ -263,6 +264,7 @@ bool XTimer::SetTimer(std::int64_t due_time_100ns, std::uint32_t period_ms,
     was_armed = armed_;
     signaled_ = false;
     (void)fast_state_.fetch_and(~k_fast_signaled_bit, std::memory_order_acq_rel);
+    SyncGuestSignalState(0);
     armed_ = true;
     ++schedule_token_;
     const std::uint64_t token = schedule_token_;
@@ -298,6 +300,7 @@ bool XTimer::SetTimerApc(std::int64_t due_time_100ns, std::uint32_t period_ms,
     was_armed = armed_;
     signaled_ = false;
     (void)fast_state_.fetch_and(~k_fast_signaled_bit, std::memory_order_acq_rel);
+    SyncGuestSignalState(0);
     armed_ = true;
     ++schedule_token_;
     const std::uint64_t token = schedule_token_;
@@ -337,6 +340,7 @@ bool XTimer::Cancel() {
     apc_thread_id_ = 0U;
     apc_routine_ = 0U;
     apc_context_ = 0U;
+    SyncGuestSignalState(signaled_ ? 1 : 0);
     if (TimerWheel* wheel = ResolveTimerWheel(); wheel != nullptr) {
       wheel_ref = wheel->CancelAndDetach(this);
     }
@@ -388,6 +392,7 @@ void XTimer::OnTimerFired(std::uint64_t token,
 
       signaled_ = true;
       (void)fast_state_.fetch_or(k_fast_signaled_bit, std::memory_order_acq_rel);
+      SyncGuestSignalState(1);
       ++fire_count_;
       dpc_routine = dpc_routine_;
       dpc_context = dpc_context_;
@@ -473,6 +478,7 @@ WaitAcquireResult XTimer::TryAcquireLocked(std::uint32_t /*waiter_thread_id*/,
   if (timer_type_ == TimerType::kSynchronizationTimer) {
     (void)fast_state_.fetch_and(~k_fast_signaled_bit, std::memory_order_acq_rel);
     signaled_ = false;
+    SyncGuestSignalState(0);
   }
   return WaitAcquireResult::kAcquired;
 }

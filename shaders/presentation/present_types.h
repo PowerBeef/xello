@@ -24,13 +24,6 @@ namespace xello::gpu::shaders {
 //            [[texture(0)]] texture2d<float, access::sample> source_texture
 //            [[sampler(0)]] sampler source_sampler
 //
-//   3. Optional M5/M6 Apple10+ Optical-Flow Research Helper Stub (OFF default path):
-//        - present_research_optical_flow_stub
-//            [[buffer(0)]]  constant OpticalFlowResearchParams& params
-//            [[texture(0)]] texture2d<half, access::read> prev_luma
-//            [[texture(1)]] texture2d<half, access::read> curr_luma
-//            [[texture(2)]] texture2d<half, access::write> out_motion
-//
 
 inline constexpr std::uint32_t k_present_output_sdr_passthrough = 0U;
 inline constexpr std::uint32_t k_present_output_sdr_aces = 1U;
@@ -74,27 +67,5 @@ struct alignas(16) PresentBlitParams {
 static_assert(sizeof(PresentBlitParams) == 64U,
               "PresentBlitParams must match MSL struct layout (64 bytes).");
 static_assert(alignof(PresentBlitParams) == 16U, "PresentBlitParams must be 16-byte aligned.");
-
-// Strictly off-default-path research helper parameters for Apple10+ (M5/M6)
-// FP8/FP4 MTLTensor optical-flow experiments.
-inline constexpr std::uint32_t k_optical_flow_flag_invert_y = 1U << 0U;
-inline constexpr std::uint32_t k_optical_flow_flag_clamp_motion = 1U << 1U;
-
-struct alignas(16) OpticalFlowResearchParams {
-  std::uint32_t width = 0U;
-  std::uint32_t height = 0U;
-  std::uint32_t block_size = 32U;
-  std::uint32_t flags = 0U;
-
-  float motion_scale_x = 1.0F;
-  float motion_scale_y = 1.0F;
-  float max_motion_pixels = 32.0F;
-  float epsilon = 1e-4F;
-};
-
-static_assert(sizeof(OpticalFlowResearchParams) == 32U,
-              "OpticalFlowResearchParams must match MSL struct layout (32 bytes).");
-static_assert(alignof(OpticalFlowResearchParams) == 16U,
-              "OpticalFlowResearchParams must be 16-byte aligned.");
 
 }  // namespace xello::gpu::shaders

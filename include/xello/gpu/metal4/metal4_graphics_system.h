@@ -136,6 +136,8 @@ struct Metal4GraphicsConfig {
   std::filesystem::path shader_cache_dir;
   std::optional<std::uint64_t> capture_frame;
   std::filesystem::path capture_output_path;
+  // Optional override for Metal4ContextConfig::constant_ring_bytes (0 = use 64 MiB default).
+  std::size_t constant_ring_bytes = 0U;
 };
 
 // Host display presentation callback invoked upon frame completion (e.g., Phase 8 SwiftUI view).
@@ -158,6 +160,10 @@ struct Metal4GraphicsStats {
   std::uint64_t zpd_zero_draw_skips = 0U;
   std::uint64_t front_and_back_culled_draws = 0U;
   std::uint64_t strip_index_promotions = 0U;
+  std::uint64_t constant_ring_flushes = 0U;
+  std::uint64_t constant_ring_drops = 0U;
+  std::uint64_t index_cache_hits = 0U;
+  std::uint64_t index_cache_misses = 0U;
   std::uint64_t shader_loads = 0U;
   // Phase 7 Two-Tier eDRAM, Metal 4.1 Mesh Shader, Tessellation & Zero-Copy UMA memexport telemetry
   std::uint64_t tier_a_passes = 0U;

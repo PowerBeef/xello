@@ -194,6 +194,17 @@ class Memory {
         return detail::ByteSwapBigEndian(raw);
       }
     }
+    if (guest_addr < physical_mirror_64k_base) {
+      const ShadowPageEntry sp0 = shadow_page_table_.LoadAddress(guest_addr);
+      const ShadowPageEntry sp1 = (sizeof(T) > 1U)
+                                      ? shadow_page_table_.LoadAddress(
+                                            guest_addr + static_cast<std::uint32_t>(sizeof(T) - 1U))
+                                      : sp0;
+      if ((sp0.IsMixedHostPage() || sp0.IsGuard() || sp1.IsMixedHostPage() || sp1.IsGuard()) &&
+          ReadGuardedVirtualBytes(guest_addr, &raw, sizeof(T))) {
+        return detail::ByteSwapBigEndian(raw);
+      }
+    }
     std::memcpy(&raw, TranslateVirtual(guest_addr), sizeof(T));
     return detail::ByteSwapBigEndian(raw);
   }
@@ -223,6 +234,17 @@ class Memory {
       return;
     }
     const std::uint64_t end = static_cast<std::uint64_t>(guest_addr) + sizeof(T);
+    if (guest_addr < physical_mirror_64k_base && end <= physical_mirror_64k_base) {
+      const ShadowPageEntry sp0 = shadow_page_table_.LoadAddress(guest_addr);
+      const ShadowPageEntry sp1 = (sizeof(T) > 1U)
+                                      ? shadow_page_table_.LoadAddress(
+                                            guest_addr + static_cast<std::uint32_t>(sizeof(T) - 1U))
+                                      : sp0;
+      if ((sp0.IsMixedHostPage() || sp0.IsGuard() || sp1.IsMixedHostPage() || sp1.IsGuard()) &&
+          WriteGuardedVirtualBytes(guest_addr, &encoded, sizeof(T))) {
+        return;
+      }
+    }
     if constexpr (sizeof(T) > 1U) {
       if (guest_addr < physical_mirror_4k_base && end > physical_mirror_4k_base) {
         const auto first_part = static_cast<std::size_t>(physical_mirror_4k_base - guest_addr);
@@ -282,6 +304,15 @@ class Memory {
   bool Deallocate(std::uint32_t guest_addr, std::uint32_t* out_size = nullptr);
   bool Protect(std::uint32_t guest_addr, std::uint32_t size, PageAccess new_access,
                PageAccess* out_old_access = nullptr);
+  // [P1-MEM-06]: Sets/clears 4 KiB PAGE_GUARD on virtual heap pages and consumes one-shot guard.
+  bool SetGuardPage(std::uint32_t guest_addr, std::uint32_t size, bool guard);
+  bool ConsumeGuardPage(std::uint32_t guest_addr);
+  [[nodiscard]] bool ReadGuardedVirtualBytes(std::uint32_t guest_addr, void* dst,
+                                             std::size_t size) const noexcept;
+  [[nodiscard]] bool WriteGuardedVirtualBytes(std::uint32_t guest_addr, const void* src,
+                                              std::size_t size) noexcept;
+  [[nodiscard]] bool FillGuardedVirtualBytes(std::uint32_t guest_addr, std::uint8_t value,
+                                             std::size_t size) noexcept;
   [[nodiscard]] std::uint32_t QuerySize(std::uint32_t guest_addr) const;
   [[nodiscard]] PageAccess QueryProtect(std::uint32_t guest_addr) const;
 

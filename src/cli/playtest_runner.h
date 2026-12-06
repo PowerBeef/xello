@@ -32,6 +32,10 @@ struct PlaytestCliOptions {
   bool ab_tier_a = false;
   std::string gpu_backend = "metal4";
   bool gpu_backend_explicit = false;
+  std::string audio_backend = "auhal";
+  bool audio_backend_explicit = false;
+  std::filesystem::path certifications_dir =
+      std::filesystem::path(".local-baselines") / "certifications";
   xello::runtime::EmulatorConfig base_emu_config{};
 };
 

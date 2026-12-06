@@ -299,6 +299,7 @@ struct ReferenceCheckpoint {
 
 struct ReferenceSpec {
   std::uint32_t title_id = 0U;
+  std::vector<std::uint32_t> alias_title_ids;
   std::string title_name;
   std::string engine;
   std::string publisher;
@@ -540,6 +541,15 @@ struct PlaytestStepRecord {
   double duration_ms = 0.0;
   std::uint64_t swaps_at_start = 0U;
   std::uint64_t swaps_at_end = 0U;
+  std::uint64_t draws_at_start = 0U;
+  std::uint64_t draws_at_end = 0U;
+  std::uint64_t resolves_at_start = 0U;
+  std::uint64_t resolves_at_end = 0U;
+  bool has_visual_delta_probe = false;
+  double pre_post_frame_mad = 0.0;
+  double pre_post_luma_delta = 0.0;
+  double pre_post_draw_rate_delta = 0.0;
+  bool ref_roi_transition_observed = false;
   std::string detail;
 };
 
@@ -573,9 +583,13 @@ struct PlayableRubricConfig {
   double max_ref_color_hist_distance = 0.22;
   double max_tile_seam_score = 1.25;
   double max_flat_occlusion_band_ratio = 0.08;
+  bool require_reference_baselines = false;
+  bool allow_missing_reference_baselines = false;
+  std::vector<std::string> required_reference_checkpoint_ids;
 
-  // Criterion 4: 0 AUHAL dropouts / underruns.
+  // Criterion 4: Clean multi-voice XMA/XMA2 audio (real AUHAL backend + 0 dropouts/underruns).
   std::uint64_t max_audio_underruns = 0U;
+  bool require_auhal_backend = true;
 
   // Criterion 5: <= 3.5 GiB peak RSS (3584.0 MiB) + optional steady-state RSS slope & soak floor.
   double max_peak_rss_mib = 3584.0;
@@ -602,6 +616,8 @@ struct PlayableRubricEvaluation {
   bool audio_zero_dropouts_passed = false;
   bool memory_rss_budget_passed = false;
   bool soak_duration_passed = true;
+  bool reference_baselines_missing = false;
+  std::size_t missing_reference_baseline_count = 0U;
   std::uint32_t criteria_passed = 0U;
   std::uint32_t criteria_total = 5U;
   double effective_target_fps = 30.0;
@@ -655,9 +671,11 @@ struct PlaytestRunConfig {
   std::optional<ReferenceSpec> reference_spec;
   std::uint32_t max_ms = 8000U;
   std::uint32_t cold_boot_warmup_ms = 0U;  // 0 = auto (script warmup_ms or min(20% max_ms, 30s))
+  double min_soak_duration_ms = 0.0;
   bool extend_until_draw_or_deadline = false;
   bool capture_gputrace_on_error = false;
   bool require_live_metal4 = false;
+  bool allow_missing_reference_baselines = false;
   bool emit_auto_issues = true;
   bool write_report_json = true;
   VisualAnalyzerThresholds thresholds{};
@@ -717,8 +735,10 @@ struct PlaytestReport {
   bool passed = false;
   std::string script_name;
   std::string title_path;
+  std::string title_name;
   std::uint32_t title_id = 0U;
   std::uint32_t media_id = 0U;
+  std::string audio_backend_name;
   std::string output_dir;
   std::string report_json_path;
   std::string gputrace_path;
@@ -726,6 +746,11 @@ struct PlaytestReport {
   bool terminated_by_max_ms_cap = false;
   std::size_t steps_total = 0U;
   std::size_t steps_skipped_by_cap = 0U;
+  bool reference_spec_active = false;
+  std::size_t reference_checkpoints_expected = 0U;
+  std::size_t reference_baselines_found = 0U;
+  std::size_t reference_baselines_missing = 0U;
+  std::vector<std::string> missing_reference_checkpoints;
   BootReport boot{};
   TelemetrySnapshot telemetry{};
   PlaytestGpuSummary gpu{};
@@ -740,6 +765,25 @@ struct PlaytestReport {
   std::uint32_t warning_count = 0U;
   std::uint32_t info_count = 0U;
   std::string summary;
+};
+
+struct PlaytestCertificationReceipt {
+  std::uint32_t title_id = 0U;
+  std::string title_name;
+  std::uint32_t media_id = 0U;
+  std::string timestamp_utc;
+  std::string audio_backend;
+  std::string gpu_backend;
+  double soak_duration_ms = 0.0;
+  double steady_avg_fps = 0.0;
+  double p50_ms = 0.0;
+  double p95_ms = 0.0;
+  double p99_ms = 0.0;
+  double peak_rss_mib = 0.0;
+  std::uint64_t audio_underruns = 0U;
+  std::uint64_t hitches_over_100ms = 0U;
+  double structural_ssim = 0.0;
+  bool playable_rubric_passed = false;
 };
 
 class PlaytestHarness {
@@ -802,6 +846,34 @@ class PlaytestHarness {
       std::string_view checkpoint_label, std::uint32_t active_title_id,
       const std::optional<ReferenceSpec>& reference_spec,
       const std::filesystem::path& golden_dir = {});
+
+  [[nodiscard]] static bool DetectSwapTimelineStall(
+      const std::vector<PlaytestSwapTimelinePoint>& timeline, std::string_view stop_reason,
+      std::uint64_t* out_stall_swap = nullptr, double* out_stall_since_ms = nullptr) noexcept;
+
+  // Resolves known multi-package / PIRS relaunch alias Title IDs (e.g. 5841144C -> 43430840) to
+  // their canonical Title ID using built-in pairs plus optional docs/COMPATIBILITY_MATRIX.toml.
+  [[nodiscard]] static std::uint32_t ResolveCanonicalTitleIdAlias(
+      std::uint32_t title_id, const std::filesystem::path& compat_matrix_path = {});
+
+  // Auto-discovers `tests/playtest/reference_specs/<TITLE_ID>.reference.toml` (honoring alias
+  // Title IDs such as 5841144C -> 43430840).
+  [[nodiscard]] static std::filesystem::path ResolveReferenceSpecPathForTitle(
+      std::uint32_t title_id, const std::filesystem::path& reference_specs_dir = {});
+
+  [[nodiscard]] static std::optional<ReferenceSpec> AutoDiscoverReferenceSpecForTitle(
+      std::uint32_t title_id, const std::filesystem::path& reference_specs_dir = {});
+
+  // Builds, serializes, and writes rotation-persistent Playable certification receipts
+  // (`.local-baselines/certifications/<TITLE_ID>.playable.json`) when EvaluatePlayableRubric()
+  // passes (`playable == true`) on a retail title (`title_id != 0`).
+  [[nodiscard]] static PlaytestCertificationReceipt BuildCertificationReceipt(
+      const PlaytestReport& report, std::string_view title_name_override = {});
+  [[nodiscard]] static std::string SerializeCertificationReceiptJson(
+      const PlaytestCertificationReceipt& receipt);
+  [[nodiscard]] static bool WriteCertificationReceipt(
+      const PlaytestReport& report, const std::filesystem::path& certifications_dir,
+      std::filesystem::path* out_receipt_path = nullptr, std::string_view title_name_override = {});
 
   [[nodiscard]] static std::string SerializeReportJson(const PlaytestReport& report);
   [[nodiscard]] static bool WriteReportJson(const PlaytestReport& report,

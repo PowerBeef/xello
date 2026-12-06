@@ -111,6 +111,104 @@ void MspackMessage(struct mspack_file* file, const char* format, ...) {
   return true;
 }
 
+[[nodiscard]] bool EndsWithIgnoreCaseAscii(std::string_view text,
+                                           std::string_view suffix) noexcept {
+  if (text.size() < suffix.size()) {
+    return false;
+  }
+  return EqualsIgnoreCaseAscii(
+      std::string_view(text.data() + (text.size() - suffix.size()), suffix.size()), suffix);
+}
+
+[[nodiscard]] bool IsDeltaPatchHeaders(const Xex2ParsedHeaders& hdrs) noexcept {
+  return HasModuleFlag(hdrs.header.module_flags, Xex2ModuleFlags::kDeltaPatch) ||
+         HasModuleFlag(hdrs.header.module_flags, Xex2ModuleFlags::kModulePatch) ||
+         hdrs.delta_patch_descriptor.has_value() ||
+         hdrs.file_format.compression_type == Xex2CompressionType::kDeltaCompression;
+}
+
+// Applies big-endian Xex2RawDeltaPatchChunk records against `source_data` into `target_data`.
+[[nodiscard]] XexLoadStatus ApplyDeltaPatchChunks(std::span<const std::byte> source_data,
+                                                  std::span<const std::byte> patch_stream,
+                                                  std::uint32_t window_size,
+                                                  std::vector<std::byte>* target_data,
+                                                  std::string* out_error) {
+  if (target_data == nullptr) {
+    return XexLoadStatus::kDecompressionFailed;
+  }
+  std::size_t pos = 0U;
+  while (pos + sizeof(Xex2RawDeltaPatchChunk) <= patch_stream.size()) {
+    Xex2RawDeltaPatchChunk raw_chunk{};
+    std::memcpy(&raw_chunk, patch_stream.data() + pos, sizeof(raw_chunk));
+    pos += sizeof(raw_chunk);
+
+    const std::uint32_t old_addr = raw_chunk.old_addr.Value();
+    const std::uint32_t new_addr = raw_chunk.new_addr.Value();
+    const std::uint16_t uncompressed_len = raw_chunk.uncompressed_len.Value();
+    const std::uint16_t compressed_len = raw_chunk.compressed_len.Value();
+
+    if (uncompressed_len == 0U && compressed_len == 0U) {
+      break;
+    }
+    if (static_cast<std::uint64_t>(pos) + compressed_len > patch_stream.size()) {
+      if (out_error != nullptr) {
+        *out_error = "XEX2 delta patch chunk compressed payload exceeds stream bounds";
+      }
+      return XexLoadStatus::kDecompressionFailed;
+    }
+
+    if (uncompressed_len == 0U && compressed_len > 0U) {
+      if (static_cast<std::uint64_t>(new_addr) + compressed_len > target_data->size()) {
+        if (out_error != nullptr) {
+          *out_error = "XEX2 delta literal patch chunk exceeds target bounds";
+        }
+        return XexLoadStatus::kDecompressionFailed;
+      }
+      std::memcpy(target_data->data() + new_addr, patch_stream.data() + pos, compressed_len);
+    } else if (uncompressed_len > 0U && compressed_len == 0U) {
+      if (static_cast<std::uint64_t>(new_addr) + uncompressed_len > target_data->size()) {
+        if (out_error != nullptr) {
+          *out_error = "XEX2 delta zero-fill patch chunk exceeds target bounds";
+        }
+        return XexLoadStatus::kDecompressionFailed;
+      }
+      std::memset(target_data->data() + new_addr, 0, uncompressed_len);
+    } else {
+      if (static_cast<std::uint64_t>(new_addr) + uncompressed_len > target_data->size()) {
+        if (out_error != nullptr) {
+          *out_error = "XEX2 delta LZX patch chunk exceeds target bounds";
+        }
+        return XexLoadStatus::kDecompressionFailed;
+      }
+      std::span<const std::byte> ref_span;
+      if (old_addr < source_data.size()) {
+        const std::size_t max_ref = std::min<std::size_t>(source_data.size() - old_addr, 1U << 25U);
+        const auto desired_ref = std::max<std::size_t>({static_cast<std::size_t>(uncompressed_len),
+                                                        static_cast<std::size_t>(window_size),
+                                                        static_cast<std::size_t>(0x20000U)});
+        ref_span = source_data.subspan(old_addr, std::min(max_ref, desired_ref));
+      }
+      std::vector<std::byte> chunk_out;
+      const XexLoadStatus st =
+          DecompressXexLzxDelta(patch_stream.subspan(pos, compressed_len), ref_span, window_size,
+                                uncompressed_len, &chunk_out, out_error);
+      if (st != XexLoadStatus::kSuccess) {
+        return st;
+      }
+      std::memcpy(target_data->data() + new_addr, chunk_out.data(), uncompressed_len);
+    }
+    pos += compressed_len;
+  }
+  return XexLoadStatus::kSuccess;
+}
+
+[[nodiscard]] XexLoadStatus ExtractDeltaLzxBitstream(std::span<const std::byte> xex_bytes,
+                                                     const Xex2ParsedHeaders& headers,
+                                                     bool encrypted,
+                                                     std::span<const std::uint8_t, 16> session_key,
+                                                     std::vector<std::byte>* out_stream,
+                                                     std::string* out_error);
+
 [[nodiscard]] bool HasValidPeMagic(std::span<const std::byte> image) noexcept {
   if (image.size() < 0x40U) {
     return false;
@@ -415,6 +513,142 @@ void MspackMessage(struct mspack_file* file, const char* format, ...) {
   }
 
   return XexLoadStatus::kUnsupportedCompression;
+}
+
+XexLoadStatus ExtractDeltaLzxBitstream(std::span<const std::byte> xex_bytes,
+                                       const Xex2ParsedHeaders& headers, bool encrypted,
+                                       std::span<const std::uint8_t, 16> session_key,
+                                       std::vector<std::byte>* out_stream, std::string* out_error) {
+  out_stream->clear();
+  if (headers.file_format.normal_info.first_block_size >= 24U) {
+    return UnframeNormalCompressionBlocks(xex_bytes, headers, encrypted, session_key, out_stream,
+                                          out_error);
+  }
+  const std::size_t pe_offset = headers.header.pe_data_offset;
+  if (pe_offset >= xex_bytes.size()) {
+    if (out_error != nullptr) {
+      *out_error = "Delta XEX2 payload offset at or past EOF";
+    }
+    return XexLoadStatus::kTruncatedHeader;
+  }
+  const std::size_t payload_avail = xex_bytes.size() - pe_offset;
+  if (!encrypted) {
+    out_stream->assign(xex_bytes.begin() + static_cast<std::ptrdiff_t>(pe_offset), xex_bytes.end());
+    return XexLoadStatus::kSuccess;
+  }
+  const std::size_t aligned_len = payload_avail & ~static_cast<std::size_t>(15U);
+  if (aligned_len == 0U) {
+    if (out_error != nullptr) {
+      *out_error = "Encrypted delta XEX2 payload smaller than 16 bytes";
+    }
+    return XexLoadStatus::kDecryptionFailed;
+  }
+  out_stream->resize(aligned_len);
+  Aes128Key iv{};
+  const auto cipher_span = std::span<const std::uint8_t>(
+      reinterpret_cast<const std::uint8_t*>(xex_bytes.data() + pe_offset), aligned_len);
+  const auto plain_span =
+      std::span<std::uint8_t>(reinterpret_cast<std::uint8_t*>(out_stream->data()), aligned_len);
+  if (!Aes128CbcDecrypt(session_key, iv, cipher_span, plain_span)) {
+    if (out_error != nullptr) {
+      *out_error = "AES-128-CBC decryption failed on delta payload";
+    }
+    return XexLoadStatus::kDecryptionFailed;
+  }
+  return XexLoadStatus::kSuccess;
+}
+
+[[nodiscard]] XexLoadStatus DecodeXexImageWithKeyRing(
+    std::span<const std::byte> xex_bytes, const Xex2ParsedHeaders& headers,
+    const XexKeyRing& key_ring, std::vector<std::byte>* out_pe_image, XexKeyKind* out_key_used,
+    bool* out_resource_only, std::string* out_error) {
+  out_pe_image->clear();
+  if (out_resource_only != nullptr) {
+    *out_resource_only = false;
+  }
+  const bool encrypted =
+      headers.file_format.encryption_type == Xex2EncryptionType::kNormalEncrypted;
+  const bool is_data_only_xex = !encrypted && headers.entry_point == 0U &&
+                                headers.import_libraries.libraries.empty() &&
+                                !headers.resources.empty();
+
+  if (!encrypted) {
+    if (out_key_used != nullptr) {
+      *out_key_used = XexKeyKind::kNone;
+    }
+    const Aes128Key dummy_key{};
+    const XexLoadStatus status =
+        DecodePayloadWithKey(xex_bytes, headers, false, dummy_key, out_pe_image, out_error);
+    if (status != XexLoadStatus::kSuccess) {
+      return status;
+    }
+    if (!HasValidPeMagic(*out_pe_image)) {
+      if (is_data_only_xex && headers.EffectiveBaseAddress() != 0U && !out_pe_image->empty()) {
+        if (out_resource_only != nullptr) {
+          *out_resource_only = true;
+        }
+      } else {
+        if (out_error != nullptr) {
+          *out_error = "Unencrypted XEX2 payload lacks valid PE32 MZ/PE header";
+        }
+        return XexLoadStatus::kInvalidPeImage;
+      }
+    }
+    return XexLoadStatus::kSuccess;
+  }
+
+  struct CandidateKey {
+    XexKeyKind kind;
+    Aes128Key key;
+  };
+  std::vector<CandidateKey> candidates;
+  if (const auto& retail = key_ring.retail_key(); retail.has_value()) {
+    candidates.push_back(CandidateKey{.kind = XexKeyKind::kRetail, .key = *retail});
+  }
+  for (const auto& custom : key_ring.custom_keys()) {
+    candidates.push_back(CandidateKey{.kind = XexKeyKind::kCustom, .key = custom.key});
+  }
+  candidates.push_back(CandidateKey{.kind = XexKeyKind::kDevkit, .key = XexKeyRing::kDevkitKey});
+
+  XexLoadStatus last_status = XexLoadStatus::kInvalidKey;
+  std::string last_err;
+  for (const auto& cand : candidates) {
+    Aes128Key session_key{};
+    if (!DecryptXexSessionKey(cand.key, headers.security_info.aes_key, &session_key)) {
+      last_status = XexLoadStatus::kDecryptionFailed;
+      last_err = "Failed to decrypt AES-128-CBC session key";
+      continue;
+    }
+    std::vector<std::byte> candidate_image;
+    std::string decode_err;
+    const XexLoadStatus status =
+        DecodePayloadWithKey(xex_bytes, headers, true, session_key, &candidate_image, &decode_err);
+    if (status == XexLoadStatus::kSuccess && HasValidPeMagic(candidate_image)) {
+      *out_pe_image = std::move(candidate_image);
+      if (out_key_used != nullptr) {
+        *out_key_used = cand.kind;
+      }
+      return XexLoadStatus::kSuccess;
+    }
+    last_status = status;
+    last_err = std::move(decode_err);
+  }
+
+  if (!key_ring.HasRetailKey()) {
+    if (out_error != nullptr) {
+      *out_error =
+          "Retail-encrypted XEX2: no retail key configured (devkit key did not match). "
+          "Provide via --xex.retail_key, XELLO_XEX_RETAIL_KEY, or config/keys.local.toml.";
+    }
+    return XexLoadStatus::kMissingRetailKey;
+  }
+  if (out_error != nullptr) {
+    *out_error = last_err.empty() ? "Configured keys failed PE32 decryption verification"
+                                  : std::move(last_err);
+  }
+  return (last_status == XexLoadStatus::kUnsupportedCompression)
+             ? XexLoadStatus::kUnsupportedCompression
+             : XexLoadStatus::kInvalidKey;
 }
 
 [[nodiscard]] bool ParsePeImageMetadata(
@@ -1015,11 +1249,122 @@ XexLoadStatus DecompressXexLzx(std::span<const std::byte> lzx_stream, std::uint3
   return XexLoadStatus::kSuccess;
 }
 
-XexLoadResult XexModule::LoadFromBuffer(std::string_view module_name,
-                                        std::span<const std::byte> xex_bytes,
-                                        xello::memory::Memory* memory, const XexKeyRing& key_ring) {
-  const auto t_start = std::chrono::steady_clock::now();
+XexLoadStatus DecompressXexLzxDelta(std::span<const std::byte> lzx_delta_stream,
+                                    std::span<const std::byte> reference_data,
+                                    std::uint32_t window_size, std::uint32_t uncompressed_size,
+                                    std::vector<std::byte>* out_image, std::string* out_error) {
+  if (out_image == nullptr || uncompressed_size == 0U || uncompressed_size > max_image_size_bytes) {
+    if (out_error != nullptr) {
+      *out_error = "Invalid LZX DELTA decompression parameters";
+    }
+    return XexLoadStatus::kDecompressionFailed;
+  }
 
+  constexpr std::uint64_t k_min_delta_window = 1ULL << 17U;  // 128 KiB
+  constexpr std::uint64_t k_max_delta_window = 1ULL << 25U;  // 32 MiB
+  if (window_size != 0U &&
+      (!std::has_single_bit(window_size) || window_size > k_max_delta_window)) {
+    if (out_error != nullptr) {
+      *out_error = "Invalid LZX DELTA window_size (must be power of two <= 32 MiB)";
+    }
+    return XexLoadStatus::kDecompressionFailed;
+  }
+  if (reference_data.size() > k_max_delta_window) {
+    if (out_error != nullptr) {
+      *out_error = "LZX DELTA reference data exceeds 32 MiB maximum window";
+    }
+    return XexLoadStatus::kDecompressionFailed;
+  }
+
+  const auto required_window =
+      std::max<std::uint64_t>({k_min_delta_window, static_cast<std::uint64_t>(window_size),
+                               static_cast<std::uint64_t>(reference_data.size())});
+  const std::uint64_t effective_window = std::bit_ceil(required_window);
+  if (effective_window > k_max_delta_window) {
+    if (out_error != nullptr) {
+      *out_error = "Effective LZX DELTA window exceeds 32 MiB limit";
+    }
+    return XexLoadStatus::kDecompressionFailed;
+  }
+  const int window_bits = static_cast<int>(std::countr_zero(effective_window));
+
+  out_image->assign(uncompressed_size, std::byte{0});
+
+  struct mspack_system sys{};
+  sys.open = nullptr;
+  sys.close = nullptr;
+  sys.read = &MspackMemoryRead;
+  sys.write = &MspackMemoryWrite;
+  sys.seek = nullptr;
+  sys.tell = nullptr;
+  sys.message = &MspackMessage;
+  sys.alloc = &MspackAlloc;
+  sys.free = &MspackFree;
+  sys.copy = &MspackCopy;
+  sys.null_ptr = nullptr;
+
+  MspackMemoryFile in_file{
+      .data =
+          const_cast<std::uint8_t*>(reinterpret_cast<const std::uint8_t*>(lzx_delta_stream.data())),
+      .size = lzx_delta_stream.size(),
+      .pos = 0U,
+      .writable = false,
+  };
+  MspackMemoryFile out_file{
+      .data = reinterpret_cast<std::uint8_t*>(out_image->data()),
+      .size = out_image->size(),
+      .pos = 0U,
+      .writable = true,
+  };
+
+  struct lzxd_stream* lzx = lzxd_init(
+      &sys, reinterpret_cast<struct mspack_file*>(&in_file),
+      reinterpret_cast<struct mspack_file*>(&out_file), window_bits, /*reset_interval=*/0,
+      /*input_buffer_size=*/0x8000, static_cast<off_t>(uncompressed_size), /*is_delta=*/1);
+  if (lzx == nullptr) {
+    if (out_error != nullptr) {
+      *out_error = "libmspack lzxd_init (delta) failed";
+    }
+    return XexLoadStatus::kDecompressionFailed;
+  }
+
+  if (!reference_data.empty()) {
+    MspackMemoryFile ref_file{
+        .data =
+            const_cast<std::uint8_t*>(reinterpret_cast<const std::uint8_t*>(reference_data.data())),
+        .size = reference_data.size(),
+        .pos = 0U,
+        .writable = false,
+    };
+    const int ref_err =
+        lzxd_set_reference_data(lzx, &sys, reinterpret_cast<struct mspack_file*>(&ref_file),
+                                static_cast<unsigned int>(reference_data.size()));
+    if (ref_err != MSPACK_ERR_OK) {
+      lzxd_free(lzx);
+      if (out_error != nullptr) {
+        *out_error =
+            "libmspack lzxd_set_reference_data failed with code " + std::to_string(ref_err);
+      }
+      return XexLoadStatus::kDecompressionFailed;
+    }
+  }
+
+  const int err = lzxd_decompress(lzx, static_cast<off_t>(uncompressed_size));
+  lzxd_free(lzx);
+
+  if (err != MSPACK_ERR_OK || out_file.pos != uncompressed_size) {
+    if (out_error != nullptr) {
+      *out_error =
+          (err != MSPACK_ERR_OK)
+              ? ("libmspack lzxd_decompress (delta) failed with code " + std::to_string(err))
+              : "libmspack lzxd_decompress (delta) produced truncated output";
+    }
+    return XexLoadStatus::kDecompressionFailed;
+  }
+  return XexLoadStatus::kSuccess;
+}
+
+void XexModule::ResetState(std::string_view module_name) {
   name_ = std::string(module_name);
   headers_ = Xex2ParsedHeaders{};
   load_result_ = XexLoadResult{};
@@ -1038,119 +1383,11 @@ XexLoadResult XexModule::LoadFromBuffer(std::string_view module_name,
   imports_.clear();
   exports_.clear();
   tls_callbacks_.clear();
+}
 
-  const auto finish = [&](XexLoadStatus status, std::string detail = {}) -> XexLoadResult {
-    const auto t_end = std::chrono::steady_clock::now();
-    load_result_.status = status;
-    load_result_.parse_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
-    load_result_.error_detail = std::move(detail);
-    return load_result_;
-  };
-
-  // Step 1: Parse all unencrypted XEX2 headers & optional header metadata.
-  std::string parse_err;
-  const XexLoadStatus header_status = ParseXex2Headers(xex_bytes, &headers_, &parse_err);
-  if (header_status != XexLoadStatus::kSuccess) {
-    return finish(header_status, std::move(parse_err));
-  }
-  load_result_.headers_parsed = true;
-  base_address_ = headers_.EffectiveBaseAddress();
-  image_size_ = headers_.security_info.image_size;
-
-  // Retain raw XEX2 header blob [0 .. pe_data_offset) so RtlImageXexHeaderField can map and
-  // return genuine guest RAM pointers to optional header structures (NEVER raw file offsets).
-  constexpr std::size_t max_retained_xex_header_bytes = 16U * 1024U * 1024U;
-  const auto header_copy_bytes =
-      std::min<std::size_t>({static_cast<std::size_t>(headers_.header.pe_data_offset),
-                             xex_bytes.size(), max_retained_xex_header_bytes});
-  if (header_copy_bytes >= sizeof(Xex2RawHeader)) {
-    raw_xex_header_.assign(xex_bytes.begin(),
-                           xex_bytes.begin() + static_cast<std::ptrdiff_t>(header_copy_bytes));
-  }
-
-  // Step 2 & 3: Decrypt (if encrypted) and decompress into a virtual-layout PE32 image.
-  std::vector<std::byte> pe_image;
-  const bool encrypted =
-      headers_.file_format.encryption_type == Xex2EncryptionType::kNormalEncrypted;
-
-  const bool is_data_only_xex = !encrypted && headers_.entry_point == 0U &&
-                                headers_.import_libraries.libraries.empty() &&
-                                !headers_.resources.empty();
-
-  if (!encrypted) {
-    load_result_.key_used = XexKeyKind::kNone;
-    std::string decode_err;
-    const Aes128Key dummy_key{};
-    const XexLoadStatus status =
-        DecodePayloadWithKey(xex_bytes, headers_, false, dummy_key, &pe_image, &decode_err);
-    if (status != XexLoadStatus::kSuccess) {
-      return finish(status, std::move(decode_err));
-    }
-    if (!HasValidPeMagic(pe_image)) {
-      if (is_data_only_xex && headers_.EffectiveBaseAddress() != 0U && !pe_image.empty()) {
-        resource_only_ = true;
-      } else {
-        return finish(XexLoadStatus::kInvalidPeImage,
-                      "Unencrypted XEX2 payload lacks valid PE32 MZ/PE header");
-      }
-    }
-  } else {
-    struct CandidateKey {
-      XexKeyKind kind;
-      Aes128Key key;
-    };
-    std::vector<CandidateKey> candidates;
-    if (const auto& retail = key_ring.retail_key(); retail.has_value()) {
-      candidates.push_back(CandidateKey{.kind = XexKeyKind::kRetail, .key = *retail});
-    }
-    for (const auto& custom : key_ring.custom_keys()) {
-      candidates.push_back(CandidateKey{.kind = XexKeyKind::kCustom, .key = custom.key});
-    }
-    candidates.push_back(CandidateKey{.kind = XexKeyKind::kDevkit, .key = XexKeyRing::kDevkitKey});
-
-    bool decrypted_ok = false;
-    XexLoadStatus last_status = XexLoadStatus::kInvalidKey;
-    std::string last_err;
-
-    for (const auto& cand : candidates) {
-      Aes128Key session_key{};
-      if (!DecryptXexSessionKey(cand.key, headers_.security_info.aes_key, &session_key)) {
-        last_status = XexLoadStatus::kDecryptionFailed;
-        last_err = "Failed to decrypt AES-128-CBC session key";
-        continue;
-      }
-
-      std::vector<std::byte> candidate_image;
-      std::string decode_err;
-      const XexLoadStatus status = DecodePayloadWithKey(xex_bytes, headers_, true, session_key,
-                                                        &candidate_image, &decode_err);
-      if (status == XexLoadStatus::kSuccess && HasValidPeMagic(candidate_image)) {
-        pe_image = std::move(candidate_image);
-        load_result_.key_used = cand.kind;
-        decrypted_ok = true;
-        break;
-      }
-      last_status = status;
-      last_err = std::move(decode_err);
-    }
-
-    if (!decrypted_ok) {
-      if (!key_ring.HasRetailKey()) {
-        return finish(
-            XexLoadStatus::kMissingRetailKey,
-            "Retail-encrypted XEX2: no retail key configured (devkit key did not match). "
-            "Provide via --xex.retail_key, XELLO_XEX_RETAIL_KEY, or config/keys.local.toml.");
-      }
-      return finish(last_status == XexLoadStatus::kUnsupportedCompression
-                        ? XexLoadStatus::kUnsupportedCompression
-                        : XexLoadStatus::kInvalidKey,
-                    last_err.empty() ? "Configured keys failed PE32 decryption verification"
-                                     : std::move(last_err));
-    }
-  }
-
-  // Step 4: Parse PE32 sections, .pdata unwind table, exports, and XEX2 import thunks/IATs
-  // (skipped for data/resource-only XEX2 modules such as IME dictionary DLLs that omit PE headers).
+XexLoadStatus XexModule::FinalizeLoadedImage(const std::vector<std::byte>& pe_image,
+                                             xello::memory::Memory* memory,
+                                             std::string* out_error) {
   std::uint32_t resolved_base = headers_.EffectiveBaseAddress();
   std::uint32_t resolved_entry = headers_.entry_point;
   if (!resource_only_) {
@@ -1158,7 +1395,10 @@ XexLoadResult XexModule::LoadFromBuffer(std::string_view module_name,
     if (!ParsePeImageMetadata(pe_image, &resolved_base, &resolved_entry, headers_, &sections_,
                               &pdata_functions_, &exports_, &tls_index_guest_addr_, &tls_callbacks_,
                               &pe_err)) {
-      return finish(XexLoadStatus::kInvalidPeImage, std::move(pe_err));
+      if (out_error != nullptr) {
+        *out_error = std::move(pe_err);
+      }
+      return XexLoadStatus::kInvalidPeImage;
     }
   }
 
@@ -1170,13 +1410,14 @@ XexLoadResult XexModule::LoadFromBuffer(std::string_view module_name,
     ExtractXexImports(pe_image, base_address_, headers_.import_libraries, &imports_);
   }
 
-  // Step 5: Map into guest RAM via xello::memory::Memory when provided.
   if (memory != nullptr && memory->IsInitialized()) {
     mapped_size_ =
         xello::base::AlignUp<std::uint32_t>(image_size_, xello::memory::guest_page_size_4k);
     if (!memory->AllocateAt(base_address_, mapped_size_, xello::memory::PageAccess::kReadWrite)) {
-      return finish(XexLoadStatus::kMemoryAllocationFailed,
-                    "Failed to allocate guest address range for XEX2 image");
+      if (out_error != nullptr) {
+        *out_error = "Failed to allocate guest address range for XEX2 image";
+      }
+      return XexLoadStatus::kMemoryAllocationFailed;
     }
     memory->ZeroGuest(base_address_, mapped_size_);
     memory->CopyToGuest(base_address_, pe_image.data(), pe_image.size());
@@ -1185,7 +1426,6 @@ XexLoadResult XexModule::LoadFromBuffer(std::string_view module_name,
                             headers_.resources);
     mapped_in_memory_ = true;
 
-    // Populate TLS raw_data_address from mapped .tls PE section if XEX header omitted it.
     if (headers_.tls_info.has_value() && headers_.tls_info->raw_data_address == 0U &&
         headers_.tls_info->data_size > 0U) {
       for (const PeSectionInfo& sec : sections_) {
@@ -1200,8 +1440,6 @@ XexLoadResult XexModule::LoadFromBuffer(std::string_view module_name,
       }
     }
 
-    // Map raw XEX2 header blob into guest virtual memory for X_LDR_DATA_TABLE_ENTRY::XexHeaderBase
-    // and RtlImageXexHeaderField().
     if (!raw_xex_header_.empty()) {
       const auto hdr_alloc_size = xello::base::AlignUp<std::uint32_t>(
           static_cast<std::uint32_t>(raw_xex_header_.size()), xello::memory::host_page_size_16k);
@@ -1217,7 +1455,279 @@ XexLoadResult XexModule::LoadFromBuffer(std::string_view module_name,
   }
 
   load_result_.image_loaded = true;
-  return finish(XexLoadStatus::kSuccess);
+  return XexLoadStatus::kSuccess;
+}
+
+XexLoadResult XexModule::LoadFromBuffer(std::string_view module_name,
+                                        std::span<const std::byte> xex_bytes,
+                                        xello::memory::Memory* memory, const XexKeyRing& key_ring) {
+  const auto t_start = std::chrono::steady_clock::now();
+  ResetState(module_name);
+
+  const auto finish = [&](XexLoadStatus status, std::string detail = {}) -> XexLoadResult {
+    const auto t_end = std::chrono::steady_clock::now();
+    load_result_.status = status;
+    load_result_.parse_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+    load_result_.error_detail = std::move(detail);
+    return load_result_;
+  };
+
+  std::string parse_err;
+  const XexLoadStatus header_status = ParseXex2Headers(xex_bytes, &headers_, &parse_err);
+  if (header_status != XexLoadStatus::kSuccess) {
+    return finish(header_status, std::move(parse_err));
+  }
+  load_result_.headers_parsed = true;
+  base_address_ = headers_.EffectiveBaseAddress();
+  image_size_ = headers_.security_info.image_size;
+
+  constexpr std::size_t max_retained_xex_header_bytes = 16U * 1024U * 1024U;
+  const auto header_copy_bytes =
+      std::min<std::size_t>({static_cast<std::size_t>(headers_.header.pe_data_offset),
+                             xex_bytes.size(), max_retained_xex_header_bytes});
+  if (header_copy_bytes >= sizeof(Xex2RawHeader)) {
+    raw_xex_header_.assign(xex_bytes.begin(),
+                           xex_bytes.begin() + static_cast<std::ptrdiff_t>(header_copy_bytes));
+  }
+
+  std::vector<std::byte> pe_image;
+  std::string decode_err;
+  const XexLoadStatus decode_status =
+      DecodeXexImageWithKeyRing(xex_bytes, headers_, key_ring, &pe_image, &load_result_.key_used,
+                                &resource_only_, &decode_err);
+  if (decode_status != XexLoadStatus::kSuccess) {
+    return finish(decode_status, std::move(decode_err));
+  }
+
+  std::string finalize_err;
+  const XexLoadStatus fin_status = FinalizeLoadedImage(pe_image, memory, &finalize_err);
+  return finish(fin_status, std::move(finalize_err));
+}
+
+XexLoadResult XexModule::LoadDeltaPatchFromBuffers(std::string_view module_name,
+                                                   std::span<const std::byte> base_xex_bytes,
+                                                   std::span<const std::byte> patch_xex_bytes,
+                                                   xello::memory::Memory* memory,
+                                                   const XexKeyRing& key_ring) {
+  const auto t_start = std::chrono::steady_clock::now();
+  ResetState(module_name);
+
+  const auto finish = [&](XexLoadStatus status, std::string detail = {}) -> XexLoadResult {
+    const auto t_end = std::chrono::steady_clock::now();
+    load_result_.status = status;
+    load_result_.parse_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+    load_result_.error_detail = std::move(detail);
+    return load_result_;
+  };
+
+  // Step 1: Parse and decode reference base XEX2 image.
+  Xex2ParsedHeaders base_headers{};
+  std::string base_err;
+  const XexLoadStatus base_hdr_st = ParseXex2Headers(base_xex_bytes, &base_headers, &base_err);
+  if (base_hdr_st != XexLoadStatus::kSuccess) {
+    return finish(base_hdr_st, "Base XEX2 header parse failed: " + base_err);
+  }
+  std::vector<std::byte> base_pe_image;
+  XexKeyKind base_key_used = XexKeyKind::kNone;
+  bool base_resource_only = false;
+  const XexLoadStatus base_dec_st =
+      DecodeXexImageWithKeyRing(base_xex_bytes, base_headers, key_ring, &base_pe_image,
+                                &base_key_used, &base_resource_only, &base_err);
+  if (base_dec_st != XexLoadStatus::kSuccess) {
+    return finish(base_dec_st, "Base XEX2 image decode failed: " + base_err);
+  }
+
+  // Step 2: Parse delta patch XEX2 (.xexp) headers.
+  Xex2ParsedHeaders patch_headers{};
+  std::string patch_err;
+  const XexLoadStatus patch_hdr_st = ParseXex2Headers(patch_xex_bytes, &patch_headers, &patch_err);
+  if (patch_hdr_st != XexLoadStatus::kSuccess) {
+    return finish(patch_hdr_st, "Delta patch header parse failed: " + patch_err);
+  }
+
+  const auto& desc = patch_headers.delta_patch_descriptor;
+  constexpr std::size_t k_max_header_bytes = 16U * 1024U * 1024U;
+
+  // Step 3: Reconstruct patched XEX2 headers if kDeltaPatchDescriptor specifies target headers.
+  if (desc.has_value() && desc->size_of_target_headers >= sizeof(Xex2RawHeader)) {
+    if (desc->size_of_target_headers > k_max_header_bytes) {
+      return finish(XexLoadStatus::kInvalidOptionalHeader,
+                    "Delta patch size_of_target_headers exceeds 16 MiB cap");
+    }
+    std::vector<std::byte> target_header_blob(desc->size_of_target_headers, std::byte{0});
+    if (desc->delta_headers_source_size > 0U) {
+      if (static_cast<std::uint64_t>(desc->delta_headers_source_offset) +
+                  desc->delta_headers_source_size >
+              base_xex_bytes.size() ||
+          static_cast<std::uint64_t>(desc->delta_headers_target_offset) +
+                  desc->delta_headers_source_size >
+              target_header_blob.size()) {
+        return finish(XexLoadStatus::kInvalidOptionalHeader,
+                      "Delta header copy range out of bounds");
+      }
+      std::memcpy(target_header_blob.data() + desc->delta_headers_target_offset,
+                  base_xex_bytes.data() + desc->delta_headers_source_offset,
+                  desc->delta_headers_source_size);
+    }
+    if (!desc->header_patch_data.empty()) {
+      std::string hdr_patch_err;
+      const XexLoadStatus hp_st = ApplyDeltaPatchChunks(
+          base_xex_bytes, desc->header_patch_data,
+          patch_headers.file_format.normal_info.window_size, &target_header_blob, &hdr_patch_err);
+      if (hp_st != XexLoadStatus::kSuccess) {
+        return finish(hp_st, "Failed applying delta header patch: " + hdr_patch_err);
+      }
+    }
+    std::string target_hdr_err;
+    const XexLoadStatus th_st = ParseXex2Headers(target_header_blob, &headers_, &target_hdr_err);
+    if (th_st != XexLoadStatus::kSuccess) {
+      return finish(th_st, "Patched XEX2 header parse failed: " + target_hdr_err);
+    }
+    raw_xex_header_ = std::move(target_header_blob);
+  } else {
+    headers_ = patch_headers;
+    const auto header_copy_bytes =
+        std::min<std::size_t>({static_cast<std::size_t>(patch_headers.header.pe_data_offset),
+                               patch_xex_bytes.size(), k_max_header_bytes});
+    if (header_copy_bytes >= sizeof(Xex2RawHeader)) {
+      raw_xex_header_.assign(
+          patch_xex_bytes.begin(),
+          patch_xex_bytes.begin() + static_cast<std::ptrdiff_t>(header_copy_bytes));
+    }
+  }
+
+  load_result_.headers_parsed = true;
+  base_address_ = headers_.EffectiveBaseAddress();
+  const std::uint32_t target_image_size =
+      (headers_.security_info.image_size != 0U)
+          ? headers_.security_info.image_size
+          : ((patch_headers.security_info.image_size != 0U)
+                 ? patch_headers.security_info.image_size
+                 : static_cast<std::uint32_t>(base_pe_image.size()));
+  if (target_image_size == 0U || target_image_size > max_image_size_bytes) {
+    return finish(XexLoadStatus::kInvalidPeImage, "Invalid delta target image size");
+  }
+  image_size_ = target_image_size;
+
+  // Step 4: Seed target PE image from base_pe_image slice (when specified).
+  std::vector<std::byte> seeded_pe_image(target_image_size, std::byte{0});
+  std::span<const std::byte> ref_image_span = base_pe_image;
+  if (desc.has_value() && desc->delta_image_source_size > 0U) {
+    if (static_cast<std::uint64_t>(desc->delta_image_source_offset) +
+                desc->delta_image_source_size >
+            base_pe_image.size() ||
+        static_cast<std::uint64_t>(desc->delta_image_target_offset) +
+                desc->delta_image_source_size >
+            seeded_pe_image.size()) {
+      return finish(XexLoadStatus::kDecompressionFailed, "Delta image copy range out of bounds");
+    }
+    std::memcpy(seeded_pe_image.data() + desc->delta_image_target_offset,
+                base_pe_image.data() + desc->delta_image_source_offset,
+                desc->delta_image_source_size);
+    ref_image_span = std::span<const std::byte>(
+        base_pe_image.data() + desc->delta_image_source_offset, desc->delta_image_source_size);
+  }
+
+  // Step 5: Decode delta patch stream with candidate key ring and reconstruct target PE32 image.
+  const auto decode_delta_with_key =
+      [&](bool encrypted, std::span<const std::uint8_t, 16> session_key,
+          std::vector<std::byte>* out_target, std::string* out_err) -> XexLoadStatus {
+    if (patch_headers.file_format.compression_type == Xex2CompressionType::kDeltaCompression) {
+      std::vector<std::byte> lzx_delta_stream;
+      const XexLoadStatus st = ExtractDeltaLzxBitstream(patch_xex_bytes, patch_headers, encrypted,
+                                                        session_key, &lzx_delta_stream, out_err);
+      if (st != XexLoadStatus::kSuccess) {
+        return st;
+      }
+      return DecompressXexLzxDelta(lzx_delta_stream, ref_image_span,
+                                   patch_headers.file_format.normal_info.window_size,
+                                   target_image_size, out_target, out_err);
+    }
+
+    std::vector<std::byte> patch_payload;
+    const XexLoadStatus st = DecodePayloadWithKey(patch_xex_bytes, patch_headers, encrypted,
+                                                  session_key, &patch_payload, out_err);
+    if (st != XexLoadStatus::kSuccess) {
+      return st;
+    }
+    if (HasValidPeMagic(patch_payload)) {
+      *out_target = std::move(patch_payload);
+      return XexLoadStatus::kSuccess;
+    }
+    *out_target = seeded_pe_image;
+    return ApplyDeltaPatchChunks(ref_image_span, patch_payload,
+                                 patch_headers.file_format.normal_info.window_size, out_target,
+                                 out_err);
+  };
+
+  std::vector<std::byte> target_pe_image;
+  const bool patch_encrypted =
+      patch_headers.file_format.encryption_type == Xex2EncryptionType::kNormalEncrypted;
+  if (!patch_encrypted) {
+    load_result_.key_used = XexKeyKind::kNone;
+    const Aes128Key dummy_key{};
+    std::string err;
+    const XexLoadStatus st = decode_delta_with_key(false, dummy_key, &target_pe_image, &err);
+    if (st != XexLoadStatus::kSuccess) {
+      return finish(st, std::move(err));
+    }
+    if (!HasValidPeMagic(target_pe_image)) {
+      return finish(XexLoadStatus::kInvalidPeImage,
+                    "Delta-patched XEX2 payload lacks valid PE32 MZ/PE header");
+    }
+  } else {
+    struct CandidateKey {
+      XexKeyKind kind;
+      Aes128Key key;
+    };
+    std::vector<CandidateKey> candidates;
+    if (const auto& retail = key_ring.retail_key(); retail.has_value()) {
+      candidates.push_back(CandidateKey{.kind = XexKeyKind::kRetail, .key = *retail});
+    }
+    for (const auto& custom : key_ring.custom_keys()) {
+      candidates.push_back(CandidateKey{.kind = XexKeyKind::kCustom, .key = custom.key});
+    }
+    candidates.push_back(CandidateKey{.kind = XexKeyKind::kDevkit, .key = XexKeyRing::kDevkitKey});
+
+    bool ok = false;
+    XexLoadStatus last_st = XexLoadStatus::kInvalidKey;
+    std::string last_err;
+    for (const auto& cand : candidates) {
+      Aes128Key session_key{};
+      if (!DecryptXexSessionKey(cand.key, patch_headers.security_info.aes_key, &session_key)) {
+        last_st = XexLoadStatus::kDecryptionFailed;
+        last_err = "Failed to decrypt delta patch AES-128-CBC session key";
+        continue;
+      }
+      std::vector<std::byte> candidate_img;
+      std::string err;
+      const XexLoadStatus st = decode_delta_with_key(true, session_key, &candidate_img, &err);
+      if (st == XexLoadStatus::kSuccess && HasValidPeMagic(candidate_img)) {
+        target_pe_image = std::move(candidate_img);
+        load_result_.key_used = cand.kind;
+        ok = true;
+        break;
+      }
+      last_st = st;
+      last_err = std::move(err);
+    }
+    if (!ok) {
+      if (!key_ring.HasRetailKey()) {
+        return finish(XexLoadStatus::kMissingRetailKey,
+                      "Retail-encrypted delta patch XEX2: no retail key configured");
+      }
+      return finish((last_st == XexLoadStatus::kDecompressionFailed)
+                        ? XexLoadStatus::kDecompressionFailed
+                        : XexLoadStatus::kInvalidKey,
+                    last_err.empty() ? "Configured keys failed delta patch verification"
+                                     : std::move(last_err));
+    }
+  }
+
+  // Step 6: Parse PE32/.pdata/imports/exports and map patched image into guest RAM.
+  std::string finalize_err;
+  const XexLoadStatus fin_status = FinalizeLoadedImage(target_pe_image, memory, &finalize_err);
+  return finish(fin_status, std::move(finalize_err));
 }
 
 XexLoadResult XexModule::LoadFromVfs(std::string_view vfs_path,
@@ -1232,6 +1742,69 @@ XexLoadResult XexModule::LoadFromVfs(std::string_view vfs_path,
                                 std::string(xello::vfs::ToString(status)) + ")";
     return load_result_;
   }
+
+  // Direct `.xexp` load: locate sibling base `.xex` when the patch is a delta patch.
+  if (EndsWithIgnoreCaseAscii(vfs_path, ".xexp")) {
+    Xex2ParsedHeaders probe_hdrs{};
+    if (ParseXex2Headers(raw_bytes, &probe_hdrs) == XexLoadStatus::kSuccess &&
+        IsDeltaPatchHeaders(probe_hdrs)) {
+      const std::string base_path(vfs_path.substr(0U, vfs_path.size() - 1U));
+      std::vector<std::byte> base_bytes;
+      const xello::vfs::VfsStatus base_st = vfs.ReadFileAll(base_path, &base_bytes);
+      if (base_st != xello::vfs::VfsStatus::kSuccess) {
+        load_result_ = XexLoadResult{};
+        load_result_.status = XexLoadStatus::kIoError;
+        load_result_.error_detail =
+            "Delta patch '" + std::string(vfs_path) + "' missing base image '" + base_path + "'";
+        return load_result_;
+      }
+      return LoadDeltaPatchFromBuffers(vfs_path, base_bytes, raw_bytes, memory, key_ring);
+    }
+    return LoadFromBuffer(vfs_path, raw_bytes, memory, key_ring);
+  }
+
+  // Title Update overlay check: when loading `<name>.xex`, automatically detect and apply a
+  // sibling `<name>.xexp` patch provided by a mounted Title Update overlay.
+  if (EndsWithIgnoreCaseAscii(vfs_path, ".xex")) {
+    const std::string xexp_path = std::string(vfs_path) + "p";
+    if (const xello::vfs::VfsEntry* xexp_entry = vfs.ResolvePath(xexp_path);
+        xexp_entry != nullptr && !xexp_entry->is_directory()) {
+      std::vector<std::byte> xexp_bytes;
+      if (vfs.ReadFileAll(xexp_path, &xexp_bytes) == xello::vfs::VfsStatus::kSuccess) {
+        Xex2ParsedHeaders patch_hdrs{};
+        if (ParseXex2Headers(xexp_bytes, &patch_hdrs) == XexLoadStatus::kSuccess) {
+          const bool is_full_patch =
+              HasModuleFlag(patch_hdrs.header.module_flags, Xex2ModuleFlags::kFullPatch) &&
+              !IsDeltaPatchHeaders(patch_hdrs);
+          if (is_full_patch) {
+            const XexLoadResult full_res = LoadFromBuffer(vfs_path, xexp_bytes, memory, key_ring);
+            if (full_res.ok()) {
+              XELLO_LOG_INFO(base::LogCategory::kKernel,
+                             "Applied full XEX2 Title Update patch '{}' for '{}'", xexp_path,
+                             vfs_path);
+              return full_res;
+            }
+            XELLO_LOG_WARN(base::LogCategory::kKernel,
+                           "Full XEX2 patch '{}' failed ({}); falling back to base '{}'", xexp_path,
+                           full_res.error_detail, vfs_path);
+          } else if (IsDeltaPatchHeaders(patch_hdrs)) {
+            const XexLoadResult delta_res =
+                LoadDeltaPatchFromBuffers(vfs_path, raw_bytes, xexp_bytes, memory, key_ring);
+            if (delta_res.ok()) {
+              XELLO_LOG_INFO(base::LogCategory::kKernel,
+                             "Applied XEX2 Title Update delta patch '{}' onto '{}'", xexp_path,
+                             vfs_path);
+              return delta_res;
+            }
+            XELLO_LOG_WARN(base::LogCategory::kKernel,
+                           "XEX2 delta patch '{}' failed ({}); falling back to base '{}'",
+                           xexp_path, delta_res.error_detail, vfs_path);
+          }
+        }
+      }
+    }
+  }
+
   return LoadFromBuffer(vfs_path, raw_bytes, memory, key_ring);
 }
 

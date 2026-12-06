@@ -67,6 +67,7 @@ struct ActiveResolveContext {
 };
 
 thread_local ActiveResolveContext tls_active_resolve{};
+thread_local std::uint32_t tls_guest_exec_depth = 0U;
 
 struct ScopedActiveResolveContext {
   ActiveResolveContext prev{};
@@ -214,6 +215,10 @@ bool A64Backend::Initialize(memory::Memory* memory, const A64BackendConfig& conf
   env.host_to_guest_thunk = host_to_guest_thunk_;
   emitter_->SetRuntimeEnv(env);
   code_cache_.SetResolveThunk(resolve_function_thunk_);
+  code_cache_.MarkStubRegionEnd();
+  active_guest_exec_count_.store(0U, std::memory_order_relaxed);
+  tier1_flush_pending_.store(false, std::memory_order_relaxed);
+  tier1_flushing_in_progress_ = false;
 
   initialized_ = true;
   XELLO_LOG_INFO(base::LogCategory::kJit,
@@ -307,6 +312,30 @@ A64CompileResult A64Backend::CompileHIR(hir::HIRModule& module, std::uint32_t gu
 
   {
     std::unique_lock lock(compile_mutex_);
+    // [P0-CPU-01]: Proactive cooperative safe-point Tier-1 cache epoch flush when write_offset_
+    // crosses ~90% of code_pool_bytes (or a prior safe-point flush was deferred).
+    if (code_cache_.IsHighWatermark() || tier1_flush_pending_.load(std::memory_order_acquire)) {
+      bool claimed_safe_point = false;
+      {
+        std::unique_lock sp_lock(safe_point_mutex_);
+        if (active_guest_exec_count_.load(std::memory_order_acquire) == 0U &&
+            !tier1_flushing_in_progress_) {
+          tier1_flushing_in_progress_ = true;
+          claimed_safe_point = true;
+        }
+      }
+      if (claimed_safe_point) {
+        FlushTier1CodeCacheLocked();
+        {
+          std::unique_lock sp_lock(safe_point_mutex_);
+          tier1_flushing_in_progress_ = false;
+        }
+        safe_point_cv_.notify_all();
+      } else {
+        tier1_flush_pending_.store(true, std::memory_order_release);
+      }
+    }
+
     const A64EmitOutput emitted = emitter_->EmitModule(module);
     if (!emitted.ok || emitted.words.empty()) {
       result.error = "A64Emitter failed to lower HIRModule";
@@ -315,8 +344,38 @@ A64CompileResult A64Backend::CompileHIR(hir::HIRModule& module, std::uint32_t gu
     block_hash = ComputeBlockHash(guest_addr, emitted.words);
     host_code = code_cache_.CommitCode(emitted.words);
     if (host_code == nullptr) {
-      result.error = "A64CodeCache exhausted";
-      return result;
+      // [P0-CPU-01]: CommitCode failed -> flush Tier-1 at safe point (rewinding to
+      // stub_end_offset_) or rotate live onto a fresh bounded epoch slab if guest frames are
+      // active on the stack, then retry compilation cleanly.
+      bool claimed_safe_point = false;
+      {
+        std::unique_lock sp_lock(safe_point_mutex_);
+        if (active_guest_exec_count_.load(std::memory_order_acquire) == 0U &&
+            !tier1_flushing_in_progress_) {
+          tier1_flushing_in_progress_ = true;
+          claimed_safe_point = true;
+        }
+      }
+      if (claimed_safe_point) {
+        FlushTier1CodeCacheLocked();
+        {
+          std::unique_lock sp_lock(safe_point_mutex_);
+          tier1_flushing_in_progress_ = false;
+        }
+        safe_point_cv_.notify_all();
+      } else {
+        if (RotateTier1CodeCacheLiveLocked()) {
+          tier1_flush_pending_.store(true, std::memory_order_release);
+        }
+      }
+      host_code = code_cache_.CommitCode(emitted.words);
+      if (host_code == nullptr) {
+        result.error = "A64CodeCache exhausted";
+        return result;
+      }
+    }
+    if (code_cache_.IsHighWatermark()) {
+      tier1_flush_pending_.store(true, std::memory_order_release);
     }
     code_bytes = emitted.words.size() * sizeof(std::uint32_t);
   }
@@ -487,15 +546,123 @@ void A64Backend::PopulateContextRuntimePointers(ppc::PPCContext* ctx) const noex
   }
 }
 
-bool A64Backend::Execute(ppc::PPCContext* ctx, std::uint32_t guest_addr) {
-  if (!initialized_ || ctx == nullptr) {
+void A64Backend::EnterGuestExecution() noexcept {
+  if (tls_guest_exec_depth == 0U) {
+    std::unique_lock lock(safe_point_mutex_);
+    safe_point_cv_.wait(lock, [this]() { return !tier1_flushing_in_progress_; });
+    ++tls_guest_exec_depth;
+    active_guest_exec_count_.fetch_add(1U, std::memory_order_acq_rel);
+    return;
+  }
+  ++tls_guest_exec_depth;
+  active_guest_exec_count_.fetch_add(1U, std::memory_order_acq_rel);
+}
+
+void A64Backend::LeaveGuestExecution() noexcept {
+  bool trigger_flush = false;
+  {
+    std::unique_lock lock(safe_point_mutex_);
+    if (tls_guest_exec_depth > 0U) {
+      --tls_guest_exec_depth;
+    }
+    const std::uint32_t prev = active_guest_exec_count_.fetch_sub(1U, std::memory_order_acq_rel);
+    if (prev == 1U && tier1_flush_pending_.load(std::memory_order_acquire) &&
+        !tier1_flushing_in_progress_) {
+      tier1_flushing_in_progress_ = true;
+      trigger_flush = true;
+    }
+  }
+  if (trigger_flush) {
+    {
+      std::unique_lock compile_lock(compile_mutex_);
+      if (active_guest_exec_count_.load(std::memory_order_acquire) == 0U) {
+        FlushTier1CodeCacheLocked();
+      }
+    }
+    {
+      std::unique_lock lock(safe_point_mutex_);
+      tier1_flushing_in_progress_ = false;
+    }
+    safe_point_cv_.notify_all();
+  }
+}
+
+void A64Backend::TryFlushPendingTier1AtSafePoint() noexcept {
+  if (tls_guest_exec_depth != 0U || !tier1_flush_pending_.load(std::memory_order_acquire)) {
+    return;
+  }
+  std::unique_lock compile_lock(compile_mutex_);
+  if (!tier1_flush_pending_.load(std::memory_order_acquire)) {
+    return;
+  }
+  bool claimed_safe_point = false;
+  {
+    std::unique_lock sp_lock(safe_point_mutex_);
+    if (active_guest_exec_count_.load(std::memory_order_acquire) == 0U &&
+        !tier1_flushing_in_progress_) {
+      tier1_flushing_in_progress_ = true;
+      claimed_safe_point = true;
+    }
+  }
+  if (claimed_safe_point) {
+    FlushTier1CodeCacheLocked();
+    {
+      std::unique_lock sp_lock(safe_point_mutex_);
+      tier1_flushing_in_progress_ = false;
+    }
+    safe_point_cv_.notify_all();
+  }
+}
+
+void A64Backend::FlushTier1CodeCacheLocked() noexcept {
+  std::vector<std::pair<std::uintptr_t, std::uintptr_t>> flushed_ranges;
+  memory::ShadowPageTable* shadow = (memory_ != nullptr) ? &memory_->shadow_page_table() : nullptr;
+  (void)code_cache_.FlushTier1Epoch(shadow, &flushed_ranges);
+  for (const auto& [r_begin, r_end] : flushed_ranges) {
+    (void)symbol_table_.InvalidateHostRange(r_begin, r_end);
+  }
+  tier1_flush_pending_.store(false, std::memory_order_release);
+}
+
+bool A64Backend::RotateTier1CodeCacheLiveLocked() noexcept {
+  std::vector<std::pair<std::uintptr_t, std::uintptr_t>> flushed_ranges;
+  memory::ShadowPageTable* shadow = (memory_ != nullptr) ? &memory_->shadow_page_table() : nullptr;
+  if (!code_cache_.RotateLiveTier1Epoch(shadow, &flushed_ranges)) {
     return false;
   }
+  for (const auto& [r_begin, r_end] : flushed_ranges) {
+    (void)symbol_table_.InvalidateHostRange(r_begin, r_end);
+  }
+  return true;
+}
+
+bool A64Backend::Execute(ppc::PPCContext* ctx, std::uint32_t guest_addr) {
+  if (!initialized_ || ctx == nullptr || host_to_guest_thunk_ == nullptr) {
+    return false;
+  }
+  TryFlushPendingTier1AtSafePoint();
   void* host_code = LookupOrCompile(guest_addr);
   if (host_code == nullptr) {
     return false;
   }
-  return ExecuteHostCode(ctx, host_code);
+  PopulateContextRuntimePointers(ctx);
+  struct ScopedGuestExecGuard {
+    A64Backend* self;
+    explicit ScopedGuestExecGuard(A64Backend* b) noexcept : self(b) { self->EnterGuestExecution(); }
+    ~ScopedGuestExecGuard() noexcept { self->LeaveGuestExecution(); }
+  } exec_guard(this);
+  if (code_cache_.LookupCompiledEntry(guest_addr) == nullptr) {
+    host_code = LookupOrCompile(guest_addr);
+    if (host_code == nullptr) {
+      return false;
+    }
+  }
+  ScopedActiveGuestContext guard(ctx, memory_, &code_cache_, nullptr, this,
+                                 &A64Backend::MmioRead32Trampoline,
+                                 &A64Backend::MmioWrite32Trampoline);
+  auto entry = reinterpret_cast<HostToGuestFn>(host_to_guest_thunk_);
+  entry(ctx, host_code);
+  return true;
 }
 
 bool A64Backend::ExecuteHostCode(ppc::PPCContext* ctx, void* host_code) {
@@ -503,6 +670,11 @@ bool A64Backend::ExecuteHostCode(ppc::PPCContext* ctx, void* host_code) {
     return false;
   }
   PopulateContextRuntimePointers(ctx);
+  struct ScopedGuestExecGuard {
+    A64Backend* self;
+    explicit ScopedGuestExecGuard(A64Backend* b) noexcept : self(b) { self->EnterGuestExecution(); }
+    ~ScopedGuestExecGuard() noexcept { self->LeaveGuestExecution(); }
+  } exec_guard(this);
   ScopedActiveGuestContext guard(ctx, memory_, &code_cache_, nullptr, this,
                                  &A64Backend::MmioRead32Trampoline,
                                  &A64Backend::MmioWrite32Trampoline);
@@ -516,6 +688,7 @@ bool A64Backend::ExecuteGuarded(ppc::PPCContext* ctx, std::uint32_t guest_addr,
   if (!initialized_ || ctx == nullptr) {
     return false;
   }
+  TryFlushPendingTier1AtSafePoint();
   void* host_code = LookupOrCompile(guest_addr);
   if (host_code == nullptr) {
     return false;
@@ -531,15 +704,25 @@ bool A64Backend::ExecuteGuarded(ppc::PPCContext* ctx, std::uint32_t guest_addr,
                                  &A64Backend::MmioRead32Trampoline,
                                  &A64Backend::MmioWrite32Trampoline);
 
+  EnterGuestExecution();
+  if (code_cache_.LookupCompiledEntry(guest_addr) == nullptr) {
+    host_code = LookupOrCompile(guest_addr);
+    if (host_code == nullptr) {
+      LeaveGuestExecution();
+      return false;
+    }
+  }
   if (::sigsetjmp(recovery_env, 1) == 0) {
     auto entry = reinterpret_cast<HostToGuestFn>(host_to_guest_thunk_);
     entry(ctx, host_code);
+    LeaveGuestExecution();
     if (out_fault != nullptr) {
       *out_fault = guard.LastFault();
     }
     return true;
   }
 
+  LeaveGuestExecution();
   ppc::PPCFPSCR::WriteHostFpcr(saved_host_fpcr);
   ctx->host_return_lr = saved_host_return_lr;
   if (out_fault != nullptr) {
@@ -639,6 +822,7 @@ A64BackendStats A64Backend::stats() const noexcept {
       .lazy_resolutions = stat_lazy_resolutions_.load(std::memory_order_relaxed),
       .mmio_reads = stat_mmio_reads_.load(std::memory_order_relaxed),
       .mmio_writes = stat_mmio_writes_.load(std::memory_order_relaxed),
+      .tier1_cache_flushes = code_cache_.flush_count(),
   };
 }
 

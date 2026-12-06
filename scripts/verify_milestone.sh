@@ -38,6 +38,7 @@ Modes:
                      -> certify_memory_5cycle.sh --dry-run.
   --full             Full milestone/phase boundary gate (alias: --milestone):
                      check_hygiene.sh -> Debug + Profile + ASan/UBSan builds & ctest
+                     -> TSan host-concurrency gate ([base],[vfs],[apu],[net],[bridge])
                      -> Profile --verify-golden (10/10)
                      -> full parallel lint.sh --include-mm --check-shaders
                      -> package_dmg.sh --dry-run -> run_cua_qa.sh --dry-run
@@ -100,7 +101,7 @@ step() {
 if [[ "${MODE}" == "host-gpu" ]]; then
   step "Host Metal 4.1 Live GPU Unit Tests (Release, XELLO_REQUIRE_GPU=1)"
   echo "[verify] Note: Run --host-gpu solo outside the terminal sandbox so MTLCreateSystemDefaultDevice() is accessible and GPU KPIs have zero CPU contention."
-  echo "[verify] Tip:  For live retail eDRAM A/B bisect, run: xello-cli --stage=playtest --playtest-gpu=metal4 --playtest-ab-tier-a ..."
+  echo "[verify] Tip:  For live retail eDRAM A/B bisect, run: xello-cli --stage=playtest --playtest-gpu=metal4 --audio=auhal --playtest-ab-tier-a ..."
   TEST_BIN="${REPO_ROOT}/build/macos-arm64-release/bin/xello-tests"
   CLI_BIN="${REPO_ROOT}/build/macos-arm64-release/bin/xello-cli"
   if [[ ! -x "${TEST_BIN}" || ! -x "${CLI_BIN}" ]]; then
@@ -169,7 +170,15 @@ if [[ "${MODE}" == "full" ]]; then
   cmake --build --preset macos-arm64-asan
   ctest --preset macos-arm64-asan --output-on-failure
 
-  step "7. Full Parallel Strict Lint (--include-mm --check-shaders)"
+  step "7. ThreadSanitizer Host-Concurrency Gate (macos-arm64-tsan: [base],[vfs],[apu],[net],[bridge])"
+  if [[ ! -f "${REPO_ROOT}/build/macos-arm64-tsan/build.ninja" ]]; then
+    cmake --preset macos-arm64-tsan
+  fi
+  cmake --build --preset macos-arm64-tsan --target xello-tests
+  TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1:handle_segv=0:allow_user_segv_handler=1" \
+    "${REPO_ROOT}/build/macos-arm64-tsan/bin/xello-tests" "[base],[vfs],[apu],[net],[bridge]"
+
+  step "8. Full Parallel Strict Lint (--include-mm --check-shaders)"
   ./scripts/lint.sh --include-mm --check-shaders
 else
   step "5. Changed-File Strict Lint (--changed --include-mm --check-shaders)"
@@ -198,8 +207,8 @@ if [[ "${MODE}" == "full" && ${SKIP_GAMES} -eq 0 && -d "${REPO_ROOT}/games" ]]; 
       fi
       rm -rf "${PLAYTEST_CURRENT_DIR}"
       mkdir -p "${PLAYTEST_CURRENT_DIR}"
-      step "Fresh Playtest Run -> ${PLAYTEST_CURRENT_DIR} (--stage=playtest --smoke)"
-      "${CLI_BIN}" --games-dir ./games --stage playtest --smoke --playtest-out "${PLAYTEST_CURRENT_DIR}"
+      step "Fresh Playtest Run -> ${PLAYTEST_CURRENT_DIR} (--stage=playtest --audio=auhal --smoke)"
+      "${CLI_BIN}" --games-dir ./games --stage playtest --audio=auhal --smoke --playtest-out "${PLAYTEST_CURRENT_DIR}"
       step "Playtest Regression Diff (diff_playtest.py)"
       ./scripts/diff_playtest.py "${BASELINE_PATH}" "${PLAYTEST_CURRENT_DIR}" --fail-on-regression
     fi

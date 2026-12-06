@@ -439,8 +439,11 @@ void ReadGuestOrMmioRawBytes(const ActiveGuestThreadState& state, std::uint32_t 
 
   if (rem > 0U && cur < k_mmio_begin) {
     const auto chunk = static_cast<std::uint32_t>(std::min<std::uint64_t>(rem, k_mmio_begin - cur));
-    const ScopedHostFaultGuard fault_guard(state.ctx);
-    std::memcpy(raw_out + dst_off, vmem + cur, chunk);
+    if (!state.memory->ReadGuardedVirtualBytes(static_cast<std::uint32_t>(cur), raw_out + dst_off,
+                                               chunk)) {
+      const ScopedHostFaultGuard fault_guard(state.ctx);
+      std::memcpy(raw_out + dst_off, vmem + cur, chunk);
+    }
     cur += chunk;
     dst_off += chunk;
     rem -= chunk;
@@ -453,8 +456,12 @@ void ReadGuestOrMmioRawBytes(const ActiveGuestThreadState& state, std::uint32_t 
     rem -= chunk;
   }
   if (rem > 0U) {
-    const ScopedHostFaultGuard fault_guard(state.ctx);
-    std::memcpy(raw_out + dst_off, vmem + cur, rem);
+    if (cur >= memory::physical_mirror_64k_base ||
+        !state.memory->ReadGuardedVirtualBytes(static_cast<std::uint32_t>(cur), raw_out + dst_off,
+                                               rem)) {
+      const ScopedHostFaultGuard fault_guard(state.ctx);
+      std::memcpy(raw_out + dst_off, vmem + cur, rem);
+    }
   }
 }
 
@@ -496,6 +503,10 @@ void WriteGuestOrMmioRawBytes(const ActiveGuestThreadState& state, std::uint32_t
           (void)smc_cb(p << memory::guest_page_shift_4k, smc_ud);
         }
       }
+    }
+    if (addr < memory::physical_mirror_64k_base &&
+        state.memory->WriteGuardedVirtualBytes(static_cast<std::uint32_t>(addr), src, len)) {
+      return;
     }
     const ScopedHostFaultGuard fault_guard(state.ctx);
     std::memcpy(vmem + addr, src, len);
@@ -548,14 +559,21 @@ void WriteGuestOrMmioRawBytes(const ActiveGuestThreadState& state, std::uint32_t
   return static_cast<std::uint32_t>(static_cast<std::int32_t>(s16));
 }
 
+// Forward declaration for off-signal SMC fallback LSE rollback.
+void RollbackFaultingLseInFlight(const ActiveGuestThreadState& state, std::uintptr_t host_pc,
+                                 const void* ucontext_ptr,
+                                 std::uint32_t fallback_guest_addr) noexcept;
+
 // Executed in NORMAL thread context via the MAP_JIT FastmemMmioTrampoline (NEVER on the signal
-// stack!), so acquiring MmioRegistry's shared_lock, touching ActiveMmioScope, and running
-// GPU/APU callbacks are 100% async-signal-safe ([S6-CPU-04]).
+// stack!), so acquiring MmioRegistry's shared_lock, VirtualHeap::mutex_, A64CodeCache mutexes,
+// and running GPU/APU/SMC/PAGE_GUARD callbacks are 100% async-signal-safe ([S6-CPU-04],
+// [P1-MEM-06], [P1-CPU-05]).
 extern "C" void XelloExecuteFastmemMmioTrap(ActiveGuestThreadState* state) noexcept {
   if (state == nullptr) {
     return;
   }
   FastmemMmioTrapContext& trap = state->fastmem_mmio_trap;
+  const FastmemTrapReason reason = trap.reason;
   const FastmemMmioOpKind op = trap.op;
   const std::uint32_t ea = trap.guest_ea;
   const std::uint32_t width = trap.byte_width;
@@ -563,11 +581,78 @@ extern "C" void XelloExecuteFastmemMmioTrap(ActiveGuestThreadState* state) noexc
   const std::uint8_t rt2 = trap.rt2;
   const std::uint8_t wb_rn = trap.wb_rn;
   const std::uint64_t wb_val = trap.writeback_val;
+  const std::uint8_t deliver_guard = trap.deliver_guard_fault;
+  const bool trap_released = (trap.reservation_released != 0U);
+  const int trap_sig = trap.signal_number;
+  const std::uint32_t fault_guest_addr = trap.fault_guest_addr;
+  const std::uintptr_t fault_host_pc = trap.fault_host_pc;
+  const std::uintptr_t fault_host_fp = trap.fault_host_fp;
+  const std::uintptr_t fault_addr = trap.fault_addr;
 
-  // Clear active guard BEFORE invoking device callbacks so nested guest callbacks can cleanly
-  // handle their own fastmem MMIO traps if needed.
+  // Clear active guard BEFORE invoking device/SMC/heap callbacks so nested guest callbacks can
+  // cleanly handle their own fastmem traps if needed.
   trap.active = 0U;
   std::atomic_signal_fence(std::memory_order_release);
+
+  // [P1-CPU-05]: Off-signal SMC write callback execution in normal thread context!
+  if (reason == FastmemTrapReason::kSmcWrite) {
+    SmcFaultHandler smc_cb = g_smc_handler.load(std::memory_order_acquire);
+    void* smc_ud = g_smc_user_data.load(std::memory_order_acquire);
+    const bool handled = (smc_cb != nullptr) && smc_cb(fault_guest_addr, smc_ud);
+    const bool can_recover = state->has_recovery_jmp && state->recovery_jmp != nullptr;
+    state->last_fault = GuestFaultRecord{
+        .signal_number = trap_sig,
+        .kind = GuestFaultKind::kGuestSmcWrite,
+        .host_pc = fault_host_pc,
+        .fault_addr = fault_addr,
+        .guest_addr = fault_guest_addr,
+        .reservation_released = trap_released,
+        .handled = handled || can_recover,
+        .host_fp = fault_host_fp,
+        .nt_status = handled ? 0U : k_status_access_violation,
+    };
+    if (handled) {
+      return;  // Trampoline restores all guest regs & re-executes faulting store at resume_pc!
+    }
+    RollbackFaultingLseInFlight(*state, fault_host_pc, nullptr, ea);
+    if (can_recover) {
+      if (state->ctx != nullptr) {
+        state->ctx->host_fault_guard = 0U;
+      }
+      ::siglongjmp(*state->recovery_jmp, trap_sig != 0 ? trap_sig : SIGSEGV);
+    }
+    // Unguarded execution with an unhandled SMC fault: re-raise outside guest PC so SignalHandler
+    // chains cleanly to the previous/default OS handler instead of re-executing resume_pc forever.
+    ::raise(trap_sig != 0 ? trap_sig : SIGSEGV);
+    return;
+  }
+
+  // [P1-MEM-06]: Off-signal one-shot PAGE_GUARD consumption & STATUS_GUARD_PAGE_VIOLATION!
+  if (reason == FastmemTrapReason::kGuardedHostPage && deliver_guard != 0U) {
+    if (state->memory != nullptr) {
+      (void)state->memory->ConsumeGuardPage(fault_guest_addr);
+    }
+    const bool can_recover = state->has_recovery_jmp && state->recovery_jmp != nullptr;
+    state->last_fault = GuestFaultRecord{
+        .signal_number = trap_sig,
+        .kind = GuestFaultKind::kGuestGuardPage,
+        .host_pc = fault_host_pc,
+        .fault_addr = fault_addr,
+        .guest_addr = fault_guest_addr,
+        .reservation_released = trap_released,
+        .handled = can_recover,
+        .host_fp = fault_host_fp,
+        .nt_status = k_status_guard_page_violation,
+    };
+    if (can_recover) {
+      if (state->ctx != nullptr) {
+        state->ctx->host_fault_guard = 0U;
+      }
+      ::siglongjmp(*state->recovery_jmp, trap_sig != 0 ? trap_sig : SIGBUS);
+    }
+    ::raise(trap_sig != 0 ? trap_sig : SIGBUS);
+    return;
+  }
 
   std::array<std::uint8_t, 32U> raw_buf{};
 
@@ -824,6 +909,310 @@ void EnsureFastmemMmioTrampoline() noexcept {
   });
 }
 
+struct DecodedArm64MemOp {
+  FastmemMmioOpKind op = FastmemMmioOpKind::kNone;
+  std::uint64_t host_ea = 0ULL;
+  std::uint32_t elem_bytes = 0U;
+  std::uint32_t total_bytes = 0U;
+  std::uint8_t rt = 0U;
+  std::uint8_t rt2 = 0U;
+  bool is_store = false;
+  bool is_prefetch = false;
+  bool writeback_rn = false;
+  std::uint32_t base_rn = 0xFFU;
+  std::uint32_t wb_rn = 0xFFU;
+  std::uint64_t writeback_val = 0ULL;
+};
+
+[[nodiscard]] bool DecodeFaultingArm64MemOp(const _STRUCT_ARM_THREAD_STATE64& ss,
+                                            std::uintptr_t host_pc,
+                                            DecodedArm64MemOp* out) noexcept {
+  if (out == nullptr || host_pc == 0U || (host_pc & 3U) != 0U) {
+    return false;
+  }
+  *out = DecodedArm64MemOp{};
+
+  std::uint32_t insn = 0U;
+  std::memcpy(&insn, std::bit_cast<const void*>(host_pc), sizeof(insn));
+
+  if ((insn & 0xFFFFFFE0U) == 0xD50B7420U) {
+    // DC ZVA, Xt (Xenon dcbz128): zeroes `dczid_block_bytes` aligned down to block boundary.
+    out->rt = static_cast<std::uint8_t>(insn & 0x1FU);
+    out->base_rn = out->rt;
+    const std::uint32_t zva_bytes = g_host_dczid_block_bytes.load(std::memory_order_acquire);
+    if (zva_bytes == 0U || !std::has_single_bit(zva_bytes)) {
+      return false;
+    }
+    const std::uint64_t raw_ea = ReadDarwinGpr64(ss, out->rt, /*sp_for_31=*/false);
+    out->host_ea = raw_ea & ~static_cast<std::uint64_t>(zva_bytes - 1U);
+    out->op = FastmemMmioOpKind::kDcZva;
+    out->elem_bytes = zva_bytes;
+    out->total_bytes = zva_bytes;
+    out->is_store = true;
+    return true;
+  }
+
+  if ((insn & 0x38000000U) == 0x28000000U && (((insn >> 23U) & 7U) <= 3U)) {
+    // Load/Store Register Pair (LDP / STP / LDNP / STNP — incl. STP XZR, XZR for dcbz fallback).
+    const std::uint32_t opc = (insn >> 30U) & 3U;
+    const bool is_simd_fp = ((insn >> 26U) & 1U) != 0U;
+    const std::uint32_t pair_mode = (insn >> 23U) & 7U;
+    const bool is_load = ((insn >> 22U) & 1U) != 0U;
+    const std::uint32_t imm7 = (insn >> 15U) & 0x7FU;
+    out->rt2 = static_cast<std::uint8_t>((insn >> 10U) & 0x1FU);
+    const std::uint32_t rn = (insn >> 5U) & 0x1FU;
+    out->base_rn = rn;
+    out->rt = static_cast<std::uint8_t>(insn & 0x1FU);
+
+    if (opc == 3U) {
+      return false;
+    }
+    std::uint32_t scale = 0U;
+    if (is_simd_fp) {
+      scale = 2U + opc;  // 2=S(4B), 3=D(8B), 4=Q(16B)
+      out->op = is_load ? FastmemMmioOpKind::kSimdPairLoad : FastmemMmioOpKind::kSimdPairStore;
+    } else {
+      if (opc == 1U) {
+        if (!is_load) {
+          return false;  // STGP (MTE) not supported
+        }
+        scale = 2U;  // LDPSW (signed 32 -> 64)
+        out->op = FastmemMmioOpKind::kGprPairLoadSigned;
+      } else {
+        scale = (opc == 2U) ? 3U : 2U;
+        out->op = is_load ? FastmemMmioOpKind::kGprPairLoad : FastmemMmioOpKind::kGprPairStore;
+      }
+    }
+    const std::uint64_t base_val = ReadDarwinGpr64(ss, rn, /*sp_for_31=*/true);
+    const std::uint64_t simm7_u64 = (static_cast<std::uint64_t>(imm7) ^ 0x40ULL) - 0x40ULL;
+    const std::uint64_t next_base = base_val + (simm7_u64 << scale);
+    out->host_ea = (pair_mode == 1U) ? base_val : next_base;
+    if (pair_mode == 1U || pair_mode == 3U) {
+      out->writeback_rn = true;
+      out->wb_rn = rn;
+      out->writeback_val = next_base;
+    }
+    // [S7-CPU-03]: Suppress GPR writeback on LDP/LDPSW when wb_rn aliases rt or rt2.
+    if (out->writeback_rn && !is_simd_fp && is_load &&
+        (out->wb_rn == out->rt || out->wb_rn == out->rt2)) {
+      out->writeback_rn = false;
+    }
+    out->elem_bytes = 1U << scale;
+    out->total_bytes = out->elem_bytes * 2U;
+    out->is_store = !is_load;
+    return true;
+  }
+
+  // Single-register Load/Store (register offset, scaled imm12, unscaled/pre/post imm9).
+  const std::uint32_t size_bits = (insn >> 30U) & 3U;
+  const bool is_simd_fp = ((insn >> 26U) & 1U) != 0U;
+  const std::uint32_t opc = (insn >> 22U) & 3U;
+  const std::uint32_t rn = (insn >> 5U) & 0x1FU;
+  out->base_rn = rn;
+  out->rt = static_cast<std::uint8_t>(insn & 0x1FU);
+
+  std::uint32_t scale = size_bits;
+  if (is_simd_fp) {
+    if (opc >= 2U && size_bits != 0U) {
+      return false;
+    }
+    scale = ((opc & 2U) << 1U) | size_bits;  // 0..4 -> 1, 2, 4, 8, 16 bytes
+  } else {
+    if (opc == 3U && size_bits >= 2U) {
+      return false;
+    }
+  }
+
+  const std::uint64_t base_val = ReadDarwinGpr64(ss, rn, /*sp_for_31=*/true);
+  if ((insn & 0x3B200C00U) == 0x38200800U) {
+    const std::uint32_t rm = (insn >> 16U) & 0x1FU;
+    const std::uint32_t option = (insn >> 13U) & 7U;
+    const std::uint32_t s_bit = (insn >> 12U) & 1U;
+    const std::uint32_t shift = (s_bit != 0U) ? scale : 0U;
+    const std::uint64_t rm_val = ReadDarwinGpr64(ss, rm, /*sp_for_31=*/false);
+    std::uint64_t ext_off = 0ULL;
+    switch (option) {
+      case 0b010U:  // UXTW
+        ext_off = static_cast<std::uint64_t>(static_cast<std::uint32_t>(rm_val)) << shift;
+        break;
+      case 0b011U:  // LSL / UXTX
+        ext_off = rm_val << shift;
+        break;
+      case 0b110U:  // SXTW
+        ext_off =
+            static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(rm_val)))
+            << shift;
+        break;
+      case 0b111U:  // SXTX
+        ext_off = rm_val << shift;
+        break;
+      default:
+        return false;
+    }
+    out->host_ea = base_val + ext_off;
+  } else if ((insn & 0x3B000000U) == 0x39000000U) {
+    const std::uint64_t imm12 = (insn >> 10U) & 0xFFFU;
+    out->host_ea = base_val + (imm12 << scale);
+  } else if ((insn & 0x3B200000U) == 0x38000000U) {
+    const std::uint32_t idx_mode = (insn >> 10U) & 3U;
+    if (idx_mode == 2U) {
+      return false;  // LDTR/STTR unprivileged
+    }
+    const std::uint64_t imm9 = (insn >> 12U) & 0x1FFU;
+    const std::uint64_t simm9_u64 = (imm9 ^ 0x100ULL) - 0x100ULL;
+    const std::uint64_t next_base = base_val + simm9_u64;
+    out->host_ea = (idx_mode == 1U) ? base_val : next_base;
+    if (idx_mode == 1U || idx_mode == 3U) {
+      out->writeback_rn = true;
+      out->wb_rn = rn;
+      out->writeback_val = next_base;
+    }
+  } else {
+    return false;
+  }
+
+  // PRFM prefetch: architectural no-op.
+  if (!is_simd_fp && opc == 2U && size_bits == 3U) {
+    out->is_prefetch = true;
+    out->elem_bytes = 8U;
+    out->total_bytes = 8U;
+    return true;
+  }
+
+  out->elem_bytes = 1U << scale;
+  out->total_bytes = out->elem_bytes;
+  if (is_simd_fp) {
+    const bool is_load = (opc & 1U) != 0U;
+    out->op = is_load ? FastmemMmioOpKind::kSimdLoad : FastmemMmioOpKind::kSimdStore;
+    out->is_store = !is_load;
+  } else if (opc == 0U) {
+    out->op = FastmemMmioOpKind::kGprStore;
+    out->is_store = true;
+  } else if (opc == 1U) {
+    out->op = FastmemMmioOpKind::kGprLoadUnsigned;
+    out->is_store = false;
+  } else if (opc == 2U) {
+    out->op = FastmemMmioOpKind::kGprLoadSigned64;
+    out->is_store = false;
+  } else {
+    out->op = FastmemMmioOpKind::kGprLoadSigned32;
+    out->is_store = false;
+  }
+
+  if (out->writeback_rn && !is_simd_fp && opc != 0U && out->wb_rn == out->rt) {
+    out->writeback_rn = false;
+  }
+  return true;
+}
+
+[[nodiscard]] std::uint8_t ComputeTrampolineJumpReg(const ActiveGuestThreadState& state,
+                                                    const _STRUCT_ARM_THREAD_STATE64& ss,
+                                                    std::uintptr_t host_pc,
+                                                    const DecodedArm64MemOp* decoded) noexcept {
+  const std::uint64_t host_sp = ReadDarwinGpr64(ss, 31U, /*sp_for_31=*/true);
+  const std::uint64_t host_fp = ReadDarwinGpr64(ss, 29U, /*sp_for_31=*/false);
+  const std::uint64_t cur_lr = ReadDarwinGpr64(ss, 30U, /*sp_for_31=*/false);
+  constexpr std::uint64_t k_max_frame_delta = 1024ULL * 1024ULL;
+  bool x30_is_dead = false;
+  if (host_sp != 0ULL && (host_sp & 0xFULL) == 0ULL && host_fp != 0ULL &&
+      (host_fp & 0xFULL) == 0ULL && host_sp <= host_fp &&
+      (host_fp - host_sp) <= k_max_frame_delta) {
+    std::uintptr_t saved_lr = 0U;
+    std::memcpy(&saved_lr, std::bit_cast<const void*>(static_cast<std::uintptr_t>(host_fp + 8ULL)),
+                sizeof(saved_lr));
+    x30_is_dead =
+        (static_cast<std::uint64_t>(saved_lr) == cur_lr) ||
+        A64ExceptionHandler::IsGuestCodePc(state.code_cache, saved_lr) ||
+        A64ExceptionHandler::IsGuestCodePc(state.code_cache, static_cast<std::uintptr_t>(cur_lr));
+  }
+  if (x30_is_dead) {
+    return 0U;  // x30
+  }
+  if (decoded != nullptr) {
+    const bool x16_live = (decoded->base_rn == 16U) ||
+                          (!decoded->is_store &&
+                           (decoded->op == FastmemMmioOpKind::kGprLoadUnsigned ||
+                            decoded->op == FastmemMmioOpKind::kGprLoadSigned64 ||
+                            decoded->op == FastmemMmioOpKind::kGprLoadSigned32) &&
+                           decoded->rt == 16U) ||
+                          (!decoded->is_store &&
+                           (decoded->op == FastmemMmioOpKind::kGprPairLoad ||
+                            decoded->op == FastmemMmioOpKind::kGprPairLoadSigned) &&
+                           (decoded->rt == 16U || decoded->rt2 == 16U)) ||
+                          (decoded->writeback_rn && decoded->wb_rn == 16U);
+    return x16_live ? 2U : 1U;
+  }
+  if (host_pc != 0U && (host_pc & 3U) == 0U) {
+    std::uint32_t insn = 0U;
+    std::memcpy(&insn, std::bit_cast<const void*>(host_pc), sizeof(insn));
+    const std::uint32_t rt = insn & 0x1FU;
+    const std::uint32_t rn = (insn >> 5U) & 0x1FU;
+    const std::uint32_t rt2 = (insn >> 10U) & 0x1FU;
+    const std::uint32_t rm = (insn >> 16U) & 0x1FU;
+    if (rt == 16U || rn == 16U || rt2 == 16U || rm == 16U) {
+      return 2U;
+    }
+  }
+  return 1U;
+}
+
+void RedirectUcontextToFastmemTrampoline(
+    ActiveGuestThreadState& state, _STRUCT_ARM_THREAD_STATE64& ss,
+    const _STRUCT_ARM_NEON_STATE64& ns, void* trampoline, std::uint64_t resume_pc,
+    std::uint8_t jump_reg, FastmemTrapReason reason, FastmemMmioOpKind op, std::uint32_t guest_ea,
+    std::uint32_t elem_bytes, std::uint8_t rt, std::uint8_t rt2, bool writeback_rn,
+    std::uint32_t wb_rn, std::uint64_t writeback_val, bool deliver_guard_fault, int sig,
+    std::uintptr_t fault_host_pc, std::uintptr_t fault_host_fp, std::uintptr_t fault_addr,
+    std::uint32_t fault_guest_addr, bool released) noexcept {
+  FastmemMmioTrapContext& trap = state.fastmem_mmio_trap;
+  const std::uint64_t host_fp = ReadDarwinGpr64(ss, 29U, /*sp_for_31=*/false);
+  for (std::uint32_t r = 0U; r <= 28U; ++r) {
+    trap.gpr[r] = (r == 18U) ? 0ULL : ss.__x[r];
+  }
+  trap.gpr[29] = host_fp;
+  trap.gpr[30] = ReadDarwinGpr64(ss, 30U, /*sp_for_31=*/false);
+  trap.gpr[31] = 0ULL;
+  std::memcpy(trap.vec.data(), ns.__v, sizeof(trap.vec));
+  trap.resume_pc = resume_pc;
+  trap.cpsr_nzcv = static_cast<std::uint64_t>(ss.__cpsr & 0xF0000000U);
+  trap.saved_fpcr = static_cast<std::uint64_t>(ns.__fpcr);
+  trap.saved_fpsr = static_cast<std::uint64_t>(ns.__fpsr);
+  trap.guest_ea = guest_ea;
+  trap.byte_width = elem_bytes;
+  trap.op = op;
+  trap.rt = rt;
+  trap.rt2 = rt2;
+  trap.wb_rn = (writeback_rn && wb_rn < 31U) ? static_cast<std::uint8_t>(wb_rn) : 0xFFU;
+  trap.writeback_val = writeback_val;
+  trap.jump_reg = jump_reg;
+  trap.reason = reason;
+  trap.reservation_released = released ? 1U : 0U;
+  trap.deliver_guard_fault = deliver_guard_fault ? 1U : 0U;
+  trap.signal_number = sig;
+  trap.fault_guest_addr = fault_guest_addr;
+  trap.fault_host_pc = fault_host_pc;
+  trap.fault_host_fp = fault_host_fp;
+  trap.fault_addr = fault_addr;
+  trap.active = 1U;
+  std::atomic_signal_fence(std::memory_order_release);
+
+  // If writeback targeted SP (r31), update SP in ucontext directly before trampoline entry.
+  if (writeback_rn && wb_rn == 31U) {
+    WriteDarwinGpr64(ss, 31U, writeback_val, /*sp_for_31=*/true);
+  }
+
+  // Redirect execution out of signal context into MAP_JIT FastmemMmioTrampoline!
+  ss.__x[0] = reinterpret_cast<std::uintptr_t>(&state);
+  ss.__x[1] = reinterpret_cast<std::uintptr_t>(&trap);
+  AdvanceDarwinPc(ss, reinterpret_cast<std::uintptr_t>(trampoline));
+}
+
+[[nodiscard]] bool IsPermanentProtectZeroPage(const memory::Memory* mem, std::uint32_t page_4k,
+                                              memory::ShadowPageEntry entry) noexcept {
+  return mem != nullptr && page_4k == 0U && entry.IsGuard() &&
+         entry.Access() == memory::PageAccess::kNoAccess && mem->Config().protect_zero;
+}
+
 // Async-signal-safe fastmem MMIO trap decoder ([S6-CPU-04]):
 // Runs inside SignalHandler with ZERO host locks, ZERO C++ thread_local (_tlv_get_addr), ZERO
 // allocations, and ZERO device callbacks! Decodes the faulting ARM64 load/store/LDP/STP/DC ZVA
@@ -845,199 +1234,34 @@ void EnsureFastmemMmioTrampoline() noexcept {
     return false;
   }
   _STRUCT_ARM_THREAD_STATE64& ss = uc->uc_mcontext->__ss;
-  _STRUCT_ARM_NEON_STATE64& ns = uc->uc_mcontext->__ns;
+  const _STRUCT_ARM_NEON_STATE64& ns = uc->uc_mcontext->__ns;
 
-  std::uint32_t insn = 0U;
-  std::memcpy(&insn, std::bit_cast<const void*>(host_pc), sizeof(insn));
-
-  FastmemMmioOpKind op = FastmemMmioOpKind::kNone;
-  std::uint64_t host_ea = 0ULL;
-  std::uint32_t elem_bytes = 0U;
-  std::uint32_t total_bytes = 0U;
-  std::uint8_t rt = 0U;
-  std::uint8_t rt2 = 0U;
-  bool is_store = false;
-  bool writeback_rn = false;
-  std::uint32_t base_rn = 0xFFU;
-  std::uint32_t wb_rn = 0xFFU;
-  std::uint64_t writeback_val = 0ULL;
-
-  if ((insn & 0xFFFFFFE0U) == 0xD50B7420U) {
-    // DC ZVA, Xt (Xenon dcbz128): zeroes `dczid_block_bytes` aligned down to block boundary.
-    rt = static_cast<std::uint8_t>(insn & 0x1FU);
-    base_rn = rt;
-    const std::uint32_t zva_bytes = g_host_dczid_block_bytes.load(std::memory_order_acquire);
-    if (zva_bytes == 0U || !std::has_single_bit(zva_bytes)) {
-      return false;
-    }
-    const std::uint64_t raw_ea = ReadDarwinGpr64(ss, rt, /*sp_for_31=*/false);
-    host_ea = raw_ea & ~static_cast<std::uint64_t>(zva_bytes - 1U);
-    op = FastmemMmioOpKind::kDcZva;
-    elem_bytes = zva_bytes;
-    total_bytes = zva_bytes;
-    is_store = true;
-  } else if ((insn & 0x38000000U) == 0x28000000U && (((insn >> 23U) & 7U) <= 3U)) {
-    // Load/Store Register Pair (LDP / STP / LDNP / STNP — incl. STP XZR, XZR for dcbz fallback).
-    const std::uint32_t opc = (insn >> 30U) & 3U;
-    const bool is_simd_fp = ((insn >> 26U) & 1U) != 0U;
-    const std::uint32_t pair_mode = (insn >> 23U) & 7U;
-    const bool is_load = ((insn >> 22U) & 1U) != 0U;
-    const std::uint32_t imm7 = (insn >> 15U) & 0x7FU;
-    rt2 = static_cast<std::uint8_t>((insn >> 10U) & 0x1FU);
-    const std::uint32_t rn = (insn >> 5U) & 0x1FU;
-    base_rn = rn;
-    rt = static_cast<std::uint8_t>(insn & 0x1FU);
-
-    if (opc == 3U) {
-      return false;
-    }
-    std::uint32_t scale = 0U;
-    if (is_simd_fp) {
-      scale = 2U + opc;  // 2=S(4B), 3=D(8B), 4=Q(16B)
-      op = is_load ? FastmemMmioOpKind::kSimdPairLoad : FastmemMmioOpKind::kSimdPairStore;
-    } else {
-      if (opc == 1U) {
-        if (!is_load) {
-          return false;  // STGP (MTE) not supported
-        }
-        scale = 2U;  // LDPSW (signed 32 -> 64)
-        op = FastmemMmioOpKind::kGprPairLoadSigned;
-      } else {
-        scale = (opc == 2U) ? 3U : 2U;
-        op = is_load ? FastmemMmioOpKind::kGprPairLoad : FastmemMmioOpKind::kGprPairStore;
-      }
-    }
-    const std::uint64_t base_val = ReadDarwinGpr64(ss, rn, /*sp_for_31=*/true);
-    const std::uint64_t simm7_u64 = (static_cast<std::uint64_t>(imm7) ^ 0x40ULL) - 0x40ULL;
-    const std::uint64_t next_base = base_val + (simm7_u64 << scale);
-    host_ea = (pair_mode == 1U) ? base_val : next_base;
-    if (pair_mode == 1U || pair_mode == 3U) {
-      writeback_rn = true;
-      wb_rn = rn;
-      writeback_val = next_base;
-    }
-    // [S7-CPU-03]: Suppress GPR writeback on LDP/LDPSW when wb_rn aliases rt or rt2.
-    if (writeback_rn && !is_simd_fp && is_load && (wb_rn == rt || wb_rn == rt2)) {
-      writeback_rn = false;
-    }
-    elem_bytes = 1U << scale;
-    total_bytes = elem_bytes * 2U;
-    is_store = !is_load;
-  } else {
-    // Single-register Load/Store (register offset, scaled imm12, unscaled/pre/post imm9).
-    const std::uint32_t size_bits = (insn >> 30U) & 3U;
-    const bool is_simd_fp = ((insn >> 26U) & 1U) != 0U;
-    const std::uint32_t opc = (insn >> 22U) & 3U;
-    const std::uint32_t rn = (insn >> 5U) & 0x1FU;
-    base_rn = rn;
-    rt = static_cast<std::uint8_t>(insn & 0x1FU);
-
-    std::uint32_t scale = size_bits;
-    if (is_simd_fp) {
-      if (opc >= 2U && size_bits != 0U) {
-        return false;
-      }
-      scale = ((opc & 2U) << 1U) | size_bits;  // 0..4 -> 1, 2, 4, 8, 16 bytes
-    } else {
-      if (opc == 3U && size_bits >= 2U) {
-        return false;
-      }
-    }
-
-    const std::uint64_t base_val = ReadDarwinGpr64(ss, rn, /*sp_for_31=*/true);
-    if ((insn & 0x3B200C00U) == 0x38200800U) {
-      const std::uint32_t rm = (insn >> 16U) & 0x1FU;
-      const std::uint32_t option = (insn >> 13U) & 7U;
-      const std::uint32_t s_bit = (insn >> 12U) & 1U;
-      const std::uint32_t shift = (s_bit != 0U) ? scale : 0U;
-      const std::uint64_t rm_val = ReadDarwinGpr64(ss, rm, /*sp_for_31=*/false);
-      std::uint64_t ext_off = 0ULL;
-      switch (option) {
-        case 0b010U:  // UXTW
-          ext_off = static_cast<std::uint64_t>(static_cast<std::uint32_t>(rm_val)) << shift;
-          break;
-        case 0b011U:  // LSL / UXTX
-          ext_off = rm_val << shift;
-          break;
-        case 0b110U:  // SXTW
-          ext_off = static_cast<std::uint64_t>(
-                        static_cast<std::int64_t>(static_cast<std::int32_t>(rm_val)))
-                    << shift;
-          break;
-        case 0b111U:  // SXTX
-          ext_off = rm_val << shift;
-          break;
-        default:
-          return false;
-      }
-      host_ea = base_val + ext_off;
-    } else if ((insn & 0x3B000000U) == 0x39000000U) {
-      const std::uint64_t imm12 = (insn >> 10U) & 0xFFFU;
-      host_ea = base_val + (imm12 << scale);
-    } else if ((insn & 0x3B200000U) == 0x38000000U) {
-      const std::uint32_t idx_mode = (insn >> 10U) & 3U;
-      if (idx_mode == 2U) {
-        return false;  // LDTR/STTR unprivileged
-      }
-      const std::uint64_t imm9 = (insn >> 12U) & 0x1FFU;
-      const std::uint64_t simm9_u64 = (imm9 ^ 0x100ULL) - 0x100ULL;
-      const std::uint64_t next_base = base_val + simm9_u64;
-      host_ea = (idx_mode == 1U) ? base_val : next_base;
-      if (idx_mode == 1U || idx_mode == 3U) {
-        writeback_rn = true;
-        wb_rn = rn;
-        writeback_val = next_base;
-      }
-    } else {
-      return false;
-    }
-
-    // PRFM prefetch touching MMIO window: architectural no-op, advance PC += 4 immediately.
-    if (!is_simd_fp && opc == 2U && size_bits == 3U) {
-      std::uint32_t prfm_ea = 0U;
-      if (!TryTranslateFaultAddress(state.memory, static_cast<std::uintptr_t>(host_ea), &prfm_ea) ||
-          !memory::Memory::IsMmioWindowAddress(prfm_ea)) {
-        return false;
-      }
-      AdvanceDarwinPc(ss, host_pc + 4U);
-      return true;
-    }
-
-    elem_bytes = 1U << scale;
-    total_bytes = elem_bytes;
-    if (is_simd_fp) {
-      const bool is_load = (opc & 1U) != 0U;
-      op = is_load ? FastmemMmioOpKind::kSimdLoad : FastmemMmioOpKind::kSimdStore;
-      is_store = !is_load;
-    } else if (opc == 0U) {
-      op = FastmemMmioOpKind::kGprStore;
-      is_store = true;
-    } else if (opc == 1U) {
-      op = FastmemMmioOpKind::kGprLoadUnsigned;
-      is_store = false;
-    } else if (opc == 2U) {
-      op = FastmemMmioOpKind::kGprLoadSigned64;
-      is_store = false;
-    } else {
-      op = FastmemMmioOpKind::kGprLoadSigned32;
-      is_store = false;
-    }
-
-    if (writeback_rn && !is_simd_fp && opc != 0U && wb_rn == rt) {
-      writeback_rn = false;
-    }
+  DecodedArm64MemOp decoded{};
+  if (!DecodeFaultingArm64MemOp(ss, host_pc, &decoded)) {
+    return false;
   }
 
   std::uint32_t ea_guest_addr = 0U;
-  if (!TryTranslateFaultAddress(state.memory, static_cast<std::uintptr_t>(host_ea),
-                                &ea_guest_addr) ||
-      !memory::Memory::OverlapsMmioWindow(ea_guest_addr, total_bytes)) {
+  if (!TryTranslateFaultAddress(state.memory, static_cast<std::uintptr_t>(decoded.host_ea),
+                                &ea_guest_addr)) {
+    return false;
+  }
+
+  if (decoded.is_prefetch) {
+    if (!memory::Memory::IsMmioWindowAddress(ea_guest_addr)) {
+      return false;
+    }
+    AdvanceDarwinPc(ss, host_pc + 4U);
+    return true;
+  }
+
+  if (!memory::Memory::OverlapsMmioWindow(ea_guest_addr, decoded.total_bytes)) {
     return false;
   }
 
   // Verify any non-MMIO pages straddled by [ea_guest_addr, ea_guest_addr + total_bytes) (e.g.
   // 0x7EFFFFFE or 0x7FFFFFFE) have valid read/write permissions in ShadowPageTable (lock-free!).
-  const std::uint64_t ea_end = static_cast<std::uint64_t>(ea_guest_addr) + total_bytes;
+  const std::uint64_t ea_end = static_cast<std::uint64_t>(ea_guest_addr) + decoded.total_bytes;
   if (ea_end > 0x1'0000'0000ULL) {
     return false;
   }
@@ -1052,86 +1276,180 @@ void EnsureFastmemMmioTrampoline() noexcept {
       continue;
     }
     const memory::ShadowPageEntry entry = state.memory->shadow_page_table().Load(p);
-    if (is_store ? !entry.IsWritable() : !entry.IsReadable()) {
+    if (entry.IsGuard() || (decoded.is_store ? !entry.IsWritable() : !entry.IsReadable())) {
       return false;
     }
   }
 
   // [S7-CPU-03]: Enforce ARM64 16-byte SP alignment before updating SP on writeback!
-  if (writeback_rn && wb_rn == 31U && (writeback_val & 0xFULL) != 0ULL) {
+  if (decoded.writeback_rn && decoded.wb_rn == 31U && (decoded.writeback_val & 0xFULL) != 0ULL) {
     return false;
   }
 
-  // [S7-CPU-03]: Determine trampoline jump register: compiled Tier-1/Tier-2 function bodies always
-  // establish a 16-byte aligned Darwin frame (host_sp <= host_fp && (host_fp - host_sp) <= 1 MiB)
-  // saving x29/x30 at [host_fp + 0..15], so x30 is 100% dead (ret x30 NEVER clobbers x16/x17!),
-  // regardless of whether saved_lr points into HostToGuestThunk, another guest function, or direct
-  // C++ entry (where saved_lr == current x30 before the first bl, or current x30 is guest code
-  // after any bl). Raw hand-assembled leaf stubs without a prologue preserve x30 via x16/x17.
-  const std::uint64_t host_sp = ReadDarwinGpr64(ss, 31U, /*sp_for_31=*/true);
-  const std::uint64_t host_fp = ReadDarwinGpr64(ss, 29U, /*sp_for_31=*/false);
-  const std::uint64_t cur_lr = ReadDarwinGpr64(ss, 30U, /*sp_for_31=*/false);
-  constexpr std::uint64_t k_max_frame_delta = 1024ULL * 1024ULL;
-  bool x30_is_dead = false;
-  if (host_sp != 0ULL && (host_sp & 0xFULL) == 0ULL && host_fp != 0ULL &&
-      (host_fp & 0xFULL) == 0ULL && host_sp <= host_fp &&
-      (host_fp - host_sp) <= k_max_frame_delta) {
-    std::uintptr_t saved_lr = 0U;
-    std::memcpy(&saved_lr, std::bit_cast<const void*>(static_cast<std::uintptr_t>(host_fp + 8ULL)),
-                sizeof(saved_lr));
-    x30_is_dead =
-        (static_cast<std::uint64_t>(saved_lr) == cur_lr) ||
-        A64ExceptionHandler::IsGuestCodePc(state.code_cache, saved_lr) ||
-        A64ExceptionHandler::IsGuestCodePc(state.code_cache, static_cast<std::uintptr_t>(cur_lr));
+  const std::uint8_t jump_reg = ComputeTrampolineJumpReg(state, ss, host_pc, &decoded);
+  RedirectUcontextToFastmemTrampoline(
+      state, ss, ns, trampoline, static_cast<std::uint64_t>(host_pc) + 4ULL, jump_reg,
+      FastmemTrapReason::kMmio, decoded.op, ea_guest_addr, decoded.elem_bytes, decoded.rt,
+      decoded.rt2, decoded.writeback_rn, decoded.wb_rn, decoded.writeback_val,
+      /*deliver_guard_fault=*/false, 0, host_pc, 0U, 0U, ea_guest_addr, /*released=*/false);
+  return true;
+}
+
+// [P1-MEM-06]: Redirects one-shot PAGE_GUARD faults off-signal through FastmemMmioTrampoline so
+// ConsumeGuardPage (clearing the guard bit + mach_vm_protect sync) runs strictly in normal thread
+// context before delivering STATUS_GUARD_PAGE_VIOLATION.
+[[nodiscard]] bool TryPrepareOffSignalGuardFaultTrap(ActiveGuestThreadState& state, int sig,
+                                                     std::uintptr_t host_pc, std::uintptr_t host_fp,
+                                                     std::uintptr_t fault_addr,
+                                                     std::uint32_t guest_addr, bool released,
+                                                     void* ucontext_ptr) noexcept {
+  if (ucontext_ptr == nullptr || host_pc == 0U || (host_pc & 3U) != 0U || state.memory == nullptr ||
+      state.fastmem_mmio_trap.active != 0U) {
+    return false;
   }
-  std::uint8_t jump_reg = 0U;  // x30
-  if (!x30_is_dead) {
-    const bool x16_live =
-        (base_rn == 16U) ||
-        (!is_store &&
-         (op == FastmemMmioOpKind::kGprLoadUnsigned || op == FastmemMmioOpKind::kGprLoadSigned64 ||
-          op == FastmemMmioOpKind::kGprLoadSigned32) &&
-         rt == 16U) ||
-        (!is_store &&
-         (op == FastmemMmioOpKind::kGprPairLoad || op == FastmemMmioOpKind::kGprPairLoadSigned) &&
-         (rt == 16U || rt2 == 16U)) ||
-        (writeback_rn && wb_rn == 16U);
-    jump_reg = x16_live ? 2U : 1U;
+  void* const trampoline = g_fastmem_mmio_trampoline.load(std::memory_order_acquire);
+  if (trampoline == nullptr) {
+    return false;
+  }
+  auto* uc = static_cast<ucontext_t*>(ucontext_ptr);
+  if (uc->uc_mcontext == nullptr) {
+    return false;
+  }
+  _STRUCT_ARM_THREAD_STATE64& ss = uc->uc_mcontext->__ss;
+  const _STRUCT_ARM_NEON_STATE64& ns = uc->uc_mcontext->__ns;
+  RedirectUcontextToFastmemTrampoline(
+      state, ss, ns, trampoline, static_cast<std::uint64_t>(host_pc), /*jump_reg=*/0U,
+      FastmemTrapReason::kGuardedHostPage, FastmemMmioOpKind::kNone, guest_addr, 0U, 0U, 0U,
+      /*writeback_rn=*/false, 0xFFU, 0ULL, /*deliver_guard_fault=*/true, sig, host_pc, host_fp,
+      fault_addr, guest_addr, released);
+  return true;
+}
+
+// [P1-MEM-06]: Transparently services valid sibling 4 KiB sub-page accesses inside a 16 KiB host
+// page restricted to VM_PROT_NONE by a guarded 4 KiB sub-page (or delivers one-shot PAGE_GUARD if
+// a straddling access crosses into the guarded 4 KiB sub-page).
+[[nodiscard]] bool TryPrepareFastmemGuardedSiblingTrap(
+    ActiveGuestThreadState& state, int sig, std::uintptr_t host_pc, std::uintptr_t host_fp,
+    std::uintptr_t fault_addr, bool released, bool can_recover, void* ucontext_ptr) noexcept {
+  if (ucontext_ptr == nullptr || host_pc == 0U || (host_pc & 3U) != 0U || state.memory == nullptr ||
+      state.memory->virtual_membase() == nullptr || state.fastmem_mmio_trap.active != 0U) {
+    return false;
+  }
+  void* const trampoline = g_fastmem_mmio_trampoline.load(std::memory_order_acquire);
+  if (trampoline == nullptr) {
+    return false;
+  }
+  auto* uc = static_cast<ucontext_t*>(ucontext_ptr);
+  if (uc->uc_mcontext == nullptr) {
+    return false;
+  }
+  _STRUCT_ARM_THREAD_STATE64& ss = uc->uc_mcontext->__ss;
+  const _STRUCT_ARM_NEON_STATE64& ns = uc->uc_mcontext->__ns;
+
+  DecodedArm64MemOp decoded{};
+  if (!DecodeFaultingArm64MemOp(ss, host_pc, &decoded)) {
+    return false;
   }
 
-  // Populate FastmemMmioTrapContext strictly from Darwin ucontext (0 locks, 0 callbacks!).
-  FastmemMmioTrapContext& trap = state.fastmem_mmio_trap;
-  for (std::uint32_t r = 0U; r <= 28U; ++r) {
-    trap.gpr[r] = (r == 18U) ? 0ULL : ss.__x[r];
-  }
-  trap.gpr[29] = host_fp;
-  trap.gpr[30] = ReadDarwinGpr64(ss, 30U, /*sp_for_31=*/false);
-  trap.gpr[31] = 0ULL;
-  std::memcpy(trap.vec.data(), ns.__v, sizeof(trap.vec));
-  trap.resume_pc = static_cast<std::uint64_t>(host_pc) + 4ULL;
-  trap.cpsr_nzcv = static_cast<std::uint64_t>(ss.__cpsr & 0xF0000000U);
-  trap.saved_fpcr = static_cast<std::uint64_t>(ns.__fpcr);
-  trap.saved_fpsr = static_cast<std::uint64_t>(ns.__fpsr);
-  trap.guest_ea = ea_guest_addr;
-  trap.byte_width = elem_bytes;
-  trap.op = op;
-  trap.rt = rt;
-  trap.rt2 = rt2;
-  trap.wb_rn = (writeback_rn && wb_rn < 31U) ? static_cast<std::uint8_t>(wb_rn) : 0xFFU;
-  trap.writeback_val = writeback_val;
-  trap.jump_reg = jump_reg;
-  trap.active = 1U;
-  std::atomic_signal_fence(std::memory_order_release);
-
-  // If writeback targeted SP (r31), update SP in ucontext directly before trampoline entry.
-  if (writeback_rn && wb_rn == 31U) {
-    WriteDarwinGpr64(ss, 31U, writeback_val, /*sp_for_31=*/true);
+  std::uint32_t ea_guest_addr = 0U;
+  if (!TryTranslateFaultAddress(state.memory, static_cast<std::uintptr_t>(decoded.host_ea),
+                                &ea_guest_addr)) {
+    return false;
   }
 
-  // Redirect execution out of signal context into MAP_JIT FastmemMmioTrampoline!
-  ss.__x[0] = reinterpret_cast<std::uintptr_t>(&state);
-  ss.__x[1] = reinterpret_cast<std::uintptr_t>(&trap);
-  AdvanceDarwinPc(ss, reinterpret_cast<std::uintptr_t>(trampoline));
+  if (decoded.is_prefetch) {
+    AdvanceDarwinPc(ss, host_pc + 4U);
+    return true;
+  }
+
+  const std::uint64_t ea_end = static_cast<std::uint64_t>(ea_guest_addr) + decoded.total_bytes;
+  if (ea_end > 0x1'0000'0000ULL) {
+    return false;
+  }
+  const std::uint32_t first_page = ea_guest_addr >> memory::guest_page_shift_4k;
+  const auto last_page = static_cast<std::uint32_t>((ea_end - 1ULL) >> memory::guest_page_shift_4k);
+  constexpr std::uint32_t k_mmio_first_page =
+      memory::mmio_region_base >> memory::guest_page_shift_4k;
+  constexpr std::uint32_t k_mmio_end_page =
+      (memory::mmio_region_base + memory::mmio_region_size) >> memory::guest_page_shift_4k;
+
+  for (std::uint32_t p = first_page; p <= last_page; ++p) {
+    if (p >= k_mmio_first_page && p < k_mmio_end_page) {
+      continue;
+    }
+    const memory::ShadowPageEntry entry = state.memory->shadow_page_table().Load(p);
+    if (entry.IsGuard()) {
+      if (IsPermanentProtectZeroPage(state.memory, p, entry) || !can_recover) {
+        return false;
+      }
+      const std::uint32_t guard_ea =
+          (p == first_page) ? ea_guest_addr : (p << memory::guest_page_shift_4k);
+      RedirectUcontextToFastmemTrampoline(
+          state, ss, ns, trampoline, static_cast<std::uint64_t>(host_pc), /*jump_reg=*/0U,
+          FastmemTrapReason::kGuardedHostPage, FastmemMmioOpKind::kNone, guard_ea, 0U, 0U, 0U,
+          /*writeback_rn=*/false, 0xFFU, 0ULL, /*deliver_guard_fault=*/true, sig, host_pc, host_fp,
+          fault_addr, guard_ea, released);
+      return true;
+    }
+    if (!entry.IsAllocated() || (decoded.is_store ? !entry.IsWritable() : !entry.IsReadable())) {
+      return false;
+    }
+  }
+
+  if (decoded.writeback_rn && decoded.wb_rn == 31U && (decoded.writeback_val & 0xFULL) != 0ULL) {
+    return false;
+  }
+
+  const std::uint8_t jump_reg = ComputeTrampolineJumpReg(state, ss, host_pc, &decoded);
+  RedirectUcontextToFastmemTrampoline(
+      state, ss, ns, trampoline, static_cast<std::uint64_t>(host_pc) + 4ULL, jump_reg,
+      FastmemTrapReason::kGuardedHostPage, decoded.op, ea_guest_addr, decoded.elem_bytes,
+      decoded.rt, decoded.rt2, decoded.writeback_rn, decoded.wb_rn, decoded.writeback_val,
+      /*deliver_guard_fault=*/false, sig, host_pc, host_fp, fault_addr, ea_guest_addr, released);
+  return true;
+}
+
+// [P1-CPU-05]: Redirects GuestFaultKind::kGuestSmcWrite out of SIGSEGV/SIGBUS signal context
+// through FastmemMmioTrampoline into normal thread context so `smc_cb` is NEVER called
+// async-signal-unsafely on the signal stack! Resumes directly at `host_pc` if `smc_cb` handles it.
+[[nodiscard]] bool TryPrepareOffSignalSmcTrap(ActiveGuestThreadState& state, int sig,
+                                              std::uintptr_t host_pc, std::uintptr_t host_fp,
+                                              std::uintptr_t fault_addr, std::uint32_t guest_addr,
+                                              bool released, void* ucontext_ptr) noexcept {
+  if (ucontext_ptr == nullptr || host_pc == 0U || (host_pc & 3U) != 0U || state.memory == nullptr ||
+      state.fastmem_mmio_trap.active != 0U) {
+    return false;
+  }
+  void* const trampoline = g_fastmem_mmio_trampoline.load(std::memory_order_acquire);
+  if (trampoline == nullptr) {
+    return false;
+  }
+  auto* uc = static_cast<ucontext_t*>(ucontext_ptr);
+  if (uc->uc_mcontext == nullptr) {
+    return false;
+  }
+  _STRUCT_ARM_THREAD_STATE64& ss = uc->uc_mcontext->__ss;
+  const _STRUCT_ARM_NEON_STATE64& ns = uc->uc_mcontext->__ns;
+  const std::uint8_t jump_reg = ComputeTrampolineJumpReg(state, ss, host_pc, nullptr);
+  // Pre-compute Rn-based guest address for straddling LSE rollback if smc_cb returns false.
+  std::uint32_t lse_ea = guest_addr;
+  std::uint32_t fault_insn = 0U;
+  std::memcpy(&fault_insn, std::bit_cast<const void*>(host_pc), sizeof(fault_insn));
+  const bool is_lse_cas = (fault_insn & 0xBFA07C00U) == 0x88A07C00U;
+  const bool is_lse_rmw = (fault_insn & 0xBB200C00U) == 0xB8200000U;
+  if (is_lse_cas || is_lse_rmw) {
+    const std::uint32_t rn = (fault_insn >> 5U) & 0x1FU;
+    const std::uint64_t host_rn = ReadDarwinGpr64(ss, rn, /*sp_for_31=*/true);
+    std::uint32_t rn_guest = 0U;
+    if (TryTranslateFaultAddress(state.memory, static_cast<std::uintptr_t>(host_rn), &rn_guest)) {
+      lse_ea = rn_guest;
+    }
+  }
+  RedirectUcontextToFastmemTrampoline(
+      state, ss, ns, trampoline, static_cast<std::uint64_t>(host_pc), jump_reg,
+      FastmemTrapReason::kSmcWrite, FastmemMmioOpKind::kNone, lse_ea, 0U, 0U, 0U,
+      /*writeback_rn=*/false, 0xFFU, 0ULL, /*deliver_guard_fault=*/false, sig, host_pc, host_fp,
+      fault_addr, guest_addr, released);
   return true;
 }
 
@@ -1490,6 +1808,31 @@ void A64ExceptionHandler::SignalHandler(int sig, siginfo_t* info, void* ucontext
         TryPrepareFastmemMmioTrap(state, host_pc, ucontext_ptr)) {
       return;
     }
+
+    // [P1-MEM-06]: 16 KiB host page restricted to VM_PROT_NONE by a guarded 4 KiB sub-page
+    // (PAGE_GUARD or protect_zero): transparently service valid sibling 4 KiB sub-page accesses
+    // via FastmemMmioTrampoline, or clear one-shot guard flag & deliver
+    // STATUS_GUARD_PAGE_VIOLATION off-signal on the guarded 4 KiB sub-page!
+    if (pc_in_jit && state.memory != nullptr &&
+        state.memory->shadow_page_table().HasGuardedSubPageInHostPage16K(guest_addr)) {
+      const std::uint32_t fault_page_4k = guest_addr >> memory::guest_page_shift_4k;
+      const memory::ShadowPageEntry fault_entry =
+          state.memory->shadow_page_table().Load(fault_page_4k);
+      if (fault_entry.IsGuard()) {
+        if (!IsPermanentProtectZeroPage(state.memory, fault_page_4k, fault_entry) && can_recover) {
+          RollbackFaultingLseInFlight(state, host_pc, ucontext_ptr, guest_addr);
+          if (TryPrepareOffSignalGuardFaultTrap(state, sig, host_pc, host_fp, fault_addr,
+                                                guest_addr, released, ucontext_ptr)) {
+            return;
+          }
+        }
+      } else {
+        if (TryPrepareFastmemGuardedSiblingTrap(state, sig, host_pc, host_fp, fault_addr, released,
+                                                can_recover, ucontext_ptr)) {
+          return;
+        }
+      }
+    }
 #endif
     GuestFaultKind kind = GuestFaultKind::kGuestMemoryFault;
     if (state.memory != nullptr) {
@@ -1497,21 +1840,15 @@ void A64ExceptionHandler::SignalHandler(int sig, siginfo_t* info, void* ucontext
           state.memory->shadow_page_table().LoadAddress(guest_addr);
       if (entry.HasTranslatedCode()) {
         kind = GuestFaultKind::kGuestSmcWrite;
-        SmcFaultHandler smc_cb = g_smc_handler.load(std::memory_order_acquire);
-        if (smc_cb != nullptr &&
-            smc_cb(guest_addr, g_smc_user_data.load(std::memory_order_acquire))) {
-          state.last_fault = GuestFaultRecord{
-              .signal_number = sig,
-              .kind = kind,
-              .host_pc = host_pc,
-              .fault_addr = fault_addr,
-              .guest_addr = guest_addr,
-              .reservation_released = released,
-              .handled = true,
-              .host_fp = host_fp,
-          };
-          return;  // Resumes faulting instruction cleanly after SMC unprotect + invalidate!
+#if defined(__arm64__)
+        // [P1-CPU-05]: NEVER invoke smc_cb directly inside SIGSEGV/SIGBUS signal context!
+        // Redirect out of signal context through FastmemMmioTrampoline into normal thread context.
+        if (pc_in_jit && g_smc_handler.load(std::memory_order_acquire) != nullptr &&
+            TryPrepareOffSignalSmcTrap(state, sig, host_pc, host_fp, fault_addr, guest_addr,
+                                       released, ucontext_ptr)) {
+          return;
         }
+#endif
       }
     }
 
@@ -1530,6 +1867,7 @@ void A64ExceptionHandler::SignalHandler(int sig, siginfo_t* info, void* ucontext
         .reservation_released = released,
         .handled = can_recover,
         .host_fp = host_fp,
+        .nt_status = k_status_access_violation,
     };
 
     if (can_recover) {

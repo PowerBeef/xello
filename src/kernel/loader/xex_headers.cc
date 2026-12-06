@@ -121,6 +121,20 @@ constexpr std::uint32_t max_page_descriptor_count = 65536U;
     out_info->normal_info.first_block_size = raw_norm.first_block_size.Value();
     std::memcpy(out_info->normal_info.first_block_hash.data(), raw_norm.first_block_hash,
                 out_info->normal_info.first_block_hash.size());
+  } else if (out_info->compression_type == Xex2CompressionType::kDeltaCompression) {
+    if (info_size >= 8U + sizeof(Xex2RawNormalCompressionInfo)) {
+      Xex2RawNormalCompressionInfo raw_norm{};
+      std::memcpy(&raw_norm, base + 8U, sizeof(raw_norm));
+      out_info->normal_info.window_size = raw_norm.window_size.Value();
+      out_info->normal_info.first_block_size = raw_norm.first_block_size.Value();
+      std::memcpy(out_info->normal_info.first_block_hash.data(), raw_norm.first_block_hash,
+                  out_info->normal_info.first_block_hash.size());
+    } else if (info_size > 8U) {
+      if (out_error != nullptr) {
+        *out_error = "Truncated DeltaCompression descriptor";
+      }
+      return XexLoadStatus::kInvalidOptionalHeader;
+    }
   }
 
   return XexLoadStatus::kSuccess;
@@ -393,6 +407,46 @@ XexLoadStatus ParseXex2Headers(std::span<const std::byte> data, Xex2ParsedHeader
         if (status != XexLoadStatus::kSuccess) {
           return status;
         }
+        break;
+      }
+      case Xex2OptHeaderKey::kDeltaPatchDescriptor: {
+        if (!CheckRange(data.size(), opt.value, sizeof(Xex2RawDeltaPatchDescriptor))) {
+          if (out_error != nullptr) {
+            *out_error = "DeltaPatchDescriptor optional header out of bounds";
+          }
+          return XexLoadStatus::kInvalidOptionalHeader;
+        }
+        Xex2RawDeltaPatchDescriptor raw_delta{};
+        std::memcpy(&raw_delta, data.data() + opt.value, sizeof(raw_delta));
+        const std::uint32_t desc_size = raw_delta.size.Value();
+        if (desc_size < sizeof(Xex2RawDeltaPatchDescriptor) ||
+            !CheckRange(data.size(), opt.value, desc_size)) {
+          if (out_error != nullptr) {
+            *out_error = "DeltaPatchDescriptor size out of bounds";
+          }
+          return XexLoadStatus::kInvalidOptionalHeader;
+        }
+        Xex2DeltaPatchDescriptor desc{};
+        desc.size = desc_size;
+        desc.target_version = Xex2Version{raw_delta.target_version_value.Value()};
+        desc.source_version = Xex2Version{raw_delta.source_version_value.Value()};
+        std::memcpy(desc.digest_source.data(), raw_delta.digest_source, desc.digest_source.size());
+        std::memcpy(desc.image_key_source.data(), raw_delta.image_key_source,
+                    desc.image_key_source.size());
+        desc.size_of_target_headers = raw_delta.size_of_target_headers.Value();
+        desc.delta_headers_source_offset = raw_delta.delta_headers_source_offset.Value();
+        desc.delta_headers_source_size = raw_delta.delta_headers_source_size.Value();
+        desc.delta_headers_target_offset = raw_delta.delta_headers_target_offset.Value();
+        desc.delta_image_source_offset = raw_delta.delta_image_source_offset.Value();
+        desc.delta_image_source_size = raw_delta.delta_image_source_size.Value();
+        desc.delta_image_target_offset = raw_delta.delta_image_target_offset.Value();
+        const std::size_t inline_bytes =
+            static_cast<std::size_t>(desc_size) - sizeof(Xex2RawDeltaPatchDescriptor);
+        if (inline_bytes > 0U) {
+          const auto* patch_begin = data.data() + opt.value + sizeof(Xex2RawDeltaPatchDescriptor);
+          desc.header_patch_data.assign(patch_begin, patch_begin + inline_bytes);
+        }
+        out_headers->delta_patch_descriptor = std::move(desc);
         break;
       }
       case Xex2OptHeaderKey::kEntryPoint:

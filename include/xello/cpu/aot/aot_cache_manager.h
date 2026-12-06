@@ -42,6 +42,7 @@ struct AotCacheConfig {
   std::uint32_t worker_thread_count = 2U;
   std::filesystem::path cache_dir;  // Empty -> DefaultCacheDirectory().
   int zstd_compression_level = aot_default_zstd_level;
+  std::size_t promotion_arena_bytes = 0U;  // 0 -> default 8 MiB chained MAP_JIT arenas.
   AotCompileOptions compile_options{};
 
   // Populates defaults and applies registered CVars (cpu.aot_*).
@@ -136,6 +137,13 @@ class AotCacheManager {
   // Adds a pre-compiled Tier-2 function to the pending persistent archive.
   void StageCompiledFunction(AotCompiledFunction fn);
 
+  // Atomically commits and publishes a batch of compiled Tier-2 functions into the active chained
+  // MAP_JIT promotion arena (allocating a fresh arena bounded by g_guest_code_arenas when full)
+  // and registers all entries atomically via TryRegisterGuestEntryBatch. Returns count promoted
+  // (0 if SMC raced or promotion arena cap was reached).
+  std::size_t PromoteCompiledBatch(std::span<const AotCompiledFunction> functions,
+                                   std::uint64_t expected_smc_generation);
+
   // Accessors
   [[nodiscard]] CfgProfiler& profiler() noexcept { return profiler_; }
   [[nodiscard]] const CfgProfiler& profiler() const noexcept { return profiler_; }
@@ -146,6 +154,7 @@ class AotCacheManager {
   [[nodiscard]] const std::filesystem::path& active_cache_path() const noexcept {
     return active_cache_path_;
   }
+  [[nodiscard]] std::size_t active_promotion_arena_count() const;
   [[nodiscard]] std::size_t retired_promotion_arena_count() const;
   [[nodiscard]] AotCacheStats Stats() const;
 
@@ -153,11 +162,23 @@ class AotCacheManager {
   struct PromotedFunctionInfo {
     std::uint32_t guest_addr = 0U;
     std::uint32_t guest_size = 0U;
+    std::uint8_t* arena_base = nullptr;
     void* host_code = nullptr;
     std::size_t host_code_bytes = 0U;
     std::size_t word_offset = 0U;
     std::vector<std::uint32_t> covered_pages;
     bool active = true;
+  };
+
+  struct ActivePromotionArena {
+    std::uint8_t* base = nullptr;
+    std::size_t capacity = 0U;
+    std::size_t write_words = 0U;
+  };
+
+  struct AtomicArenaRange {
+    std::atomic<std::uintptr_t> begin{0U};
+    std::atomic<std::uintptr_t> end{0U};
   };
 
   struct RetiredPromotionArena {
@@ -168,9 +189,7 @@ class AotCacheManager {
   void WorkerLoop();
   void StopWorkerThreads(bool discard_pending);
   void InvalidateStagedSummaryDependentsLocked(std::uint32_t callee_addr);
-  [[nodiscard]] bool EnsurePromotionArenaLocked();
-  std::size_t PromoteCompiledBatch(std::span<const AotCompiledFunction> functions,
-                                   std::uint64_t expected_smc_generation);
+  [[nodiscard]] ActivePromotionArena* AllocatePromotionArenaLocked(std::size_t min_bytes);
   std::size_t InvalidatePromotedRange(std::uint32_t guest_addr, std::uint32_t size);
   void RetirePromotionArena(bool reset_dispatch);
   void UnmapAllPromotionArenas();
@@ -204,15 +223,13 @@ class AotCacheManager {
   bool archive_dirty_ = false;
   a64::A64Backend::SmcListenerGuard smc_listener_guard_;
 
-  // Dedicated lazy MAP_JIT arena for zero-stall batched background promotion (never contends with
-  // P/S-core Tier-1 A64CodeCache::emit_mutex_; retired on DeactivateLiveSession and unmapped on
-  // Shutdown after all guest threads join).
+  // Chained lazy MAP_JIT arenas for zero-stall batched background promotion (never contends with
+  // P/S-core Tier-1 A64CodeCache::emit_mutex_; bounded by A64ExceptionHandler::MaxGuestCodeArenas;
+  // retired on DeactivateLiveSession and unmapped on Shutdown after all guest threads join).
   mutable std::mutex promotion_mutex_;
-  std::uint8_t* promo_arena_ptr_ = nullptr;
-  std::size_t promo_arena_capacity_ = 0U;
-  std::size_t promo_write_words_ = 0U;
-  std::atomic<std::uintptr_t> promo_arena_base_{0U};
-  std::atomic<std::size_t> promo_arena_bytes_{0U};
+  std::vector<ActivePromotionArena> active_promo_arenas_;
+  std::array<AtomicArenaRange, a64::A64ExceptionHandler::MaxGuestCodeArenas()>
+      promo_arena_ranges_{};
   std::vector<RetiredPromotionArena> retired_promo_arenas_;
   std::unordered_map<std::uint32_t, PromotedFunctionInfo> promoted_functions_;
   std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> promoted_page_to_functions_;

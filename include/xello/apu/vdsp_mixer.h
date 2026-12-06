@@ -81,6 +81,14 @@ class VdspMixer {
   // Mixes (accumulates) src into dst with vDSP_vadd + vDSP_vclip([-1, 1]).
   static void AccumulateFrame(const AudioFrame& src, AudioFrame* dst) noexcept;
 
+  // Computes the ITU-R BS.775-3 unity-peak normalization gain for 5.1 -> 2.0/1.0 downmix:
+  //   1 / (1 + 2 * (1/sqrt(2)) + max(0, lfe_downmix_gain)).
+  [[nodiscard]] static constexpr float DownmixNormGain(float lfe_downmix_gain = 0.0F) noexcept {
+    constexpr float inv_sqrt2 = 0.70710678118654752440F;
+    const float clamped_lfe = (lfe_downmix_gain > 0.0F) ? lfe_downmix_gain : 0.0F;
+    return 1.0F / (1.0F + (2.0F * inv_sqrt2) + clamped_lfe);
+  }
+
   // Computes smooth drift-absorbing resample ratio in [0.995, 1.005] from current SPSC queue depth.
   [[nodiscard]] double UpdateDriftRatio(std::uint32_t queued_frames,
                                         std::uint32_t max_queued_frames) noexcept;

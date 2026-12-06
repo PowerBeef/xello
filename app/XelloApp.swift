@@ -34,13 +34,25 @@ struct XelloApp: App {
   }
 
   var body: some Scene {
-    WindowGroup("Xello") {
+    Window("Xello", id: "main") {
       XelloRootSceneView(session: session)
         .frame(minWidth: 760, minHeight: 520)
+        .background {
+          MainWindowCloseObserver {
+            if session.hasActiveSession || session.isPreparingLaunch {
+              session.stop()
+            }
+          }
+        }
         .onAppear {
           let targetSession = session
           appDelegate.onWillTerminate = { [weak targetSession] in
             targetSession?.shutdownSynchronously()
+          }
+        }
+        .onDisappear {
+          if session.hasActiveSession || session.isPreparingLaunch {
+            session.stop()
           }
         }
         .onOpenURL { url in
@@ -65,6 +77,57 @@ struct XelloApp: App {
   }
 }
 
+/// Observes `NSWindow.willCloseNotification` strictly on the main window so closing the window
+/// (`Cmd+W` / red close button) stops emulation instead of leaving headless CPU/GPU/AUHAL running.
+private struct MainWindowCloseObserver: NSViewRepresentable {
+  let onWindowWillClose: () -> Void
+
+  func makeNSView(context: Context) -> WindowCloseObserverNSView {
+    let view = WindowCloseObserverNSView(frame: .zero)
+    view.onWindowWillClose = onWindowWillClose
+    return view
+  }
+
+  func updateNSView(_ nsView: WindowCloseObserverNSView, context: Context) {
+    nsView.onWindowWillClose = onWindowWillClose
+  }
+
+  static func dismantleNSView(_ nsView: WindowCloseObserverNSView, coordinator: ()) {
+    nsView.removeObserver()
+  }
+}
+
+private final class WindowCloseObserverNSView: NSView {
+  var onWindowWillClose: (() -> Void)?
+  private var closeObserver: (any NSObjectProtocol)?
+
+  isolated deinit {
+    removeObserver()
+  }
+
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    removeObserver()
+    guard let window else { return }
+    closeObserver = NotificationCenter.default.addObserver(
+      forName: NSWindow.willCloseNotification,
+      object: window,
+      queue: .main
+    ) { [weak self] _ in
+      MainActor.assumeIsolated {
+        self?.onWindowWillClose?()
+      }
+    }
+  }
+
+  func removeObserver() {
+    if let closeObserver {
+      NotificationCenter.default.removeObserver(closeObserver)
+      self.closeObserver = nil
+    }
+  }
+}
+
 /// Root scene router enforcing strict mutual exclusion between `Operate` (Library)
 /// and `Experience` (edge-to-edge Metal 4.1 viewport) surfaces.
 struct XelloRootSceneView: View {
@@ -78,6 +141,12 @@ struct XelloRootSceneView: View {
         EmulationViewportContainer(session: session)
       } else {
         GameLibraryView(session: session)
+      }
+    }
+    .onChange(of: session.isDiagnosticsPresented) {
+      session.updateTelemetryPollingState()
+      if session.isDiagnosticsPresented {
+        session.refreshTelemetry()
       }
     }
     .sheet(isPresented: $session.isDiagnosticsPresented) {

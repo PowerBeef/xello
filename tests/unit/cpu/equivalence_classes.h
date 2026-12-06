@@ -801,4 +801,87 @@ namespace detail {
   return rotated;
 }
 
+// ============================================================================
+// 6. Clean-Room PowerISA / VMX128 `vcmpbfp[.]` & `vcmpbfp128[.]` Reference Evaluator
+// ============================================================================
+
+struct VcmpbfpRefResult {
+  std::array<std::uint32_t, 4> vd{};
+  std::uint32_t cr6 = 0U;  // Bit 2 (0x2) = all 4 lanes in-bounds (vd == {0,0,0,0}), else 0.
+};
+
+// PowerISA v2.02 / VMX128 `vcmpbfp[.]` & `vcmpbfp128[.]`:
+//   Bit 31 (0x80000000) = !(va <= vb)  (1 if va > vb OR either operand is NaN)
+//   Bit 30 (0x40000000) = !(va >= -vb) (1 if va < -vb OR either operand is NaN)
+//   NaN in either operand sets BOTH bits -> 0xC0000000 (out-of-bounds) and clears CR6 bit 2!
+[[nodiscard]] inline std::uint32_t RefVcmpbfpLane(std::uint32_t va_bits,
+                                                  std::uint32_t vb_bits) noexcept {
+  const auto va = std::bit_cast<float>(va_bits);
+  const auto vb = std::bit_cast<float>(vb_bits);
+  const float neg_vb = -vb;
+  std::uint32_t out = 0U;
+  if (!(va <= vb)) {
+    out |= 0x80000000U;
+  }
+  if (!(va >= neg_vb)) {
+    out |= 0x40000000U;
+  }
+  return out;
+}
+
+[[nodiscard]] inline VcmpbfpRefResult RefVcmpbfp(std::array<std::uint32_t, 4> va_bits,
+                                                 std::array<std::uint32_t, 4> vb_bits) noexcept {
+  VcmpbfpRefResult res{};
+  bool all_in_bounds = true;
+  for (std::size_t i = 0U; i < 4U; ++i) {
+    res.vd[i] = RefVcmpbfpLane(va_bits[i], vb_bits[i]);
+    if (res.vd[i] != 0U) {
+      all_in_bounds = false;
+    }
+  }
+  res.cr6 = all_in_bounds ? 0x2U : 0x0U;
+  return res;
+}
+
+// Canonical `vcmpbfp` test vector pairs covering in-bounds, > +vb, < -vb, negative bounds,
+// +/-0.0, +/-Inf, and IEEE-754 +qNaN / -qNaN / +sNaN / -sNaN in va, vb, and both operands!
+struct VcmpbfpTestPair {
+  std::string_view label;
+  std::array<std::uint32_t, 4> va_bits;
+  std::array<std::uint32_t, 4> vb_bits;
+};
+
+inline constexpr std::array<VcmpbfpTestPair, 7> k_vcmpbfp_equivalence_vectors = {{
+    {.label = "all_in_bounds",
+     .va_bits = {k_f32_pos_zero_bits, k_f32_neg_zero_bits, k_f32_pos_half_bits,
+                 k_f32_neg_half_bits},
+     .vb_bits = {k_f32_pos_zero_bits, k_f32_pos_zero_bits, k_f32_pos_one_bits, k_f32_pos_one_bits}},
+    {.label = "mixed_hi_lo_neg_bound",
+     .va_bits = {0x41700000U /*+15.0f*/, 0xC1700000U /*-15.0f*/, k_f32_pos_zero_bits,
+                 k_f32_pos_half_bits},
+     .vb_bits = {0x41200000U /*+10.0f*/, 0x41200000U /*+10.0f*/, k_f32_neg_one_bits /*-1.0f*/,
+                 k_f32_pos_one_bits}},
+    {.label = "va_qnan_single_lane",
+     .va_bits = {k_f32_pos_zero_bits, k_f32_pos_qnan_bits, k_f32_pos_half_bits,
+                 k_f32_neg_half_bits},
+     .vb_bits = {k_f32_pos_one_bits, k_f32_pos_one_bits, k_f32_pos_one_bits, k_f32_pos_one_bits}},
+    {.label = "vb_qnan_single_lane",
+     .va_bits = {k_f32_pos_zero_bits, k_f32_pos_zero_bits, k_f32_pos_half_bits,
+                 k_f32_neg_half_bits},
+     .vb_bits = {k_f32_pos_one_bits, k_f32_pos_one_bits, k_f32_neg_qnan_bits, k_f32_pos_one_bits}},
+    {.label = "va_snan_and_neg_qnan_lanes",
+     .va_bits = {k_f32_pos_snan_bits, k_f32_neg_snan_bits, k_f32_neg_qnan_bits, k_f32_pos_one_bits},
+     .vb_bits = {k_f32_pos_inf_bits, k_f32_pos_max_finite_bits, k_f32_pos_one_bits,
+                 k_f32_pos_snan_bits}},
+    {.label = "both_nan_all_lanes",
+     .va_bits = {k_f32_pos_qnan_bits, k_f32_neg_qnan_bits, k_f32_pos_snan_bits,
+                 k_f32_neg_snan_bits},
+     .vb_bits = {k_f32_neg_qnan_bits, k_f32_pos_snan_bits, k_f32_neg_snan_bits,
+                 k_f32_pos_qnan_bits}},
+    {.label = "infinities_and_subnormals",
+     .va_bits = {k_f32_pos_inf_bits, k_f32_neg_inf_bits, k_f32_pos_min_subnorm_bits,
+                 k_f32_neg_max_subnorm_bits},
+     .vb_bits = {k_f32_pos_inf_bits, k_f32_pos_one_bits, k_f32_pos_one_bits, k_f32_pos_one_bits}},
+}};
+
 }  // namespace xello::cpu::oracle

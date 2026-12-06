@@ -16,20 +16,20 @@ nonisolated private struct DiscSwapFixture {
   let badFile: URL
 }
 
-nonisolated private struct PeSectionSpec {
+nonisolated struct PeSectionSpec {
   let name: String
   let va: UInt32
   let size: UInt32
   let flags: UInt32
 }
 
-nonisolated private struct KernelImportSpec {
+nonisolated struct KernelImportSpec {
   let ordinal: UInt32
   let iatRVA: Int
   let thunkRVA: Int
 }
 
-nonisolated private enum SyntheticDiscFixtureBuilder {
+nonisolated enum SyntheticDiscFixtureBuilder {
   static let magicDSC1: UInt32 = 0x4453_4331  // "DSC1"
   static let magicDSC2: UInt32 = 0x4453_4332  // "DSC2"
   static let magicISO3: UInt32 = 0x4953_4F33  // "ISO3"
@@ -380,6 +380,30 @@ nonisolated extension SyntheticDiscFixtureBuilder {
     for (idx, ch) in nameBytes.enumerated() { image[rootBase + 14 + idx] = ch }
     for (idx, ch) in payloadBytes.enumerated() { image[(fileSector * sectorSize) + idx] = ch }
     return Data(image)
+  }
+
+  static func writeLoopingDisc(to discDir: URL) throws {
+    try FileManager.default.createDirectory(at: discDir, withIntermediateDirectories: true)
+    let xexData = buildDiscPollingXex(exitOnMagic: magicISO3)
+    try xexData.write(to: discDir.appendingPathComponent("default.xex"))
+    try Data("DSC1".utf8).write(to: discDir.appendingPathComponent("disc_marker.bin"))
+  }
+
+  @MainActor
+  static func waitForRunning(_ session: EmulatorSession) async throws {
+    for _ in 0..<200 {
+      session.refreshTelemetry()
+      if session.sessionState == .running { return }
+      try await Task.sleep(for: .milliseconds(15))
+    }
+  }
+
+  @MainActor
+  static func waitForStopped(_ session: EmulatorSession) async throws {
+    for _ in 0..<200 {
+      if !session.isStoppingSession && session.sessionState == .idle { return }
+      try await Task.sleep(for: .milliseconds(15))
+    }
   }
 }
 

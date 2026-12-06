@@ -253,34 +253,25 @@ nonisolated final class XelloAppUITests: XCTestCase {
     XCTAssertEqual(viewport.activeGlassOverlayCount, 0)
     XCTAssertEqual(viewport.accessibilityIdentifier(), AccessibilityID.viewportMetalHost)
 
-    // Active unpaused gameplay: 0 glass views mounted.
+    // Active unpaused gameplay: 0 glass views mounted and accepts keyboard focus.
     viewport.attachLayerIfNeeded()
     XCTAssertEqual(attachCount, 1)
-    viewport.setPausedOverlayMounted(false, title: "Test Title")
+    viewport.setSessionPaused(false)
+    XCTAssertEqual(viewport.activeGlassOverlayCount, 0)
+    XCTAssertFalse(viewport.isSessionPaused)
+    XCTAssertTrue(viewport.acceptsFirstResponder)
+
+    // Paused state: SwiftUI QuickPauseOverlay owns the sole Liquid Glass container; AppKit host
+    // mounts 0 glass subviews and declines first responder so QuickPause buttons keep focus.
+    viewport.setSessionPaused(true)
+    XCTAssertTrue(viewport.isSessionPaused)
+    XCTAssertFalse(viewport.acceptsFirstResponder)
     XCTAssertEqual(viewport.activeGlassOverlayCount, 0)
 
-    // Paused state: AppKit NSGlassEffectContainerView + NSGlassEffectView mounted unless Reduce Transparency is active.
-    viewport.setPausedOverlayMounted(true, title: "Test Title")
-    if !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
-      XCTAssertGreaterThan(
-        viewport.activeGlassOverlayCount,
-        0,
-        "Expected NSGlassEffectContainerView + NSGlassEffectView to mount when paused."
-      )
-      let container = viewport.subviews.first { $0 is NSGlassEffectContainerView }
-      XCTAssertNotNil(container)
-      if let glassContainer = container as? NSGlassEffectContainerView {
-        if let glassView = glassContainer.contentView?.subviews.first as? NSGlassEffectView {
-          XCTAssertFalse(glassView.effectIsInteractive)
-          XCTAssertNotNil(glassView.contentView)
-        }
-      }
-    } else {
-      XCTAssertEqual(viewport.activeGlassOverlayCount, 0)
-    }
-
-    // Resumed state: glass container completely removed from superview (0 glass views!).
-    viewport.setPausedOverlayMounted(false, title: "Test Title")
+    // Resumed state: 0 glass views mounted and accepts keyboard focus again.
+    viewport.setSessionPaused(false)
+    XCTAssertFalse(viewport.isSessionPaused)
+    XCTAssertTrue(viewport.acceptsFirstResponder)
     XCTAssertEqual(
       viewport.activeGlassOverlayCount,
       0,

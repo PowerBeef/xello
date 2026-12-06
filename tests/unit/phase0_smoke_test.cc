@@ -33,10 +33,10 @@ TEST_CASE("VersionInfo and module count match Phase 0 architecture", "[phase0][b
   CHECK(!info.version.empty());
   CHECK(!info.build_config.empty());
   CHECK(info.target_arch == "arm64");
-  CHECK(info.module_count == 15U);
+  CHECK(info.module_count == 16U);
 
-  CHECK(xello::runtime::Emulator::LinkedModuleCount() == 14U);
-  CHECK(xello_module_count() == 15U);
+  CHECK(xello::runtime::Emulator::LinkedModuleCount() == 15U);
+  CHECK(xello_module_count() == 16U);
   CHECK(std::string_view(xello_version_string()) == info.version);
   CHECK(std::string_view(xello_build_config_string()) == info.build_config);
 }
@@ -64,6 +64,10 @@ TEST_CASE("QueryHostTelemetry reports Apple Silicon hardware properties", "[phas
   CHECK(bridge_telemetry.jit_write_protect_supported == 1U);
   CHECK(bridge_telemetry.reserved == 0U);
   CHECK(std::string_view(bridge_telemetry.cpu_brand) == host.CpuBrandView());
+  CHECK(bridge_telemetry.has_feat_rpres <= 1U);
+  for (const std::uint8_t pad : bridge_telemetry.reserved_tail) {
+    CHECK(pad == 0U);
+  }
 
   CHECK(xello_query_host_telemetry(nullptr) != 0);
 }

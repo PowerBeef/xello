@@ -19,7 +19,11 @@ final class EmulatorSession {
   @ObservationIgnored var clearCacheTask: Task<Void, Never>?
   @ObservationIgnored var compatMatrixTask: Task<Void, Never>?
   @ObservationIgnored var sessionGeneration: UInt64 = 0
+  @ObservationIgnored var autoStartTelemetryEnabled = true
+  @ObservationIgnored var isPreparingLaunch = false
   @ObservationIgnored var isStoppingSession = false
+  @ObservationIgnored var hasSurfacedFaultForCurrentSession = false
+  @ObservationIgnored var isSettingsPresented = false
   @ObservationIgnored weak var activeMetalLayer: CAMetalLayer?
   @ObservationIgnored var frameTimesRing: InlineArray<120, Double> = InlineArray(repeating: 0.0)
   @ObservationIgnored var validFrameTimeCount = 0
@@ -43,6 +47,7 @@ final class EmulatorSession {
   var launchedGame: LibraryGameItem?
   var observedDiscSwapGeneration: UInt64 = 0
   var pausedAtDate: Date?
+  var runtimeOverrides = SessionSettingOverrides()
 
   /// Strictly true ONLY when emulation is paused; false in idle and active unpaused gameplay.
   var isPausedOverlayMounted = false
@@ -173,25 +178,6 @@ final class EmulatorSession {
     }
   }
 
-  // MARK: - Live Bridge Readback Accessors
-
-  var bridgeEdramMode: EdramMode { engineBox?.withHandle { $0.edramMode } ?? .auto }
-  var bridgeReadbackMode: ReadbackMode { engineBox?.withHandle { $0.readbackMode } ?? .auto }
-  var bridgeLicenseMask: UInt32 {
-    engineBox?.withHandle { $0.licenseMask } ?? LicenseMaskOption.fullRetail.rawValue
-  }
-  var bridgeResolutionScale: ResolutionScaleOption {
-    engineBox?.withHandle { $0.resolutionScale } ?? .scale1x
-  }
-  var bridgeRumbleEnabled: Bool { engineBox?.withHandle { $0.rumbleEnabled } ?? true }
-  var bridgeAotCacheEnabled: Bool { engineBox?.withHandle { $0.aotCacheEnabled } ?? true }
-  var bridgeShaderCacheEnabled: Bool { engineBox?.withHandle { $0.shaderCacheEnabled } ?? true }
-  var bridgeNetworkMode: NetworkModeOption { engineBox?.withHandle { $0.networkMode } ?? .offline }
-  var bridgeNeuralOpticalFlowEnabled: Bool {
-    engineBox?.withHandle { $0.neuralOpticalFlowEnabled } ?? false
-  }
-  var discSwapGeneration: UInt64 { engineBox?.withHandle { $0.discSwapGeneration } ?? 0 }
-
   // MARK: - Lifecycle
 
   init(
@@ -208,6 +194,7 @@ final class EmulatorSession {
     self.bundledPatchesDir = bundledPatchesDir
     self.userProfilesDir = userProfilesDir
     self.userPatchOverridesDir = userPatchOverridesDir
+    self.autoStartTelemetryEnabled = autoStartTelemetry
 
     switch probeResult {
     case .success(let caps):
@@ -221,9 +208,7 @@ final class EmulatorSession {
     if isHardwareSupported {
       initializeEngine()
       loadCompatibilityMatrixAsync()
-      if autoStartTelemetry {
-        startTelemetryPolling()
-      }
+      updateTelemetryPollingState()
       if !preferences.libraryFolderPaths.isEmpty {
         rescanLibrary()
       }
@@ -254,7 +239,10 @@ final class EmulatorSession {
     compatMatrixTask?.cancel()
     compatMatrixTask = nil
     sessionGeneration &+= 1
+    isPreparingLaunch = false
     isStoppingSession = false
+    hasSurfacedFaultForCurrentSession = false
+    runtimeOverrides = SessionSettingOverrides()
     isPausedOverlayMounted = false
     isPerfHudMounted = false
     activeDiscPath = nil
@@ -312,6 +300,7 @@ final class EmulatorSession {
     engineBox?.withHandle { handle in
       preferences.applyGraphicsOverrides(to: handle, isRuntime: isRuntime)
       preferences.applySystemOverrides(to: handle, isRuntime: isRuntime)
+      handle.setUserProfilesDir(userProfilesDir)
       handle.setPatchOverridesDir(userPatchOverridesDir)
     }
   }
@@ -349,33 +338,37 @@ extension EmulatorSession {
 
     sessionGeneration &+= 1
     let gen = sessionGeneration
+    let bundledDir = bundledProfilesDir
+    let userDir = userProfilesDir
     let patchesDir = bundledPatchesDir
 
     lifecycleTask?.cancel()
     lifecycleTask = Task { [weak self] in
       guard let self else { return }
-      let profilesDir = await self.resolveLaunchProfilesDirectory(
+      await self.inspectLaunchMetadataIfNeeded(
         path: path,
         initialTitleID: titleID,
         fallbackTitle: fallbackTitle,
         expectedGeneration: gen
       )
-      guard self.sessionGeneration == gen else { return }
+      guard !Task.isCancelled, self.sessionGeneration == gen else { return }
 
       let started =
         await box.runLifecycle { handle in
+          handle.setUserProfilesDir(userDir)
           if let xexRelativePath, !xexRelativePath.isEmpty {
             return handle.launchExecutableAsync(
               containerPath: path,
               xexRelativePath: xexRelativePath,
-              profilesDir: profilesDir,
+              profilesDir: bundledDir,
               patchesDir: patchesDir
             )
           }
-          return handle.launchTitleAsync(path: path, profilesDir: profilesDir, patchesDir: patchesDir)
+          return handle.launchTitleAsync(path: path, profilesDir: bundledDir, patchesDir: patchesDir)
         } ?? false
 
-      guard self.sessionGeneration == gen else { return }
+      guard !Task.isCancelled, self.sessionGeneration == gen else { return }
+      self.isPreparingLaunch = false
       self.completeLaunchAttempt(started: started, path: path)
     }
   }
@@ -387,7 +380,10 @@ extension EmulatorSession {
     fallbackTitle: String?
   ) {
     errorBannerMessage = nil
+    isPreparingLaunch = true
     isStoppingSession = false
+    hasSurfacedFaultForCurrentSession = false
+    runtimeOverrides = SessionSettingOverrides()
     activePackagePath = path
     activeDiscPath = path
     activeXexRelativePath = xexRelativePath
@@ -403,6 +399,7 @@ extension EmulatorSession {
     isPausedOverlayMounted = false
     pausedAtDate = nil
     sessionState = .loading
+    updateTelemetryPollingState()
   }
 
   private func completeLaunchAttempt(started: Bool, path: String) {
@@ -414,10 +411,12 @@ extension EmulatorSession {
       activePackagePath = nil
       activeDiscPath = nil
       activeXexRelativePath = nil
+      updateTelemetryPollingState()
       return
     }
     requestViewportFocus()
     refreshTelemetry()
+    updateTelemetryPollingState()
   }
 
   func togglePauseResume() {
@@ -458,6 +457,7 @@ extension EmulatorSession {
     guard hasActiveSession, let box = engineBox else { return }
     isPausedOverlayMounted = false
     pausedAtDate = nil
+    hasSurfacedFaultForCurrentSession = false
     sessionState = .loading
     sessionGeneration &+= 1
     let gen = sessionGeneration
@@ -488,7 +488,10 @@ extension EmulatorSession {
     isPausedOverlayMounted = false
     isPerfHudMounted = false
     pausedAtDate = nil
+    isPreparingLaunch = false
     isStoppingSession = true
+    hasSurfacedFaultForCurrentSession = false
+    runtimeOverrides = SessionSettingOverrides()
     sessionState = .idle
     activePackagePath = nil
     activeDiscPath = nil
@@ -498,10 +501,11 @@ extension EmulatorSession {
     observedDiscSwapGeneration = 0
     sessionGeneration &+= 1
     let gen = sessionGeneration
+    updateTelemetryPollingState()
 
     // CRIT-3: Detach CAMetalLayer strictly on @MainActor BEFORE offloading session_thread.join().
-    // BUG-15 / APP-NEW-04: Return ALL live runtime overrides back to global config so subsequent
-    // titles respect their per-title kProfileToml overrides cleanly.
+    // [P0-BRG-02]: Return live runtime overrides back to global config so subsequent titles
+    // respect their per-title kProfileToml overrides cleanly.
     _ = engineBox?.withHandle { handle in
       handle.resetKeyboardState()
       handle.detachMetalLayer()
@@ -516,18 +520,20 @@ extension EmulatorSession {
     lifecycleTask?.cancel()
     lifecycleTask = Task { [weak self] in
       _ = await box.runLifecycle { $0.stop() }
-      guard let self else { return }
-      if self.sessionGeneration == gen {
-        self.isStoppingSession = false
-      }
+      guard !Task.isCancelled, let self, self.sessionGeneration == gen else { return }
+      self.isStoppingSession = false
       self.refreshTelemetry()
       self.refreshCacheFootprintAsync()
+      self.updateTelemetryPollingState()
     }
   }
 
   func togglePerfHud() {
     guard hasActiveSession else { return }
     isPerfHudMounted.toggle()
+    if isPerfHudMounted {
+      refreshTelemetry()
+    }
   }
 
   func handleGuideButtonPressed() {
@@ -548,25 +554,40 @@ extension EmulatorSession {
     guard let liveState = engineBox?.withHandle({ $0.sessionState }), liveState == newState else {
       return
     }
-    if isStoppingSession && newState.isActiveSession {
+    let suppressTransient =
+      (isPreparingLaunch && !newState.isActiveSession)
+      || (isStoppingSession && newState.isActiveSession)
+    if suppressTransient {
       return
     }
-    sessionState = newState
+    let previousState = sessionState
+    if sessionState != newState {
+      sessionState = newState
+    }
     switch newState {
     case .paused:
       pausedAtDate = pausedAtDate ?? Date()
-      isPausedOverlayMounted = true
+      if !isPausedOverlayMounted { isPausedOverlayMounted = true }
     case .running:
-      isPausedOverlayMounted = false
-      pausedAtDate = nil
+      clearTransientOverlayState(clearHud: false, clearOverrides: false)
       requestViewportFocus()
     case .loading, .stopping:
-      isPausedOverlayMounted = false
-      pausedAtDate = nil
-    case .idle, .faulted:
-      isPausedOverlayMounted = false
-      isPerfHudMounted = false
-      pausedAtDate = nil
+      clearTransientOverlayState(clearHud: false, clearOverrides: false)
+    case .idle:
+      clearTransientOverlayState(clearHud: true, clearOverrides: true)
+    case .faulted:
+      clearTransientOverlayState(clearHud: true, clearOverrides: true)
+      surfaceFaultBannerIfNeeded(previousState: previousState)
+    }
+    updateTelemetryPollingState()
+  }
+
+  private func clearTransientOverlayState(clearHud: Bool, clearOverrides: Bool) {
+    if isPausedOverlayMounted { isPausedOverlayMounted = false }
+    if clearHud && isPerfHudMounted { isPerfHudMounted = false }
+    pausedAtDate = nil
+    if clearOverrides && runtimeOverrides != SessionSettingOverrides() {
+      runtimeOverrides = SessionSettingOverrides()
     }
   }
 }

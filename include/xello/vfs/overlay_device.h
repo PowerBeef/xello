@@ -25,7 +25,7 @@ class OverlayDevice final : public VfsDevice {
   [[nodiscard]] std::string_view FormatName() const noexcept override { return "Overlay"; }
 
   [[nodiscard]] std::uint32_t total_allocation_units() const noexcept override;
-  [[nodiscard]] std::uint32_t available_allocation_units() const noexcept override { return 0U; }
+  [[nodiscard]] std::uint32_t available_allocation_units() const noexcept override;
   [[nodiscard]] std::uint32_t sectors_per_allocation_unit() const noexcept override;
   [[nodiscard]] std::uint32_t bytes_per_sector() const noexcept override;
 

@@ -19,7 +19,7 @@ struct SystemSettingsView: View {
         Toggle(
           "Enable Background Efficiency-Core AOT Cache",
           isOn: Binding(
-            get: { session.preferences.aotCacheEnabled },
+            get: { session.effectiveAotCacheEnabled },
             set: { session.updateAotCacheEnabled($0) }
           )
         )
@@ -64,7 +64,7 @@ struct SystemSettingsView: View {
         Toggle(
           "Enable Persistent Metal 4.1 Shader Cache",
           isOn: Binding(
-            get: { session.preferences.shaderCacheEnabled },
+            get: { session.effectiveShaderCacheEnabled },
             set: { session.updateShaderCacheEnabled($0) }
           )
         )
@@ -101,7 +101,7 @@ struct SystemSettingsView: View {
         Picker(
           "Content & DLC License Mask",
           selection: Binding(
-            get: { session.preferences.licenseMask },
+            get: { session.effectiveLicenseMask },
             set: { session.updateLicenseMask($0) }
           )
         ) {
@@ -110,7 +110,7 @@ struct SystemSettingsView: View {
           }
         }
         .accessibilityIdentifier(AccessibilityID.settingsLicenseMaskPicker)
-        .accessibilityValue(session.preferences.licenseMask.displayLabel)
+        .accessibilityValue(session.effectiveLicenseMask.displayLabel)
 
         Text(
           "Sets the offline Xbox 360 XAM license bitmask (xam.license_mask). "
@@ -125,7 +125,7 @@ struct SystemSettingsView: View {
         Picker(
           "Network Mode",
           selection: Binding(
-            get: { session.preferences.networkMode },
+            get: { session.effectiveNetworkMode },
             set: { session.updateNetworkMode($0) }
           )
         ) {
@@ -134,7 +134,7 @@ struct SystemSettingsView: View {
           }
         }
         .accessibilityIdentifier(AccessibilityID.settingsNetworkModePicker)
-        .accessibilityValue(session.preferences.networkMode.displayLabel)
+        .accessibilityValue(session.effectiveNetworkMode.displayLabel)
 
         systemLinkStatusRow
 

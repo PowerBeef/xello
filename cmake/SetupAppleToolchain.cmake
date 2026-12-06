@@ -51,3 +51,14 @@ if(XELLO_ENABLE_CCACHE)
     set(CMAKE_OBJCXX_COMPILER_LAUNCHER "${XELLO_CCACHE_EXECUTABLE}" CACHE STRING "ObjC++ compiler launcher" FORCE)
   endif()
 endif()
+
+# Retain real DWARF N_OSO object paths for Release ThinLTO binaries so nm -pa
+# and dsymutil can symbolize Release artifacts cleanly. Using a per-target path
+# relative to CMAKE_BINARY_DIR avoids parallel-link races and spaces in paths;
+# Apple ld canonicalizes N_OSO entries to the absolute path on disk.
+if(NOT DEFINED _XELLO_LTO_OSO_CONFIGURED)
+  set(_XELLO_LTO_OSO_CONFIGURED TRUE)
+  add_link_options(
+    "$<$<AND:$<CONFIG:Release>,$<OR:$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>,$<STREQUAL:$<TARGET_PROPERTY:TYPE>,SHARED_LIBRARY>>>:LINKER:-object_path_lto,lto_$<TARGET_PROPERTY:NAME>.tmp>"
+  )
+endif()

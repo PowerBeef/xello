@@ -144,6 +144,7 @@ class MacNetworkSystem final : public INetworkSystem {
   void RegisterSystemLinkPeer(const SystemLinkPeer& peer);
   void UnregisterSystemLinkPeer(std::string_view service_name);
   [[nodiscard]] std::uint16_t system_link_port() const noexcept;
+  [[nodiscard]] std::uint16_t published_port() const noexcept;
   [[nodiscard]] std::uint16_t discovery_port() const noexcept;
   [[nodiscard]] std::uint32_t local_host_ipv4() const noexcept;
   [[nodiscard]] std::uint32_t local_subnet_broadcast_ipv4() const noexcept;

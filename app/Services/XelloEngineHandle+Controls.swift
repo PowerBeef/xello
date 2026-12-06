@@ -145,6 +145,18 @@ nonisolated extension XelloEngineHandle {
     withRawPointer { xello_engine_get_rumble_enabled($0) != 0 }
   }
 
+  var leftDeadzone: UInt32 {
+    withRawPointer { xello_engine_get_left_deadzone($0) }
+  }
+
+  var rightDeadzone: UInt32 {
+    withRawPointer { xello_engine_get_right_deadzone($0) }
+  }
+
+  var triggerThreshold: UInt32 {
+    withRawPointer { xello_engine_get_trigger_threshold($0) }
+  }
+
   var aotCacheEnabled: Bool {
     withRawPointer { xello_engine_get_aot_cache_enabled($0) != 0 }
   }
@@ -219,6 +231,39 @@ nonisolated extension XelloEngineHandle {
       xello_engine_set_rumble_enabled_with_source(
         $0,
         enabled ? 1 : 0,
+        Self.cvarSource(isRuntimeOverride)
+      ) == 0
+    }
+  }
+
+  @discardableResult
+  func setLeftDeadzone(_ deadzone: UInt32, isRuntimeOverride: Bool = false) -> Bool {
+    withRawPointer {
+      xello_engine_set_left_deadzone_with_source(
+        $0,
+        deadzone,
+        Self.cvarSource(isRuntimeOverride)
+      ) == 0
+    }
+  }
+
+  @discardableResult
+  func setRightDeadzone(_ deadzone: UInt32, isRuntimeOverride: Bool = false) -> Bool {
+    withRawPointer {
+      xello_engine_set_right_deadzone_with_source(
+        $0,
+        deadzone,
+        Self.cvarSource(isRuntimeOverride)
+      ) == 0
+    }
+  }
+
+  @discardableResult
+  func setTriggerThreshold(_ threshold: UInt32, isRuntimeOverride: Bool = false) -> Bool {
+    withRawPointer {
+      xello_engine_set_trigger_threshold_with_source(
+        $0,
+        threshold,
         Self.cvarSource(isRuntimeOverride)
       ) == 0
     }

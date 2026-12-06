@@ -63,11 +63,13 @@ constexpr std::int64_t max_unbounded_wait_ms = 5000;
 }
 
 [[nodiscard]] std::array<std::uint8_t, 6> GenerateSystemLinkMac() noexcept {
-  std::array<std::uint8_t, 6> mac = {0x00U, 0x50U, 0xF2U, 0x58U, 0x00U, 0x00U};
-  std::array<std::uint8_t, 2> tail{};
+  // Preserve Microsoft Xbox OUI (00:50:F2) with full 24-bit CSPRNG NIC entropy.
+  std::array<std::uint8_t, 6> mac = {0x00U, 0x50U, 0xF2U, 0x00U, 0x00U, 0x00U};
+  std::array<std::uint8_t, 3> tail{};
   ::arc4random_buf(tail.data(), tail.size());
-  mac[4] = (tail[0] == 0U || tail[0] == 0xFFU) ? 0x4DU : tail[0];
-  mac[5] = (tail[1] == 0U || tail[1] == 0xFFU) ? 0x02U : tail[1];
+  mac[3] = tail[0];
+  mac[4] = (tail[1] == 0U || tail[1] == 0xFFU) ? 0x4DU : tail[1];
+  mac[5] = (tail[2] == 0U || tail[2] == 0xFFU) ? 0x02U : tail[2];
   return mac;
 }
 
@@ -140,8 +142,17 @@ constexpr std::array<std::uint8_t, 8> qos_probe_magic = {'X', 'L', 'Q', 'O', 'S'
 constexpr std::uint8_t qos_probe_op_request = 0x01U;
 constexpr std::uint8_t qos_probe_op_response = 0x02U;
 constexpr std::size_t qos_probe_request_bytes = 24U;
+constexpr std::size_t qos_probe_min_padded_request_bytes = 512U;
 constexpr std::size_t qos_probe_response_header_bytes = 28U;
 constexpr std::size_t qos_probe_max_payload_bytes = 1400U;
+constexpr std::size_t qos_probe_padded_request_bytes =
+    qos_probe_response_header_bytes + qos_probe_max_payload_bytes;
+constexpr std::size_t max_guest_sockets = 256U;
+constexpr std::size_t max_bonjour_peers = 64U;
+constexpr std::uint64_t qos_rate_window_ms = 1000U;
+constexpr std::uint32_t max_qos_probes_per_ip_per_window = 16U;
+constexpr std::uint32_t max_qos_probes_global_per_window = 64U;
+constexpr std::size_t max_qos_rate_buckets = 64U;
 
 char g_io_queue_specific_key = 0;
 
@@ -499,6 +510,7 @@ struct MacNetworkSystem::Impl : public std::enable_shared_from_this<MacNetworkSy
   std::string local_service_name;
   std::uint32_t published_title_id = 0U;
   std::uint16_t published_port = default_system_link_port;
+  bool published_port_pinned = false;
   bool service_published = false;
   std::string rest_endpoint;
   std::atomic<bool> rest_configured{false};
@@ -516,7 +528,13 @@ struct MacNetworkSystem::Impl : public std::enable_shared_from_this<MacNetworkSy
   std::unordered_map<std::uint64_t, XnKey> registered_keys;
   std::unordered_map<std::uint32_t, InAddrMapping> inaddr_table;
   std::uint16_t next_virtual_host_id = 0x0101U;
+  struct QosRateBucket {
+    std::uint64_t window_start_ms = 0U;
+    std::uint32_t count = 0U;
+  };
   std::unordered_map<std::uint64_t, QosEntry> qos_listeners;
+  std::unordered_map<std::uint32_t, QosRateBucket> qos_rate_buckets;
+  QosRateBucket qos_global_rate_bucket{};
   std::unordered_map<std::string, SystemLinkPeer> bonjour_peers;
 
   // Native macOS GCD socket read-pump queue & Network.framework Bonjour objects (ARC-managed).
@@ -758,9 +776,18 @@ struct MacNetworkSystem::Impl : public std::enable_shared_from_this<MacNetworkSy
     return false;
   }
 
+  struct DeferredPumpDrainer {
+    std::vector<SocketPumpCleanup> pumps;
+    ~DeferredPumpDrainer() noexcept {
+      for (auto& pump : pumps) {
+        CancelAndCloseSocketPump(pump);
+      }
+    }
+  };
+
   [[nodiscard]] bool TryHandleQosProbeDatagramLocked(int reply_fd,
                                                      const struct sockaddr_in& from_sin,
-                                                     std::span<const std::uint8_t> pkt) const {
+                                                     std::span<const std::uint8_t> pkt) {
     if (pkt.size() < qos_probe_request_bytes ||
         !std::equal(qos_probe_magic.begin(), qos_probe_magic.end(), pkt.begin())) {
       return false;
@@ -769,12 +796,57 @@ struct MacNetworkSystem::Impl : public std::enable_shared_from_this<MacNetworkSy
       return true;
     }
 
+    // Anti-amplification guard: drop unpadded short probes and enforce per-sender & global rate
+    // limits before responding.
+    if (pkt.size() < qos_probe_min_padded_request_bytes) {
+      return true;
+    }
+    const std::uint64_t now_ms = NowMonotonicMs();
+    if (now_ms >= qos_global_rate_bucket.window_start_ms + qos_rate_window_ms) {
+      qos_global_rate_bucket.window_start_ms = now_ms;
+      qos_global_rate_bucket.count = 0U;
+    }
+    if (qos_global_rate_bucket.count >= max_qos_probes_global_per_window) {
+      return true;
+    }
+    const std::uint32_t sender_ip = ntohl(from_sin.sin_addr.s_addr);
+    auto rate_it = qos_rate_buckets.find(sender_ip);
+    if (rate_it == qos_rate_buckets.end()) {
+      if (qos_rate_buckets.size() >= max_qos_rate_buckets) {
+        auto oldest = qos_rate_buckets.begin();
+        for (auto it = qos_rate_buckets.begin(); it != qos_rate_buckets.end(); ++it) {
+          if (it->second.window_start_ms < oldest->second.window_start_ms) {
+            oldest = it;
+          }
+        }
+        qos_rate_buckets.erase(oldest);
+      }
+      rate_it =
+          qos_rate_buckets.emplace(sender_ip, QosRateBucket{.window_start_ms = now_ms, .count = 0U})
+              .first;
+    }
+    if (now_ms >= rate_it->second.window_start_ms + qos_rate_window_ms) {
+      rate_it->second.window_start_ms = now_ms;
+      rate_it->second.count = 0U;
+    }
+    if (rate_it->second.count >= max_qos_probes_per_ip_per_window) {
+      return true;
+    }
+    ++rate_it->second.count;
+    ++qos_global_rate_bucket.count;
+
     XnKid kid{};
     std::memcpy(kid.data(), pkt.data() + 16U, kid.size());
     const auto qit = qos_listeners.find(XnKidToU64(kid));
     const bool enabled = (qit != qos_listeners.end() && qit->second.enabled);
+    // Guarantee zero amplification: response bytes never exceed incoming request bytes.
+    const std::size_t max_non_amp_payload = (pkt.size() > qos_probe_response_header_bytes)
+                                                ? (pkt.size() - qos_probe_response_header_bytes)
+                                                : 0U;
     const std::size_t cb_data =
-        enabled ? std::min<std::size_t>(qit->second.data.size(), qos_probe_max_payload_bytes) : 0U;
+        enabled ? std::min<std::size_t>(
+                      {qit->second.data.size(), qos_probe_max_payload_bytes, max_non_amp_payload})
+                : 0U;
     const auto flags =
         static_cast<std::uint8_t>(xnet_qos_flag_valid | (enabled ? xnet_qos_flag_available : 0U) |
                                   ((enabled && cb_data > 0U) ? xnet_qos_flag_data_valid : 0U));
@@ -1080,7 +1152,8 @@ struct MacNetworkSystem::Impl : public std::enable_shared_from_this<MacNetworkSy
   }
 
   bool CheckHostConnectProgressLocked(GuestSocket& gs,
-                                      std::vector<PendingEventNotification>* pending_events) {
+                                      std::vector<PendingEventNotification>* pending_events,
+                                      std::vector<SocketPumpCleanup>* deferred_pumps = nullptr) {
     if (!gs.connecting || gs.host_fd < 0) {
       return false;
     }
@@ -1100,9 +1173,17 @@ struct MacNetworkSystem::Impl : public std::enable_shared_from_this<MacNetworkSy
     }
     gs.connecting = false;
     if (gs.write_source != nil) {
-      dispatch_source_cancel(gs.write_source);
+      SocketPumpCleanup write_cleanup{};
+      write_cleanup.host_fd = -1;
+      write_cleanup.write_source = gs.write_source;
+      write_cleanup.write_cancel_sem = gs.write_cancel_sem;
       gs.write_source = nil;
       gs.write_cancel_sem = nil;
+      if (deferred_pumps != nullptr) {
+        deferred_pumps->push_back(std::move(write_cleanup));
+      } else {
+        CancelAndCloseSocketPump(write_cleanup);
+      }
     }
     if (so_err == 0) {
       gs.connected = true;
@@ -1134,6 +1215,7 @@ struct MacNetworkSystem::Impl : public std::enable_shared_from_this<MacNetworkSy
   void CompleteAsyncConnectForSocket(std::uint32_t handle, int expected_fd) {
     bool transitioned = false;
     std::vector<PendingEventNotification> pending_events;
+    DeferredPumpDrainer deferred_pumps;
     {
       std::scoped_lock lock(state_mutex);
       if (!initialized.load(std::memory_order_acquire)) {
@@ -1143,7 +1225,8 @@ struct MacNetworkSystem::Impl : public std::enable_shared_from_this<MacNetworkSy
       if (it == sockets.end() || it->second.host_fd != expected_fd || it->second.closing) {
         return;
       }
-      transitioned = CheckHostConnectProgressLocked(it->second, &pending_events);
+      transitioned =
+          CheckHostConnectProgressLocked(it->second, &pending_events, &deferred_pumps.pumps);
     }
     if (transitioned) {
       select_cv.notify_all();
@@ -1527,6 +1610,14 @@ struct MacNetworkSystem::Impl : public std::enable_shared_from_this<MacNetworkSy
             peer.virtual_ipv4 = (parsed_vip != inaddr_none && IsVirtualSubnetIpv4(parsed_vip))
                                     ? parsed_vip
                                     : DeriveVirtualIpv4(peer.xnaddr.ab_enet);
+            if (peer.virtual_ipv4 == self->local_virtual_ipv4) {
+              self->bonjour_peers.erase(svc_name);
+              return;
+            }
+            if (!self->bonjour_peers.contains(svc_name) &&
+                self->bonjour_peers.size() >= max_bonjour_peers) {
+              return;
+            }
             peer.xnaddr.ina = peer.virtual_ipv4;
             if (!tid_str.empty()) {
               peer.title_id =
@@ -1777,6 +1868,7 @@ bool MacNetworkSystem::Initialize() {
     impl_->local_service_name = impl_->config.service_name.empty() ? ("Xello-" + FormatMacHex(mac))
                                                                    : impl_->config.service_name;
     impl_->published_port = resolved_port;
+    impl_->published_port_pinned = false;
     impl_->service_published = (resolved_mode != NetworkMode::kOffline);
     impl_->rest_endpoint = resolved_rest;
     impl_->rest_configured.store(IsValidRestUrl(resolved_rest), std::memory_order_release);
@@ -1874,6 +1966,8 @@ void MacNetworkSystem::Shutdown() {
     impl_->registered_keys.clear();
     impl_->inaddr_table.clear();
     impl_->qos_listeners.clear();
+    impl_->qos_rate_buckets.clear();
+    impl_->published_port_pinned = false;
     impl_->service_published = false;
     io_queue_to_drain = impl_->io_queue;
     impl_->io_queue = nil;
@@ -1955,6 +2049,13 @@ void MacNetworkSystem::RegisterSystemLinkPeer(const SystemLinkPeer& peer) {
   if (normalized.xnaddr.ina == 0U && normalized.virtual_ipv4 != 0U) {
     normalized.xnaddr.ina = normalized.virtual_ipv4;
   }
+  if (normalized.virtual_ipv4 != 0U && normalized.virtual_ipv4 == impl_->local_virtual_ipv4) {
+    return;
+  }
+  if (!impl_->bonjour_peers.contains(normalized.service_name) &&
+      impl_->bonjour_peers.size() >= max_bonjour_peers) {
+    return;
+  }
   impl_->bonjour_peers[normalized.service_name] = std::move(normalized);
 }
 
@@ -1968,6 +2069,11 @@ void MacNetworkSystem::UnregisterSystemLinkPeer(std::string_view service_name) {
 
 std::uint16_t MacNetworkSystem::system_link_port() const noexcept {
   return impl_->syslink_port.load(std::memory_order_acquire);
+}
+
+std::uint16_t MacNetworkSystem::published_port() const noexcept {
+  std::scoped_lock lock(impl_->state_mutex);
+  return impl_->published_port;
 }
 
 std::uint16_t MacNetworkSystem::discovery_port() const noexcept {
@@ -2053,6 +2159,14 @@ std::uint32_t MacNetworkSystem::Socket(std::int32_t af, std::int32_t type, std::
     return invalid_socket;
   }
 
+  {
+    std::scoped_lock lock(impl_->state_mutex);
+    if (impl_->sockets.size() >= max_guest_sockets) {
+      impl_->SetError(wsa_emfile);
+      return invalid_socket;
+    }
+  }
+
   int host_fd = -1;
   if (impl_->config.enable_host_sockets) {
     const int posix_type = (resolved_type == sock_stream) ? SOCK_STREAM : SOCK_DGRAM;
@@ -2071,6 +2185,13 @@ std::uint32_t MacNetworkSystem::Socket(std::int32_t af, std::int32_t type, std::
   }
 
   std::scoped_lock lock(impl_->state_mutex);
+  if (impl_->sockets.size() >= max_guest_sockets) {
+    if (host_fd >= 0) {
+      (void)::close(host_fd);
+    }
+    impl_->SetError(wsa_emfile);
+    return invalid_socket;
+  }
   const std::uint32_t handle = impl_->next_socket_handle++;
   if (impl_->next_socket_handle == invalid_socket) {
     impl_->next_socket_handle = 1U;
@@ -2313,6 +2434,7 @@ std::int32_t MacNetworkSystem::GetSockOpt(std::uint32_t sock, std::int32_t level
     impl_->SetError(wsa_efault);
     return socket_error;
   }
+  Impl::DeferredPumpDrainer deferred_pumps;
   std::scoped_lock lock(impl_->state_mutex);
   const auto it = impl_->sockets.find(sock);
   if (it == impl_->sockets.end()) {
@@ -2322,7 +2444,7 @@ std::int32_t MacNetworkSystem::GetSockOpt(std::uint32_t sock, std::int32_t level
 
   auto& gs = it->second;
   if (level == sol_socket && optname == so_error) {
-    (void)impl_->CheckHostConnectProgressLocked(gs, nullptr);
+    (void)impl_->CheckHostConnectProgressLocked(gs, nullptr, &deferred_pumps.pumps);
   }
   std::int32_t val32 = 0;
   if (level == sol_socket) {
@@ -2440,11 +2562,23 @@ std::int32_t MacNetworkSystem::Bind(std::uint32_t sock, const SocketAddress& add
   it->second.bound = true;
   if (it->second.type != sock_stream) {
     impl_->AttachHostReadPumpLocked(it->second);
-    if (bind_port != 0U) {
-      impl_->published_port = bind_port;
-      impl_->service_published = true;
-      impl_->PublishBonjourServiceLocked(impl_->local_service_name, impl_->published_title_id,
-                                         impl_->published_port);
+    // Pin Bonjour published_port to explicit non-ephemeral game ports (preferring 3074 /
+    // configured syslink_port) so ephemeral UDP binds never overwrite the advertised game port.
+    const std::uint16_t preferred_port = impl_->syslink_port.load(std::memory_order_acquire);
+    const bool is_non_ephemeral =
+        (addr.port != 0U) && (bind_port != 0U) && (bind_port < ephemeral_port_base);
+    if (is_non_ephemeral) {
+      const bool is_preferred =
+          (bind_port == default_system_link_port || bind_port == preferred_port);
+      if (is_preferred || !impl_->published_port_pinned) {
+        impl_->published_port = bind_port;
+        if (is_preferred) {
+          impl_->published_port_pinned = true;
+        }
+        impl_->service_published = true;
+        impl_->PublishBonjourServiceLocked(impl_->local_service_name, impl_->published_title_id,
+                                           impl_->published_port);
+      }
     }
   }
   impl_->SetError(0);
@@ -2465,6 +2599,7 @@ std::int32_t MacNetworkSystem::Connect(std::uint32_t sock, const SocketAddress& 
   std::array<std::uint8_t, 6> target_mac{};
   bool has_target_mac = false;
 
+  Impl::DeferredPumpDrainer deferred_pumps;
   {
     std::scoped_lock lock(impl_->state_mutex);
     const auto it = impl_->sockets.find(sock);
@@ -2473,7 +2608,7 @@ std::int32_t MacNetworkSystem::Connect(std::uint32_t sock, const SocketAddress& 
       return socket_error;
     }
     if (it->second.type == sock_stream) {
-      (void)impl_->CheckHostConnectProgressLocked(it->second, nullptr);
+      (void)impl_->CheckHostConnectProgressLocked(it->second, nullptr, &deferred_pumps.pumps);
       if (it->second.connected) {
         impl_->SetError(wsa_eisconn);
         return socket_error;
@@ -2766,6 +2901,10 @@ std::uint32_t MacNetworkSystem::Accept(std::uint32_t sock, SocketAddress* out_ad
   }
 
   if (!it->second.pending_accepts.empty()) {
+    if (impl_->sockets.size() >= max_guest_sockets) {
+      impl_->SetError(wsa_emfile);
+      return invalid_socket;
+    }
     const Impl::PendingAccept pending = it->second.pending_accepts.front();
     it->second.pending_accepts.pop_front();
     const SocketAddress listen_addr = it->second.local_addr;
@@ -2802,11 +2941,20 @@ std::uint32_t MacNetworkSystem::Accept(std::uint32_t sock, SocketAddress* out_ad
   }
 
   if (it->second.host_fd >= 0) {
+    if (impl_->sockets.size() >= max_guest_sockets) {
+      impl_->SetError(wsa_emfile);
+      return invalid_socket;
+    }
     struct sockaddr_in peer_sin{};
     socklen_t peer_len = sizeof(peer_sin);
     const int client_fd =
         ::accept(it->second.host_fd, reinterpret_cast<struct sockaddr*>(&peer_sin), &peer_len);
     if (client_fd >= 0) {
+      if (impl_->sockets.size() >= max_guest_sockets) {
+        (void)::close(client_fd);
+        impl_->SetError(wsa_emfile);
+        return invalid_socket;
+      }
       const int flags = ::fcntl(client_fd, F_GETFL, 0);
       if (flags >= 0) {
         const auto nonblock_flags = static_cast<int>(static_cast<unsigned int>(flags) |
@@ -2872,6 +3020,8 @@ std::int32_t MacNetworkSystem::Select(SelectFdSet* readfds, SelectFdSet* writefd
   const std::vector<std::uint32_t> req_except =
       (exceptfds != nullptr) ? exceptfds->sockets : std::vector<std::uint32_t>{};
 
+  Impl::DeferredPumpDrainer deferred_pumps;
+
   auto check_ready_locked = [&](std::vector<std::uint32_t>* ready_r,
                                 std::vector<std::uint32_t>* ready_w,
                                 std::vector<std::uint32_t>* ready_e) -> std::int32_t {
@@ -2917,7 +3067,7 @@ std::int32_t MacNetworkSystem::Select(SelectFdSet* readfds, SelectFdSet* writefd
         continue;
       }
       auto& gs = it->second;
-      (void)impl_->CheckHostConnectProgressLocked(gs, nullptr);
+      (void)impl_->CheckHostConnectProgressLocked(gs, nullptr, &deferred_pumps.pumps);
       if (gs.shut_wr) {
         continue;
       }
@@ -2943,7 +3093,7 @@ std::int32_t MacNetworkSystem::Select(SelectFdSet* readfds, SelectFdSet* writefd
       if (it == impl_->sockets.end() || it->second.closing) {
         continue;
       }
-      (void)impl_->CheckHostConnectProgressLocked(it->second, nullptr);
+      (void)impl_->CheckHostConnectProgressLocked(it->second, nullptr, &deferred_pumps.pumps);
       if (it->second.pending_error != 0) {
         ready_e->push_back(h);
       }
@@ -2957,6 +3107,23 @@ std::int32_t MacNetworkSystem::Select(SelectFdSet* readfds, SelectFdSet* writefd
   std::vector<std::uint32_t> out_e;
 
   std::unique_lock lock(impl_->state_mutex);
+  const auto has_invalid_handle = [&](const std::vector<std::uint32_t>& handles) noexcept {
+    for (const std::uint32_t h : handles) {
+      if (h == invalid_socket) {
+        return true;
+      }
+      const auto it = impl_->sockets.find(h);
+      if (it == impl_->sockets.end() || it->second.closing) {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (has_invalid_handle(req_read) || has_invalid_handle(req_write) ||
+      has_invalid_handle(req_except)) {
+    impl_->SetError(wsa_enotsock);
+    return socket_error;
+  }
   std::int32_t total = check_ready_locked(&out_r, &out_w, &out_e);
 
   if (total == 0 && timeout_us != 0) {
@@ -2995,6 +3162,7 @@ std::int32_t MacNetworkSystem::RegisterSocketEventCallback(std::uint32_t sock,
                                                            SocketEventCallback callback) {
   std::uint32_t immediate_events = 0U;
   SocketEventCallback immediate_cb;
+  Impl::DeferredPumpDrainer deferred_pumps;
   {
     std::scoped_lock lock(impl_->state_mutex);
     const auto it = impl_->sockets.find(sock);
@@ -3005,7 +3173,7 @@ std::int32_t MacNetworkSystem::RegisterSocketEventCallback(std::uint32_t sock,
     it->second.event_mask = callback ? network_events : 0U;
     it->second.event_callback = std::move(callback);
     if (it->second.event_callback && it->second.event_mask != 0U) {
-      (void)impl_->CheckHostConnectProgressLocked(it->second, nullptr);
+      (void)impl_->CheckHostConnectProgressLocked(it->second, nullptr, &deferred_pumps.pumps);
       if (it->second.type == sock_dgram && it->second.rx_datagrams.empty() &&
           it->second.host_fd >= 0) {
         (void)impl_->DrainHostDatagramsLocked(it->second, nullptr);
@@ -3045,6 +3213,7 @@ std::int32_t MacNetworkSystem::RegisterSocketEventCallback(std::uint32_t sock,
 
 std::int32_t MacNetworkSystem::Recv(std::uint32_t sock, std::span<std::uint8_t> buf,
                                     std::int32_t flags) {
+  Impl::DeferredPumpDrainer deferred_pumps;
   std::unique_lock lock(impl_->state_mutex);
   auto it = impl_->sockets.find(sock);
   if (it == impl_->sockets.end() || it->second.closing) {
@@ -3059,7 +3228,7 @@ std::int32_t MacNetworkSystem::Recv(std::uint32_t sock, std::span<std::uint8_t> 
     impl_->SetError(0);
     return 0;
   }
-  (void)impl_->CheckHostConnectProgressLocked(it->second, nullptr);
+  (void)impl_->CheckHostConnectProgressLocked(it->second, nullptr, &deferred_pumps.pumps);
   if (!it->second.connected && it->second.rx_stream.empty() && !it->second.peer_closed) {
     impl_->SetError(it->second.connecting ? wsa_ewouldblock : wsa_enotconn);
     return socket_error;
@@ -3092,15 +3261,20 @@ std::int32_t MacNetworkSystem::Recv(std::uint32_t sock, std::span<std::uint8_t> 
   }
 
   if (!it->second.rx_stream.empty()) {
+    const bool peek =
+        (static_cast<std::uint32_t>(flags) & static_cast<std::uint32_t>(msg_peek)) != 0U;
     const std::size_t n = std::min(buf.size(), it->second.rx_stream.size());
     for (std::size_t i = 0U; i < n; ++i) {
-      buf[i] = it->second.rx_stream.front();
-      it->second.rx_stream.pop_front();
+      buf[i] = it->second.rx_stream[i];
     }
-    if (it->second.read_source != nil && it->second.read_source_suspended &&
-        !it->second.peer_closed && it->second.rx_stream.size() < (max_stream_buffer_bytes / 2U)) {
-      it->second.read_source_suspended = false;
-      dispatch_resume(it->second.read_source);
+    if (!peek) {
+      it->second.rx_stream.erase(it->second.rx_stream.begin(),
+                                 it->second.rx_stream.begin() + static_cast<std::ptrdiff_t>(n));
+      if (it->second.read_source != nil && it->second.read_source_suspended &&
+          !it->second.peer_closed && it->second.rx_stream.size() < (max_stream_buffer_bytes / 2U)) {
+        it->second.read_source_suspended = false;
+        dispatch_resume(it->second.read_source);
+      }
     }
     impl_->SetError(0);
     return static_cast<std::int32_t>(n);
@@ -3115,10 +3289,10 @@ std::int32_t MacNetworkSystem::Recv(std::uint32_t sock, std::span<std::uint8_t> 
 }
 
 std::int32_t MacNetworkSystem::RecvFrom(std::uint32_t sock, std::span<std::uint8_t> buf,
-                                        std::int32_t /*flags*/, SocketAddress* out_from) {
+                                        std::int32_t flags, SocketAddress* out_from) {
   std::unique_lock lock(impl_->state_mutex);
   auto it = impl_->sockets.find(sock);
-  if (it == impl_->sockets.end()) {
+  if (it == impl_->sockets.end() || it->second.closing) {
     impl_->SetError(wsa_enotsock);
     return socket_error;
   }
@@ -3140,11 +3314,11 @@ std::int32_t MacNetworkSystem::RecvFrom(std::uint32_t sock, std::span<std::uint8
         return true;
       }
       const auto cur = impl_->sockets.find(sock);
-      return cur == impl_->sockets.end() || !cur->second.rx_datagrams.empty() ||
-             cur->second.shut_rd;
+      return cur == impl_->sockets.end() || cur->second.closing ||
+             !cur->second.rx_datagrams.empty() || cur->second.shut_rd;
     });
     it = impl_->sockets.find(sock);
-    if (it == impl_->sockets.end()) {
+    if (it == impl_->sockets.end() || it->second.closing) {
       impl_->SetError(wsa_enotsock);
       return socket_error;
     }
@@ -3154,14 +3328,25 @@ std::int32_t MacNetworkSystem::RecvFrom(std::uint32_t sock, std::span<std::uint8
   }
 
   if (!it->second.rx_datagrams.empty()) {
-    Datagram dg = std::move(it->second.rx_datagrams.front());
-    it->second.rx_datagrams.pop_front();
+    const bool peek =
+        (static_cast<std::uint32_t>(flags) & static_cast<std::uint32_t>(msg_peek)) != 0U;
+    const Datagram& front_dg = it->second.rx_datagrams.front();
     if (out_from != nullptr) {
-      *out_from = dg.from;
+      *out_from = front_dg.from;
     }
-    const std::size_t n = std::min(buf.size(), dg.payload.size());
+    const std::size_t total_len = front_dg.payload.size();
+    const std::size_t n = std::min(buf.size(), total_len);
     if (n > 0U) {
-      std::memcpy(buf.data(), dg.payload.data(), n);
+      std::memcpy(buf.data(), front_dg.payload.data(), n);
+    }
+    if (!peek) {
+      it->second.rx_datagrams.pop_front();
+    }
+    if (total_len > buf.size()) {
+      // Winsock / Xbox 360 UDP semantics: prefix bytes are copied into `buf`, then SOCKET_ERROR
+      // with WSAEMSGSIZE (10040) is returned (and datagram discarded unless MSG_PEEK was set).
+      impl_->SetError(wsa_emsgsize);
+      return socket_error;
     }
     impl_->SetError(0);
     return static_cast<std::int32_t>(n);
@@ -3178,6 +3363,7 @@ std::int32_t MacNetworkSystem::Send(std::uint32_t sock, std::span<const std::uin
   std::shared_ptr<Impl> peer_impl;
   std::uint32_t peer_sock = invalid_socket;
   int host_fd = -1;
+  Impl::DeferredPumpDrainer deferred_pumps;
   {
     std::scoped_lock lock(impl_->state_mutex);
     const auto it = impl_->sockets.find(sock);
@@ -3186,7 +3372,7 @@ std::int32_t MacNetworkSystem::Send(std::uint32_t sock, std::span<const std::uin
       return socket_error;
     }
     if (it->second.type == sock_stream) {
-      (void)impl_->CheckHostConnectProgressLocked(it->second, nullptr);
+      (void)impl_->CheckHostConnectProgressLocked(it->second, nullptr, &deferred_pumps.pumps);
     }
     if (it->second.shut_wr) {
       impl_->SetError(wsa_eshutdown);
@@ -3497,9 +3683,80 @@ std::uint32_t MacNetworkSystem::XNetStartup() {
 }
 
 std::uint32_t MacNetworkSystem::XNetCleanup() {
-  std::uint32_t cur = impl_->xnet_ref_count.load(std::memory_order_acquire);
-  while (cur > 0U &&
-         !impl_->xnet_ref_count.compare_exchange_weak(cur, cur - 1U, std::memory_order_acq_rel)) {
+  std::uint32_t prev = impl_->xnet_ref_count.load(std::memory_order_acquire);
+  while (prev > 0U &&
+         !impl_->xnet_ref_count.compare_exchange_weak(prev, prev - 1U, std::memory_order_acq_rel)) {
+  }
+  // When the final XNet reference drops to 0 (or on clean title relaunch @0x0257), tear down all
+  // guest sockets, QoS listeners, registered keys, inaddr mappings, and wake blocked waiters so
+  // UDP port 3074 is immediately released for the next title.
+  if (prev <= 1U) {
+    std::vector<Impl::SocketPumpCleanup> pumps_to_close;
+    std::vector<std::pair<std::shared_ptr<Impl>, std::uint32_t>> peer_streams_to_notify;
+    {
+      std::unique_lock lock(impl_->state_mutex);
+      for (auto& [h, sock] : impl_->sockets) {
+        (void)h;
+        sock.closing = true;
+        if (sock.in_flight_io > 0U && sock.host_fd >= 0) {
+          (void)::shutdown(sock.host_fd, SHUT_RDWR);
+        }
+      }
+      impl_->select_cv.notify_all();
+      if (!Impl::IsOnIoQueue()) {
+        impl_->io_drain_cv.wait(lock, [&]() {
+          return std::ranges::all_of(impl_->sockets,
+                                     [](const auto& kv) { return kv.second.in_flight_io == 0U; });
+        });
+      }
+      for (auto& [h, sock] : impl_->sockets) {
+        (void)h;
+        for (auto& pa : sock.pending_accepts) {
+          if (pa.accepted_host_fd >= 0) {
+            (void)::close(pa.accepted_host_fd);
+            pa.accepted_host_fd = -1;
+          }
+        }
+        if (sock.host_fd >= 0 || sock.read_source != nil || sock.write_source != nil) {
+          pumps_to_close.push_back(Impl::SocketPumpCleanup{
+              .host_fd = sock.host_fd,
+              .read_source = sock.read_source,
+              .read_cancel_sem = sock.read_cancel_sem,
+              .read_source_suspended = sock.read_source_suspended,
+              .write_source = sock.write_source,
+              .write_cancel_sem = sock.write_cancel_sem,
+          });
+          sock.host_fd = -1;
+          sock.read_source = nil;
+          sock.read_cancel_sem = nil;
+          sock.read_source_suspended = false;
+          sock.write_source = nil;
+          sock.write_cancel_sem = nil;
+        }
+        if (auto peer = sock.loopback_peer_impl.lock();
+            peer != nullptr && sock.loopback_peer_sock != invalid_socket) {
+          peer_streams_to_notify.emplace_back(std::move(peer), sock.loopback_peer_sock);
+        }
+      }
+      impl_->sockets.clear();
+      impl_->qos_listeners.clear();
+      impl_->qos_rate_buckets.clear();
+      impl_->registered_keys.clear();
+      impl_->inaddr_table.clear();
+      impl_->published_port = impl_->syslink_port.load(std::memory_order_acquire);
+      impl_->published_port_pinned = false;
+      if (impl_->bonjour_active.load(std::memory_order_acquire)) {
+        impl_->PublishBonjourServiceLocked(impl_->local_service_name, impl_->published_title_id,
+                                           impl_->published_port);
+      }
+    }
+    impl_->select_cv.notify_all();
+    for (const auto& [peer, peer_sock] : peer_streams_to_notify) {
+      peer->NotifyLoopbackStreamClosed(peer_sock);
+    }
+    for (auto& pump : pumps_to_close) {
+      Impl::CancelAndCloseSocketPump(pump);
+    }
   }
   impl_->SetError(0);
   return 0U;
@@ -3579,6 +3836,13 @@ std::uint32_t MacNetworkSystem::XnAddrToInAddr(const XnAddr& xnaddr, const XnKid
     *out_in_addr = impl_->local_virtual_ipv4;
     impl_->SetError(0);
     return 0U;
+  }
+
+  // Xbox 360 XNetXnAddrToInAddr requires the session XNKID to be registered via XNetRegisterKey.
+  if (!impl_->registered_keys.contains(XnKidToU64(kid))) {
+    *out_in_addr = 0U;
+    impl_->SetError(wsa_einval);
+    return static_cast<std::uint32_t>(wsa_einval);
   }
 
   // Return existing mapping if this XNADDR (by MAC or LAN IP) is already registered.
@@ -3889,7 +4153,7 @@ std::uint32_t MacNetworkSystem::QosLookup(std::span<const XnAddr> targets,
           const int no_sigpipe = 1;
           (void)::setsockopt(pfd, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
 
-          std::array<std::uint8_t, qos_probe_request_bytes> req{};
+          std::array<std::uint8_t, qos_probe_padded_request_bytes> req{};
           std::memcpy(req.data(), qos_probe_magic.data(), qos_probe_magic.size());
           req[8] = qos_probe_op_request;
           const std::uint32_t nonce = ::arc4random();
@@ -3940,6 +4204,9 @@ std::uint32_t MacNetworkSystem::QosLookup(std::span<const XnAddr> targets,
               if (std::cmp_less(n, qos_probe_response_header_bytes)) {
                 continue;
               }
+              if (ntohl(rx_sin.sin_addr.s_addr) != probe_host_ip) {
+                continue;
+              }
               if (!std::equal(qos_probe_magic.begin(), qos_probe_magic.end(), rx_buf.begin()) ||
                   rx_buf[8] != qos_probe_op_response) {
                 continue;
@@ -3947,6 +4214,9 @@ std::uint32_t MacNetworkSystem::QosLookup(std::span<const XnAddr> targets,
               std::uint32_t rx_nonce = 0U;
               std::memcpy(&rx_nonce, rx_buf.data() + 12U, sizeof(rx_nonce));
               if (rx_nonce != nonce) {
+                continue;
+              }
+              if (std::memcmp(rx_buf.data() + 16U, kid.data(), kid.size()) != 0) {
                 continue;
               }
               const auto t1 = std::chrono::steady_clock::now();
@@ -4067,8 +4337,10 @@ bool MacNetworkSystem::PublishSystemLinkService(std::string_view service_name,
     if (title_id != 0U || !impl_->service_published) {
       impl_->published_title_id = title_id;
     }
-    if (port != 0U) {
+    if (port != 0U && port < ephemeral_port_base) {
       impl_->published_port = port;
+      impl_->published_port_pinned = (port == default_system_link_port ||
+                                      port == impl_->syslink_port.load(std::memory_order_acquire));
     } else if (impl_->published_port == 0U) {
       impl_->published_port = impl_->syslink_port.load(std::memory_order_acquire);
     }

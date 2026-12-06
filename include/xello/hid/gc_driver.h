@@ -134,6 +134,10 @@ class GCInputDriver {
   [[nodiscard]] InputResult GetState(
       std::uint32_t user_index, XInputState* out_state,
       std::uint64_t* out_sample_timestamp_ns = nullptr) const noexcept;
+  // Lock-free pre-deadzone raw snapshot read for guest XamInputRawState.
+  [[nodiscard]] InputResult GetRawState(
+      std::uint32_t user_index, XInputState* out_state,
+      std::uint64_t* out_sample_timestamp_ns = nullptr) const noexcept;
 
   [[nodiscard]] bool IsControllerConnected(std::uint32_t user_index) const noexcept;
   [[nodiscard]] std::uint32_t ConnectedCount() const noexcept;
@@ -155,8 +159,6 @@ class GCInputDriver {
 
   InputResult GetCapabilities(std::uint32_t user_index, std::uint32_t flags,
                               XInputCapabilities* out_caps) const;
-  InputResult PollKeystroke(std::uint32_t user_index, std::uint32_t flags,
-                            XInputKeystroke* out_keystroke);
   [[nodiscard]] bool PollRepeatKeystroke(std::uint32_t user_index, std::uint64_t now_ns,
                                          XInputKeystroke* out_keystroke);
 
@@ -213,6 +215,7 @@ class GCInputDriver {
   bool AttachSyntheticHapticsForTesting(std::uint32_t user_index, bool dual_handle,
                                         bool impulse_triggers);
   bool TriggerSyntheticHapticsResetForTesting(std::uint32_t user_index, bool permanent_stop);
+  bool FailNextSyntheticStartPlayerForTesting(std::uint32_t user_index);
   [[nodiscard]] SyntheticHapticsMetrics QuerySyntheticHapticsMetricsForTesting(
       std::uint32_t user_index) const;
   [[nodiscard]] static bool ValidateCoreHapticsPatternForTesting(float base_sharpness,

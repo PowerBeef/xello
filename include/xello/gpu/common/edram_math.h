@@ -98,6 +98,13 @@ struct SamplePosition2D {
 [[nodiscard]] float Expand16ToFloat(std::int16_t raw) noexcept;
 [[nodiscard]] std::int16_t FloatToExpand16(float value) noexcept;
 
+// Format-aware unpack of Xenos RB_COLOR_CLEAR (0x2207, low 32 bits) + RB_COLOR_CLEAR_HI (0x2206,
+// high 32 bits for 64-bpp formats) according to RB_COLOR_INFO::color_format into linear float4
+// RGBA.
+[[nodiscard]] std::array<float, 4U> UnpackEdramClearColor(ColorRenderTargetFormat fmt,
+                                                          std::uint32_t clear_lo,
+                                                          std::uint32_t clear_hi = 0U) noexcept;
+
 // -----------------------------------------------------------------------------
 // Xenos 80x16 eDRAM tile geometry, depth column swap (0-39 <-> 40-79) & MSAA
 // -----------------------------------------------------------------------------

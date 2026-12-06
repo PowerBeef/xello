@@ -24,7 +24,7 @@ xello_add_library(xello-vfs
     ${PROJECT_SOURCE_DIR}/include/xello/vfs/stfs_container_device.h
     ${PROJECT_SOURCE_DIR}/include/xello/vfs/xcontent_device.h
     ${PROJECT_SOURCE_DIR}/include/xello/vfs/host_path_device.h
-  PUBLIC_DEPS
+  PRIVATE_DEPS
     xello::base
     ZArchive::zarchive
     zstd::libzstd_static

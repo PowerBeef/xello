@@ -329,7 +329,7 @@ nonisolated final class Metal4CoreTests: XCTestCase {
     let telemetry = try HardwareCheck.queryBridgeTelemetry()
     XCTAssertEqual(telemetry.pageSizeBytes, 16_384)
     XCTAssertEqual(telemetry.cacheLineBytes, 128)
-    XCTAssertEqual(telemetry.moduleCount, 15)
+    XCTAssertEqual(telemetry.moduleCount, 16)
 
     let bufferLength = 65_536
     let guestBacking = try Metal4TestFixtures.allocatePageAligned(size: bufferLength)

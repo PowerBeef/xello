@@ -341,7 +341,8 @@ class PipelineCache {
 
   // Opens (or prepares) the persistent per-TitleID MTL4Archive session:
   //   <resolved_cache_dir>/<TITLE_ID_HEX8>_<gpu_family_tag>.mtl4archive
-  // Attaches MTL4PipelineDataSetSerializer (CaptureBinaries | CaptureDescriptors) to MTL4Compiler,
+  // Attaches MTL4PipelineDataSetSerializer (CaptureBinaries only; Pitfall #1 — CaptureDescriptors
+  // fails serialization on macOS 27 / Metal 4.1) to MTL4Compiler,
   // loads any existing archive via MTLDevice::newArchiveWithURL:error: into
   // MTL4CompilerTaskOptions.lookupArchives, and automatically logs + removes corrupt/incompatible
   // files before proceeding cleanly with cold compilation.

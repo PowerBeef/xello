@@ -353,6 +353,7 @@ VfsStatus XContentContainerDevice::Mount() {
             }};
 
   detail::GdfxVolumeDescriptor descriptor{};
+  std::unique_ptr<detail::GdfxNode> root_node;
   bool found_gdfx = false;
   std::array<std::byte, detail::kGdfxSectorSize> sector_buf{};
 
@@ -368,51 +369,81 @@ VfsStatus XContentContainerDevice::Mount() {
       continue;
     }
 
-    std::uint64_t candidate_bias = 0ULL;
-    if (layout_type == SvodLayoutType::kStandardGdf) {
-      candidate_bias = 0ULL;
-    } else {
-      // Enhanced GDF: sector 32 (0x10000) is mapped at logical 0x0000, or shifted by
-      // data_block_offset when an XGD2/multi-volume GOD carries a higher starting sector bias.
-      const auto fits_bias = [&](std::uint64_t bias) -> bool {
-        if (probe.root_sector < bias) {
-          return false;
-        }
-        const std::uint64_t root_off =
-            (static_cast<std::uint64_t>(probe.root_sector) - bias) * detail::kGdfxSectorSize;
-        return root_off <= total_logical_bytes_ &&
-               static_cast<std::uint64_t>(probe.root_size) <= (total_logical_bytes_ - root_off);
-      };
+    const auto fits_bias = [&](std::uint64_t bias) -> bool {
+      if (probe.root_sector < bias) {
+        return false;
+      }
+      const std::uint64_t root_off =
+          (static_cast<std::uint64_t>(probe.root_sector) - bias) * detail::kGdfxSectorSize;
+      return root_off <= total_logical_bytes_ &&
+             static_cast<std::uint64_t>(probe.root_size) <= (total_logical_bytes_ - root_off);
+    };
 
-      if (fits_bias(detail::kGdfxVolumeDescriptorSector)) {
-        candidate_bias = detail::kGdfxVolumeDescriptorSector;
-      } else if (header_info_.data_block_offset > 0U && fits_bias(header_info_.data_block_offset)) {
-        candidate_bias = header_info_.data_block_offset;
-      } else {
+    std::vector<std::uint64_t> bias_candidates;
+    const auto push_unique_bias = [&](std::uint64_t b) {
+      if (std::ranges::find(bias_candidates, b) == bias_candidates.end()) {
+        bias_candidates.push_back(b);
+      }
+    };
+
+    if (layout_type == SvodLayoutType::kStandardGdf) {
+      push_unique_bias(0ULL);
+    } else {
+      // Enhanced GDF (GOD/SVOD): data_block_offset is in 4 KiB blocks (2x 2048 B GDFX sectors).
+      // Validate candidate biases via GDFX root parsing before accepting fallback bias = 32.
+      if (header_info_.data_block_offset > 0U) {
+        push_unique_bias(static_cast<std::uint64_t>(header_info_.data_block_offset) * 2ULL);
+        push_unique_bias(static_cast<std::uint64_t>(header_info_.data_block_offset));
+      }
+      push_unique_bias(detail::kGdfxVolumeDescriptorSector);
+    }
+
+    std::uint64_t selected_bias = 0ULL;
+    std::unique_ptr<detail::GdfxNode> selected_root;
+    std::uint64_t fallback_bias = 0ULL;
+    std::unique_ptr<detail::GdfxNode> fallback_root;
+
+    for (const std::uint64_t bias : bias_candidates) {
+      if (!fits_bias(bias)) {
         continue;
       }
+      std::unique_ptr<detail::GdfxNode> parsed_root;
+      const VfsStatus parse_status = detail::ParseGdfxTree(read_exact_logical, total_logical_bytes_,
+                                                           0ULL, bias, probe, &parsed_root);
+      if (parse_status != VfsStatus::kSuccess || parsed_root == nullptr) {
+        continue;
+      }
+      if (!parsed_root->children.empty()) {
+        selected_bias = bias;
+        selected_root = std::move(parsed_root);
+        break;
+      }
+      if (fallback_root == nullptr) {
+        fallback_bias = bias;
+        fallback_root = std::move(parsed_root);
+      }
+    }
+
+    if (selected_root == nullptr && fallback_root != nullptr) {
+      selected_bias = fallback_bias;
+      selected_root = std::move(fallback_root);
+    }
+    if (selected_root == nullptr) {
+      continue;
     }
 
     descriptor = probe;
     header_info_.layout_type = layout_type;
     header_info_.magic_logical_offset = magic_off;
-    header_info_.sector_bias = candidate_bias;
+    header_info_.sector_bias = selected_bias;
+    root_node = std::move(selected_root);
     found_gdfx = true;
     break;
   }
 
-  if (!found_gdfx) {
+  if (!found_gdfx || root_node == nullptr) {
     CloseAllDataFiles();
     return VfsStatus::kInvalidFormat;
-  }
-
-  std::unique_ptr<detail::GdfxNode> root_node;
-  const VfsStatus parse_status =
-      detail::ParseGdfxTree(read_exact_logical, total_logical_bytes_, 0ULL,
-                            header_info_.sector_bias, descriptor, &root_node);
-  if (parse_status != VfsStatus::kSuccess || root_node == nullptr) {
-    CloseAllDataFiles();
-    return parse_status;
   }
 
   auto root_entry = std::make_shared<SvodEntry>(

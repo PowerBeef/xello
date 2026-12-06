@@ -7,7 +7,7 @@
 
 > [!IMPORTANT]
 > **Project Milestone Status (Verified Live on Apple M6 / macOS 27.2.1):**
-> - **Phases 0–9 (`f8f9134..6366630`) — COMPLETE & VERIFIED:** All 15 C++23 core targets, Tier-1 `MAP_JIT` + Tier-2 `.xlaot` AOT, 430+ HLE exports, pure Metal 4.1 Two-Tier TBDR/ROV + Mesh shaders + `MTL4Archive` + `MTL4FX*`, 100% C++23 AUHAL + XMA2, `GameController`, Swift 6.4.2 Liquid Glass `XelloApp`, automated Playtest Harness, and DMG packaging scripts.
+> - **Phases 0–9 (`f8f9134..6366630`) — COMPLETE & VERIFIED:** All 16 C++23 core targets (with `xello-net` added in Sprint #6), Tier-1 `MAP_JIT` + Tier-2 `.xlaot` AOT, 430+ HLE exports, pure Metal 4.1 Two-Tier TBDR/ROV + Mesh shaders + `MTL4Archive` + `MTL4FX*`, 100% C++23 AUHAL + XMA2, `GameController`, Swift 6.4.2 Liquid Glass `XelloApp`, automated Playtest Harness, and DMG packaging scripts.
 > - **Xello Identity Rename (`0ab7eff`) — COMPLETE & VERIFIED:** Canonical bundle ID `com.xello.emulator`, C++23 namespace `xello::*`, `XelloApp`, `XelloBridge`, and `XelloShaders.metallib`.
 > - **Sprint #1 (`c909ba9`) — COMPLETE & VERIFIED:** All **11/11** original P0 hardware-accuracy items (`P0-1..P0-11`) + initial retail kernel unblockers (`329/329` CTest, `42/42` live Apple M6 XCTest incl. [Sprint1P0Tests.swift](tests/integration/Sprint1P0Tests.swift), `0` warnings, `0` unimplemented ordinals across 7 discs).
 > - **Sprint #2 (`def42ad`) — COMPLETE & VERIFIED:** All **7/7** P0 D3D9→Metal 4.1 rendering blockers (`D3D9-GAP-01..07`), 17-item external audit (`BUG-01..17`), authentic PM4/`VdSwap`/VBlank DPC dispatch, `438/438` Debug & ASan/UBSan CTest, `125/125` live M6 Metal 4.1 C++, `54/54` XCTests, and first live retail draws & swaps.
@@ -19,7 +19,10 @@
 > - **Sprint #8 (`8e3567c`) — COMPLETE & VERIFIED:** Unified `A64HirInstructionLowerer<RelocPolicy>` (`-4,841` net LOC), closed **23/23 `6df75e7` audit items** ([audit-sprint8-6df75e7.md](docs/audits/audit-sprint8-6df75e7.md)), landed Predicated Tiling, FP32 HDR blend, `SRC1`, cubemaps, `20e4` ROV, and live *Diablo III* 3D Hero Creation & Main Menu.
 > - **Sprint #9 — COMPLETE & VERIFIED:** Full 16 GiB UMA residency & **`memorydetective` `@autoreleasepool` leak fix** (`-142.6 MiB` / `-0.97 MiB/min` RSS slope on 2-min solo *Diablo III* 3D soak, `942.7 MiB` peak RSS, `pso_hitches = 0`, `0` leaks), **`AGX G18G` `[[raster_order_group(0)]]` per-sample `[[sample_id]]` MSAA ROV fix** + `SQ_INTERPOLATOR_CNTL` fix + `2×/4×` Tier-B->Tier-A unpack (***Diablo III* live Act I Overlook Road 3D gameplay** in `auto` mode with persistent hero reload!), **64-byte LE `PM4_EVENT_WRITE_ZPD`** (***Gears of War 2* live 3D `GEARS OF WAR 2 — PRESS START` title screen** + *Viva Piñata* unblock), **`XamGetPrivateEnumStructureFromHandle` + `XMsgInProcessCall(0xFE, 0x0002000E)`** (***Halo 4* live 3D Campaign Difficulty menu**!), NT self-/remote-suspend (`-97.8%` *Viva Piñata* spin), range-precise CLR JIT SMC (*Fez* `0` stale warnings), `39,751`-assertion Bink 1.9 CPU oracle, live multi-disc swapping & `0x000B0000` TU overlays, and **10/10 retail packages verified with `0` crashes & `0` unimplemented ordinals** ([audit-sprint9-3488d54.md](docs/audits/audit-sprint9-3488d54.md)).
 > - **Sprint #10 (`6e5c936`) — COMPLETE & VERIFIED:** Locked **30/60 FPS** pacing on Apple M6 (`-35%` `psynch` lock/CV contention via lock-free kernel waits, NEON/SWAR `DirtyPageTracker`, GPU-timeline `OnDeferredMemoryWrite`/`OnInterrupt`, and smart `kAuto` readback: *Diablo III* Overlook Road **`p50 = 16.76 ms` / `59.7 FPS`** in default `auto`, *Forza 4* locked **60.0 FPS**, *Halo 4*/*GoW2*/*MCLA*/*Fable II*/*Viva Piñata* locked **30.0 FPS**), fixed ATI Xenos Level-0/shorter-axis packed mip-tails (*Diablo III* crimson Health Bar & painted signpost) + dynamic per-pass `> 720p` eDRAM canvas (`1024×1024`/`768×768` targets, `flat_band = 0.0000`), upgraded engine-agnostic UI layout/chroma/occlusion harness (`0` false positives across all 10 retail packages, `32/32` `[playtest]` tests), expanded HW micro-ROM goldens to **`10/10`** (`25.77 ms` CPU / `667.92 ms` Metal 4), and verified **`673/673`** Debug & ASan CTest, **`93/93`** live `[gpu][metal4]`, **`62/62`** `XelloAppTests`, `lint.sh` clean, and `11/11` `check_hygiene.sh` ([audit-sprint10-23f8f20.md](docs/audits/audit-sprint10-23f8f20.md)).
-> - **Current Active Frontier:** **Phase II Sprint #11 — ≥ 80% Commercial Library Compatibility Push (`≥ 40 / 50` `Playable`), Long-Tail Kernel/XAM/GPU/APU Closure & Full 10-Title Retail Gameplay Bring-Up** — see **[Section 7](#7-phase-ii-roadmap-road-to--80-playable-commercial-library-sprints-712--v10-public-release-gate)**.
+> - **Sprint #11 (`c1a7bbd`) — WAVE 1–2 HARDWARE CLOSURE COMPLETE:** `382` `xboxkrnl` exports (`98.23%` corpus coverage), UserMode FPR+VR preservation, `vupkhsh128`/`vupklsh128`, FIFO `WaitCoordinator` handoff, 29-bit physical `VdEnableRingBufferRPtrWriteBack`, cross-thread `RtlLeaveCriticalSection`, guest `xenos_domain_eval` tessellation, `PM4_EVENT_WRITE_EXT` (`SCREEN_EXTENT_REPORT`), 3D LUT `32`-block macro-tile + ROV fixes, authentic XMA1 + retail LE XMA MMIO + 4-arg `MmMapIoSpace` + 320-voice audio, `10/10` real-hardware UI-ROI reference specs + `EvaluatePlayableRubric()`, and all **10 local retail titles (11 packages)** running with `0` guest crashes ([audit-sprint11-6e5c936.md](docs/audits/audit-sprint11-6e5c936.md)).
+> - **Sprint #12 (`b49ed6c`) — WAVE 1–2 CERTIFICATION COMPLETE (Track 4 v1.0 DMG Gated at ≥ 40/50 Playable):** Shipped Apple M5/M6 (`Apple10`+) MXFP8/MXFP4 `MTLTensor` neural optical flow (`0.409–0.776 ms`) + 2-frame warmup `MTL4FXFrameInterpolator`, `XelloApp` Release UX polish (bundled `COMPATIBILITY_MATRIX.toml`, Save/DLC/TU manager, paused `Swap Disc…` & System Link LAN pill, `"Test Rumble"`, `AppIcon`, `PrivacyInfo.xcprivacy`), 6-agent Axiom audit closure, `717/717` CTests, `107/107` live `[gpu][metal4]`, `10/10` HW goldens, `71/71` `XelloAppTests`, `6/6` live `cua-driver` scenarios, 5-cycle CLI+GUI `memorydetective` soak (`0` Xello leaks, `517.6 MiB` peak GUI RSS), and `366.82 ms` median cold launch ([audit-sprint12-c1a7bbd.md](docs/audits/audit-sprint12-c1a7bbd.md)).
+> - **Sprint #13 — COMPLETE & VERIFIED:** Closed all **`18/18` `P0` audit defects**, added `macos-arm64-tsan` (`174/174` host-concurrency tests, `673,802` assertions, `0` races after fixing `xma_context.cc`, `clock.cc`, `dirty_tracker.cc`), enforced 12-gate hygiene (16-target acyclic DAG + out-of-tree `ffmpeg-xma` + CMake-generated embedded shaders), split Runtime/CLI/Bridge/Kernel monolith TUs, landed 1:1 raw hardware gamepad deadzone parity (`0` default + `0%–25%` sliders) + `FEAT_RPRES` Diagnostics UI, fixed the Sprint #11 Tier-A `k_2_10_10_10_AS_16_16_16_16 -> RGB10A2Unorm` surface-split bug (`k_archive_meta_schema=5`) unlocking **first-ever live 3D *Fable II* Bowerstone Old Town gameplay** (`1.99M` draws, `7` XMA2 voices, `0` errors) alongside *Diablo III* Act I (`1.59M` draws, `51.3 FPS`, `0` visual/ROI errors — both honestly kept `in_game` under strict `[P1-PT-01]`/`[P1-APU-04]` gates), and verified **`755/755`** Debug & ASan CTest, **`109/109`** live `[gpu][metal4]` (`4.26M` assertions), **`10/10`** HW goldens (`25.59 ms` Profile / `517.62 ms` Metal 4), **`79/79`** `XelloAppTests`, and live `cua-driver` GUI QA ([audit-sprint13-dc65825.md](docs/audits/audit-sprint13-dc65825.md)).
+> - **Current Active Frontier:** **Sprint #14 ROV Throughput Optimization & Phase II ≥ 80% Commercial Library Compatibility Push (`≥ 40 / 50` `Playable` v1.0 Gate)** — see **[Section 7](#7-phase-ii-roadmap-road-to--80-playable-commercial-library-sprints-712--v10-public-release-gate)**.
 
 ---
 
@@ -62,7 +65,7 @@ Every architectural decision, Apple API, C++23/Swift 6 idiom, Antigravity MCP wo
 
 ```text
 <REPO_ROOT>/
-├── CMakeLists.txt                       # Root CMake 4.5+ (15 core static libs + xello-cli + xello-tests)
+├── CMakeLists.txt                       # Root CMake 4.5+ (16 core static libs + xello-cli + xello-tests)
 ├── CMakePresets.json                    # macos-arm64-debug, macos-arm64-profile, macos-arm64-release
 ├── project.yml                          # XcodeGen 2.49.0 spec -> generates Xello.xcodeproj
 ├── .gitignore                           # Strictly ignores games/, SystemUpdate/, .local-baselines/, *.iso, *.xex, *.lex, *.xzp, *.xtt, *.zar, build/, .asc/artifacts/
@@ -80,10 +83,10 @@ Every architectural decision, Apple API, C++23/Swift 6 idiom, Antigravity MCP wo
 │   └── XelloTargets.cmake              # Target macro + automatic xello::* alias export (ReXGlue pattern)
 ├── docs/
 │   ├── ARCHITECTURE.md                  # Canonical system architecture specification
-│   ├── REFERENCE_HANDBOOK.md            # Master Xenon/Xenos/M6 engineering handbook (26 field notes, P0-P2/D3D9-GAP/CPU-OPT)
+│   ├── REFERENCE_HANDBOOK.md            # Master Xenon/Xenos/M6 engineering handbook (43 field notes, P0-P2/D3D9-GAP/CPU-OPT)
 │   ├── PRODUCT.md                       # Impeccable product intent
 │   ├── DESIGN.md                        # Verified MacOSX27.2.sdk Liquid Glass surface/token spec
-│   ├── audits/                          # Sprint #5 (5b79c46) remediation matrix + historical pre-Sprint #2 baselines
+│   ├── audits/                          # 12 sprint & subsystem audits (indexed in docs/audits/README.md)
 │   └── research/                        # 8 clean-room technical dossiers (indexed in docs/research/README.md)
 │       ├── README.md
 │       ├── xenia-canary.md
@@ -95,10 +98,10 @@ Every architectural decision, Apple API, C++23/Swift 6 idiom, Antigravity MCP wo
 │       ├── ppc-to-arm64-translation.md
 │       └── xbox360-d3d9-to-metal41.md
 ├── third_party/                         # Pinned Git submodules (deterministic commits, offline sandbox builds, isolated from xello-* warnings)
-│   ├── xbyak_aarch64/                   # ARM64 JIT assembler (BSD-3-Clause, static)
+│   ├── xbyak_aarch64/                   # ARM64 JIT assembler (Apache-2.0, static)
 │   ├── tlsf/                            # Two-Level Segregated Fit O(1) allocator (BSD-3-Clause, static)
 │   ├── libmspack/                       # LZX decompression for XEX2 (LGPL-2.1: embedded .dylib in Contents/Frameworks/, Developer ID-signed in Release)
-│   ├── zarchive/                        # .zar compressed disc image support (MIT, static)
+│   ├── zarchive/                        # .zar compressed disc image support (MIT-0, static)
 │   ├── zstd/                            # Zstandard backend for ZArchive & AOT cache compression (BSD-3-Clause, static)
 │   ├── ffmpeg-xma/                      # Minimal libavcodec XMA/XMA2-only build (LGPL-2.1: embedded .dylib in Contents/Frameworks/, Developer ID-signed in Release)
 │   ├── spdlog/                          # Structured C++23 logging backend (paired with os_log)
@@ -121,7 +124,8 @@ Every architectural decision, Apple API, C++23/Swift 6 idiom, Antigravity MCP wo
 │       │   └── metal4/                  # metal4_graphics_system.h, edram_manager.h, texture_cache.h, pipeline_cache.h, metalfx_presenter.h
 │       ├── apu/                         # audio_system.h (IAudioSystem), xma_decoder.h, xma_context.h, auhal_driver.h
 │       ├── hid/                         # input_system.h (IInputSystem), xinput_state.h, gc_driver.h
-│       ├── runtime/                     # emulator.h, title_profile.h, patcher.h, telemetry.h
+│       ├── net/                         # network_system.h (INetworkSystem, Bonjour System Link, loopback)
+│       ├── runtime/                     # emulator.h, title_profile.h, patcher.h, telemetry.h, playtest_harness.h
 │       └── bridge/                      # xello_bridge.h, xello_bridge_types.h, module.modulemap
 ├── src/
 │   ├── base/                            # Target: xello-base
@@ -144,51 +148,59 @@ Every architectural decision, Apple API, C++23/Swift 6 idiom, Antigravity MCP wo
 │   ├── bridge/                          # Target: xello-bridge (Narrow C/C++23 XelloBridge facade)
 │   └── cli/                             # Target: xello-cli (Headless emulator, VFS dump, shader/PPC CLI)
 ├── shaders/                             # Compiled into XelloShaders.metallib (MTLLanguageVersion4_1)
-│   ├── common/                          # xenos_formats.metal (7e3, 20e4, PWL), xenos_edram_tile.metal
-│   ├── edram/                           # edram_tile_resolve.metal, edram_rov_om.metal, edram_clear.metal
-│   ├── texture/                         # tex_untile_2d.metal, tex_untile_3d.metal, tex_decode_ctx1_dxt3a.metal
-│   ├── primitives/                      # prim_rect_quad_mesh.metal, prim_point_sprite_mesh.metal, tess_patch_mesh.metal
-│   └── presentation/                    # present_edr_tonemap.metal, present_blit.metal
+│   ├── edram/                           # edram_tile_resolve.metal, edram_rov_om.metal, edram_*_types.h
+│   ├── texture/                         # tex_untile.metal, tex_decode_ctx1_dxt3a.metal, texture_compute_types.h
+│   ├── primitives/                      # prim_rect_quad_mesh.metal, prim_point_sprite_mesh.metal, tess_patch_mesh.metal, prim_mesh_types.h
+│   └── presentation/                    # present_blit.metal, neural_optical_flow.metal, present_types.h
 ├── app/                                 # Swift 6.4.2 macOS 27 Native App (Target: XelloApp)
-│   ├── XelloApp.swift                  # @main SwiftUI App, MenuBar commands, Settings, WindowGroups
-│   ├── Info.plist                       # LSSupportsGameMode=YES, LSApplicationCategoryType=public.app-category.games
-│   ├── Xello.entitlements              # com.apple.security.cs.allow-jit=true, app-sandbox=false
-│   ├── Resources/                       # Assets.xcassets (Liquid Glass Icon), Localizable.xcstrings
-│   ├── Models/                          # LibraryStore, TitleEntry, ControllerSlot (InlineArray), TelemetryFrame (Span)
-│   ├── Services/                        # EmulatorSession (~Copyable), GameControllerCoordinator, ProfileStore
+│   ├── XelloApp.swift                  # @main SwiftUI App, MenuBar commands, Settings, single-instance Window("Xello", id: "main")
+│   ├── Info.plist                       # LSSupportsGameMode=YES, LSApplicationCategoryType=public.app-category.games, NSBonjourServices
+│   ├── PrivacyInfo.xcprivacy            # Apple Privacy Manifest
+│   ├── Xello.entitlements              # com.apple.security.cs.allow-jit=true ONLY (Hardened Runtime + Library Validation)
+│   ├── Resources/                       # Assets.xcassets (Liquid Glass AppIcon)
+│   ├── Models/                          # DesignTokens, GameLibraryModels, SaveAndContentModels, ControllerSlot (InlineArray)
+│   ├── Services/                        # EmulatorSession (~Copyable + RetainedEngineHandle), CompatibilityMatrixStore, SaveAndContentService, ProfileTomlService
 │   └── Views/
-│       ├── Library/                     # Operate mode: NavigationSplitView (.backgroundExtensionEffect() / .scrollEdgeEffectStyle)
+│       ├── Library/                     # Operate mode: NavigationSplitView (.backgroundExtensionEffect() / .scrollEdgeEffectStyle) + Inspector
 │       ├── Viewport/                    # Experience mode: CAMetalLayer NSView + CAMetalDisplayLink host
-│       ├── Overlay/                     # NSGlassEffectContainerView / GlassEffectContainer Pause/Guide/HUD
-│       ├── Settings/                    # Video/MetalFX/EDR, Audio, Input (Guide Button), Per-Game TOML
-│       └── Inspector/                   # Operate mode: Tabular-numeral FPS/frametime/eDRAM/JIT debugger
+│       ├── Overlay/                     # GlassEffectContainer QuickPauseOverlay & non-glass PerformanceHudOverlay
+│       ├── Settings/                    # Graphics (MetalFX/EDR/Neural Flow), Audio, Input (Guide Button + Anti-Drift Deadzones), System & Caches
+│       └── Diagnostics/                 # Operate mode: HardwareDiagnosticsView (GPU tier, 16 modules, FEAT_RPRES ISA flags)
 ├── config/
 │   └── default.config.toml              # Typed CVar defaults
-├── profiles/                            # Declarative per-TitleID TOML profiles (e.g., 4D5307E6.toml)
+├── profiles/                            # Declarative per-TitleID TOML profiles (e.g., 4D530919.toml)
 ├── patches/                             # Load-time TOML binary/memory patches (*.patch.toml)
 ├── packaging/
 │   ├── ExportOptions.developer-id.plist # method=developer-id, signingStyle=automatic, teamID
-│   └── scripts/                         # release_archive.sh, release_notarize_dmg.sh (canonical Phase 9 DMG release)
+│   └── THIRD_PARTY_LICENSES.md          # Complete permissive + LGPL-2.1 attribution & source-offer notice
 ├── scripts/
 │   ├── build_core_for_xcode.sh          # CMake/Ninja wrapper invoked by Xcode Pre-Build phase
 │   ├── gen_xcfilelists.sh               # Generates input/output .xcfilelist for zero-overhead Xcode incremental builds
+│   ├── check_hygiene.sh                 # 12-gate repo hygiene, SPDX, matrix, CVar parity, link & DAG validator
+│   ├── package_dmg.sh                   # Canonical DMG release pipeline with v1.0 honesty gate & entitlements audit
+│   ├── certify_memory_5cycle.sh         # 5-cycle MallocStackLogging=1 CLI + GUI memorydetective soak & cold-launch KPI script
 │   └── lint.sh                          # clang-format, clang-tidy (Homebrew LLVM 23), swiftlint, swift-format
 └── tests/
     ├── unit/                            # Target: xello-tests (Catch2 + CTest)
-    │   ├── base/                        # Clock/CNTVCT_EL0 ordering, CVar precedence, endian helpers
+    │   ├── base/                        # Clock/CNTVCT_EL0 ordering, CVar precedence, endian helpers, VBlank cadence
     │   ├── memory/                      # 512 MiB UMA, mach_vm_remap, 0xE0000000 +0x1000, 128 KiB dirty table + FEAT_CRC32, TLSF
-    │   ├── ppc/                         # Synthetic PPC64/VMX128/FPSCR/LL-SC/SMC instruction & concurrency tests
-    │   ├── vfs/                         # Host, GDFX ISO, ZArchive .zar, STFS, GOD/SVOD mount & read tests
+    │   ├── cpu/                         # ppc/, hir/, a64/, aot/ + equivalence_classes.h (PPC64/VMX128/LL-SC/SMC/AOT parity)
+    │   ├── vfs/                         # Host, GDFX ISO, ZArchive .zar, STFS, GOD/SVOD, OverlayDevice & multi-disc tests
     │   ├── kernel/                      # XEX2 decrypt/LZX, ordinal linking, NT sync objects, APC/DPC, r13 KPCR
-    │   ├── gpu/                         # PM4 packet disassembly, UCODE -> SSA IR -> MSL 4.1 compilation
-    │   └── apu/                         # 320-ctx XMA2 state machine, packet straddling, loop-end, SPSC ring
-    ├── integration/                     # Target: XelloAppTests (XCTest / Swift Testing via mobilebuildmcp)
+    │   ├── gpu/                         # common/ (PM4/eDRAM/tiling), ucode/ (UCODE->MSL 4.1), metal4/ (live Metal 4.1 + ROV + Neural Flow)
+    │   ├── apu/                         # 320-ctx XMA1/XMA2 state machine, packet straddling, loop-end, SPSC ring, vDSP
+    │   ├── hid/                         # AtomicGamepadSlot, deadzone mapping, rumble coalescing, 4-player hot-plug
+    │   ├── net/                         # Bonjour System Link LAN, real UDP/TCP loopback, QoS payloads
+    │   └── runtime/                     # Emulator E2E lifecycle, TOML profiles/patches, playtest harness, bridge tests
+    ├── integration/                     # Target: XelloAppTests (XCTest via mobilebuildmcp)
     │   ├── Metal4CoreTests.swift        # Live MTL4CommandQueue/Allocator/ArgumentTable/TextureViewPool/RGB* vfetch
     │   ├── EDRamGoldenTests.swift       # Offscreen Tier-A & Tier-B ROV 7e3/20e4/PWL/MSAA SSIM golden-PNG tests
     │   ├── MetalFXTests.swift           # MTL4FXSpatialScaler, MTL4FXTemporalScaler, MTL4FXFrameInterpolator
-    │   └── BridgeInteropTests.swift     # Swift 6.4.2 <-> C++23 Span, ~Copyable, InlineArray, @c callback tests
-    ├── ui/                              # cua-driver native macOS GUI regression scripts
-    └── fixtures/                        # Synthetic PPC64 .bin, mock XEX2, XMA2 streams, golden PNGs
+    │   ├── BridgeInteropTests.swift     # Swift 6.4.2 <-> C++23 Span, ~Copyable, InlineArray, @c callback tests
+    │   └── Sprint13AppHardeningTests.swift # Single-window, deadzones, FEAT_RPRES, STFS validation, matrix aliases
+    ├── ui/                              # cua-driver native macOS GUI regression scripts (run_cua_qa.sh, cua_qa_plan.json)
+    ├── hw_fixtures/                     # 10 clean-room BSD-3-Clause hardware micro-test ROM goldens
+    └── playtest/                        # Playtest templates & 10 real-hardware Xbox 360 reference specs
 ```
 
 ### 2.2 CMake 4.5+ Module DAG (16 Core Libraries + CLI + Tests)
@@ -209,6 +221,7 @@ flowchart TD
     mtl4["xello-gpu-metal4 (Metal 4.1 and MetalFX)"]
     apu["xello-apu (IAudioSystem, AUHAL, XMA2)"]
     hid["xello-hid (IInputSystem, GCController)"]
+    net["xello-net (INetworkSystem, Bonjour System Link)"]
     krnl["xello-kernel (XEX2, xboxkrnl, xam, xbdm)"]
     rt["xello-runtime (Emulator, Patcher, Profiles)"]
     br["xello-bridge (XelloBridge C/C++23 ABI)"]
@@ -235,6 +248,7 @@ flowchart TD
     mtl4 --> shaders
     apu --> mem
     hid --> base
+    net --> base
     krnl --> mem
     krnl --> vfs
     krnl --> ppc
@@ -242,11 +256,13 @@ flowchart TD
     krnl --> gpuc
     krnl --> apu
     krnl --> hid
+    krnl --> net
     rt --> krnl
     rt --> aot
     rt --> mtl4
     rt --> apu
     rt --> hid
+    rt --> net
     br --> rt
     cli --> rt
     tst --> rt
@@ -954,7 +970,7 @@ Craft the polished native Swift 6.4.2 + macOS 27 Liquid Glass application shell,
      1. Preflight: `asc auth status`, `asc doctor`, `asc xcode doctor --output json`, `security find-identity -v -p codesigning | grep "Developer ID Application"`, and verify zero files from `games/` or `SystemUpdate/` (`*.iso`, `*.xex`, `*.lex`, `*.xzp`, `*.xtt`, `*.zar`, `FFFE07DF*`) exist anywhere inside the archive or `Xello.app` bundle.
      2. Archive: `asc xcode archive --project Xello.xcodeproj --scheme XelloApp --configuration Release --clean --archive-path .asc/artifacts/Xello.xcarchive --xcodebuild-flag=-destination --xcodebuild-flag=generic/platform=macOS --output json`.
      3. Export (**must use `xcodebuild -exportArchive`**, not `asc xcode export` which lacks `developer-id`): `xcodebuild -exportArchive -archivePath .asc/artifacts/Xello.xcarchive -exportPath .asc/artifacts/export -exportOptionsPlist packaging/ExportOptions.developer-id.plist` (or wrap in `asc signing run` on CI).
-     4. Verify signature & entitlements: `codesign -dvvv` (confirm `Developer ID Application`, `Timestamp`, `flags=...(runtime)` on `Xello.app` and embedded `Contents/Frameworks/*.dylib`) and `codesign -d --entitlements :-` (confirm `com.apple.security.cs.allow-jit = true`).
+     4. Verify signature & entitlements: `codesign -dvvv` (confirm `Developer ID Application`, `Timestamp`, `flags=...(runtime)` on `Xello.app` and embedded `Contents/Frameworks/*.dylib`) and `codesign -d --entitlements -` (confirm `com.apple.security.cs.allow-jit = true` ONLY; never legacy `:-` on macOS 27 DER blobs).
      5. **Build, Sign, Notarize & Staple Canonical Release DMG (honoring Apple's CDHash rule):** `hdiutil create -volname "Xello" -srcfolder .asc/artifacts/export/Xello.app -ov -format UDZO .asc/artifacts/Xello.dmg` → `codesign --force --timestamp --sign "Developer ID Application: ..." .asc/artifacts/Xello.dmg` → `asc notarization submit --file .asc/artifacts/Xello.dmg --wait --output json` → `asc notarization staple --file .asc/artifacts/Xello.dmg --confirm` → `asc notarization validate --file .asc/artifacts/Xello.dmg` → `spctl -a -vvv -t open --context context:primary-signature .asc/artifacts/Xello.dmg`. *(If an optional Sparkle `.zip` updater is ever added later, staple `.app` directly before repackaging the distributable `.zip` — never staple a `.zip`.)*
 
 #### Antigravity MCP / Skill Commands to Run
@@ -1209,8 +1225,8 @@ Complete the final two original Phase-1/Research backlog items (**`P2-5`** and *
 | **Sprint #8** *(COMPLETE)* | **Unified CPU Lowerer (`CPU-ARCH-NOTE`), Full 3D Fidelity (incl. Predicated Tiling), Controls & Audio** | Unified Tier-1 & Tier-2 emitters into **`A64HirInstructionLowerer<RelocPolicy>`** (`-4,841` net LOC), closed 23/23 `6df75e7` audit items, Predicated Tiling, FP32 HDR `SRC1`, cubemaps, `20e4` ROV, 64-voice XMA2/HID | [Dossier #7](docs/research/ppc-to-arm64-translation.md) · [Dossier #6](docs/research/xbox360-hardware-and-dev-docs.md) · [Dossier #8](docs/research/xbox360-d3d9-to-metal41.md) · [Dossier #3](docs/research/apple-macos27-metal41.md) | **PASSED:** `-4,841` net LOC (`<= 2.55%` perf variance), `23/23` audit items closed, `605/605` CTests, `78/78` live M6 `[gpu][metal4]`, `59/59` `XelloAppTests`, live *Diablo III* 3D Hero Creation & Main Menu. |
 | **Sprint #9** *(COMPLETE)* | **Multi-Level Streaming, 16 GiB UMA Stability, ROV MSAA Parity & 10-Package Coverage** | Fence-safe `TextureCache`/`MTLTextureViewPool`/eDRAM LRU + `memorydetective` `@autoreleasepool` fix (`-0.97 MiB/min` RSS slope), `AGX G18G` ROV `[[sample_id]]` + `2×/4×` unpack, 64B LE `PM4_EVENT_WRITE_ZPD`, `XamGetPrivateEnumStructureFromHandle` + `0x0002000E`, NT self-/remote-suspend, range-precise CLR JIT SMC, multi-disc swap & TU VFS overlays | [Dossier #1](docs/research/xenia-canary.md) · [Dossier #2](docs/research/rexglue-sdk.md) · [Dossier #3](docs/research/apple-macos27-metal41.md) · [Dossier #5](docs/research/xbox360-ecosystem-survey.md) | **PASSED:** 10/10 retail packages (`0` crashes, `0` unimpl ordinals), *Diablo III* Act I Overlook Road 3D gameplay + `-0.97 MiB/min` 2-min soak (`942.7 MiB` RSS, `0` leaks, `pso_hitches=0`), *Halo 4* 3D Campaign menu, *GoW2* 3D title, *Fable II* Main Menu, `653/653` CTests, `86/86` live M6 `[gpu][metal4]`, `62/62` `XelloAppTests`. |
 | **Sprint #10** *(COMPLETE)* | **Sustained 30/60 FPS M3–M6 Tuning, Xenos Packed Mips + `>720p` eDRAM Canvas, UI Harness & 10/10 Micro-ROMs** | Eliminated 36.8% `psynch` contention (`p50=16.76 ms` *Diablo III* in default `auto`, locked 60 FPS *Forza 4*, locked 30 FPS *Halo 4*/*GoW2*/*MCLA*/*Fable II*/*Viva Piñata*), fixed Level-0/shorter-axis packed mips + per-pass `>720p` eDRAM canvas, upgraded engine-agnostic UI/occlusion harness, expanded HW goldens to **10/10** | [Dossier #7](docs/research/ppc-to-arm64-translation.md) · [Dossier #6](docs/research/xbox360-hardware-and-dev-docs.md) · [Dossier #4](docs/research/antigravity-apple-tooling.md) | **PASSED (`6e5c936`):** `10/10` `--verify-golden` (`667.92 ms` Metal 4), `673/673` Debug/ASan CTest, `93/93` `[gpu][metal4]`, `62/62` `XelloAppTests`, `0` false-positive UI warnings across all 10 retail packages, `flat_band=0.0000`. |
-| **Sprint #11** *(NEXT / ACTIVE)* | **≥ 80% Commercial Library Compatibility Push (`≥ 40 / 50` `Playable`)** | Broaden raw-accuracy compatibility across all 12 engine families in [docs/COMPATIBILITY_MATRIX.toml](docs/COMPATIBILITY_MATRIX.toml) (UE3, Blam!, RAGE, MT Framework, ForzaTech, Blizzard, Frostbite, Creation/Gamebryo, CryEngine 3, Source, Rare/Remedy/Platinum/idTech, XBLA/XNA): long-tail `xboxkrnl`/`xam` ordinals, rare `D3DFMT_*`/tessellation/`PM4` idioms, XMA1 + >64-voice XMA2 saturation (zero hardcoded TitleID hacks; `profiles/*.toml` strictly last resort) | [Dossier #5](docs/research/xbox360-ecosystem-survey.md) · [Dossier #6](docs/research/xbox360-hardware-and-dev-docs.md) · [Dossier #8](docs/research/xbox360-d3d9-to-metal41.md) | **`≥ 40 / 50` (`≥ 80.0%`) `Playable`** verified against [docs/COMPATIBILITY_MATRIX.toml](docs/COMPATIBILITY_MATRIX.toml) (passing automated 15-minute `Playable` rubric checks) with `0` proprietary firmware dumps. |
-| **Sprint #12** | **v1.0 Public Release Gate (Triggered ONLY at ≥ 40/50 Playable!)** | Optional M5/M6 (`Apple10`/`Apple11`) inline GPU `MTL4MachineLearningCommandEncoder` + FP8/FP4 `MTLTensor` optical-flow motion vectors for `MTL4FXFrameInterpolator`, `XelloApp` Library/Save/DLC/Disc-Swap/LAN UX polish, 5-cycle `memorydetective` zero-leak certification, `cua-driver` L4 GUI + Axiom audits, signed & Apple-notarized **`Xello.dmg`** | [Dossier #3](docs/research/apple-macos27-metal41.md) · [Dossier #4](docs/research/antigravity-apple-tooling.md) · [DESIGN.md](docs/DESIGN.md) | **≥ 40/50 (`≥ 80%`) Playable certified**, `0` leaks across 5 live 3D game cycles (`memorydetective`), 100% `cua-driver` L4 & Axiom audit pass, `spctl -a -vvv` **`accepted`** on notarized `Xello.dmg`, 100% `axiom_xcsym_verify` dSYM parity. |
+| **Sprint #11** *(WAVE 1–2 COMPLETE; ≥ 40/50 GATE OPEN)* | **≥ 80% Commercial Library Compatibility Push (`≥ 40 / 50` `Playable`)** | Broaden raw-accuracy compatibility across all 12 engine families in [docs/COMPATIBILITY_MATRIX.toml](docs/COMPATIBILITY_MATRIX.toml) (UE3, Blam!, RAGE, MT Framework, ForzaTech, Blizzard, Frostbite, Creation/Gamebryo, CryEngine 3, Source, Rare/Remedy/Platinum/idTech, XBLA/XNA): long-tail `xboxkrnl`/`xam` ordinals, rare `D3DFMT_*`/tessellation/`PM4` idioms, XMA1 + 320-voice XMA2 saturation (zero hardcoded TitleID hacks; `profiles/*.toml` strictly last resort) | [Dossier #5](docs/research/xbox360-ecosystem-survey.md) · [Dossier #6](docs/research/xbox360-hardware-and-dev-docs.md) · [Dossier #8](docs/research/xbox360-d3d9-to-metal41.md) | **Wave 1–2 PASSED (`c1a7bbd`):** `382` `xboxkrnl` exports, `10/10` local retail titles (`0` crashes), `10/10` UI-ROI ref specs. **Open v1.0 Gate:** **`≥ 40 / 50` (`≥ 80.0%`) `Playable`** verified against [docs/COMPATIBILITY_MATRIX.toml](docs/COMPATIBILITY_MATRIX.toml). |
+| **Sprint #12** *(WAVE 1–2 COMPLETE; TRACK 4 GATED)* | **Apple M5/M6 Neural Optical Flow, Release UX Certification & v1.0 Public Release Gate** | Shipped Apple M5/M6 (`Apple10`/`Apple11`) MXFP8/MXFP4 `MTLTensor` optical-flow motion vectors for `MTL4FXFrameInterpolator`, `XelloApp` Library/Save/DLC/Disc-Swap/LAN UX polish, 5-cycle `memorydetective` zero-leak certification, `cua-driver` L4 GUI + 6-agent Axiom audits; Track 4 signed & Apple-notarized **`Xello.dmg`** intentionally gated at `≥ 40/50 Playable` | [Dossier #3](docs/research/apple-macos27-metal41.md) · [Dossier #4](docs/research/antigravity-apple-tooling.md) · [DESIGN.md](docs/DESIGN.md) | **Wave 1–2 PASSED (`b49ed6c`):** `0` Xello leaks (`517.6 MiB` peak GUI RSS, `366.82 ms` cold launch), `6/6` `cua-driver` L4 & 6/6 Axiom audits, `717/717` CTests, `107/107` `[gpu][metal4]`, `71/71` `XelloAppTests`. **Track 4 Gated:** `≥ 40/50` Playable + user-confirmed `spctl -a -vvv` **`accepted`** notarized `Xello.dmg`. |
 
 ---
 

@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <limits>
 #include <mutex>
+#include <shared_mutex>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
@@ -569,6 +570,9 @@ class HostPathEntry final : public VfsEntry {
   [[nodiscard]] int staging_fd() const noexcept { return staging_fd_; }
   [[nodiscard]] bool staging_dirty() const noexcept { return staging_dirty_; }
   [[nodiscard]] std::uint64_t commit_generation() const noexcept { return commit_generation_; }
+  [[nodiscard]] std::uint64_t host_inode_generation() const noexcept {
+    return host_inode_generation_;
+  }
   [[nodiscard]] std::size_t active_open_handles() const noexcept { return active_open_handles_; }
   [[nodiscard]] std::size_t active_writable_handles() const noexcept {
     return active_writable_handles_;
@@ -808,6 +812,7 @@ class HostPathEntry final : public VfsEntry {
     staging_name_.clear();
     staging_dirty_ = false;
     ++commit_generation_;
+    ++host_inode_generation_;
 
     const VfsStatus dir_sync =
         FsyncFdLoop(parent_fd.get()) ? VfsStatus::kSuccess : VfsStatus::kIoError;
@@ -893,6 +898,7 @@ class HostPathEntry final : public VfsEntry {
     }
 
     ++commit_generation_;
+    ++host_inode_generation_;
     const VfsStatus dir_sync =
         FsyncFdLoop(parent_fd.get()) ? VfsStatus::kSuccess : VfsStatus::kIoError;
     SyncFromParentLocked(parent_fd.get(), leaf_name);
@@ -991,17 +997,33 @@ class HostPathEntry final : public VfsEntry {
   }
 
   std::shared_ptr<VfsEntry> GetChildShared(std::string_view name) override {
+    const LockedVfsDevice dev_lock = LockDevice();
+    if (!dev_lock) {
+      return VfsEntry::GetChildShared(name);
+    }
+    auto* host_dev = static_cast<HostPathDevice*>(dev_lock.raw);
+    std::shared_lock tree_lock(host_dev->tree_mutex());
+    return GetChildSharedLocked(host_dev, name);
+  }
+
+  std::shared_ptr<const VfsEntry> GetChildShared(std::string_view name) const override {
+    const LockedVfsDevice dev_lock = LockDevice();
+    if (!dev_lock) {
+      return VfsEntry::GetChildShared(name);
+    }
+    const auto* host_dev = static_cast<const HostPathDevice*>(dev_lock.raw);
+    std::shared_lock tree_lock(host_dev->tree_mutex());
+    return VfsEntry::GetChildShared(name);
+  }
+
+  std::shared_ptr<VfsEntry> GetChildSharedLocked(HostPathDevice* host_dev, std::string_view name) {
     if (std::shared_ptr<VfsEntry> existing = VfsEntry::GetChildShared(name)) {
       return existing;
     }
-    if (!is_directory() || !IsValidHostEntryName(name) || IsAtomicTempFileName(name)) {
+    if (!is_directory() || host_dev == nullptr || !IsValidHostEntryName(name) ||
+        IsAtomicTempFileName(name)) {
       return nullptr;
     }
-    const LockedVfsDevice dev_lock = LockDevice();
-    if (!dev_lock) {
-      return nullptr;
-    }
-    auto* host_dev = static_cast<HostPathDevice*>(dev_lock.raw);
 
     // Check host directory on disk via pinned root FD + O_NOFOLLOW in case files were added
     // externally after mount.
@@ -1108,6 +1130,7 @@ class HostPathEntry final : public VfsEntry {
     if (HasWriteAccess(access) && (host_dev->IsReadOnly() || is_read_only())) {
       return VfsStatus::kReadOnly;
     }
+    std::shared_lock tree_lock(host_dev->tree_mutex());
     if (is_deleted()) {
       return VfsStatus::kNotFound;
     }
@@ -1172,7 +1195,7 @@ class HostPathEntry final : public VfsEntry {
       std::shared_ptr<HostPathEntry> entry_owner =
           std::static_pointer_cast<HostPathEntry>(shared_self());
       auto file = std::make_unique<HostPathFile>(dev_lock.owner, std::move(entry_owner), host_dev,
-                                                 this, fd.get(), commit_generation_, access,
+                                                 this, fd.get(), host_inode_generation_, access,
                                                  host_dev->atomic_writes());
       (void)fd.Release();
       RegisterOpenHandleLocked(HasWriteAccess(access));
@@ -1200,7 +1223,8 @@ class HostPathEntry final : public VfsEntry {
     if (!IsValidHostEntryName(name) || IsAtomicTempFileName(name)) {
       return VfsStatus::kInvalidPath;
     }
-    if (GetChildShared(name) != nullptr) {
+    std::shared_lock tree_lock(host_dev->tree_mutex());
+    if (GetChildSharedLocked(host_dev, name) != nullptr) {
       return VfsStatus::kAlreadyExists;
     }
 
@@ -1273,6 +1297,7 @@ class HostPathEntry final : public VfsEntry {
     if (host_dev->IsReadOnly()) {
       return VfsStatus::kReadOnly;
     }
+    std::shared_lock tree_lock(host_dev->tree_mutex());
     if (parent() == nullptr) {
       return VfsStatus::kAccessDenied;
     }
@@ -1367,12 +1392,80 @@ class HostPathEntry final : public VfsEntry {
     }
   }
 
+  // Commits dirty staging or discards clean staging on every descendant before renaming a
+  // directory so sibling temp files are never orphaned in the old directory.
+  [[nodiscard]] VfsStatus FlushSubtreeStagingBeforeRename(const HostPathDevice* host_dev) {
+    const std::vector<std::shared_ptr<VfsEntry>> snapshot = children();
+    for (const auto& child : snapshot) {
+      if (!child) {
+        continue;
+      }
+      auto* host_child = static_cast<HostPathEntry*>(child.get());
+      {
+        std::scoped_lock child_lock(host_child->io_mutex_);
+        if (host_child->staging_fd_ >= 0) {
+          if (host_child->staging_dirty_) {
+            const VfsStatus status = host_child->CommitStagedAtomicLocked(host_dev);
+            if (status != VfsStatus::kSuccess) {
+              return status;
+            }
+          } else {
+            host_child->DiscardStagingLocked(host_dev);
+          }
+        }
+      }
+      if (host_child->is_directory()) {
+        const VfsStatus status = host_child->FlushSubtreeStagingBeforeRename(host_dev);
+        if (status != VfsStatus::kSuccess) {
+          return status;
+        }
+      }
+    }
+    return VfsStatus::kSuccess;
+  }
+
+  // Mutates this entry's parent, relative path, host path, and inode generation in-place
+  // while caller holds exclusive tree_mutex_ and io_mutex_.
+  void RelocateInPlaceLocked(VfsEntry* new_parent, std::string new_vfs_path,
+                             std::filesystem::path new_host_path, const struct stat* updated_st) {
+    RelocateLocked(new_parent, std::move(new_vfs_path));
+    host_path_ = std::move(new_host_path);
+    if (updated_st != nullptr) {
+      RefreshMetadataFromStat(*updated_st);
+    }
+    ++host_inode_generation_;
+  }
+
+  // Recursively relocates all cached descendants after their parent directory moved in-place,
+  // bumping host_inode_generation_ so open child handles reopen via RefreshFdIfStaleLocked.
+  void RelocateSubtreeChildrenInPlace() {
+    const std::vector<std::shared_ptr<VfsEntry>> snapshot = children();
+    for (const auto& child : snapshot) {
+      if (!child) {
+        continue;
+      }
+      auto* host_child = static_cast<HostPathEntry*>(child.get());
+      const std::string child_name = host_child->name();
+      std::string child_vfs_path = detail::JoinRelativePath(path(), child_name);
+      std::filesystem::path child_host_path = host_path_ / child_name;
+      {
+        std::scoped_lock child_lock(host_child->io_mutex_);
+        host_child->RelocateInPlaceLocked(this, std::move(child_vfs_path),
+                                          std::move(child_host_path), nullptr);
+      }
+      if (host_child->is_directory()) {
+        host_child->RelocateSubtreeChildrenInPlace();
+      }
+    }
+  }
+
  private:
   std::filesystem::path host_path_;
   std::atomic<bool> deleted_{false};
 
   mutable std::mutex io_mutex_;
   std::uint64_t commit_generation_ = 0U;
+  std::uint64_t host_inode_generation_ = 0U;
   int staging_fd_ = -1;
   std::string staging_name_;
   bool staging_dirty_ = false;
@@ -1424,7 +1517,7 @@ VfsStatus HostPathFile::RefreshFdIfStaleLocked() {
   if (host_entry_->is_deleted()) {
     return VfsStatus::kSuccess;
   }
-  const std::uint64_t current_gen = host_entry_->commit_generation();
+  const std::uint64_t current_gen = host_entry_->host_inode_generation();
   if (fd_ >= 0 && fd_generation_ == current_gen) {
     return VfsStatus::kSuccess;
   }
@@ -1459,9 +1552,15 @@ VfsStatus HostPathFile::ReadSync(std::span<std::byte> buffer, std::uint64_t byte
   if (out_bytes_read != nullptr) {
     *out_bytes_read = 0U;
   }
-  if (host_entry_ == nullptr) {
+  if (host_entry_ == nullptr || host_device_ == nullptr) {
     return VfsStatus::kClosed;
   }
+  constexpr auto k_max_off = static_cast<std::uint64_t>(std::numeric_limits<off_t>::max());
+  if (byte_offset > k_max_off ||
+      static_cast<std::uint64_t>(buffer.size()) > (k_max_off - byte_offset)) {
+    return VfsStatus::kOutOfRange;
+  }
+  std::shared_lock tree_lock(host_device_->tree_mutex());
   std::scoped_lock lock(host_entry_->io_mutex());
   if (!is_open() || fd_ < 0) {
     return VfsStatus::kClosed;
@@ -1496,9 +1595,15 @@ VfsStatus HostPathFile::WriteSync(std::span<const std::byte> buffer, std::uint64
   if (out_bytes_written != nullptr) {
     *out_bytes_written = 0U;
   }
-  if (host_entry_ == nullptr) {
+  if (host_entry_ == nullptr || host_device_ == nullptr) {
     return VfsStatus::kClosed;
   }
+  constexpr auto k_max_off = static_cast<std::uint64_t>(std::numeric_limits<off_t>::max());
+  if (byte_offset > k_max_off ||
+      static_cast<std::uint64_t>(buffer.size()) > (k_max_off - byte_offset)) {
+    return VfsStatus::kOutOfRange;
+  }
+  std::shared_lock tree_lock(host_device_->tree_mutex());
   std::scoped_lock lock(host_entry_->io_mutex());
   if (!is_open() || fd_ < 0) {
     return VfsStatus::kClosed;
@@ -1545,9 +1650,14 @@ VfsStatus HostPathFile::WriteSync(std::span<const std::byte> buffer, std::uint64
 }
 
 VfsStatus HostPathFile::SetLength(std::uint64_t new_length) {
-  if (host_entry_ == nullptr) {
+  if (host_entry_ == nullptr || host_device_ == nullptr) {
     return VfsStatus::kClosed;
   }
+  constexpr auto k_max_off = static_cast<std::uint64_t>(std::numeric_limits<off_t>::max());
+  if (new_length > k_max_off) {
+    return VfsStatus::kOutOfRange;
+  }
+  std::shared_lock tree_lock(host_device_->tree_mutex());
   std::scoped_lock lock(host_entry_->io_mutex());
   if (!is_open() || fd_ < 0) {
     return VfsStatus::kClosed;
@@ -1591,9 +1701,10 @@ VfsStatus HostPathFile::SetLength(std::uint64_t new_length) {
 }
 
 VfsStatus HostPathFile::Flush() {
-  if (host_entry_ == nullptr) {
+  if (host_entry_ == nullptr || host_device_ == nullptr) {
     return VfsStatus::kClosed;
   }
+  std::shared_lock tree_lock(host_device_->tree_mutex());
   std::scoped_lock lock(host_entry_->io_mutex());
   if (!is_open() || fd_ < 0) {
     return VfsStatus::kClosed;
@@ -1624,9 +1735,10 @@ VfsStatus HostPathFile::Flush() {
 }
 
 VfsStatus HostPathFile::CommitAtomic() {
-  if (host_entry_ == nullptr) {
+  if (host_entry_ == nullptr || host_device_ == nullptr) {
     return VfsStatus::kClosed;
   }
+  std::shared_lock tree_lock(host_device_->tree_mutex());
   std::scoped_lock lock(host_entry_->io_mutex());
   if (!is_open() || fd_ < 0) {
     return VfsStatus::kClosed;
@@ -1676,6 +1788,10 @@ void HostPathFile::Close() noexcept {
     return;
   }
   try {
+    std::shared_lock<std::shared_mutex> tree_lock;
+    if (host_device_ != nullptr) {
+      tree_lock = std::shared_lock<std::shared_mutex>(host_device_->tree_mutex());
+    }
     std::scoped_lock lock(host_entry_->io_mutex());
     if (!is_open() && !handle_registered_ && fd_ < 0) {
       return;
@@ -1923,8 +2039,24 @@ VfsStatus HostPathDevice::RenameEntry(std::string_view src_relative_path,
     return VfsStatus::kInvalidPath;
   }
 
-  auto src_entry =
-      std::static_pointer_cast<HostPathEntry>(root->ResolvePathShared(src_relative_path));
+  // Exclusive tree lock synchronizes in-place HostPathEntry relocation against all concurrent
+  // HostPathEntry/HostPathFile operations (lock order: tree_mutex_ -> io_mutex_ ->
+  // children_mutex_).
+  std::unique_lock tree_lock(tree_mutex_);
+
+  const auto resolve_locked =
+      [this, &root](std::span<const std::string_view> parts) -> std::shared_ptr<HostPathEntry> {
+    std::shared_ptr<HostPathEntry> cur = std::static_pointer_cast<HostPathEntry>(root);
+    for (const std::string_view comp : parts) {
+      if (!cur || !cur->is_directory()) {
+        return nullptr;
+      }
+      cur = std::static_pointer_cast<HostPathEntry>(cur->GetChildSharedLocked(this, comp));
+    }
+    return cur;
+  };
+
+  std::shared_ptr<HostPathEntry> src_entry = resolve_locked(src_parts);
   if (!src_entry) {
     // Distinguish symlink escape/source symlink from missing entry.
     detail::UniqueFd probe_parent_fd;
@@ -1957,20 +2089,12 @@ VfsStatus HostPathDevice::RenameEntry(std::string_view src_relative_path,
   if (dst_parts.size() == 1U) {
     dst_parent_entry = std::static_pointer_cast<HostPathEntry>(root);
   } else {
-    std::string dst_parent_rel;
-    for (std::size_t i = 0U; i + 1U < dst_parts.size(); ++i) {
-      if (!dst_parent_rel.empty()) {
-        dst_parent_rel.push_back('\\');
-      }
-      dst_parent_rel.append(dst_parts[i]);
-    }
-    dst_parent_entry =
-        std::static_pointer_cast<HostPathEntry>(root->ResolvePathShared(dst_parent_rel));
+    const std::span<const std::string_view> dst_parent_parts(dst_parts.data(),
+                                                             dst_parts.size() - 1U);
+    dst_parent_entry = resolve_locked(dst_parent_parts);
     if (!dst_parent_entry) {
       detail::UniqueFd probe_dst_parent_fd;
       VfsStatus probe_status = VfsStatus::kSuccess;
-      const std::span<const std::string_view> dst_parent_parts(dst_parts.data(),
-                                                               dst_parts.size() - 1U);
       if (!OpenDirFdRelative(this, dst_parent_parts, &probe_dst_parent_fd, &probe_status) &&
           probe_status == VfsStatus::kAccessDenied) {
         return VfsStatus::kAccessDenied;
@@ -2001,8 +2125,8 @@ VfsStatus HostPathDevice::RenameEntry(std::string_view src_relative_path,
       detail::SplitPathComponents(dst_parent_entry->path());
   const std::string dst_leaf_str(dst_parts.back());
 
-  auto dst_entry =
-      std::static_pointer_cast<HostPathEntry>(dst_parent_entry->GetChildShared(dst_leaf_str));
+  auto dst_entry = std::static_pointer_cast<HostPathEntry>(
+      dst_parent_entry->GetChildSharedLocked(this, dst_leaf_str));
 
   // Exact same directory and exact same casing: flush any staged writes and succeed as a no-op.
   if (dst_entry == src_entry && actual_src_leaf == dst_leaf_str) {
@@ -2023,6 +2147,15 @@ VfsStatus HostPathDevice::RenameEntry(std::string_view src_relative_path,
     }
     if (src_entry->is_directory() != dst_entry->is_directory()) {
       return VfsStatus::kAccessDenied;
+    }
+  }
+
+  // Flush/discard any staged writes inside a directory subtree BEFORE renameat so sibling staging
+  // temp files are committed at the pre-rename path and never left orphaned.
+  if (src_entry->is_directory()) {
+    const VfsStatus flush_status = src_entry->FlushSubtreeStagingBeforeRename(this);
+    if (flush_status != VfsStatus::kSuccess) {
+      return flush_status;
     }
   }
 
@@ -2049,7 +2182,6 @@ VfsStatus HostPathDevice::RenameEntry(std::string_view src_relative_path,
     }
   };
 
-  std::shared_ptr<HostPathEntry> new_entry;
   detail::UniqueFd new_dir_fd;
   bool src_was_dir = false;
 
@@ -2063,7 +2195,9 @@ VfsStatus HostPathDevice::RenameEntry(std::string_view src_relative_path,
         if (commit_status != VfsStatus::kSuccess) {
           return commit_status;
         }
-      } else if (src_entry->active_open_handles() == 0U) {
+      } else {
+        // Always discard clean staging before renameat so no sibling temp file is orphaned in
+        // the source directory and subsequent writes re-stage at the renamed path.
         src_entry->DiscardStagingLocked(this);
       }
     }
@@ -2162,7 +2296,9 @@ VfsStatus HostPathDevice::RenameEntry(std::string_view src_relative_path,
       (void)FsyncFdLoop(src_parent_fd.get());
     }
 
-    src_entry->MarkDeletedAndCleanupStagingLocked(this);
+    // Only mark the replaced distinct destination entry deleted; mutate src_entry in-place so all
+    // open HostPathFile handles (and child handles under renamed directories) reopen cleanly via
+    // RefreshFdIfStaleLocked instead of writing to unlinked orphan inodes.
     if (has_distinct_dst) {
       dst_entry->MarkDeletedAndCleanupStagingLocked(this);
     }
@@ -2184,14 +2320,10 @@ VfsStatus HostPathDevice::RenameEntry(std::string_view src_relative_path,
       final_st = src_st;
     }
 
-    const VfsAttributes new_attrs = src_entry->attributes();
-    const std::uint64_t new_size =
-        src_was_dir ? 0ULL : static_cast<std::uint64_t>(std::max<off_t>(0, final_st.st_size));
     const std::filesystem::path new_host_path = dst_parent_entry->host_path() / dst_leaf_str;
     std::string new_vfs_path = detail::JoinRelativePath(dst_parent_entry->path(), dst_leaf_str);
-    new_entry = std::make_shared<HostPathEntry>(this, dst_parent_entry.get(),
-                                                std::move(new_vfs_path), new_host_path, new_attrs,
-                                                new_size, StatToTimestamps(final_st));
+    src_entry->RelocateInPlaceLocked(dst_parent_entry.get(), std::move(new_vfs_path), new_host_path,
+                                     &final_st);
     return VfsStatus::kSuccess;
   };
 
@@ -2207,22 +2339,22 @@ VfsStatus HostPathDevice::RenameEntry(std::string_view src_relative_path,
     return rename_status;
   }
 
-  if (src_was_dir) {
-    src_entry->MarkSubtreeDeleted(this);
-    if (has_distinct_dst) {
+  if (has_distinct_dst) {
+    if (src_was_dir) {
       dst_entry->MarkSubtreeDeleted(this);
     }
-  }
-
-  src_parent_entry->RemoveChildEntry(src_entry.get());
-  if (has_distinct_dst) {
     dst_parent_entry->RemoveChildEntry(dst_entry.get());
   }
-  if (new_entry != nullptr) {
-    bool inserted = false;
-    std::shared_ptr<VfsEntry> stored = dst_parent_entry->InsertChildEntry(new_entry, &inserted);
-    if (src_was_dir && inserted && stored != nullptr && new_dir_fd) {
-      std::static_pointer_cast<HostPathEntry>(stored)->PopulateRecursive(new_dir_fd.get(), 1U);
+
+  if (src_parent_entry != dst_parent_entry) {
+    src_parent_entry->RemoveChildEntry(src_entry.get());
+    (void)dst_parent_entry->InsertChildEntry(src_entry);
+  }
+
+  if (src_was_dir) {
+    src_entry->RelocateSubtreeChildrenInPlace();
+    if (new_dir_fd) {
+      src_entry->PopulateRecursive(new_dir_fd.get(), 1U);
     }
   }
   return VfsStatus::kSuccess;

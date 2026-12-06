@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # Xello root CMake 4.5+ build graph:
-#   - 15 acyclic C++23 / Obj-C++23 static libraries (build/<preset>/lib/)
+#   - 16 acyclic C++23 / Obj-C++23 static libraries (build/<preset>/lib/)
 #   - Pinned offline third_party/ submodules (isolated from xello-* warnings)
 #   - xello-cli headless CLI & xello-tests Catch2/CTest suite
 
@@ -220,6 +220,50 @@ set(XELLO_FFMPEG_AVCODEC_DYLIB "${CMAKE_BINARY_DIR}/lib/libavcodec.dylib")
 
 file(MAKE_DIRECTORY "${XELLO_FFMPEG_INCLUDE_DIR}")
 
+set(_xello_ffmpeg_deps
+  "${CMAKE_CURRENT_SOURCE_DIR}/scripts/build_ffmpeg_xma.sh"
+  "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffmpeg-xma/configure"
+)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git/modules/third_party/ffmpeg-xma/HEAD")
+  list(APPEND _xello_ffmpeg_deps
+    "${CMAKE_CURRENT_SOURCE_DIR}/.git/modules/third_party/ffmpeg-xma/HEAD"
+  )
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffmpeg-xma/.git")
+  if(IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffmpeg-xma/.git")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffmpeg-xma/.git/HEAD")
+      list(APPEND _xello_ffmpeg_deps
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffmpeg-xma/.git/HEAD"
+      )
+    endif()
+  else()
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffmpeg-xma/.git" _xello_ffmpeg_git_ref LIMIT 256)
+    string(STRIP "${_xello_ffmpeg_git_ref}" _xello_ffmpeg_git_ref)
+    if(_xello_ffmpeg_git_ref MATCHES "^gitdir: (.+)$")
+      set(_xello_ffmpeg_gitdir "${CMAKE_MATCH_1}")
+      if(NOT IS_ABSOLUTE "${_xello_ffmpeg_gitdir}")
+        get_filename_component(_xello_ffmpeg_gitdir
+          "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffmpeg-xma/${_xello_ffmpeg_gitdir}"
+          ABSOLUTE
+        )
+      endif()
+      if(EXISTS "${_xello_ffmpeg_gitdir}/HEAD")
+        list(APPEND _xello_ffmpeg_deps "${_xello_ffmpeg_gitdir}/HEAD")
+      endif()
+    endif()
+  endif()
+endif()
+file(GLOB_RECURSE _xello_ffmpeg_sources
+  "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffmpeg-xma/libavcodec/*.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffmpeg-xma/libavcodec/*.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffmpeg-xma/libavcodec/*.S"
+  "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffmpeg-xma/libavutil/*.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffmpeg-xma/libavutil/*.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffmpeg-xma/libavutil/*.S"
+)
+list(APPEND _xello_ffmpeg_deps ${_xello_ffmpeg_sources})
+list(REMOVE_DUPLICATES _xello_ffmpeg_deps)
+
 add_custom_command(
   OUTPUT
     "${XELLO_FFMPEG_AVUTIL_DYLIB}"
@@ -231,8 +275,7 @@ add_custom_command(
           "${XELLO_FFMPEG_PRESET}"
           "${CMAKE_BINARY_DIR}/lib"
   DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/scripts/build_ffmpeg_xma.sh"
-    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffmpeg-xma/configure"
+    ${_xello_ffmpeg_deps}
   COMMENT "Building minimal LGPL-2.1 ffmpeg-xma shared libraries (${XELLO_FFMPEG_PRESET})"
   VERBATIM
 )
@@ -277,7 +320,7 @@ if(XELLO_BUILD_TESTS)
 endif()
 
 # ==============================================================================
-# 15 Core Xello Libraries (Strict Acyclic Topological DAG Order)
+# 16 Core Xello Libraries (Strict Acyclic Topological DAG Order)
 # ==============================================================================
 add_subdirectory(src/base)          # 1.  xello-base
 add_subdirectory(src/memory)        # 2.  xello-memory
@@ -307,4 +350,12 @@ if(XELLO_BUILD_TESTS)
   enable_testing()
   include(Catch)
   add_subdirectory(tests/unit)
+  # Test-only third-party header dependencies (phase0_smoke_test, vfs_test,
+  # aot_hardening_test) kept off library PUBLIC_DEPS per [P1-BUILD-04].
+  target_link_libraries(xello-tests PRIVATE
+    tlsf::tlsf
+    tomlplusplus::tomlplusplus
+    ZArchive::zarchive
+    zstd::libzstd_static
+  )
 endif()

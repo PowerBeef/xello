@@ -6640,3 +6640,122 @@ TEST_CASE(
   CHECK(h.ks.hle_dispatcher().UniqueUnimplementedCount() == 0U);
   CHECK(h.ks.object_table().ActiveHandleCount() == 0U);
 }
+
+TEST_CASE(
+    "Sprint 13 [P1-VFS-03] & [P0-KRN-01]: .con save auto-migration under 00000001 and XAM "
+    "Overlapped guest SignalState coherence",
+    "[kernel][xam][content][sprint13]") {
+  TempDirGuard root_dir("xello_s13_con_mig");
+  XamTestHarness h;
+  XamConfig xam_cfg{};
+  xam_cfg.content_root = root_dir.path() / "content";
+  xam_cfg.profile_root = root_dir.path() / "profiles";
+  h.Init(xam_cfg, 0x4D530920U);
+  ContentManager& cm = GetXamState(h.ks).content_manager();
+
+  const std::filesystem::path save_dir =
+      xam_cfg.content_root / "0009000000000001" / "4D530920" / "00000001";
+  std::filesystem::create_directories(save_dir);
+
+  const std::filesystem::path con_open_path = save_dir / "save_open_always";
+  const std::filesystem::path con_create_path = save_dir / "save_create_always";
+  WriteMinimalSyntheticStfs(con_open_path, xello::vfs::StfsMagic::kCon, 0x4D530920U,
+                            content_type_saved_game, "Hero Save Slot 1", "profile.dat",
+                            "HERO_DATA_V1");
+  WriteMinimalSyntheticStfs(con_create_path, xello::vfs::StfsMagic::kCon, 0x4D530920U,
+                            content_type_saved_game, "Hero Save Slot 2", "profile.dat",
+                            "HERO_DATA_V2");
+  REQUIRE(std::filesystem::is_regular_file(con_open_path));
+  REQUIRE(std::filesystem::is_regular_file(con_create_path));
+
+  // OPEN_ALWAYS on `.con` save migrates to writable HostPathDevice directory preserving files.
+  {
+    ContentPackageInfo info{};
+    info.device_id = storage_device_id_hdd;
+    info.content_type = content_type_saved_game;
+    info.title_id = 0x4D530920U;
+    info.file_name = "save_open_always";
+    std::uint32_t disp = 0U;
+    REQUIRE(cm.OpenContent(0U, default_offline_xuid_base, 0x4D530920U, "sav_mig1", info,
+                           content_flag_open_always, &disp) == x_error_success);
+    CHECK(disp == content_disposition_existing);
+    CHECK(std::filesystem::is_directory(con_open_path));
+
+    std::vector<std::byte> orig;
+    REQUIRE(h.vfs.ReadFileAll(R"(sav_mig1:\profile.dat)", &orig) ==
+            xello::vfs::VfsStatus::kSuccess);
+    CHECK(std::string(reinterpret_cast<const char*>(orig.data()), orig.size()) == "HERO_DATA_V1");
+
+    std::unique_ptr<xello::vfs::VfsFile> wf;
+    xello::vfs::VfsEntry* root_dir_ent = h.vfs.ResolvePath(R"(sav_mig1:\)");
+    REQUIRE(root_dir_ent != nullptr);
+    xello::vfs::VfsEntry* created = nullptr;
+    REQUIRE(root_dir_ent->CreateEntry("slot2.bin", xello::vfs::VfsAttributes::kNormal, &created) ==
+            xello::vfs::VfsStatus::kSuccess);
+    REQUIRE(created->Open(xello::vfs::VfsFileAccess::kReadWrite, &wf) ==
+            xello::vfs::VfsStatus::kSuccess);
+    const std::string payload = "WRITTEN_AFTER_MIGRATE";
+    std::size_t nwritten = 0U;
+    REQUIRE(wf->WriteSync(std::as_bytes(std::span<const char>(payload.data(), payload.size())), 0U,
+                          &nwritten) == xello::vfs::VfsStatus::kSuccess);
+    wf->Close();
+
+    REQUIRE(cm.CloseContent("sav_mig1") == x_error_success);
+    const auto listed =
+        cm.ListContent(default_offline_xuid_base, 0x4D530920U, content_type_saved_game, 0U);
+    bool saw_display_name = false;
+    for (const auto& item : listed) {
+      if (item.file_name == "save_open_always" && item.display_name == "Hero Save Slot 1") {
+        saw_display_name = true;
+      }
+    }
+    CHECK(saw_display_name);
+  }
+
+  // CREATE_ALWAYS on `.con` save migrates to a fresh empty writable directory.
+  {
+    ContentPackageInfo info{};
+    info.device_id = storage_device_id_hdd;
+    info.content_type = content_type_saved_game;
+    info.title_id = 0x4D530920U;
+    info.file_name = "save_create_always";
+    info.display_name = "Fresh Save";
+    std::uint32_t disp = 0U;
+    REQUIRE(cm.OpenContent(0U, default_offline_xuid_base, 0x4D530920U, "sav_mig2", info,
+                           content_flag_create_always, &disp) == x_error_success);
+    CHECK(disp == content_disposition_existing);
+    CHECK(std::filesystem::is_directory(con_create_path));
+    CHECK(h.vfs.ResolvePath(R"(sav_mig2:\profile.dat)") == nullptr);
+    REQUIRE(cm.CloseContent("sav_mig2") == x_error_success);
+  }
+
+  // [P0-KRN-01] XAM BeginOverlapped / CompleteOverlapped mirrors guest DISPATCHER_HEADER +0x04.
+  const std::uint32_t ev_guest_va = h.scratch_base + 0x400U;
+  const std::uint32_t ov_va = h.scratch_base + 0x440U;
+  h.memory.ZeroGuest(ev_guest_va, 0x10U);
+  h.memory.ZeroGuest(ov_va, 0x20U);
+
+  auto ev = MakeObject<XEvent>(&h.ks);
+  ev->Initialize(EventType::kNotificationEvent, true);
+  ev->set_guest_object_ptr(ev_guest_va);
+  ev->SyncGuestSignalState(1);
+  std::uint32_t ev_handle = x_invalid_handle_value;
+  REQUIRE(h.ks.object_table().AddHandle(ev.Get(), &ev_handle) == x_status_success);
+  CHECK(h.memory.Read<std::uint32_t>(ev_guest_va + 0x04U) == 1U);
+
+  h.memory.Write<std::uint32_t>(ov_va + 0x0CU, ev_handle);
+  CHECK(BeginOverlapped(h.ks, ov_va));
+  CHECK(h.memory.Read<std::uint32_t>(ev_guest_va + 0x04U) == 0U);
+  CompleteOverlapped(h.ks, ov_va, x_error_success, x_error_success, 0U);
+  CHECK(h.memory.Read<std::uint32_t>(ev_guest_va + 0x04U) == 1U);
+
+  // [P1-KRN-04] Overlapped helpers safely reject MMIO / unmapped guest pointers.
+  CHECK_FALSE(BeginOverlapped(h.ks, 0x7F000000U));
+  CHECK_FALSE(BeginOverlapped(h.ks, 0xDEAD0000U));
+  CompleteOverlapped(h.ks, 0x7F000000U, x_error_success, x_error_success, 0U);
+  CompleteOverlapped(h.ks, 0xDEAD0000U, x_error_success, x_error_success, 0U);
+
+  REQUIRE(h.ks.object_table().RemoveHandle(ev_handle) == x_status_success);
+  ev.Reset();
+  CHECK(h.ks.object_table().ActiveHandleCount() == 0U);
+}

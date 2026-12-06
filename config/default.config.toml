@@ -79,12 +79,12 @@ rumble = true
 guide_button_enabled = true
 # Enable low-latency keyboard-to-gamepad fallback on slot 0
 keyboard_enabled = true
-# Left thumbstick deadzone threshold (0..32766)
-left_deadzone = 7849
-# Right thumbstick deadzone threshold (0..32766)
-right_deadzone = 8689
-# Analog trigger activation threshold (0..254)
-trigger_threshold = 30
+# Left thumbstick deadzone threshold (0..32766; 0 = raw 1:1 Xbox 360 stick range)
+left_deadzone = 0
+# Right thumbstick deadzone threshold (0..32766; 0 = raw 1:1 Xbox 360 stick range)
+right_deadzone = 0
+# Analog trigger activation threshold (0..254; 0 = raw 1:1 Xbox 360 trigger range)
+trigger_threshold = 0
 # Swap Switch Pro A/B and X/Y to match Xbox 360 physical positions
 nintendo_positional_layout = true
 # Synthesize optional Xbox impulse trigger vibration from rumble

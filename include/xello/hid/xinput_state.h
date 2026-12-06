@@ -33,6 +33,7 @@ inline constexpr std::uint16_t xinput_button_standard_mask = 0xF3FFU;
 inline constexpr std::uint8_t xinput_devtype_gamepad = 0x01U;
 inline constexpr std::uint8_t xinput_devsubtype_gamepad = 0x01U;
 inline constexpr std::uint32_t xinput_flag_gamepad = 0x00000001U;
+inline constexpr std::uint32_t xinput_flag_keyboard = 0x00000002U;
 inline constexpr std::uint16_t xinput_caps_ffb_supported = 0x0001U;
 
 // Xbox 360 XInput keystroke flag bits.

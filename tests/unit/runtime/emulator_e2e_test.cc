@@ -1,11 +1,14 @@
 // Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
+#include "xello/apu/audio_system.h"
 #include "xello/base/bit_ops.h"
 #include "xello/base/clock.h"
 #include "xello/base/endian.h"
 #include "xello/cpu/a64/a64_backend.h"
 #include "xello/gpu/common/graphics_system.h"
+#include "xello/gpu/metal4/edram_rov.h"
+#include "xello/gpu/metal4/metal4_graphics_system.h"
 #include "xello/hid/input_system.h"
 #include "xello/hid/xinput_state.h"
 #include "xello/kernel/content_manager.h"
@@ -15,7 +18,9 @@
 #include "xello/kernel/xboxkrnl.h"
 #include "xello/kernel/xex_headers.h"
 #include "xello/memory/memory.h"
+#include "xello/net/network_system.h"
 #include "xello/runtime/emulator.h"
+#include "xello/vfs/virtual_file_system.h"
 
 #include <array>
 #include <catch2/catch_test_macros.hpp>
@@ -1106,8 +1111,8 @@ TEST_CASE("Emulator handles tight PPC spin-loop timeout, guarded guest fault, an
 TEST_CASE("Emulator handles unimplemented imports, traps, backend fallbacks, and launch edge cases",
           "[emulator][coverage]") {
   CHECK(xello::runtime::ModuleName() == "xello-runtime");
-  CHECK(Emulator::LinkedModuleCount() == 14U);
-  CHECK(Emulator::LinkedModules().size() == 14U);
+  CHECK(Emulator::LinkedModuleCount() == 15U);
+  CHECK(Emulator::LinkedModules().size() == 15U);
 
   // 1. Unimplemented function + variable imports are stubbed safely and sorted by frequency.
   {
@@ -1505,4 +1510,567 @@ TEST_CASE(
 
   emu.Shutdown();
   scribble_cvar.ResetToDefault();
+}
+
+TEST_CASE(
+    "Sprint #13 [P0-RT-01] & [P1-APP-06]: Layered profiles clear between titles without losing "
+    "kGlobalToml and user_profiles_dir overlays bundled profiles",
+    "[runtime][emulator][e2e][sprint13]") {
+  auto& cvars = xello::base::CVarRegistry::Instance();
+  xello::gpu::metal4::RegisterEdramModeCVar();
+  xello::gpu::metal4::RegisterReadbackModeCVar();
+  xello::gpu::metal4::RegisterResolutionScaleCVar();
+
+  auto edram_cvar = cvars.Register<std::string>("gpu", "edram_mode", std::string("auto"));
+  auto readback_cvar = cvars.Register<std::string>("gpu", "readback_mode", std::string("auto"));
+  auto scale_cvar = cvars.Register<std::int64_t>("gpu", "resolution_scale", 1);
+  auto mute_cvar = cvars.Register<bool>("apu", "mute", false);
+  auto stereo_cvar = cvars.Register<bool>("apu", "force_stereo", false);
+
+  struct CleanupGuard {
+    xello::base::CVarRegistry& reg;
+    ~CleanupGuard() {
+      (void)reg.ClearLayer(xello::base::CVarSource::kRuntimeOverride);
+      (void)reg.ClearLayer(xello::base::CVarSource::kProfileToml);
+      (void)reg.ClearLayer(xello::base::CVarSource::kGlobalToml);
+    }
+  } cleanup{cvars};
+
+  (void)cvars.ClearLayer(xello::base::CVarSource::kRuntimeOverride);
+  (void)cvars.ClearLayer(xello::base::CVarSource::kProfileToml);
+  (void)cvars.ClearLayer(xello::base::CVarSource::kGlobalToml);
+
+  // User global preferences must survive Title A -> Title B -> Shutdown intact.
+  REQUIRE(edram_cvar.Set("tier_a", xello::base::CVarSource::kGlobalToml));
+  REQUIRE(scale_cvar.Set(2, xello::base::CVarSource::kGlobalToml));
+  REQUIRE(stereo_cvar.Set(true, xello::base::CVarSource::kGlobalToml));
+
+  ScopedTempDir tmp("sprint13_layered_profiles");
+  const fs::path bundled_dir = tmp.path / "bundled_profiles";
+  const fs::path user_dir = tmp.path / "user_profiles";
+  const fs::path title_a_dir = tmp.path / "title_a";
+  const fs::path title_b_dir = tmp.path / "title_b";
+  fs::create_directories(bundled_dir);
+  fs::create_directories(user_dir);
+  fs::create_directories(title_a_dir);
+  fs::create_directories(title_b_dir);
+
+  constexpr std::uint32_t k_tid_a = 0x584D00A1U;
+  constexpr std::uint32_t k_tid_b = 0x584D00B2U;
+
+  // Bundled profile for Title A sets edram_mode="tier_b", readback_mode="full", apu.mute=true.
+  WriteTextFile(bundled_dir / "584D00A1.toml",
+                "title_name = \"Title A Bundled\"\n"
+                "title_id = \"584D00A1\"\n"
+                "[cvars.gpu]\n"
+                "edram_mode = \"tier_b\"\n"
+                "readback_mode = \"full\"\n"
+                "[cvars.apu]\n"
+                "mute = true\n");
+  // User overlay for Title A overrides ONLY edram_mode="auto", preserving bundled readback & mute.
+  WriteTextFile(user_dir / "584D00A1.toml",
+                "title_name = \"Title A User\"\n"
+                "title_id = \"584D00A1\"\n"
+                "[cvars.gpu]\n"
+                "edram_mode = \"auto\"\n");
+
+  const auto make_exit_xex = [](std::uint32_t tid, std::uint32_t exit_code) {
+    std::vector<SyntheticImport> imports = {
+        {.library = "xboxkrnl.exe", .ordinal = 0x001AU},  // ExTerminateTitleProcess
+    };
+    constexpr std::uint32_t k_first_thunk_va = k_img_base + 0x2000U;
+    PpcCodeWriter code{.base_va = k_main_va, .words = {}};
+    code.LoadU32(3U, exit_code);
+    code.Call(k_first_thunk_va);
+    code.Emit(ppc_blr);
+    std::vector<std::byte> pe(k_img_size, std::byte{0});
+    for (std::size_t i = 0U; i < code.words.size(); ++i) {
+      StoreBigEndian<std::uint32_t>(pe.data() + k_main_rva + (i * 4U), code.words[i]);
+    }
+    const std::vector<PdataSpec> pdatas = {
+        {.begin_rva = k_main_rva, .insn_count = static_cast<std::uint32_t>(code.words.size())},
+    };
+    return WrapPeIntoXex2(std::move(pe), imports, pdatas, tid, 0x00000001U);
+  };
+
+  WriteBinaryFile(title_a_dir / "default.xex", make_exit_xex(k_tid_a, 0xAAU));
+  WriteBinaryFile(title_b_dir / "default.xex", make_exit_xex(k_tid_b, 0xBBU));
+
+  EmulatorConfig cfg{};
+  cfg.gpu_backend = GpuBackendKind::kNull;
+  cfg.audio_backend = AudioBackendKind::kNull;
+  cfg.input_backend = InputBackendKind::kNull;
+  cfg.enable_vblank_thread = false;
+  cfg.enable_audio_pump = false;
+  cfg.enable_aot_cache = false;
+  cfg.profiles_dir = bundled_dir;
+  cfg.user_profiles_dir = user_dir;
+
+  Emulator emu;
+  REQUIRE(emu.Initialize(cfg));
+
+  // 1. Launch Title A: user overlay overrides edram_mode, bundled readback/mute still apply,
+  //    global resolution_scale and force_stereo stay intact.
+  std::string seen_a_edram;
+  std::string seen_a_readback;
+  std::int64_t seen_a_scale = 0;
+  bool seen_a_mute = false;
+  bool seen_a_stereo = false;
+  emu.SetPostProfileAppliedCallback([&]() {
+    seen_a_edram = edram_cvar.Get();
+    seen_a_readback = readback_cvar.Get();
+    seen_a_scale = scale_cvar.Get();
+    seen_a_mute = mute_cvar.Get();
+    seen_a_stereo = stereo_cvar.Get();
+  });
+
+  const BootReport rep_a = emu.LaunchTitle(title_a_dir, 3000U);
+  REQUIRE(rep_a.ok);
+  CHECK(rep_a.exit_code == 0xAAU);
+  CHECK(seen_a_edram == "auto");
+  CHECK(seen_a_readback == "full");
+  CHECK(seen_a_scale == 2);
+  CHECK(seen_a_mute);
+  CHECK(seen_a_stereo);
+
+  // 2. Launch Title B (no profile) on the SAME Emulator: Title A's profile must be completely
+  //    cleared while kGlobalToml values (edram="tier_a", scale=2, stereo=true) are restored!
+  std::string seen_b_edram;
+  std::string seen_b_readback;
+  std::int64_t seen_b_scale = 0;
+  bool seen_b_mute = true;
+  bool seen_b_stereo = false;
+  emu.SetPostProfileAppliedCallback([&]() {
+    seen_b_edram = edram_cvar.Get();
+    seen_b_readback = readback_cvar.Get();
+    seen_b_scale = scale_cvar.Get();
+    seen_b_mute = mute_cvar.Get();
+    seen_b_stereo = stereo_cvar.Get();
+  });
+
+  const BootReport rep_b = emu.LaunchTitle(title_b_dir, 3000U);
+  REQUIRE(rep_b.ok);
+  CHECK(rep_b.exit_code == 0xBBU);
+  CHECK(seen_b_edram == "tier_a");
+  CHECK(edram_cvar.Source() == xello::base::CVarSource::kGlobalToml);
+  CHECK(seen_b_readback == "auto");
+  CHECK(seen_b_scale == 2);
+  CHECK_FALSE(seen_b_mute);
+  CHECK(seen_b_stereo);
+  CHECK_FALSE(emu.audio_system()->IsMuted());
+  CHECK(emu.audio_system()->IsForceStereo());
+
+  // 3. Consecutive LaunchXexBuffer calls reset cleanly via title_launched_ ([P2-BRG-04]).
+  emu.SetPostProfileAppliedCallback({});
+  const std::vector<std::byte> buf1 = make_exit_xex(k_tid_a, 0x11U);
+  const std::vector<std::byte> buf2 = make_exit_xex(k_tid_b, 0x22U);
+  const BootReport br1 = emu.LaunchXexBuffer("buf1.xex", buf1, 3000U);
+  REQUIRE(br1.ok);
+  CHECK(br1.exit_code == 0x11U);
+  const BootReport br2 = emu.LaunchXexBuffer("buf2.xex", buf2, 3000U);
+  REQUIRE(br2.ok);
+  CHECK(br2.exit_code == 0x22U);
+  CHECK(edram_cvar.Get() == "tier_a");
+  CHECK(edram_cvar.Source() == xello::base::CVarSource::kGlobalToml);
+
+  emu.Shutdown();
+  CHECK(edram_cvar.Get() == "tier_a");
+  CHECK(edram_cvar.Source() == xello::base::CVarSource::kGlobalToml);
+  CHECK(scale_cvar.Get() == 2);
+  CHECK_FALSE(mute_cvar.Get());
+}
+
+TEST_CASE(
+    "Sprint #13 [P1-NET-02] & [P2-HID-04]: Title relaunch calls XNetCleanup, stops rumble, "
+    "drains keystrokes, and clears Title A profile",
+    "[runtime][emulator][e2e][sprint13]") {
+  class SpyNetworkSystem final : public xello::net::INetworkSystem {
+   public:
+    explicit SpyNetworkSystem(std::atomic<std::uint32_t>* cleanup_counter)
+        : cleanup_counter_(cleanup_counter) {}
+
+    bool Initialize() override { return inner_.Initialize(); }
+    void Shutdown() override { inner_.Shutdown(); }
+    [[nodiscard]] bool IsInitialized() const noexcept override { return inner_.IsInitialized(); }
+    [[nodiscard]] xello::net::NetworkMode mode() const noexcept override { return inner_.mode(); }
+    [[nodiscard]] std::string_view BackendName() const noexcept override { return "spy"; }
+    std::uint32_t Socket(std::int32_t af, std::int32_t type, std::int32_t protocol) override {
+      return inner_.Socket(af, type, protocol);
+    }
+    std::int32_t CloseSocket(std::uint32_t sock) override { return inner_.CloseSocket(sock); }
+    std::int32_t ShutdownSocket(std::uint32_t sock, std::int32_t how) override {
+      return inner_.ShutdownSocket(sock, how);
+    }
+    std::int32_t IoctlSocket(std::uint32_t sock, std::uint32_t cmd, std::uint32_t* arg) override {
+      return inner_.IoctlSocket(sock, cmd, arg);
+    }
+    std::int32_t SetSockOpt(std::uint32_t sock, std::int32_t level, std::int32_t optname,
+                            std::span<const std::uint8_t> optval) override {
+      return inner_.SetSockOpt(sock, level, optname, optval);
+    }
+    std::int32_t GetSockOpt(std::uint32_t sock, std::int32_t level, std::int32_t optname,
+                            std::span<std::uint8_t> optval, std::uint32_t* inout_len) override {
+      return inner_.GetSockOpt(sock, level, optname, optval, inout_len);
+    }
+    std::int32_t GetSockName(std::uint32_t sock, xello::net::SocketAddress* out_addr) override {
+      return inner_.GetSockName(sock, out_addr);
+    }
+    std::int32_t Bind(std::uint32_t sock, const xello::net::SocketAddress& addr) override {
+      return inner_.Bind(sock, addr);
+    }
+    std::int32_t Connect(std::uint32_t sock, const xello::net::SocketAddress& addr) override {
+      return inner_.Connect(sock, addr);
+    }
+    std::int32_t Listen(std::uint32_t sock, std::int32_t backlog) override {
+      return inner_.Listen(sock, backlog);
+    }
+    std::uint32_t Accept(std::uint32_t sock, xello::net::SocketAddress* out_addr) override {
+      return inner_.Accept(sock, out_addr);
+    }
+    std::int32_t Select(xello::net::SelectFdSet* readfds, xello::net::SelectFdSet* writefds,
+                        xello::net::SelectFdSet* exceptfds, std::int64_t timeout_us) override {
+      return inner_.Select(readfds, writefds, exceptfds, timeout_us);
+    }
+    std::int32_t Recv(std::uint32_t sock, std::span<std::uint8_t> buf,
+                      std::int32_t flags) override {
+      return inner_.Recv(sock, buf, flags);
+    }
+    std::int32_t RecvFrom(std::uint32_t sock, std::span<std::uint8_t> buf, std::int32_t flags,
+                          xello::net::SocketAddress* out_from) override {
+      return inner_.RecvFrom(sock, buf, flags, out_from);
+    }
+    std::int32_t Send(std::uint32_t sock, std::span<const std::uint8_t> data,
+                      std::int32_t flags) override {
+      return inner_.Send(sock, data, flags);
+    }
+    std::int32_t SendTo(std::uint32_t sock, std::span<const std::uint8_t> data, std::int32_t flags,
+                        const xello::net::SocketAddress& to) override {
+      return inner_.SendTo(sock, data, flags, to);
+    }
+    [[nodiscard]] std::int32_t GetLastError() const noexcept override {
+      return inner_.GetLastError();
+    }
+    void SetLastError(std::int32_t error) noexcept override { inner_.SetLastError(error); }
+    std::uint32_t XNetStartup() override { return inner_.XNetStartup(); }
+    std::uint32_t XNetCleanup() override {
+      if (cleanup_counter_ != nullptr) {
+        cleanup_counter_->fetch_add(1U, std::memory_order_acq_rel);
+      }
+      return inner_.XNetCleanup();
+    }
+    std::uint32_t GetTitleXnAddr(xello::net::XnAddr* out_addr) const override {
+      return inner_.GetTitleXnAddr(out_addr);
+    }
+    [[nodiscard]] std::uint32_t GetEthernetLinkStatus() const noexcept override {
+      return inner_.GetEthernetLinkStatus();
+    }
+    std::uint32_t CreateKey(xello::net::XnKid* out_kid, xello::net::XnKey* out_key) override {
+      return inner_.CreateKey(out_kid, out_key);
+    }
+    std::uint32_t RegisterKey(const xello::net::XnKid& kid, const xello::net::XnKey& key) override {
+      return inner_.RegisterKey(kid, key);
+    }
+    std::uint32_t UnregisterKey(const xello::net::XnKid& kid) override {
+      return inner_.UnregisterKey(kid);
+    }
+    std::uint32_t XnAddrToInAddr(const xello::net::XnAddr& xnaddr, const xello::net::XnKid& kid,
+                                 std::uint32_t* out_in_addr) override {
+      return inner_.XnAddrToInAddr(xnaddr, kid, out_in_addr);
+    }
+    std::uint32_t InAddrToXnAddr(std::uint32_t in_addr, xello::net::XnAddr* out_xnaddr,
+                                 xello::net::XnKid* out_kid) const override {
+      return inner_.InAddrToXnAddr(in_addr, out_xnaddr, out_kid);
+    }
+    std::uint32_t UnregisterInAddr(std::uint32_t in_addr) override {
+      return inner_.UnregisterInAddr(in_addr);
+    }
+    [[nodiscard]] std::uint32_t GetConnectStatus(std::uint32_t in_addr) const noexcept override {
+      return inner_.GetConnectStatus(in_addr);
+    }
+    std::uint32_t QosListen(const xello::net::XnKid& kid, std::span<const std::uint8_t> data,
+                            std::uint32_t bits_per_sec, std::uint32_t flags) override {
+      return inner_.QosListen(kid, data, bits_per_sec, flags);
+    }
+    std::uint32_t QosLookup(std::span<const xello::net::XnAddr> targets,
+                            std::span<const xello::net::XnKid> kids,
+                            std::span<const xello::net::XnKey> keys, std::uint32_t flags,
+                            std::vector<xello::net::QosProbeResult>* out_results) override {
+      return inner_.QosLookup(targets, kids, keys, flags, out_results);
+    }
+    [[nodiscard]] std::vector<xello::net::SystemLinkPeer> DiscoverSystemLinkPeers() const override {
+      return inner_.DiscoverSystemLinkPeers();
+    }
+    bool PublishSystemLinkService(std::string_view service_name, std::uint32_t title_id,
+                                  std::uint16_t port) override {
+      return inner_.PublishSystemLinkService(service_name, title_id, port);
+    }
+    void SetRestEndpoint(std::string_view endpoint_url) override {
+      inner_.SetRestEndpoint(endpoint_url);
+    }
+    [[nodiscard]] std::string RestEndpoint() const override { return inner_.RestEndpoint(); }
+    [[nodiscard]] bool IsRestConfigured() const noexcept override {
+      return inner_.IsRestConfigured();
+    }
+
+   private:
+    xello::net::NullNetworkSystem inner_;
+    std::atomic<std::uint32_t>* cleanup_counter_ = nullptr;
+  };
+
+  auto& cvars = xello::base::CVarRegistry::Instance();
+  xello::gpu::metal4::RegisterEdramModeCVar();
+  auto edram_cvar = cvars.Register<std::string>("gpu", "edram_mode", std::string("auto"));
+  struct CleanupGuard {
+    xello::base::CVarRegistry& reg;
+    ~CleanupGuard() {
+      (void)reg.ClearLayer(xello::base::CVarSource::kProfileToml);
+      (void)reg.ClearLayer(xello::base::CVarSource::kGlobalToml);
+    }
+  } cleanup{cvars};
+  (void)cvars.ClearLayer(xello::base::CVarSource::kProfileToml);
+  REQUIRE(edram_cvar.Set("tier_a", xello::base::CVarSource::kGlobalToml));
+
+  // Target XEX2 (TitleID 0x584D00D2) exits with 0x7777.
+  constexpr std::uint32_t k_first_thunk_va = k_img_base + 0x2000U;
+  std::vector<SyntheticImport> target_imports = {
+      {.library = "xboxkrnl.exe", .ordinal = 0x001AU},  // ExTerminateTitleProcess
+  };
+  PpcCodeWriter target_code{.base_va = k_main_va, .words = {}};
+  target_code.LoadU32(3U, 0x7777U);
+  target_code.Call(k_first_thunk_va);
+  target_code.Emit(ppc_blr);
+  std::vector<std::byte> target_pe(k_img_size, std::byte{0});
+  for (std::size_t i = 0U; i < target_code.words.size(); ++i) {
+    StoreBigEndian<std::uint32_t>(target_pe.data() + k_main_rva + (i * 4U), target_code.words[i]);
+  }
+  const std::vector<std::byte> target_xex =
+      WrapPeIntoXex2(std::move(target_pe), target_imports,
+                     {{.begin_rva = k_main_rva,
+                       .insn_count = static_cast<std::uint32_t>(target_code.words.size())}},
+                     0x584D00D2U, 0x00000002U);
+
+  // Launcher XEX2 (TitleID 0x584D00D1) relaunches "game:\\next.xex" via XamLoaderLaunchTitle
+  // (xam.xex @0x01A4).
+  std::vector<SyntheticImport> launcher_imports = {
+      {.library = "xam.xex", .ordinal = 0x01A4U},  // XamLoaderLaunchTitle
+  };
+  constexpr std::uint32_t k_path_va = k_rdata_va + 0x500U;
+  PpcCodeWriter launcher_code{.base_va = k_main_va, .words = {}};
+  launcher_code.LoadU32(3U, k_path_va);
+  launcher_code.LoadU32(4U, 0U);
+  launcher_code.Call(k_first_thunk_va);
+  launcher_code.Emit(ppc_blr);
+  std::vector<std::byte> launcher_pe(k_img_size, std::byte{0});
+  for (std::size_t i = 0U; i < launcher_code.words.size(); ++i) {
+    StoreBigEndian<std::uint32_t>(launcher_pe.data() + k_main_rva + (i * 4U),
+                                  launcher_code.words[i]);
+  }
+  constexpr std::string_view next_path = R"(game:\next.xex)";
+  std::memcpy(launcher_pe.data() + (k_path_va - k_img_base), next_path.data(), next_path.size());
+  const std::vector<std::byte> launcher_xex =
+      WrapPeIntoXex2(std::move(launcher_pe), launcher_imports,
+                     {{.begin_rva = k_main_rva,
+                       .insn_count = static_cast<std::uint32_t>(launcher_code.words.size())}},
+                     0x584D00D1U, 0x00000001U);
+
+  ScopedTempDir tmp("sprint13_relaunch_cleanup");
+  const fs::path prof_dir = tmp.path / "profiles";
+  const fs::path disc_dir = tmp.path / "disc";
+  fs::create_directories(prof_dir);
+  fs::create_directories(disc_dir);
+  WriteBinaryFile(disc_dir / "default.xex", launcher_xex);
+  WriteBinaryFile(disc_dir / "next.xex", target_xex);
+  WriteTextFile(prof_dir / "584D00D1.toml",
+                "title_name = \"Launcher\"\n"
+                "title_id = \"584D00D1\"\n"
+                "[cvars.gpu]\n"
+                "edram_mode = \"tier_b\"\n");
+
+  std::atomic<std::uint32_t> xnet_cleanup_calls{0U};
+  EmulatorConfig cfg{};
+  cfg.gpu_backend = GpuBackendKind::kNull;
+  cfg.audio_backend = AudioBackendKind::kNull;
+  cfg.input_backend = InputBackendKind::kNull;
+  cfg.profiles_dir = prof_dir;
+  cfg.enable_vblank_thread = false;
+  cfg.enable_audio_pump = false;
+  cfg.enable_aot_cache = false;
+  cfg.network_factory = [&xnet_cleanup_calls]() {
+    return std::make_unique<SpyNetworkSystem>(&xnet_cleanup_calls);
+  };
+
+  Emulator emu;
+  REQUIRE(emu.Initialize(cfg));
+  auto* null_hid = dynamic_cast<xello::hid::NullInputSystem*>(emu.input_system());
+  REQUIRE(null_hid != nullptr);
+
+  int callback_stage = 0;
+  std::string second_title_edram;
+  emu.SetPostProfileAppliedCallback([&]() {
+    ++callback_stage;
+    if (callback_stage == 1) {
+      // Simulate active rumble & pending keystroke during Title A before @0x01A4 relaunch.
+      CHECK(edram_cvar.Get() == "tier_b");
+      (void)null_hid->SetState(0U, {.left_motor_speed = 40000U, .right_motor_speed = 20000U});
+      null_hid->PushVirtualKeystroke(
+          {.virtual_key = 0x5800U, .unicode = 0U, .flags = 1U, .user_index = 0U, .hid_code = 0U});
+    } else if (callback_stage == 2) {
+      second_title_edram = edram_cvar.Get();
+    }
+  });
+
+  const BootReport rep = emu.LaunchTitle(disc_dir, 3000U);
+  REQUIRE(rep.ok);
+  CHECK(rep.title_id == 0x584D00D2U);
+  CHECK(rep.exit_code == 0x7777U);
+  CHECK(xnet_cleanup_calls.load(std::memory_order_acquire) >= 1U);
+  CHECK(second_title_edram == "tier_a");
+  const xello::hid::XInputVibration vib = null_hid->GetLastVibration(0U);
+  CHECK(vib.left_motor_speed == 0U);
+  CHECK(vib.right_motor_speed == 0U);
+  xello::hid::XInputKeystroke leftover{};
+  CHECK(null_hid->GetKeystroke(xello::hid::user_index_any, 0U, &leftover) ==
+        xello::hid::InputResult::kEmpty);
+  emu.Shutdown();
+}
+
+TEST_CASE(
+    "Sprint #13 [P0-RT-03]: 3-thread LaunchXexBuffer + InvalidateGuestCodeRange + Shutdown "
+    "completes with zero deadlock",
+    "[runtime][emulator][e2e][sprint13]") {
+  const std::array<std::uint32_t, 2> spin_prog = {
+      0x60000000U,  // nop
+      0x4BFFFFFCU,  // b -4 (infinite loop)
+  };
+  const std::vector<std::byte> spin_xex = BuildMinimalPpcXex2(spin_prog);
+
+  for (int iter = 0; iter < 5; ++iter) {
+    EmulatorConfig cfg{};
+    cfg.gpu_backend = GpuBackendKind::kNull;
+    cfg.audio_backend = AudioBackendKind::kNull;
+    cfg.input_backend = InputBackendKind::kNull;
+    cfg.enable_vblank_thread = false;
+    cfg.enable_audio_pump = false;
+    cfg.enable_aot_cache = false;
+
+    Emulator emu;
+    REQUIRE(emu.Initialize(cfg));
+
+    std::atomic<bool> stop_hammer{false};
+    std::atomic<std::uint64_t> invalidations{0U};
+    BootReport report{};
+
+    // Thread 1: runs ExecuteLoadedTitle / DrainAndJoinGuestThreads.
+    std::thread launcher(
+        [&]() { report = emu.LaunchXexBuffer("spin_deadlock_test.xex", spin_xex, 10000U); });
+
+    // Wait until guest main thread is executing.
+    const auto wait_start = std::chrono::steady_clock::now();
+    while (emu.lifecycle_state() != Emulator::LifecycleState::kRunning &&
+           std::chrono::steady_clock::now() - wait_start < std::chrono::seconds(3)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(emu.lifecycle_state() == Emulator::LifecycleState::kRunning);
+
+    // Thread 2: continuously invokes InvalidateGuestCodeRange + CaptureTelemetry + memory_shared().
+    std::thread hammer([&]() {
+      while (!stop_hammer.load(std::memory_order_acquire)) {
+        (void)emu.InvalidateGuestCodeRange(0x82010000U, 0x1000U);
+        (void)emu.CaptureTelemetry();
+        (void)emu.memory_shared();
+        invalidations.fetch_add(1U, std::memory_order_relaxed);
+      }
+    });
+
+    while (invalidations.load(std::memory_order_relaxed) < 8U &&
+           std::chrono::steady_clock::now() - wait_start < std::chrono::seconds(3)) {
+      std::this_thread::yield();
+    }
+
+    // Thread 3: calls Shutdown() concurrently while Thread 1 runs and Thread 2 hammers.
+    const auto t0 = std::chrono::steady_clock::now();
+    emu.Shutdown();
+    stop_hammer.store(true, std::memory_order_release);
+    hammer.join();
+    launcher.join();
+    const auto shutdown_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+            .count();
+
+    CHECK(shutdown_ms < 3000);
+    CHECK(emu.lifecycle_state() == Emulator::LifecycleState::kIdle);
+    CHECK(report.ok);
+    CHECK_FALSE(report.crashed);
+  }
+}
+
+TEST_CASE(
+    "Sprint #13 [P0-RT-04] & [P2-BRG-04]: Pre-load 000B0000 Title Update overrides base "
+    "default.xex and LaunchTitle(container, relative_xex) registers disc: symlink",
+    "[runtime][emulator][e2e][sprint13]") {
+  constexpr std::uint32_t k_tu_tid = 0x584D0099U;
+  constexpr std::uint32_t k_first_thunk_va = k_img_base + 0x2000U;
+  const auto make_exit_xex = [](std::uint32_t tid, std::uint32_t exit_code) {
+    std::vector<SyntheticImport> imports = {
+        {.library = "xboxkrnl.exe", .ordinal = 0x001AU},  // ExTerminateTitleProcess
+    };
+    PpcCodeWriter code{.base_va = k_main_va, .words = {}};
+    code.LoadU32(3U, exit_code);
+    code.Call(k_first_thunk_va);
+    code.Emit(ppc_blr);
+    std::vector<std::byte> pe(k_img_size, std::byte{0});
+    for (std::size_t i = 0U; i < code.words.size(); ++i) {
+      StoreBigEndian<std::uint32_t>(pe.data() + k_main_rva + (i * 4U), code.words[i]);
+    }
+    return WrapPeIntoXex2(
+        std::move(pe), imports,
+        {{.begin_rva = k_main_rva, .insn_count = static_cast<std::uint32_t>(code.words.size())}},
+        tid, 0x00000001U);
+  };
+
+  ScopedTempDir tmp("sprint13_tu_preload");
+  const fs::path base_dir = tmp.path / "base_disc";
+  const fs::path content_root = tmp.path / "content";
+  const fs::path tu_extracted = content_root / "0000000000000000" / "584D0099" / "000B0000" / "tu1";
+  fs::create_directories(base_dir / "sub");
+  fs::create_directories(tu_extracted);
+
+  // Base default.xex exits with 0x1111; Title Update default.xex exits with 0x2222!
+  WriteBinaryFile(base_dir / "default.xex", make_exit_xex(k_tu_tid, 0x1111U));
+  WriteBinaryFile(base_dir / "sub" / "alt.xex", make_exit_xex(0x584D009AU, 0x3333U));
+  WriteBinaryFile(tu_extracted / "default.xex", make_exit_xex(k_tu_tid, 0x2222U));
+
+  EmulatorConfig cfg{};
+  cfg.gpu_backend = GpuBackendKind::kNull;
+  cfg.audio_backend = AudioBackendKind::kNull;
+  cfg.input_backend = InputBackendKind::kNull;
+  cfg.content_root = content_root;
+  cfg.enable_vblank_thread = false;
+  cfg.enable_audio_pump = false;
+  cfg.enable_aot_cache = false;
+
+  Emulator emu;
+  REQUIRE(emu.Initialize(cfg));
+
+  // 1. Launching base_dir must mount the 000B0000 TU overlay BEFORE loading game:\default.xex,
+  //    producing exit code 0x2222 (from TU) instead of 0x1111 (from base)!
+  const BootReport tu_rep = emu.LaunchTitle(base_dir, 3000U);
+  REQUIRE(tu_rep.ok);
+  CHECK_FALSE(tu_rep.crashed);
+  CHECK(tu_rep.title_id == k_tu_tid);
+  CHECK(tu_rep.exit_code == 0x2222U);
+  REQUIRE(emu.vfs() != nullptr);
+  CHECK(emu.vfs()->TitleUpdateOverlayCount() >= 1U);
+
+  // 2. Launching explicit relative XEX inside container registers disc: symlink &
+  // active_disc_path_.
+  const BootReport rel_rep = emu.LaunchTitle(base_dir, "sub/alt.xex", 3000U);
+  REQUIRE(rel_rep.ok);
+  CHECK_FALSE(rel_rep.crashed);
+  CHECK(rel_rep.title_id == 0x584D009AU);
+  CHECK(rel_rep.exit_code == 0x3333U);
+  CHECK(emu.ActiveDiscPath() == base_dir.string());
+  CHECK(emu.vfs()->ResolveSymbolicLinks("disc:") == std::string(xello::vfs::kCdromDevicePath));
+
+  emu.Shutdown();
 }

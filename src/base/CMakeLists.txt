@@ -22,5 +22,6 @@ xello_add_library(xello-base
     ${PROJECT_SOURCE_DIR}/include/xello/base/version.h
   PUBLIC_DEPS
     spdlog::spdlog
+  PRIVATE_DEPS
     tomlplusplus::tomlplusplus
 )

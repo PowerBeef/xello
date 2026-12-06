@@ -25,7 +25,7 @@ struct InputSettingsView: View {
               slot: session.controllerSlots[index],
               index: index,
               isPrimaryRumbleSlot: index == firstConnectedSlotIndex,
-              rumbleEnabled: session.preferences.rumbleEnabled,
+              rumbleEnabled: session.effectiveRumbleEnabled,
               onTestRumble: {
                 _ = session.testControllerRumble(userIndex: UInt32(index))
               }
@@ -39,7 +39,7 @@ struct InputSettingsView: View {
         Toggle(
           "Dual-Motor Controller Rumble (CoreHaptics)",
           isOn: Binding(
-            get: { session.preferences.rumbleEnabled },
+            get: { session.effectiveRumbleEnabled },
             set: { session.updateRumbleEnabled($0) }
           )
         )
@@ -51,6 +51,43 @@ struct InputSettingsView: View {
             .foregroundStyle(DesignTokens.statusInfo(for: colorScheme))
             .fixedSize(horizontal: false, vertical: true)
         }
+      }
+
+      Section("Anti-Drift Deadzones (Optional)") {
+        deadzoneSliderRow(
+          title: "Left Stick Deadzone",
+          percent: Binding(
+            get: { Double(session.effectiveLeftDeadzonePercent) },
+            set: { session.updateLeftDeadzonePercent(Int($0.rounded())) }
+          ),
+          accessibilityID: AccessibilityID.settingsLeftDeadzoneSlider
+        )
+
+        deadzoneSliderRow(
+          title: "Right Stick Deadzone",
+          percent: Binding(
+            get: { Double(session.effectiveRightDeadzonePercent) },
+            set: { session.updateRightDeadzonePercent(Int($0.rounded())) }
+          ),
+          accessibilityID: AccessibilityID.settingsRightDeadzoneSlider
+        )
+
+        deadzoneSliderRow(
+          title: "Trigger Threshold",
+          percent: Binding(
+            get: { Double(session.effectiveTriggerThresholdPercent) },
+            set: { session.updateTriggerThresholdPercent(Int($0.rounded())) }
+          ),
+          accessibilityID: AccessibilityID.settingsTriggerThresholdSlider
+        )
+
+        Text(
+          "Xbox 360 titles apply their own internal stick deadzones. Keep at 0% for authentic "
+            + "1:1 hardware precision; increase up to 25% only to suppress physical stick drift."
+        )
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
       }
 
       Section("macOS 27 Xbox Guide Button") {
@@ -107,6 +144,29 @@ struct InputSettingsView: View {
       return idx
     }
     return 0
+  }
+
+  private func deadzoneSliderRow(
+    title: String,
+    percent: Binding<Double>,
+    accessibilityID: String
+  ) -> some View {
+    let wholePercent = Int(percent.wrappedValue.rounded())
+    let valueLabel = wholePercent == 0 ? "0% (Raw)" : "\(wholePercent)%"
+    return LabeledContent(title) {
+      HStack(spacing: DesignTokens.Spacing.sm) {
+        Slider(value: percent, in: 0...Double(AppPreferences.maxDeadzonePercent), step: 1)
+          .frame(width: 160)
+          .accessibilityIdentifier(accessibilityID)
+          .accessibilityLabel(title)
+          .accessibilityValue(valueLabel)
+        Text(valueLabel)
+          .font(DesignTokens.monoTelemetryFont)
+          .monospacedDigit()
+          .foregroundStyle(wholePercent == 0 ? .secondary : .primary)
+          .frame(width: 68, alignment: .trailing)
+      }
+    }
   }
 
   private var guideStatusColor: Color {

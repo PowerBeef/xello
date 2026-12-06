@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -52,6 +53,9 @@ class HostPathDevice final : public VfsDevice {
     return canonical_root_;
   }
   [[nodiscard]] int root_fd() const noexcept { return root_fd_; }
+  // Synchronizes in-place RenameEntry path/parent mutations (unique lock) against concurrent
+  // HostPathEntry/HostPathFile operations (shared lock). Lock order: tree_mutex_ -> io_mutex_.
+  [[nodiscard]] std::shared_mutex& tree_mutex() const noexcept { return tree_mutex_; }
 
   // Durably flushes a directory strictly relative to pinned root_fd_ using O_NOFOLLOW traversal.
   [[nodiscard]] VfsStatus FsyncDirectory(std::string_view relative_path = {}) const noexcept;
@@ -68,6 +72,7 @@ class HostPathDevice final : public VfsDevice {
   int root_fd_ = -1;
   bool read_only_ = false;
   std::atomic<bool> atomic_writes_{false};
+  mutable std::shared_mutex tree_mutex_;
 };
 
 }  // namespace xello::vfs

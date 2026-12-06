@@ -943,10 +943,10 @@ XexModule* ModuleManager::LoadModuleFromBuffer(std::string_view name,
   if (out_result != nullptr) {
     *out_result = result;
   }
-  if (!result.headers_parsed) {
+  if (!result.headers_parsed || !mod->is_loaded()) {
     return nullptr;
   }
-  if (result.image_loaded && resolver_ != nullptr && !mod->exports().empty()) {
+  if (resolver_ != nullptr && !mod->exports().empty()) {
     (void)resolver_->RegisterModuleExports(*mod);
   }
   XexModule* raw = mod.get();
@@ -965,10 +965,10 @@ XexModule* ModuleManager::LoadModuleFromVfs(std::string_view vfs_path,
   if (out_result != nullptr) {
     *out_result = result;
   }
-  if (!result.headers_parsed) {
+  if (!result.headers_parsed || !mod->is_loaded()) {
     return nullptr;
   }
-  if (result.image_loaded && resolver_ != nullptr && !mod->exports().empty()) {
+  if (resolver_ != nullptr && !mod->exports().empty()) {
     (void)resolver_->RegisterModuleExports(*mod);
   }
   XexModule* raw = mod.get();
@@ -987,10 +987,10 @@ XexModule* ModuleManager::LoadModuleFromHostFile(const std::filesystem::path& pa
   if (out_result != nullptr) {
     *out_result = result;
   }
-  if (!result.headers_parsed) {
+  if (!result.headers_parsed || !mod->is_loaded()) {
     return nullptr;
   }
-  if (result.image_loaded && resolver_ != nullptr && !mod->exports().empty()) {
+  if (resolver_ != nullptr && !mod->exports().empty()) {
     (void)resolver_->RegisterModuleExports(*mod);
   }
   XexModule* raw = mod.get();

@@ -1478,33 +1478,142 @@ std::uint32_t ContentManager::CreateContent(std::uint32_t user_index, std::uint6
       }
       ec.clear();
 
-      // Support read-only STFS packages installed directly under
-      // <content_root>/<XUID>/<TID>/<Type>.
+      // Support STFS packages installed directly under <content_root>/<XUID>/<TID>/<Type>.
+      // For saved-game (00000001) `.con` packages opened with writable dispositions (CREATE_ALWAYS,
+      // OPEN_ALWAYS, TRUNCATE_EXISTING, or default 0), auto-extract/migrate into a writable
+      // HostPathDevice directory on first writable open.
+      bool mount_read_only_stfs = false;
+      bool migrated_from_con = false;
+      std::string migrated_display_name;
       if (exists && sym_st.type() == std::filesystem::file_type::regular) {
         if (action == content_flag_create_new) {
           return x_error_file_exists;
         }
-        if (action == content_flag_create_always || action == content_flag_truncate_existing) {
-          return x_error_access_denied;
+        const bool can_migrate_save =
+            (effective_type == content_type_saved_game) && (action != content_flag_open_existing);
+        if (can_migrate_save) {
+          const auto probed_stfs = ProbeStfsPackageHeader(pkg_dir);
+          if (!probed_stfs.has_value()) {
+            return (action == content_flag_create_always ||
+                    action == content_flag_truncate_existing)
+                       ? x_error_access_denied
+                       : x_error_file_not_found;
+          }
+          const bool preserve_con_files =
+              (action != content_flag_create_always) && (action != content_flag_truncate_existing);
+          const std::filesystem::path parent_dir = pkg_dir.parent_path();
+          const std::string base_name = pkg_dir.filename().string();
+          const std::filesystem::path staging_dir = parent_dir / (base_name + ".xello_migrate_tmp");
+          const std::filesystem::path backup_path = parent_dir / (base_name + ".xello_con_bak");
+
+          std::error_code mig_ec;
+          std::filesystem::remove_all(staging_dir, mig_ec);
+          mig_ec.clear();
+          std::filesystem::create_directories(staging_dir, mig_ec);
+          if (mig_ec) {
+            return x_error_function_failed;
+          }
+
+          bool extract_ok = true;
+          if (preserve_con_files) {
+            vfs::StfsContainerDevice stfs_src("stfs_migrate:", pkg_dir);
+            if (stfs_src.Mount() != vfs::VfsStatus::kSuccess ||
+                stfs_src.root_entry_shared() == nullptr) {
+              extract_ok = false;
+            } else {
+              auto copy_tree = [&](auto&& self, const std::shared_ptr<vfs::VfsEntry>& dir_entry,
+                                   const std::filesystem::path& host_dir,
+                                   std::size_t depth) -> bool {
+                if (depth > 64U || dir_entry == nullptr) {
+                  return false;
+                }
+                for (const auto& child : dir_entry->children()) {
+                  if (child == nullptr) {
+                    continue;
+                  }
+                  const std::string& child_name = child->name();
+                  if (child_name.empty() || child_name == "." || child_name == ".." ||
+                      child_name.find('/') != std::string::npos ||
+                      child_name.find('\\') != std::string::npos ||
+                      child_name.find('\0') != std::string::npos) {
+                    return false;
+                  }
+                  const std::filesystem::path target = host_dir / child_name;
+                  if (child->is_directory()) {
+                    std::error_code dir_ec;
+                    std::filesystem::create_directories(target, dir_ec);
+                    if (dir_ec || !self(self, child, target, depth + 1U)) {
+                      return false;
+                    }
+                  } else {
+                    std::vector<std::byte> payload;
+                    if (child->ReadAll(&payload) != vfs::VfsStatus::kSuccess ||
+                        vfs::WriteHostFileAtomic(target, payload) != vfs::VfsStatus::kSuccess) {
+                      return false;
+                    }
+                  }
+                }
+                return true;
+              };
+              extract_ok = copy_tree(copy_tree, stfs_src.root_entry_shared(), staging_dir, 0U);
+            }
+          }
+
+          if (!extract_ok) {
+            std::filesystem::remove_all(staging_dir, mig_ec);
+            return x_error_function_failed;
+          }
+
+          std::filesystem::remove(backup_path, mig_ec);
+          mig_ec.clear();
+          std::filesystem::rename(pkg_dir, backup_path, mig_ec);
+          if (mig_ec) {
+            std::filesystem::remove_all(staging_dir, mig_ec);
+            return x_error_function_failed;
+          }
+          std::filesystem::rename(staging_dir, pkg_dir, mig_ec);
+          if (mig_ec) {
+            std::error_code restore_ec;
+            std::filesystem::rename(backup_path, pkg_dir, restore_ec);
+            std::filesystem::remove_all(staging_dir, restore_ec);
+            return x_error_function_failed;
+          }
+          std::filesystem::remove(backup_path, mig_ec);
+          (void)vfs::FsyncHostDirectory(parent_dir);
+
+          migrated_from_con = true;
+          migrated_display_name = probed_stfs->display_name;
+          XELLO_LOG_INFO(base::LogCategory::kKernel,
+                         "Migrated STFS save container '{}' into writable directory",
+                         pkg_dir.string());
+        } else {
+          if (action == content_flag_create_always || action == content_flag_truncate_existing) {
+            return x_error_access_denied;
+          }
+          const auto probed_stfs = ProbeStfsPackageHeader(pkg_dir);
+          if (!probed_stfs.has_value()) {
+            return x_error_file_not_found;
+          }
+          device_to_mount = std::make_unique<vfs::StfsContainerDevice>(mount_path, pkg_dir);
+          open_record.normalized_root = norm_root;
+          open_record.symlink_name = symlink_name;
+          open_record.device_mount_path = mount_path;
+          open_record.info = *probed_stfs;
+          open_record.user_index = user_index;
+          open_record.read_only = true;
+          disposition = content_disposition_existing;
+          mount_read_only_stfs = true;
         }
-        const auto probed_stfs = ProbeStfsPackageHeader(pkg_dir);
-        if (!probed_stfs.has_value()) {
-          return x_error_file_not_found;
-        }
-        device_to_mount = std::make_unique<vfs::StfsContainerDevice>(mount_path, pkg_dir);
-        open_record.normalized_root = norm_root;
-        open_record.symlink_name = symlink_name;
-        open_record.device_mount_path = mount_path;
-        open_record.info = *probed_stfs;
-        open_record.user_index = user_index;
-        open_record.read_only = true;
-        disposition = content_disposition_existing;
-      } else {
+      }
+
+      if (!mount_read_only_stfs) {
         const bool preserve_existing_meta = exists && (action != content_flag_create_always) &&
                                             (action != content_flag_truncate_existing) &&
                                             (action != content_flag_create_new);
 
-        if (action == content_flag_create_new) {
+        if (migrated_from_con) {
+          disposition = content_disposition_existing;
+        } else if (action == content_flag_create_new) {
           if (exists) {
             return x_error_file_exists;
           }
@@ -1557,6 +1666,10 @@ std::uint32_t ContentManager::CreateContent(std::uint32_t user_index, std::uint6
         stored.content_type = effective_type;
         stored.title_id = title_id;
         stored.file_name = pkg_dir.filename().string();
+        if (migrated_from_con && preserve_existing_meta && stored.display_name.empty() &&
+            !migrated_display_name.empty()) {
+          stored.display_name = migrated_display_name;
+        }
 
         bool had_sidecar = false;
         if (preserve_existing_meta) {

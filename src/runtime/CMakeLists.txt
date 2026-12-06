@@ -6,6 +6,12 @@ xello_add_library(xello-runtime
     emulator.cc
     patcher.cc
     playtest_harness.cc
+    playtest_hw_golden.cc
+    playtest_image_metrics.cc
+    playtest_png.cc
+    playtest_report.cc
+    playtest_rubric.cc
+    playtest_spec.cc
     telemetry.cc
     title_profile.cc
   HEADERS
@@ -17,16 +23,18 @@ xello_add_library(xello-runtime
   PUBLIC_DEPS
     xello::base
     xello::memory
-    xello::cpu-ppc
-    xello::cpu-hir
-    xello::cpu-a64
     xello::cpu-aot
+    xello::gpu-metal4
+    xello::hid
+  PRIVATE_DEPS
+    xello::cpu-hir
+    xello::cpu-ppc
+    xello::cpu-a64
     xello::vfs
     xello::kernel
     xello::gpu-common
     xello::gpu-ucode
-    xello::gpu-metal4
     xello::apu
-    xello::hid
     xello::net
+    tomlplusplus::tomlplusplus
 )

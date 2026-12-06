@@ -440,13 +440,19 @@ void ObjectTable::Reset() {
     guest_ptr_table_.clear();
   }
 
+  // Drain any guest-leaked ObReferenceObject* pointer references on BOTH handle-only and
+  // guest-pointer-registered objects BEFORE dropping our table references so neither leaks host
+  // XObjects nor triggers use-after-free when an object appears in both lists.
+  for (XObject* obj : handle_releases) {
+    obj->DrainGuestPointerReferencesForShutdown();
+  }
+  for (XObject* obj : guest_releases) {
+    obj->DrainGuestPointerReferencesForShutdown();
+  }
   for (XObject* obj : handle_releases) {
     obj->ReleaseHandle();
   }
   for (XObject* obj : guest_releases) {
-    // Drain any guest-leaked ObReferenceObject* pointer references during process teardown so
-    // Shutdown() never leaks host XObjects (`[S7-KRN-02]`).
-    obj->DrainGuestPointerReferencesForShutdown();
     obj->Release();
   }
 }

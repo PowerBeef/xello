@@ -5,10 +5,12 @@
 
 #include "xello/kernel/kernel_state.h"
 #include "xello/kernel/xthread.h"
+#include "xello/memory/memory.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <limits>
@@ -498,6 +500,44 @@ void XObject::set_name(std::string name) {
   name_ = std::move(name);
 }
 
+void XObject::SyncGuestSignalState(std::int32_t signal_state) const noexcept {
+  const std::uint32_t guest_ptr = guest_object_ptr_.load(std::memory_order_acquire);
+  if (guest_ptr == 0U || kernel_state_ == nullptr) {
+    return;
+  }
+  memory::Memory* mem = kernel_state_->memory();
+  if (mem == nullptr || !mem->IsInitialized()) {
+    return;
+  }
+  constexpr std::uint64_t k_signal_state_offset = 4ULL;
+  const std::uint64_t field_addr64 = static_cast<std::uint64_t>(guest_ptr) + k_signal_state_offset;
+  if (field_addr64 + sizeof(std::uint32_t) > 0x100000000ULL) {
+    return;
+  }
+  const auto field_addr = static_cast<std::uint32_t>(field_addr64);
+  if (memory::Memory::OverlapsMmioWindow(field_addr, sizeof(std::uint32_t))) {
+    return;
+  }
+  const auto& spt = mem->shadow_page_table();
+  if (!spt.LoadAddress(field_addr).IsWritable() ||
+      !spt.LoadAddress(field_addr + static_cast<std::uint32_t>(sizeof(std::uint32_t)) - 1U)
+           .IsWritable()) {
+    return;
+  }
+  if ((field_addr & 3U) == 0U) {
+    auto* host_word = reinterpret_cast<std::uint32_t*>(mem->TranslateVirtual(field_addr));
+    std::atomic_ref<std::uint32_t>(*host_word)
+        .store(std::byteswap(static_cast<std::uint32_t>(signal_state)), std::memory_order_release);
+    if (memory::Memory::IsPhysicalMirrorAddress(field_addr)) {
+      mem->dirty_tracker().MarkPhysicalAddressDirty(
+          memory::Memory::PhysicalMirrorToPhysical(field_addr));
+    }
+  } else {
+    mem->Write<std::uint32_t>(field_addr, static_cast<std::uint32_t>(signal_state));
+    std::atomic_thread_fence(std::memory_order_release);
+  }
+}
+
 std::uint32_t XObject::CurrentWaiterThreadId() noexcept {
   if (XThread* current = XThread::GetCurrentThread(); current != nullptr) {
     return current->thread_id();
@@ -650,6 +690,11 @@ std::optional<std::uint32_t> XObject::TryFastWaitNoLock(bool poll_only,
         if ((cur & k_fast_manual_reset_bit) != 0ULL) {
           return x_status_wait_0;
         }
+        // Serialize guest-bound auto-reset acquisitions through WaitCoordinator::mutex() so
+        // DISPATCHER_HEADER::SignalState (+0x04) updates atomically with fast_state_.
+        if (guest_object_ptr_.load(std::memory_order_acquire) != 0U) {
+          return std::nullopt;
+        }
         if (fast_state_.compare_exchange_weak(cur, cur & ~k_fast_signaled_bit,
                                               std::memory_order_acq_rel,
                                               std::memory_order_acquire)) {
@@ -671,6 +716,9 @@ std::optional<std::uint32_t> XObject::TryFastWaitNoLock(bool poll_only,
         if (count == 0U) {
           return poll_only ? std::optional<std::uint32_t>(x_status_timeout) : std::nullopt;
         }
+        if (guest_object_ptr_.load(std::memory_order_acquire) != 0U) {
+          return std::nullopt;
+        }
         if (fast_state_.compare_exchange_weak(cur, cur - 1ULL, std::memory_order_acq_rel,
                                               std::memory_order_acquire)) {
           return x_status_wait_0;
@@ -691,6 +739,9 @@ std::optional<std::uint32_t> XObject::TryFastWaitNoLock(bool poll_only,
         const auto rec =
             static_cast<std::uint32_t>((cur & k_fast_mutant_rec_mask) >> k_fast_mutant_rec_shift);
         if (rec == 0U) {
+          if (guest_object_ptr_.load(std::memory_order_acquire) != 0U) {
+            return std::nullopt;
+          }
           const std::uint64_t desired =
               (1ULL << k_fast_mutant_rec_shift) | static_cast<std::uint64_t>(waiter_thread_id);
           if (fast_state_.compare_exchange_weak(cur, desired, std::memory_order_acq_rel,
@@ -700,6 +751,9 @@ std::optional<std::uint32_t> XObject::TryFastWaitNoLock(bool poll_only,
           continue;
         }
         if (owner == waiter_thread_id) {
+          if (guest_object_ptr_.load(std::memory_order_acquire) != 0U) {
+            return std::nullopt;
+          }
           if (rec >= k_fast_mutant_rec_overflow - 1U) {
             return std::nullopt;
           }

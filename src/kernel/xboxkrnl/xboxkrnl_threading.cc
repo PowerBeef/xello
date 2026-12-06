@@ -403,15 +403,6 @@ void ReleaseGuestSpinLock(KernelState& ks, std::uint32_t lock_ptr) {
                                std::memory_order_relaxed);
 }
 
-void UpdateGuestDispatcherSignalState(memory::Memory* mem, std::uint32_t guest_ptr,
-                                      std::int32_t signal_state) {
-  if (mem == nullptr || !mem->IsInitialized() || guest_ptr == 0U) {
-    return;
-  }
-  mem->Write<std::uint32_t>(guest_ptr + offsetof(GuestDispatcherHeader, signal_state),
-                            static_cast<std::uint32_t>(signal_state));
-}
-
 void UpdateGuestTimestampBundle(KernelState& ks) {
   ks.RefreshKeTimeStampBundle();
 }
@@ -970,24 +961,6 @@ void NtSignalAndWaitForSingleObjectEx(KernelState& ks, cpu::ppc::PPCContext& ctx
   const std::uint32_t status =
       XObject::SignalAndWait(signal_obj.Get(), wait_obj.Get(), timeout_ns, alertable, wait_mode);
 
-  const auto sync_guest_hdr = [&](XObject* obj) {
-    const std::uint32_t gptr = obj->guest_object_ptr();
-    if (gptr == 0U || mem == nullptr || !mem->IsInitialized()) {
-      return;
-    }
-    if (obj->type() == ObjectType::kEvent) {
-      UpdateGuestDispatcherSignalState(mem, gptr, static_cast<XEvent*>(obj)->QueryState());
-    } else if (obj->type() == ObjectType::kMutant) {
-      auto* mut = static_cast<XMutant*>(obj);
-      UpdateGuestDispatcherSignalState(mem, gptr,
-                                       1 - static_cast<std::int32_t>(mut->recursion_count()));
-    } else if (obj->type() == ObjectType::kSemaphore) {
-      UpdateGuestDispatcherSignalState(mem, gptr, static_cast<XSemaphore*>(obj)->current_count());
-    }
-  };
-  sync_guest_hdr(signal_obj.Get());
-  sync_guest_hdr(wait_obj.Get());
-
   ReturnStatus(ctx, status);
 }
 
@@ -1081,8 +1054,10 @@ void KeSetEvent(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     ReturnS32(ctx, 0);
     return;
   }
+  // XEvent::Set() and any immediately woken auto-reset waiter's TryAcquireLocked() atomically
+  // mirror DISPATCHER_HEADER::SignalState (+0x04) under WaitCoordinator::mutex(), so never
+  // overwrite the post-wake state with a blind 1 after Set() returns (`[P0-KRN-01]`).
   const std::int32_t prev = static_cast<XEvent*>(obj.Get())->Set();
-  UpdateGuestDispatcherSignalState(ks.memory(), event_ptr, 1);
   ReturnS32(ctx, prev);
 }
 
@@ -1098,7 +1073,6 @@ void KeResetEvent(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
   const std::int32_t prev = static_cast<XEvent*>(obj.Get())->Reset();
-  UpdateGuestDispatcherSignalState(ks.memory(), event_ptr, 0);
   ReturnS32(ctx, prev);
 }
 
@@ -1110,7 +1084,6 @@ void KePulseEvent(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
   const std::int32_t prev = static_cast<XEvent*>(obj.Get())->Pulse();
-  UpdateGuestDispatcherSignalState(ks.memory(), event_ptr, 0);
   ReturnS32(ctx, prev);
 }
 
@@ -1264,8 +1237,6 @@ void KeReleaseMutant(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   auto* mut = static_cast<XMutant*>(obj.Get());
   std::int32_t prev = 0;
   (void)mut->ReleaseMutant(increment, abandon, wait, &prev);
-  UpdateGuestDispatcherSignalState(ks.memory(), mutant_ptr,
-                                   1 - static_cast<std::int32_t>(mut->recursion_count()));
   ReturnS32(ctx, prev);
 }
 
@@ -1395,7 +1366,6 @@ void KeReleaseSemaphore(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   auto* sem = static_cast<XSemaphore*>(obj.Get());
   std::int32_t prev = 0;
   (void)sem->Release(adjustment, &prev);
-  UpdateGuestDispatcherSignalState(ks.memory(), sem_ptr, sem->current_count());
   ReturnS32(ctx, prev);
 }
 

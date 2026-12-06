@@ -21,5 +21,6 @@ xello_add_library(xello-gpu-common
     ${PROJECT_SOURCE_DIR}/include/xello/gpu/common/xenos.h
   PUBLIC_DEPS
     xello::base
+  PRIVATE_DEPS
     xello::memory
 )

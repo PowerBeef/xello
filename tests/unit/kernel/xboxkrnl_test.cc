@@ -1187,7 +1187,8 @@ TEST_CASE("xboxkrnl video ordinals route cleanly through IGraphicsSystem and VBl
   VdQueryVideoFlags(fx.ks, ctx);
   CHECK(static_cast<std::uint32_t>(ctx.r[3]) == 0x3U);
 
-  ctx = fx.MakeCtx({1920U, 1080U, std::bit_cast<std::uint32_t>(60.0F)});
+  ctx = fx.MakeCtx({1920U, 1080U});
+  ctx.f[1] = 60.0;
   VdSetDisplayModeOverride(fx.ks, ctx);
   CHECK(fx.gpu.GetCurrentDisplayMode().width == 1920U);
   CHECK(fx.gpu.GetCurrentDisplayMode().height == 1080U);
@@ -2532,7 +2533,8 @@ TEST_CASE("xboxkrnl video and audio extended ordinals and ducker APIs",
   VdSetDisplayMode(fx.ks, ctx);
   CHECK(fx.gpu.GetCurrentDisplayMode().width == 1280U);
   CHECK(fx.gpu.GetCurrentDisplayMode().height == 720U);
-  ctx = fx.MakeCtx({1920U, 1080U, std::bit_cast<std::uint32_t>(60.0F)});
+  ctx = fx.MakeCtx({1920U, 1080U});
+  ctx.f[1] = 60.0;
   VdSetDisplayModeOverride(fx.ks, ctx);
 
   ctx = fx.MakeCtx({ov_w, ov_h, 0U, ov_r});
@@ -8077,14 +8079,16 @@ TEST_CASE(
   CHECK(static_cast<std::uint32_t>(ctx.r[3]) == 0x3U);
 
   // 16:9 1080p -> flags 0x7 (bit 0 widescreen | bit 1 HD | bit 2 1080p).
-  ctx = fx.MakeCtx({1920U, 1080U, std::bit_cast<std::uint32_t>(60.0F)});
+  ctx = fx.MakeCtx({1920U, 1080U});
+  ctx.f[1] = 60.0;
   VdSetDisplayModeOverride(fx.ks, ctx);
   ctx = fx.MakeCtx({});
   VdQueryVideoFlags(fx.ks, ctx);
   CHECK(static_cast<std::uint32_t>(ctx.r[3]) == 0x7U);
 
   // 4:3 SD (640x480 @ 60 Hz) -> flags 0x0.
-  ctx = fx.MakeCtx({640U, 480U, std::bit_cast<std::uint32_t>(60.0F)});
+  ctx = fx.MakeCtx({640U, 480U});
+  ctx.f[1] = 60.0;
   VdSetDisplayModeOverride(fx.ks, ctx);
   ctx = fx.MakeCtx({vm_va});
   VdQueryVideoMode(fx.ks, ctx);
@@ -8100,7 +8104,8 @@ TEST_CASE(
   CHECK(static_cast<std::uint32_t>(ctx.r[3]) == 0x0U);
 
   // PAL-50 (720x576 @ 50.0 Hz) -> video_standard=3, is_interlaced=1, refresh=50.0F.
-  ctx = fx.MakeCtx({720U, 576U, std::bit_cast<std::uint32_t>(50.0F)});
+  ctx = fx.MakeCtx({720U, 576U});
+  ctx.f[1] = 50.0;
   VdSetDisplayModeOverride(fx.ks, ctx);
   ctx = fx.MakeCtx({vm_va});
   VdQueryVideoMode(fx.ks, ctx);
@@ -8114,7 +8119,8 @@ TEST_CASE(
   CHECK(vm.video_standard.Value() == 3U);
 
   // PAL-60 (720x576 @ 60.0 Hz) -> video_standard=3, is_interlaced=0, refresh=60.0F.
-  ctx = fx.MakeCtx({720U, 576U, std::bit_cast<std::uint32_t>(60.0F)});
+  ctx = fx.MakeCtx({720U, 576U});
+  ctx.f[1] = 60.0;
   VdSetDisplayModeOverride(fx.ks, ctx);
   ctx = fx.MakeCtx({vm_va});
   VdQueryVideoMode(fx.ks, ctx);
@@ -8539,10 +8545,14 @@ TEST_CASE(
     CHECK(static_cast<std::uint32_t>(ctx.r[3]) == handles[i]);
   }
 
-  for (const std::uint32_t h : handles) {
-    ctx = make_ctx({h});
+  for (std::uint32_t i = 0U; i < slot_count; ++i) {
+    ctx = make_ctx({handles[i]});
     xello::kernel::xboxkrnl::XMAReleaseContext(ks, ctx);
     CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    // `[P1-KRN-05]`: XMAReleaseContext must rebind slot back to canonical table_va + i*64 (not 0).
+    REQUIRE(apu.xma_decoder() != nullptr);
+    REQUIRE(apu.xma_decoder()->context(i) != nullptr);
+    CHECK(apu.xma_decoder()->context(i)->guest_ptr() == handles[i]);
   }
 
   ctx = make_ctx({client_idx});
@@ -8554,4 +8564,540 @@ TEST_CASE(
   apu.Shutdown();
   REQUIRE(mem.Deallocate(scratch));
   CHECK(ks.object_table().ActiveHandleCount() == 0U);
+}
+
+TEST_CASE(
+    "Sprint 13 [P0-KRN-01]: centralized guest DISPATCHER_HEADER::SignalState (+0x04) coherence",
+    "[kernel][xboxkrnl][sync][sprint13]") {
+  XboxkrnlFixture fx(/*init_backend=*/false);
+
+  // 1. Auto-reset XEvent (kSynchronizationEvent) with a blocked waiter: KeSetEvent MUST write 0
+  //    (post-wake consumed state) into guest +0x04, NEVER blindly overwriting +0x04 with 1.
+  const std::uint32_t sync_ev_va = fx.scratch + 0x000U;
+  fx.mem.ZeroGuest(sync_ev_va, 0x10U);
+  auto ctx = fx.MakeCtx({sync_ev_va, 1U /*SynchronizationEvent*/, 0U});
+  KeInitializeEvent(fx.ks, ctx);
+  CHECK(fx.mem.Read<std::uint32_t>(sync_ev_va + 0x04U) == 0U);
+
+  ObjectRef<XObject> raw_ev = fx.ks.object_table().LookupByGuestPtr(sync_ev_va);
+  REQUIRE(raw_ev != nullptr);
+  auto* sync_ev = static_cast<XEvent*>(raw_ev.Get());
+
+  // Uncontested Set -> guest +0x04 == 1; Reset -> guest +0x04 == 0.
+  ctx = fx.MakeCtx({sync_ev_va, 0U, 0U});
+  KeSetEvent(fx.ks, ctx);
+  CHECK(fx.mem.Read<std::uint32_t>(sync_ev_va + 0x04U) == 1U);
+  ctx = fx.MakeCtx({sync_ev_va});
+  KeResetEvent(fx.ks, ctx);
+  CHECK(fx.mem.Read<std::uint32_t>(sync_ev_va + 0x04U) == 0U);
+
+  // Spawn waiter thread blocked on KeWaitForSingleObject(sync_ev_va), then call KeSetEvent.
+  std::atomic<bool> waiter_entering{false};
+  std::atomic<std::uint32_t> wait_status{0xFFFFFFFFU};
+  std::thread waiter([&]() {
+    waiter_entering.store(true, std::memory_order_release);
+    auto wctx = fx.MakeCtx({sync_ev_va, 0U, 0U, 0U, 0U});
+    KeWaitForSingleObject(fx.ks, wctx);
+    wait_status.store(static_cast<std::uint32_t>(wctx.r[3]), std::memory_order_release);
+  });
+  while (!waiter_entering.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+  ctx = fx.MakeCtx({sync_ev_va, 0U, 0U});
+  KeSetEvent(fx.ks, ctx);
+  waiter.join();
+  CHECK(wait_status.load(std::memory_order_acquire) == x_status_success);
+  CHECK(sync_ev->QueryState() == 0);
+  CHECK(fx.mem.Read<std::uint32_t>(sync_ev_va + 0x04U) == 0U);
+
+  // 2. XTimer::OnTimerFired (both NotificationTimer and SynchronizationTimer) mirrors +0x04.
+  const std::uint32_t notif_tmr_va = fx.scratch + 0x040U;
+  const std::uint32_t sync_tmr_va = fx.scratch + 0x080U;
+  fx.mem.ZeroGuest(notif_tmr_va, 0x30U);
+  fx.mem.ZeroGuest(sync_tmr_va, 0x30U);
+  ctx = fx.MakeCtx({notif_tmr_va, 0U /*NotificationTimer*/});
+  KeInitializeTimerEx(fx.ks, ctx);
+  ctx = fx.MakeCtx({sync_tmr_va, 1U /*SynchronizationTimer*/});
+  KeInitializeTimerEx(fx.ks, ctx);
+  CHECK(fx.mem.Read<std::uint32_t>(notif_tmr_va + 0x04U) == 0U);
+  CHECK(fx.mem.Read<std::uint32_t>(sync_tmr_va + 0x04U) == 0U);
+
+  // Arm both timers for 5 ms relative due time (-50,000 * 100ns).
+  const auto due_5ms = static_cast<std::uint64_t>(-50000LL);
+  ctx = fx.MakeCtx({notif_tmr_va, due_5ms, 0U, 0U});
+  KeSetTimerEx(fx.ks, ctx);
+  ctx = fx.MakeCtx({sync_tmr_va, due_5ms, 0U, 0U});
+  KeSetTimerEx(fx.ks, ctx);
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+  while (std::chrono::steady_clock::now() < deadline &&
+         (fx.mem.Read<std::uint32_t>(notif_tmr_va + 0x04U) == 0U ||
+          fx.mem.Read<std::uint32_t>(sync_tmr_va + 0x04U) == 0U)) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(fx.mem.Read<std::uint32_t>(notif_tmr_va + 0x04U) == 1U);
+  CHECK(fx.mem.Read<std::uint32_t>(sync_tmr_va + 0x04U) == 1U);
+
+  // Waiting on SynchronizationTimer consumes it and resets guest +0x04 back to 0.
+  ctx = fx.MakeCtx({sync_tmr_va, 0U, 0U, 0U, 0U});
+  KeWaitForSingleObject(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(fx.mem.Read<std::uint32_t>(sync_tmr_va + 0x04U) == 0U);
+
+  // Waiting on NotificationTimer leaves guest +0x04 == 1; re-arming resets guest +0x04 to 0.
+  ctx = fx.MakeCtx({notif_tmr_va, 0U, 0U, 0U, 0U});
+  KeWaitForSingleObject(fx.ks, ctx);
+  CHECK(fx.mem.Read<std::uint32_t>(notif_tmr_va + 0x04U) == 1U);
+  ctx = fx.MakeCtx({notif_tmr_va, static_cast<std::uint64_t>(-50000000LL), 0U, 0U});
+  KeSetTimerEx(fx.ks, ctx);
+  CHECK(fx.mem.Read<std::uint32_t>(notif_tmr_va + 0x04U) == 0U);
+  ctx = fx.MakeCtx({notif_tmr_va});
+  KeCancelTimer(fx.ks, ctx);
+  CHECK(fx.mem.Read<std::uint32_t>(notif_tmr_va + 0x04U) == 0U);
+
+  // 3. XSemaphore & XMutant guest +0x04 coherence across Acquire / Release.
+  const std::uint32_t sem_va = fx.scratch + 0x0C0U;
+  fx.mem.ZeroGuest(sem_va, 0x20U);
+  ctx = fx.MakeCtx({sem_va, 1U, 4U});
+  KeInitializeSemaphore(fx.ks, ctx);
+  CHECK(fx.mem.Read<std::uint32_t>(sem_va + 0x04U) == 1U);
+  ctx = fx.MakeCtx({sem_va, 0U, 2U, 0U});
+  KeReleaseSemaphore(fx.ks, ctx);
+  CHECK(fx.mem.Read<std::uint32_t>(sem_va + 0x04U) == 3U);
+  ctx = fx.MakeCtx({sem_va, 0U, 0U, 0U, 0U});
+  KeWaitForSingleObject(fx.ks, ctx);
+  CHECK(fx.mem.Read<std::uint32_t>(sem_va + 0x04U) == 2U);
+
+  const std::uint32_t mut_va = fx.scratch + 0x100U;
+  fx.mem.ZeroGuest(mut_va, 0x20U);
+  ctx = fx.MakeCtx({mut_va, 0U});
+  KeInitializeMutant(fx.ks, ctx);
+  CHECK(fx.mem.Read<std::uint32_t>(mut_va + 0x04U) == 1U);
+  ctx = fx.MakeCtx({mut_va, 0U, 0U, 0U, 0U});
+  KeWaitForSingleObject(fx.ks, ctx);
+  CHECK(fx.mem.Read<std::uint32_t>(mut_va + 0x04U) == 0U);
+  ctx = fx.MakeCtx({mut_va, 0U, 0U, 0U});
+  KeReleaseMutant(fx.ks, ctx);
+  CHECK(fx.mem.Read<std::uint32_t>(mut_va + 0x04U) == 1U);
+
+  raw_ev.Reset();
+  CHECK(fx.ks.object_table().ActiveHandleCount() == 0U);
+}
+
+TEST_CASE(
+    "Sprint 13 [P0-KRN-02]: CSpecificHandler C_SCOPE_TABLE (__try/__except/__finally) & XDK "
+    "millicode prolog unwind",
+    "[kernel][xboxkrnl][seh][sprint13]") {
+  XboxkrnlFixture fx(/*init_backend=*/false);
+
+  constexpr std::uint32_t k_base = 0x82200000U;
+  constexpr std::uint32_t k_img_size = 0x4000U;
+  constexpr std::uint32_t k_outer_begin = k_base + 0x1010U;
+  constexpr std::uint32_t k_outer_call_pc = k_base + 0x1030U;
+  constexpr std::uint32_t k_outer_jump_target = k_base + 0x1070U;
+  constexpr std::uint32_t k_inner_begin = k_base + 0x1110U;
+  constexpr std::uint32_t k_inner_raise_pc = k_base + 0x1140U;
+  constexpr std::uint32_t k_savegprlr_va = k_base + 0x1200U;
+  constexpr std::uint32_t k_savefpr_va = k_base + 0x1240U;
+  constexpr std::uint32_t k_savevmx14_va = k_base + 0x1280U;
+  constexpr std::uint32_t k_savevmx64_va = k_base + 0x12C0U;
+  constexpr std::uint32_t k_non_milli_va = k_base + 0x1300U;
+
+  const ExportEntry* csh_exp = fx.ks.export_resolver().FindExport("xboxkrnl.exe", 0x01A5U);
+  REQUIRE(csh_exp != nullptr);
+  REQUIRE(csh_exp->guest_address != 0U);
+  const std::uint32_t csh_thunk = csh_exp->guest_address;
+
+  struct SehTrace {
+    std::int32_t filter_return = 1;
+    std::uint32_t filter_calls = 0U;
+    std::uint32_t filter_seen_code = 0U;
+    std::uint32_t filter_seen_frame = 0U;
+    std::vector<std::uint32_t> finally_order;
+    std::vector<std::uint32_t> finally_abnormal;
+    std::vector<std::uint32_t> finally_frames;
+  };
+  static SehTrace* g_seh_trace = nullptr;
+  SehTrace trace{};
+  g_seh_trace = &trace;
+
+  const std::uint32_t filter_thunk = fx.ks.hle_dispatcher().RegisterHandler(
+      "seh_s13.xex", 10U, "FilterFunclet", [](KernelState& ks, xello::cpu::ppc::PPCContext& hctx) {
+        if (g_seh_trace != nullptr && ks.memory() != nullptr) {
+          ++g_seh_trace->filter_calls;
+          const std::uint32_t exc_ptrs = ArgGuestAddr(hctx, 0U);
+          g_seh_trace->filter_seen_frame = ArgGuestAddr(hctx, 1U);
+          if (exc_ptrs != 0U) {
+            const std::uint32_t exc_rec = ks.memory()->Read<std::uint32_t>(exc_ptrs + 0x00U);
+            if (exc_rec != 0U) {
+              g_seh_trace->filter_seen_code = ks.memory()->Read<std::uint32_t>(exc_rec + 0x00U);
+            }
+          }
+          ReturnS32(hctx, g_seh_trace->filter_return);
+        } else {
+          ReturnS32(hctx, 0);
+        }
+      });
+  const std::uint32_t callee_finally_thunk = fx.ks.hle_dispatcher().RegisterHandler(
+      "seh_s13.xex", 11U, "CalleeFinally",
+      [](KernelState& /*ks*/, xello::cpu::ppc::PPCContext& hctx) {
+        if (g_seh_trace != nullptr) {
+          g_seh_trace->finally_order.push_back(1U);
+          g_seh_trace->finally_abnormal.push_back(ArgU32(hctx, 0U));
+          g_seh_trace->finally_frames.push_back(ArgGuestAddr(hctx, 1U));
+        }
+        ReturnU32(hctx, 0U);
+      });
+  const std::uint32_t inner_finally_thunk = fx.ks.hle_dispatcher().RegisterHandler(
+      "seh_s13.xex", 12U, "InnerFinally",
+      [](KernelState& /*ks*/, xello::cpu::ppc::PPCContext& hctx) {
+        if (g_seh_trace != nullptr) {
+          g_seh_trace->finally_order.push_back(2U);
+          g_seh_trace->finally_abnormal.push_back(ArgU32(hctx, 0U));
+          g_seh_trace->finally_frames.push_back(ArgGuestAddr(hctx, 1U));
+        }
+        ReturnU32(hctx, 0U);
+      });
+  const std::uint32_t outer_finally_thunk = fx.ks.hle_dispatcher().RegisterHandler(
+      "seh_s13.xex", 13U, "OuterFinally",
+      [](KernelState& /*ks*/, xello::cpu::ppc::PPCContext& hctx) {
+        if (g_seh_trace != nullptr) {
+          g_seh_trace->finally_order.push_back(3U);
+          g_seh_trace->finally_abnormal.push_back(ArgU32(hctx, 0U));
+          g_seh_trace->finally_frames.push_back(ArgGuestAddr(hctx, 1U));
+        }
+        ReturnU32(hctx, 0U);
+      });
+
+  const std::uint32_t outer_scope_va = fx.scratch + 0x200U;
+  const std::uint32_t inner_scope_va = fx.scratch + 0x280U;
+  fx.mem.Write<std::uint32_t>(outer_scope_va + 0x00U, 3U);
+  fx.mem.Write<std::uint32_t>(outer_scope_va + 0x04U, k_base + 0x1020U);
+  fx.mem.Write<std::uint32_t>(outer_scope_va + 0x08U, k_base + 0x1050U);
+  fx.mem.Write<std::uint32_t>(outer_scope_va + 0x0CU, inner_finally_thunk);
+  fx.mem.Write<std::uint32_t>(outer_scope_va + 0x10U, 0U);
+  fx.mem.Write<std::uint32_t>(outer_scope_va + 0x14U, k_base + 0x1018U);
+  fx.mem.Write<std::uint32_t>(outer_scope_va + 0x18U, k_base + 0x1060U);
+  fx.mem.Write<std::uint32_t>(outer_scope_va + 0x1CU, filter_thunk);
+  fx.mem.Write<std::uint32_t>(outer_scope_va + 0x20U, k_outer_jump_target);
+  fx.mem.Write<std::uint32_t>(outer_scope_va + 0x24U, k_base + 0x1010U);
+  fx.mem.Write<std::uint32_t>(outer_scope_va + 0x28U, k_base + 0x1088U);
+  fx.mem.Write<std::uint32_t>(outer_scope_va + 0x2CU, outer_finally_thunk);
+  fx.mem.Write<std::uint32_t>(outer_scope_va + 0x30U, 0U);
+
+  fx.mem.Write<std::uint32_t>(inner_scope_va + 0x00U, 1U);
+  fx.mem.Write<std::uint32_t>(inner_scope_va + 0x04U, k_base + 0x1120U);
+  fx.mem.Write<std::uint32_t>(inner_scope_va + 0x08U, k_base + 0x1160U);
+  fx.mem.Write<std::uint32_t>(inner_scope_va + 0x0CU, callee_finally_thunk);
+  fx.mem.Write<std::uint32_t>(inner_scope_va + 0x10U, 0U);
+
+  auto write_be32 = [](std::vector<std::byte>& buf, std::size_t off, std::uint32_t v) {
+    buf[off + 0U] = static_cast<std::byte>((v >> 24U) & 0xFFU);
+    buf[off + 1U] = static_cast<std::byte>((v >> 16U) & 0xFFU);
+    buf[off + 2U] = static_cast<std::byte>((v >> 8U) & 0xFFU);
+    buf[off + 3U] = static_cast<std::byte>(v & 0xFFU);
+  };
+  auto write_le16 = [](std::vector<std::byte>& buf, std::size_t off, std::uint16_t v) {
+    buf[off + 0U] = static_cast<std::byte>(v & 0xFFU);
+    buf[off + 1U] = static_cast<std::byte>((v >> 8U) & 0xFFU);
+  };
+  auto write_le32 = [](std::vector<std::byte>& buf, std::size_t off, std::uint32_t v) {
+    buf[off + 0U] = static_cast<std::byte>(v & 0xFFU);
+    buf[off + 1U] = static_cast<std::byte>((v >> 8U) & 0xFFU);
+    buf[off + 2U] = static_cast<std::byte>((v >> 16U) & 0xFFU);
+    buf[off + 3U] = static_cast<std::byte>((v >> 24U) & 0xFFU);
+  };
+  auto encode_bl = [](std::uint32_t pc, std::uint32_t target) -> std::uint32_t {
+    const auto delta = static_cast<std::int32_t>(target - pc);
+    return (18U << 26U) | (static_cast<std::uint32_t>(delta) & 0x03FFFFFCU) | 1U;
+  };
+  auto encode_stvx128 = [](std::uint32_t vs, std::uint32_t ra, std::uint32_t rb) -> std::uint32_t {
+    return (4U << 26U) | ((vs & 0x1FU) << 21U) | ((ra & 0x1FU) << 16U) | ((rb & 0x1FU) << 11U) |
+           (7U << 6U) | (((vs >> 5U) & 0x3U) << 2U) | 0x03U;
+  };
+
+  std::vector<std::byte> pe(k_img_size, std::byte{0});
+  pe[0] = std::byte{'M'};
+  pe[1] = std::byte{'Z'};
+  write_le32(pe, 0x3CU, 0x80U);
+  pe[0x80U] = std::byte{'P'};
+  pe[0x81U] = std::byte{'E'};
+  write_le16(pe, 0x84U, 0x01F2U);
+  write_le16(pe, 0x86U, 2U);
+  write_le16(pe, 0x94U, 0xE0U);
+  write_le16(pe, 0x98U, 0x010BU);
+  write_le32(pe, 0x98U + 0x10U, 0x1010U);
+  write_le32(pe, 0x98U + 0x1CU, k_base);
+  write_le32(pe, 0x98U + 0x38U, k_img_size);
+  write_le32(pe, 0x98U + 0x5CU, 16U);
+  write_le32(pe, 0x98U + 0x78U, 0x3000U);
+  write_le32(pe, 0x98U + 0x7CU, 16U);
+  std::memcpy(pe.data() + 0x178U, ".text\0\0\0", 8U);
+  write_le32(pe, 0x178U + 0x08U, 0x2000U);
+  write_le32(pe, 0x178U + 0x0CU, 0x1000U);
+  write_le32(pe, 0x178U + 0x10U, 0x2000U);
+  write_le32(pe, 0x178U + 0x14U, 0x1000U);
+  write_le32(pe, 0x178U + 0x24U, 0x60000020U);
+  std::memcpy(pe.data() + 0x1A0U, ".pdata\0\0", 8U);
+  write_le32(pe, 0x1A0U + 0x08U, 0x1000U);
+  write_le32(pe, 0x1A0U + 0x0CU, 0x3000U);
+  write_le32(pe, 0x1A0U + 0x10U, 0x1000U);
+  write_le32(pe, 0x1A0U + 0x14U, 0x3000U);
+  write_le32(pe, 0x1A0U + 0x24U, 0x40000040U);
+
+  write_be32(pe, 0x1008U, csh_thunk);
+  write_be32(pe, 0x100CU, outer_scope_va);
+  write_be32(pe, 0x1010U, 0x60000000U);
+
+  write_be32(pe, 0x1108U, csh_thunk);
+  write_be32(pe, 0x110CU, inner_scope_va);
+  write_be32(pe, 0x1110U, 0x7D8802A6U);
+  write_be32(pe, 0x1114U, encode_bl(k_base + 0x1114U, k_savegprlr_va));
+  write_be32(pe, 0x1118U, encode_bl(k_base + 0x1118U, k_savefpr_va));
+  write_be32(pe, 0x111CU, (14U << 26U) | (11U << 21U) | (1U << 16U) | 0xFF00U);
+  write_be32(pe, 0x1120U, encode_bl(k_base + 0x1120U, k_savevmx14_va));
+  write_be32(pe, 0x1124U, (14U << 26U) | (11U << 21U) | (1U << 16U) | 0xFE00U);
+  write_be32(pe, 0x1128U, encode_bl(k_base + 0x1128U, k_savevmx64_va));
+  write_be32(pe, 0x112CU, encode_bl(k_base + 0x112CU, k_non_milli_va));
+  write_be32(pe, 0x1130U, (62U << 26U) | (1U << 21U) | (1U << 16U) | 0xFC01U);
+
+  write_be32(pe, 0x1200U, (62U << 26U) | (14U << 21U) | (1U << 16U) | 0xFFE0U);
+  write_be32(pe, 0x1204U, (62U << 26U) | (29U << 21U) | (1U << 16U) | 0xFFE8U);
+  write_be32(pe, 0x1208U, (36U << 26U) | (12U << 21U) | (1U << 16U) | 0xFFF8U);
+  write_be32(pe, 0x120CU, 0x4E800020U);
+
+  write_be32(pe, 0x1240U, (54U << 26U) | (14U << 21U) | (1U << 16U) | 0xFFC0U);
+  write_be32(pe, 0x1244U, (54U << 26U) | (31U << 21U) | (1U << 16U) | 0xFFC8U);
+  write_be32(pe, 0x1248U, 0x4E800020U);
+
+  write_be32(pe, 0x1280U, (14U << 26U) | (12U << 21U) | (0U << 16U) | 0xFFE0U);
+  write_be32(pe, 0x1284U, (31U << 26U) | (14U << 21U) | (12U << 16U) | (11U << 11U) | (231U << 1U));
+  write_be32(pe, 0x1288U, (14U << 26U) | (12U << 21U) | (0U << 16U) | 0xFFF0U);
+  write_be32(pe, 0x128CU, (31U << 26U) | (31U << 21U) | (12U << 16U) | (11U << 11U) | (231U << 1U));
+  write_be32(pe, 0x1290U, 0x4E800020U);
+
+  write_be32(pe, 0x12C0U, (14U << 26U) | (12U << 21U) | (0U << 16U) | 0xFFE0U);
+  write_be32(pe, 0x12C4U, encode_stvx128(64U, 12U, 11U));
+  write_be32(pe, 0x12C8U, (14U << 26U) | (12U << 21U) | (0U << 16U) | 0xFFF0U);
+  write_be32(pe, 0x12CCU, encode_stvx128(127U, 12U, 11U));
+  write_be32(pe, 0x12D0U, 0x4E800020U);
+
+  write_be32(pe, 0x1300U, (32U << 26U) | (0U << 21U) | (1U << 16U) | 0U);
+  write_be32(pe, 0x1304U, (62U << 26U) | (28U << 21U) | (1U << 16U) | 0xFFD8U);
+  write_be32(pe, 0x1308U, 0x4E800020U);
+
+  write_be32(pe, 0x3000U, k_outer_begin);
+  write_be32(pe, 0x3004U, 1U | (32U << 8U) | (1U << 30U) | (1U << 31U));
+  write_be32(pe, 0x3008U, k_inner_begin);
+  write_be32(pe, 0x300CU, 9U | (24U << 8U) | (1U << 30U) | (1U << 31U));
+
+  constexpr std::uint32_t k_data_off = 0x400U;
+  constexpr std::uint32_t k_sec_off = 0x100U;
+  std::vector<std::byte> xex(k_data_off + pe.size(), std::byte{0});
+  xex[0] = std::byte{'X'};
+  xex[1] = std::byte{'E'};
+  xex[2] = std::byte{'X'};
+  xex[3] = std::byte{'2'};
+  write_be32(xex, 0x04U, 0x00000001U);
+  write_be32(xex, 0x08U, k_data_off);
+  write_be32(xex, 0x10U, k_sec_off);
+  write_be32(xex, 0x14U, 3U);
+  write_be32(xex, 0x18U, static_cast<std::uint32_t>(Xex2OptHeaderKey::kImageBaseAddress));
+  write_be32(xex, 0x1CU, k_base);
+  write_be32(xex, 0x20U, static_cast<std::uint32_t>(Xex2OptHeaderKey::kEntryPoint));
+  write_be32(xex, 0x24U, k_outer_begin);
+  write_be32(xex, 0x28U, static_cast<std::uint32_t>(Xex2OptHeaderKey::kBaseFileFormat));
+  write_be32(xex, 0x2CU, 0x40U);
+  write_be32(xex, 0x40U, 8U);
+  write_be32(xex, 0x44U, 0U);
+  write_be32(xex, k_sec_off + 0x00U, 0x184U);
+  write_be32(xex, k_sec_off + 0x04U, k_img_size);
+  std::memcpy(xex.data() + k_data_off, pe.data(), pe.size());
+
+  XexLoadResult load_res{};
+  XexModule* mod =
+      fx.ks.module_manager().LoadModuleFromBuffer("seh_s13.xex", xex, XexKeyRing{}, &load_res);
+  REQUIRE(mod != nullptr);
+  REQUIRE(load_res.ok());
+
+  const std::uint32_t inner_sp = fx.scratch + 0x400U;
+  const std::uint32_t outer_sp = inner_sp + 0x400U;
+  const std::uint32_t root_sp = outer_sp + 0x100U;
+  const std::uint32_t exc_rec_va = fx.scratch + 0xA00U;
+
+  fx.mem.Write<std::uint32_t>(inner_sp, outer_sp);
+  fx.mem.Write<std::uint32_t>(outer_sp, root_sp);
+  fx.mem.Write<std::uint32_t>(root_sp, 0U);
+  fx.mem.Write<std::uint32_t>(outer_sp - 8U, k_outer_call_pc);
+  fx.mem.Write<std::uint64_t>(outer_sp - 0x20U, 0x14141414AABBCCDDU);
+  fx.mem.Write<std::uint64_t>(outer_sp - 0x18U, 0x29292929EEFF0011U);
+  fx.mem.Write<std::uint64_t>(outer_sp - 0x28U, 0xBAD0BAD0BAD0BAD0U);
+  fx.mem.Write<std::uint64_t>(outer_sp - 0x40U, std::bit_cast<std::uint64_t>(14.25));
+  fx.mem.Write<std::uint64_t>(outer_sp - 0x38U, std::bit_cast<std::uint64_t>(-31.75));
+  for (std::uint32_t k = 0U; k < 4U; ++k) {
+    fx.mem.Write<std::uint32_t>((outer_sp - 0x120U) + (k * 4U), 0x14000000U + k);
+    fx.mem.Write<std::uint32_t>((outer_sp - 0x110U) + (k * 4U), 0x31000000U + k);
+    fx.mem.Write<std::uint32_t>((outer_sp - 0x220U) + (k * 4U), 0x64000000U + k);
+    fx.mem.Write<std::uint32_t>((outer_sp - 0x210U) + (k * 4U), 0x7F000000U + k);
+  }
+
+  fx.mem.ZeroGuest(exc_rec_va, 0x50U);
+  fx.mem.Write<std::uint32_t>(exc_rec_va + 0x00U, 0xC0000005U);
+
+  auto ctx = fx.MakeCtx({exc_rec_va});
+  ctx.r[1] = inner_sp;
+  ctx.lr = k_inner_raise_pc;
+  ctx.r[14] = 0ULL;
+  ctx.r[28] = 0x5555555555555555ULL;
+  ctx.r[29] = 0ULL;
+  ctx.f[14] = 0.0;
+  ctx.f[31] = 0.0;
+  RtlRaiseException(fx.ks, ctx);
+
+  CHECK(trace.filter_calls == 1U);
+  CHECK(trace.filter_seen_code == 0xC0000005U);
+  CHECK(trace.filter_seen_frame == outer_sp);
+  REQUIRE(trace.finally_order.size() == 2U);
+  CHECK(trace.finally_order[0] == 1U);
+  CHECK(trace.finally_order[1] == 2U);
+  CHECK(trace.finally_abnormal[0] == 1U);
+  CHECK(trace.finally_abnormal[1] == 1U);
+  CHECK(trace.finally_frames[0] == inner_sp);
+  CHECK(trace.finally_frames[1] == outer_sp);
+  CHECK(ctx.r[1] == outer_sp);
+  CHECK(ctx.lr == k_outer_jump_target);
+  CHECK(ctx.dynamic_blr_target_pc == k_outer_jump_target);
+  CHECK(ctx.r[3] == 0xC0000005ULL);
+  CHECK(ctx.r[14] == 0x14141414AABBCCDDU);
+  CHECK(ctx.r[29] == 0x29292929EEFF0011U);
+  CHECK(ctx.r[28] == 0x5555555555555555ULL);
+  CHECK(ctx.f[14] == 14.25);
+  CHECK(ctx.f[31] == -31.75);
+  for (std::uint32_t k = 0U; k < 4U; ++k) {
+    CHECK(ctx.v[14].u32[k] == 0x14000000U + k);
+    CHECK(ctx.v[31].u32[k] == 0x31000000U + k);
+    CHECK(ctx.v[64].u32[k] == 0x64000000U + k);
+    CHECK(ctx.v[127].u32[k] == 0x7F000000U + k);
+  }
+
+  trace = SehTrace{};
+  trace.filter_return = -1;
+  fx.mem.Write<std::uint32_t>(exc_rec_va + 0x04U, 0U);
+  ctx = fx.MakeCtx({exc_rec_va});
+  ctx.r[1] = inner_sp;
+  ctx.lr = k_inner_raise_pc;
+  RtlRaiseException(fx.ks, ctx);
+  CHECK(trace.filter_calls == 1U);
+  CHECK(trace.finally_order.empty());
+  CHECK(ctx.r[1] == inner_sp);
+
+  trace = SehTrace{};
+  fx.mem.Write<std::uint32_t>(outer_scope_va + 0x1CU, 1U);
+  fx.mem.Write<std::uint32_t>(exc_rec_va + 0x04U, 0U);
+  ctx = fx.MakeCtx({exc_rec_va});
+  ctx.r[1] = inner_sp;
+  ctx.lr = k_inner_raise_pc;
+  RtlRaiseException(fx.ks, ctx);
+  CHECK(trace.filter_calls == 0U);
+  CHECK(trace.finally_order.size() == 2U);
+  CHECK(ctx.r[1] == outer_sp);
+  CHECK(ctx.lr == k_outer_jump_target);
+  CHECK(ctx.r[3] == 0xC0000005ULL);
+
+  g_seh_trace = nullptr;
+  CHECK(fx.ks.object_table().ActiveHandleCount() == 0U);
+}
+
+TEST_CASE(
+    "Sprint 13 [P1-KRN-04] & [P2-KRN-06..09]: guest string hardening, exact-fit snprintf, "
+    "VdSetDisplayModeOverride f1, and ObjectTable::Reset handle-only drain",
+    "[kernel][xboxkrnl][hardening][sprint13]") {
+  XboxkrnlFixture fx(/*init_backend=*/false);
+
+  CHECK(ReadGuestString(fx.mem, 0x30000000U, 64U).empty());
+  CHECK(ReadGuestString(fx.mem, 0x7FC80000U, 64U).empty());
+  CHECK(ReadGuestString(fx.mem, 0xFFFFFFFCU, 64U).empty());
+  CHECK(WriteGuestString(fx.mem, 0x30000000U, "bad", 16U) == 0U);
+  CHECK(WriteGuestString(fx.mem, 0x7FC80000U, "mmio", 16U) == 0U);
+  CHECK(WriteGuestString(fx.mem, 0xFFFFFFFCU, "wrap", 16U) == 0U);
+  CHECK(ReadGuestAnsiString(fx.mem, 0x7FC80000U).empty());
+  CHECK(ReadGuestUnicodeString(fx.mem, 0x7FC80000U).empty());
+  const std::uint32_t bad_ansi_va = fx.scratch + 0x000U;
+  fx.mem.Write<std::uint16_t>(bad_ansi_va + 0U, 16U);
+  fx.mem.Write<std::uint16_t>(bad_ansi_va + 2U, 16U);
+  fx.mem.Write<std::uint32_t>(bad_ansi_va + 4U, 0x7F000000U);
+  CHECK(ReadGuestAnsiString(fx.mem, bad_ansi_va).empty());
+  CHECK(ReadGuestUnicodeString(fx.mem, bad_ansi_va).empty());
+
+  const std::uint32_t fmt_a = fx.scratch + 0x040U;
+  const std::uint32_t dst_a = fx.scratch + 0x080U;
+  (void)WriteGuestString(fx.mem, fmt_a, "ABCD", 16U);
+  fx.mem.FillGuest(dst_a, 0xEEU, 16U);
+  auto ctx = fx.MakeCtx({dst_a, 4U, fmt_a});
+  RtlSnprintf(fx.ks, ctx);
+  CHECK(static_cast<std::int32_t>(ctx.r[3]) == 4);
+  CHECK(fx.mem.Read<std::uint8_t>(dst_a + 0U) == 'A');
+  CHECK(fx.mem.Read<std::uint8_t>(dst_a + 3U) == 'D');
+  CHECK(fx.mem.Read<std::uint8_t>(dst_a + 4U) == 0xEEU);
+
+  fx.mem.FillGuest(dst_a, 0xEEU, 16U);
+  ctx = fx.MakeCtx({dst_a, 4U, fmt_a, 0U});
+  RtlVsnprintf(fx.ks, ctx);
+  CHECK(static_cast<std::int32_t>(ctx.r[3]) == 4);
+  CHECK(fx.mem.Read<std::uint8_t>(dst_a + 3U) == 'D');
+  CHECK(fx.mem.Read<std::uint8_t>(dst_a + 4U) == 0xEEU);
+
+  const std::uint32_t fmt_w = fx.scratch + 0x100U;
+  const std::uint32_t dst_w = fx.scratch + 0x140U;
+  constexpr std::string_view k_wsrc = "WXYZ";
+  for (std::size_t i = 0U; i < k_wsrc.size(); ++i) {
+    fx.mem.Write<std::uint16_t>(fmt_w + static_cast<std::uint32_t>(i * 2U),
+                                static_cast<std::uint16_t>(k_wsrc[i]));
+  }
+  fx.mem.Write<std::uint16_t>(fmt_w + 8U, 0U);
+  fx.mem.FillGuest(dst_w, 0xDDU, 16U);
+  ctx = fx.MakeCtx({dst_w, 4U, fmt_w});
+  RtlSnwprintf(fx.ks, ctx);
+  CHECK(static_cast<std::int32_t>(ctx.r[3]) == 4);
+  CHECK(fx.mem.Read<std::uint16_t>(dst_w + 0U) == static_cast<std::uint16_t>('W'));
+  CHECK(fx.mem.Read<std::uint16_t>(dst_w + 6U) == static_cast<std::uint16_t>('Z'));
+  CHECK(fx.mem.Read<std::uint16_t>(dst_w + 8U) == 0xDDDDU);
+
+  fx.mem.FillGuest(dst_w, 0xDDU, 16U);
+  ctx = fx.MakeCtx({dst_w, 4U, fmt_w, 0U});
+  RtlVsnwprintf(fx.ks, ctx);
+  CHECK(static_cast<std::int32_t>(ctx.r[3]) == 4);
+  CHECK(fx.mem.Read<std::uint16_t>(dst_w + 6U) == static_cast<std::uint16_t>('Z'));
+  CHECK(fx.mem.Read<std::uint16_t>(dst_w + 8U) == 0xDDDDU);
+
+  ctx = fx.MakeCtx({1280U, 720U, std::bit_cast<std::uint32_t>(50.0F)});
+  ctx.f[1] = 120.0;
+  VdSetDisplayModeOverride(fx.ks, ctx);
+  CHECK(fx.gpu.GetCurrentDisplayMode().refresh_rate == 120.0F);
+
+  struct TrackedHandleOnlyObject final : XObject {
+    std::atomic<bool>* destroyed_flag = nullptr;
+    TrackedHandleOnlyObject(KernelState* ks, std::atomic<bool>* flag)
+        : XObject(ks, ObjectType::kEvent), destroyed_flag(flag) {}
+    ~TrackedHandleOnlyObject() override {
+      if (destroyed_flag != nullptr) {
+        destroyed_flag->store(true, std::memory_order_release);
+      }
+    }
+  };
+  std::atomic<bool> destroyed{false};
+  {
+    ObjectTable tbl;
+    auto obj = MakeObject<TrackedHandleOnlyObject>(&fx.ks, &destroyed);
+    std::uint32_t h = x_invalid_handle_value;
+    REQUIRE(tbl.AddHandle(obj.Get(), &h) == x_status_success);
+    obj->RetainPointerReference();
+    obj.Reset();
+    CHECK_FALSE(destroyed.load(std::memory_order_acquire));
+    tbl.Reset();
+    CHECK(destroyed.load(std::memory_order_acquire));
+    CHECK(tbl.ActiveHandleCount() == 0U);
+  }
 }

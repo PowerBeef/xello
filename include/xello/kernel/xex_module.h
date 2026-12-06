@@ -123,6 +123,14 @@ class XexKeyRing {
                                              std::vector<std::byte>* out_image,
                                              std::string* out_error = nullptr);
 
+// Decompresses a Microsoft LZX DELTA bitstream against a reference base buffer via libmspack.
+[[nodiscard]] XexLoadStatus DecompressXexLzxDelta(std::span<const std::byte> lzx_delta_stream,
+                                                  std::span<const std::byte> reference_data,
+                                                  std::uint32_t window_size,
+                                                  std::uint32_t uncompressed_size,
+                                                  std::vector<std::byte>* out_image,
+                                                  std::string* out_error = nullptr);
+
 struct PeSectionInfo {
   std::string name;
   std::uint32_t virtual_address = 0U;  // RVA
@@ -188,6 +196,15 @@ class XexModule {
   // XEX2 headers and import library metadata remain accessible via headers().
   XexLoadResult LoadFromBuffer(std::string_view module_name, std::span<const std::byte> xex_bytes,
                                xello::memory::Memory* memory, const XexKeyRing& key_ring = {});
+
+  // Applies an Xbox 360 XEX2 delta patch (`.xexp`) onto its base executable (`default.xex`) using
+  // `kDeltaPatchDescriptor` (0x000005FF) and libmspack LZX DELTA decompression, then maps the
+  // patched PE32 image into `memory`.
+  XexLoadResult LoadDeltaPatchFromBuffers(std::string_view module_name,
+                                          std::span<const std::byte> base_xex_bytes,
+                                          std::span<const std::byte> patch_xex_bytes,
+                                          xello::memory::Memory* memory,
+                                          const XexKeyRing& key_ring = {});
 
   XexLoadResult LoadFromVfs(std::string_view vfs_path, const xello::vfs::VirtualFileSystem& vfs,
                             xello::memory::Memory* memory, const XexKeyRing& key_ring = {});
@@ -255,6 +272,10 @@ class XexModule {
   }
 
  private:
+  void ResetState(std::string_view module_name);
+  XexLoadStatus FinalizeLoadedImage(const std::vector<std::byte>& pe_image,
+                                    xello::memory::Memory* memory, std::string* out_error);
+
   std::string name_;
   Xex2ParsedHeaders headers_{};
   XexLoadResult load_result_{};

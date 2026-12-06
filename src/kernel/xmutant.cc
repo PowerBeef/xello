@@ -47,6 +47,7 @@ bool XMutant::InitializeWithOwner(std::uint32_t owner_thread_id, std::uint32_t r
                                               std::memory_order_acq_rel,
                                               std::memory_order_relaxed)) {
     }
+    SyncGuestSignalState(1 - static_cast<std::int32_t>(recursion_count_));
     if (recursion_count_ == 0U && HasWaitersLocked()) {
       (void)coord.WakeObjectLocked(this, 1U, &wake_batch);
     }
@@ -57,8 +58,9 @@ bool XMutant::InitializeWithOwner(std::uint32_t owner_thread_id, std::uint32_t r
 
 std::uint32_t XMutant::ReleaseMutant(std::uint32_t /*priority_increment*/, bool abandon,
                                      bool /*wait*/, std::int32_t* out_previous_count) {
-  // Lock-free uncontended fast path when releasing (non-abandon) with zero waiters/inspectors.
-  if (!abandon) {
+  // Lock-free uncontended fast path when releasing (non-abandon) with zero waiters/inspectors
+  // and no bound guest DISPATCHER_HEADER.
+  if (!abandon && guest_object_ptr() == 0U) {
     const std::uint32_t caller_id = CurrentWaiterThreadId();
     std::uint64_t cur = fast_state_.load(std::memory_order_acquire);
     while ((cur & k_fast_pin_mask) == 0ULL) {
@@ -117,6 +119,7 @@ std::uint32_t XMutant::ReleaseMutant(std::uint32_t /*priority_increment*/, bool 
                                                   std::memory_order_acq_rel,
                                                   std::memory_order_relaxed)) {
         }
+        SyncGuestSignalState(1);
         if (HasWaitersLocked()) {
           (void)coord.WakeObjectLocked(this, 1U, &wake_batch);
         }
@@ -160,6 +163,7 @@ std::uint32_t XMutant::SignalForWaitLocked() noexcept {
   while (!fast_state_.compare_exchange_weak(cur, (cur & k_fast_pin_mask) | desired_lower,
                                             std::memory_order_acq_rel, std::memory_order_relaxed)) {
   }
+  SyncGuestSignalState(1 - static_cast<std::int32_t>(recursion_count_));
 
   if (recursion_count_ == 0U && HasWaitersLocked()) {
     (void)wait_coordinator().WakeObjectUsingActiveBatchLocked(this, 1U);
@@ -205,6 +209,7 @@ void XMutant::AbandonByThread(std::uint32_t thread_id) {
                                                 std::memory_order_acq_rel,
                                                 std::memory_order_relaxed)) {
       }
+      SyncGuestSignalState(1);
       if (HasWaitersLocked()) {
         (void)coord.WakeObjectLocked(this, 1U, &wake_batch);
       }
@@ -300,6 +305,7 @@ WaitAcquireResult XMutant::TryAcquireLocked(std::uint32_t waiter_thread_id, bool
                                               std::memory_order_acq_rel,
                                               std::memory_order_relaxed)) {
     }
+    SyncGuestSignalState(1 - static_cast<std::int32_t>(recursion_count_));
     return was_abandoned ? WaitAcquireResult::kAbandoned : WaitAcquireResult::kAcquired;
   }
   if (owner_thread_id_ == waiter_thread_id) {
@@ -311,6 +317,7 @@ WaitAcquireResult XMutant::TryAcquireLocked(std::uint32_t waiter_thread_id, bool
                                               std::memory_order_acq_rel,
                                               std::memory_order_relaxed)) {
     }
+    SyncGuestSignalState(1 - static_cast<std::int32_t>(recursion_count_));
     return WaitAcquireResult::kAcquired;
   }
   return WaitAcquireResult::kNotSignaled;

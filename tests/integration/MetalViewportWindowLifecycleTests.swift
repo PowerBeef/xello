@@ -68,17 +68,39 @@ nonisolated final class MetalViewportWindowLifecycleTests: XCTestCase {
     session.reconfigureMetalLayer(maxEdrHeadroom: 2.0)
     session.reconfigureMetalLayer(maxEdrHeadroom: 1.0)
 
-    // Verify Zero-Gameplay-Glass invariant on live window mount/pause/resume.
-    XCTAssertEqual(viewport.activeGlassOverlayCount, 0)
-    viewport.setPausedOverlayMounted(true, title: "Lifecycle Probe")
-    if !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
-      XCTAssertGreaterThan(viewport.activeGlassOverlayCount, 0)
-    }
-    viewport.setPausedOverlayMounted(false, title: "Lifecycle Probe")
-    XCTAssertEqual(viewport.activeGlassOverlayCount, 0)
+    assertPausedViewportDoesNotStealFocus(viewport: viewport, in: window)
 
     // Unmount cleanly and confirm detach fires exactly once.
     viewport.removeFromSuperview()
     XCTAssertEqual(detachCount, 1)
+  }
+
+  @MainActor
+  private func assertPausedViewportDoesNotStealFocus(
+    viewport: MetalViewportNSView,
+    in window: NSWindow
+  ) {
+    XCTAssertEqual(viewport.activeGlassOverlayCount, 0)
+    XCTAssertFalse(viewport.isSessionPaused)
+    XCTAssertTrue(viewport.acceptsFirstResponder)
+
+    let dummyControl = NSTextField(frame: NSRect(x: 0, y: 0, width: 120, height: 24))
+    window.contentView?.addSubview(dummyControl)
+    viewport.setSessionPaused(true)
+    XCTAssertTrue(viewport.isSessionPaused)
+    XCTAssertFalse(viewport.acceptsFirstResponder)
+    XCTAssertEqual(viewport.activeGlassOverlayCount, 0)
+    XCTAssertTrue(window.makeFirstResponder(dummyControl))
+    NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+    XCTAssertFalse(
+      window.firstResponder === viewport,
+      "MetalViewportNSView must NEVER steal first responder from QuickPauseOverlay while paused."
+    )
+
+    viewport.setSessionPaused(false)
+    XCTAssertFalse(viewport.isSessionPaused)
+    XCTAssertTrue(viewport.acceptsFirstResponder)
+    XCTAssertEqual(viewport.activeGlassOverlayCount, 0)
   }
 }

@@ -121,15 +121,12 @@ void EnsureHidCVarsRegistered() {
                            "Enable macOS 27 GCControllerHomeButtonSettingsManager Guide capture");
   (void)reg.Register<bool>("hid", "keyboard_enabled", true,
                            "Enable low-latency keyboard-to-gamepad fallback on slot 0");
-  (void)reg.Register<std::int64_t>("hid", "left_deadzone",
-                                   static_cast<std::int64_t>(xinput_left_thumb_deadzone),
-                                   "Left thumbstick deadzone threshold (0..32766)");
-  (void)reg.Register<std::int64_t>("hid", "right_deadzone",
-                                   static_cast<std::int64_t>(xinput_right_thumb_deadzone),
-                                   "Right thumbstick deadzone threshold (0..32766)");
-  (void)reg.Register<std::int64_t>("hid", "trigger_threshold",
-                                   static_cast<std::int64_t>(xinput_trigger_threshold),
-                                   "Analog trigger activation threshold (0..254)");
+  (void)reg.Register<std::int64_t>("hid", "left_deadzone", std::int64_t{0},
+                                   "Left thumbstick deadzone threshold (0..32766; 0 = raw 1:1)");
+  (void)reg.Register<std::int64_t>("hid", "right_deadzone", std::int64_t{0},
+                                   "Right thumbstick deadzone threshold (0..32766; 0 = raw 1:1)");
+  (void)reg.Register<std::int64_t>("hid", "trigger_threshold", std::int64_t{0},
+                                   "Analog trigger activation threshold (0..254; 0 = raw 1:1)");
   (void)reg.Register<bool>("hid", "nintendo_positional_layout", true,
                            "Swap Switch Pro A/B and X/Y to match Xbox 360 physical positions");
   (void)reg.Register<bool>("hid", "impulse_triggers", false,

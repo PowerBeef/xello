@@ -3010,8 +3010,10 @@ void* A64Emitter::EmitResolveFunctionThunk(A64CodeCache& cache) {
   cg_->cbz(cg_->x0, unresolved);
   cg_->br(cg_->x0);
 
+  // [P0-CPU-01]: Never silently `ret` with garbage guest state when an uncompiled guest call
+  // fails resolution; emit a deterministic trap (`brk #0xF001`) instead.
   cg_->L(unresolved);
-  cg_->ret();
+  cg_->brk(0xF001U);
 
   cg_->ready();
   assert((cg_->getSize() % sizeof(std::uint32_t)) == 0U);

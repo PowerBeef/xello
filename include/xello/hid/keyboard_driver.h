@@ -177,9 +177,11 @@ class KeyboardDriver {
   [[nodiscard]] RawGamepadSample SampleCurrentState() const noexcept;
 
   // Deterministic test helpers constructing real AppKit NSEvent objects to exercise
-  // HandleAppKitKeyEvent end-to-end without requiring a focused macOS window.
-  bool DispatchSyntheticAppKitKeyEventForTesting(std::uint16_t mac_key_code, bool key_down);
+  // HandleAppKitKeyEvent and focus-resign reset observers end-to-end headless.
+  bool DispatchSyntheticAppKitKeyEventForTesting(std::uint16_t mac_key_code, bool key_down,
+                                                 bool command_modifier = false);
   bool DispatchSyntheticAppKitFlagsEventForTesting(bool shift_down, bool ctrl_down);
+  void PostResignNotificationForTesting(bool window_resign = false);
 
  private:
   std::shared_ptr<Impl> impl_;

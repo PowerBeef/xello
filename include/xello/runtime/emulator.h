@@ -13,13 +13,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <shared_mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -83,6 +83,7 @@ struct EmulatorConfig {
   InputBackendKind input_backend = InputBackendKind::kNull;
   NetworkBackendKind network_backend = NetworkBackendKind::kNull;
   std::filesystem::path profiles_dir;
+  std::filesystem::path user_profiles_dir;
   std::filesystem::path patches_dir;
   std::filesystem::path patch_overrides_dir;
   std::filesystem::path dlc_dir;
@@ -146,6 +147,14 @@ struct BootReport {
 // profile/patch application, live MAP_JIT execution, telemetry capture, and zero-leak teardown.
 class Emulator {
  public:
+  enum class LifecycleState : std::uint8_t {
+    kIdle = 0U,
+    kReady = 1U,
+    kLoading = 2U,
+    kRunning = 3U,
+    kStopping = 4U,
+  };
+
   Emulator() noexcept;
   ~Emulator();
   Emulator(const Emulator&) = delete;
@@ -159,11 +168,22 @@ class Emulator {
   [[nodiscard]] bool IsInitialized() const noexcept {
     return initialized_.load(std::memory_order_acquire);
   }
+  [[nodiscard]] LifecycleState lifecycle_state() const noexcept {
+    return lifecycle_state_.load(std::memory_order_acquire);
+  }
 
   // Mounts a retail/homebrew package (ISO, ZAR, STFS, GOD/SVOD, directory, or direct .xex),
-  // loads the primary XEX2 into guest RAM, resolves imports, applies profiles/patches, and
-  // executes the title headlessly until termination, timeout, or guarded guest fault.
+  // mounts installed 0x000B0000 Title Updates over `game:` before loading the primary XEX2,
+  // resolves imports, applies bundled + user overlay profiles/patches, and executes the title
+  // until termination, timeout, or guarded guest fault.
   [[nodiscard]] BootReport LaunchTitle(const std::filesystem::path& path,
+                                       std::uint32_t run_timeout_ms = 0U);
+
+  // Launches a specific relative `.xex` inside a mounted container (ISO, ZAR, STFS, SVOD, or
+  // directory) while still registering `disc:`, setting `active_disc_path_`, and applying
+  // pre-load Title Update overlays.
+  [[nodiscard]] BootReport LaunchTitle(const std::filesystem::path& container_path,
+                                       std::string_view xex_relative_path,
                                        std::uint32_t run_timeout_ms = 0U);
 
   // Launches an in-memory XEX2 image directly (useful for synthetic/homebrew testing when VFS
@@ -194,7 +214,7 @@ class Emulator {
 
    private:
     const Emulator* emu_ = nullptr;
-    std::shared_lock<std::shared_mutex> lock_;
+    bool owns_observer_slot_ = false;
     bool counted_in_tls_ = false;
   };
 
@@ -291,13 +311,15 @@ class Emulator {
  private:
   class ExclusiveLifecycleLock;
   class SharedLifecycleLock;
+  class ScopedRunGuard;
 
   [[nodiscard]] bool InitializeLocked(const EmulatorConfig& config);
   [[nodiscard]] bool ResetForTitleRelaunchLocked(std::vector<std::uint8_t> preserved_launch_data);
   void ShutdownLocked();
   [[nodiscard]] BootReport ExecuteLoadedTitle(xello::kernel::XexModule* primary_module,
                                               std::string title_path, std::string package_format,
-                                              std::uint32_t run_timeout_ms);
+                                              std::uint32_t run_timeout_ms,
+                                              std::uint32_t pre_mounted_tu_title_id = 0U);
   [[nodiscard]] BootReport ContinueTitleRelaunchLoop(BootReport initial_report,
                                                      std::chrono::steady_clock::time_point t_start,
                                                      std::uint32_t total_timeout_ms);
@@ -307,9 +329,23 @@ class Emulator {
                                                 BootReport* out_report = nullptr);
   void InstallAotResolveCallbackLocked(bool aot_enabled);
 
-  mutable std::shared_mutex lifecycle_mutex_;
-  mutable std::mutex aot_session_mutex_;
+  // Discrete state-transition mutex (NEVER held across steady-state ExecuteLoadedTitle /
+  // DrainAndJoinGuestThreads, eliminating the writer-preferring shared_mutex 3-thread deadlock).
+  mutable std::mutex lifecycle_mutex_;
+  mutable std::condition_variable lifecycle_cv_;
+  std::atomic<LifecycleState> lifecycle_state_{LifecycleState::kIdle};
+  mutable std::uint32_t active_runs_ = 0U;
+  mutable std::uint32_t active_observers_ = 0U;
+  mutable bool exclusive_draining_ = false;
+  mutable bool exclusive_active_ = false;
   mutable std::atomic<std::thread::id> lifecycle_owner_thread_{};
+
+  // Leaf mutexes (never nested across lifecycle_mutex_ or across guest execution).
+  mutable std::mutex subsystems_mutex_;
+  mutable std::mutex code_invalidation_mutex_;
+  mutable std::mutex net_reconfig_mutex_;
+  mutable std::mutex disc_swap_mutex_;
+  mutable std::mutex aot_session_mutex_;
   std::atomic<bool> shutdown_requested_{false};
   std::atomic<bool> launch_in_progress_{false};
 

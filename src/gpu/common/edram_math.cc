@@ -289,6 +289,99 @@ std::int16_t FloatToExpand16(float value) noexcept {
   return static_cast<std::int16_t>(std::clamp<long>(rounded, -32767L, 32767L));
 }
 
+namespace {
+
+[[nodiscard]] float Float16BitsToFloat32(std::uint16_t bits) noexcept {
+  const std::uint32_t raw = bits;
+  const std::uint32_t sign = (raw & 0x8000U) << 16U;
+  const std::uint32_t exp = (raw >> 10U) & 0x1FU;
+  const std::uint32_t frac = raw & 0x03FFU;
+  if (exp == 0U) {
+    if (frac == 0U) {
+      return std::bit_cast<float>(sign);
+    }
+    const float val = std::ldexp(static_cast<float>(frac), -24);
+    return (sign != 0U) ? -val : val;
+  }
+  if (exp == 31U) {
+    return std::bit_cast<float>(sign | 0x7F800000U | (frac << 13U));
+  }
+  return std::bit_cast<float>(sign | ((exp + 112U) << 23U) | (frac << 13U));
+}
+
+}  // namespace
+
+std::array<float, 4U> UnpackEdramClearColor(ColorRenderTargetFormat fmt, std::uint32_t clear_lo,
+                                            std::uint32_t clear_hi) noexcept {
+  switch (fmt) {
+    case ColorRenderTargetFormat::k_8_8_8_8:
+      return {
+          static_cast<float>((clear_lo >> 0U) & 0xFFU) / 255.0F,
+          static_cast<float>((clear_lo >> 8U) & 0xFFU) / 255.0F,
+          static_cast<float>((clear_lo >> 16U) & 0xFFU) / 255.0F,
+          static_cast<float>((clear_lo >> 24U) & 0xFFU) / 255.0F,
+      };
+    case ColorRenderTargetFormat::k_8_8_8_8_GAMMA:
+      return {
+          PwlGammaToLinear(static_cast<float>((clear_lo >> 0U) & 0xFFU) / 255.0F),
+          PwlGammaToLinear(static_cast<float>((clear_lo >> 8U) & 0xFFU) / 255.0F),
+          PwlGammaToLinear(static_cast<float>((clear_lo >> 16U) & 0xFFU) / 255.0F),
+          static_cast<float>((clear_lo >> 24U) & 0xFFU) / 255.0F,
+      };
+    case ColorRenderTargetFormat::k_2_10_10_10:
+    case ColorRenderTargetFormat::k_2_10_10_10_AS_16_16_16_16:
+      return {
+          static_cast<float>((clear_lo >> 0U) & 0x3FFU) / 1023.0F,
+          static_cast<float>((clear_lo >> 10U) & 0x3FFU) / 1023.0F,
+          static_cast<float>((clear_lo >> 20U) & 0x3FFU) / 1023.0F,
+          static_cast<float>((clear_lo >> 30U) & 0x3U) / 3.0F,
+      };
+    case ColorRenderTargetFormat::k_2_10_10_10_FLOAT:
+    case ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16: {
+      const Float4 unpacked = Unpack7e3Rgb10A2(clear_lo);
+      return {unpacked.x, unpacked.y, unpacked.z, unpacked.w};
+    }
+    case ColorRenderTargetFormat::k_16_16:
+      return {
+          Expand16ToFloat(static_cast<std::int16_t>(clear_lo & 0xFFFFU)),
+          Expand16ToFloat(static_cast<std::int16_t>(clear_lo >> 16U)),
+          0.0F,
+          1.0F,
+      };
+    case ColorRenderTargetFormat::k_16_16_16_16:
+      return {
+          Expand16ToFloat(static_cast<std::int16_t>(clear_lo & 0xFFFFU)),
+          Expand16ToFloat(static_cast<std::int16_t>(clear_lo >> 16U)),
+          Expand16ToFloat(static_cast<std::int16_t>(clear_hi & 0xFFFFU)),
+          Expand16ToFloat(static_cast<std::int16_t>(clear_hi >> 16U)),
+      };
+    case ColorRenderTargetFormat::k_16_16_FLOAT:
+      return {
+          Float16BitsToFloat32(static_cast<std::uint16_t>(clear_lo & 0xFFFFU)),
+          Float16BitsToFloat32(static_cast<std::uint16_t>(clear_lo >> 16U)),
+          0.0F,
+          1.0F,
+      };
+    case ColorRenderTargetFormat::k_16_16_16_16_FLOAT:
+      return {
+          Float16BitsToFloat32(static_cast<std::uint16_t>(clear_lo & 0xFFFFU)),
+          Float16BitsToFloat32(static_cast<std::uint16_t>(clear_lo >> 16U)),
+          Float16BitsToFloat32(static_cast<std::uint16_t>(clear_hi & 0xFFFFU)),
+          Float16BitsToFloat32(static_cast<std::uint16_t>(clear_hi >> 16U)),
+      };
+    case ColorRenderTargetFormat::k_32_FLOAT:
+      return {std::bit_cast<float>(clear_lo), 0.0F, 0.0F, 1.0F};
+    case ColorRenderTargetFormat::k_32_32_FLOAT:
+      return {std::bit_cast<float>(clear_lo), std::bit_cast<float>(clear_hi), 0.0F, 1.0F};
+  }
+  return {
+      static_cast<float>((clear_lo >> 0U) & 0xFFU) / 255.0F,
+      static_cast<float>((clear_lo >> 8U) & 0xFFU) / 255.0F,
+      static_cast<float>((clear_lo >> 16U) & 0xFFU) / 255.0F,
+      static_cast<float>((clear_lo >> 24U) & 0xFFU) / 255.0F,
+  };
+}
+
 std::span<const SamplePosition2D> GetXenosMsaaSamplePositions(MsaaSamples msaa) noexcept {
   switch (msaa) {
     case MsaaSamples::k1X:

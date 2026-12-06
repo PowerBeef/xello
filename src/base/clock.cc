@@ -76,14 +76,37 @@ std::uint64_t CurrentWallClockFiletime() noexcept {
 
 std::uint64_t EnforceMonotonicFloor(std::atomic<std::uint64_t>& floor_atomic,
                                     std::uint64_t candidate) noexcept {
-  std::uint64_t prev = floor_atomic.load(std::memory_order_relaxed);
+  std::uint64_t prev = floor_atomic.load(std::memory_order_acquire);
   while (candidate > prev) {
     if (floor_atomic.compare_exchange_weak(prev, candidate, std::memory_order_acq_rel,
-                                           std::memory_order_relaxed)) {
+                                           std::memory_order_acquire)) {
       return candidate;
     }
   }
   return prev;
+}
+
+// [P1-BASE-07]: Dekker-ordered reader-side guard against concurrent Reset() /
+// SetGuestSystemTimeBase(). Readers increment `floor_writers_` with seq_cst BEFORE checking
+// `seq_ == expected_seq`, while Reset() / SetGuestSystemTimeBase() increment `seq_` to odd with
+// seq_cst BEFORE spinning until `floor_writers_ == 0`. Thus ZERO pre-Reset readers can ever
+// execute a monotonic floor CAS after Reset() zeroes `last_*`.
+bool TryEnforceMonotonicFloor(std::atomic<std::uint64_t>& floor_writers,
+                              const std::atomic<std::uint64_t>& seq_atomic,
+                              std::uint64_t expected_seq, std::atomic<std::uint64_t>& floor_atomic,
+                              std::uint64_t candidate, std::uint64_t* out_floored) noexcept {
+  floor_writers.fetch_add(1ULL, std::memory_order_seq_cst);
+  const bool valid = (seq_atomic.load(std::memory_order_acquire) == expected_seq);
+  std::uint64_t floored = candidate;
+  if (valid) {
+    floored = EnforceMonotonicFloor(floor_atomic, candidate);
+  }
+  floor_writers.fetch_sub(1ULL, std::memory_order_release);
+  if (!valid) {
+    return false;
+  }
+  *out_floored = floored;
+  return true;
 }
 
 }  // namespace
@@ -240,7 +263,7 @@ GuestClock::Snapshot GuestClock::ReadSnapshot() const noexcept {
     std::atomic_thread_fence(std::memory_order_acquire);
     const std::uint64_t seq2 = seq_.load(std::memory_order_relaxed);
     if (seq1 == seq2) {
-      return Snapshot{.epoch = copy, .host_counter = host_now};
+      return Snapshot{.epoch = copy, .host_counter = host_now, .seq = seq1};
     }
   }
 }
@@ -255,24 +278,49 @@ __uint128_t GuestClock::ComputeTotalScaledTicks(const Snapshot& snap) const noex
 }
 
 std::uint64_t GuestClock::QueryGuestTickCount() noexcept {
-  const Snapshot snap = ReadSnapshot();
-  if (host_frequency_hz_ == 0U) {
-    return last_guest_ticks_.load(std::memory_order_relaxed);
+  for (;;) {
+    const Snapshot snap = ReadSnapshot();
+    if (host_frequency_hz_ == 0U) {
+      return last_guest_ticks_.load(std::memory_order_acquire);
+    }
+    const __uint128_t total_scaled = ComputeTotalScaledTicks(snap);
+    const __uint128_t den =
+        static_cast<__uint128_t>(host_frequency_hz_) * static_cast<__uint128_t>(scale_ppm_unit);
+    const auto ticks = static_cast<std::uint64_t>(
+        (total_scaled * static_cast<__uint128_t>(guest_tick_frequency_hz)) / den);
+
+    // [P1-BASE-07]: Dekker-ordered guard guarantees a pre-Reset() snapshot can never poison
+    // last_guest_ticks_ after Reset() zeroes the monotonic floor.
+    std::uint64_t floored = 0ULL;
+    if (!TryEnforceMonotonicFloor(floor_writers_, seq_, snap.seq, last_guest_ticks_, ticks,
+                                  &floored)) {
+      continue;
+    }
+    return floored;
   }
-  const __uint128_t total_scaled = ComputeTotalScaledTicks(snap);
-  const __uint128_t den =
-      static_cast<__uint128_t>(host_frequency_hz_) * static_cast<__uint128_t>(scale_ppm_unit);
-  const auto ticks = static_cast<std::uint64_t>(
-      (total_scaled * static_cast<__uint128_t>(guest_tick_frequency_hz)) / den);
-  return EnforceMonotonicFloor(last_guest_ticks_, ticks);
 }
 
 std::uint64_t GuestClock::QueryHostUptimeNs() noexcept {
-  const std::uint64_t now = ReadCounter();
-  const std::uint64_t start = start_host_counter_.load(std::memory_order_acquire);
-  const std::uint64_t delta = (now > start) ? (now - start) : 0ULL;
-  const std::uint64_t ns = ScaleHostTicksToNs(delta, host_frequency_hz_);
-  return EnforceMonotonicFloor(last_host_uptime_ns_, ns);
+  for (;;) {
+    const std::uint64_t seq1 = seq_.load(std::memory_order_acquire);
+    if ((seq1 & 1ULL) != 0ULL) {
+      asm volatile("yield" ::: "memory");
+      continue;
+    }
+    const std::uint64_t start = start_host_counter_.load(std::memory_order_relaxed);
+    const std::uint64_t now = ReadCounter();
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (seq_.load(std::memory_order_relaxed) != seq1) {
+      continue;
+    }
+    const std::uint64_t delta = (now > start) ? (now - start) : 0ULL;
+    const std::uint64_t ns = ScaleHostTicksToNs(delta, host_frequency_hz_);
+    std::uint64_t floored = 0ULL;
+    if (!TryEnforceMonotonicFloor(floor_writers_, seq_, seq1, last_host_uptime_ns_, ns, &floored)) {
+      continue;
+    }
+    return floored;
+  }
 }
 
 std::uint64_t GuestClock::QueryGuestSystemTime() noexcept {
@@ -295,8 +343,9 @@ std::uint64_t GuestClock::QueryGuestSystemTime() noexcept {
     if (snap.epoch.system_time_gen != system_time_gen_.load(std::memory_order_acquire)) {
       continue;
     }
-    const std::uint64_t floored = EnforceMonotonicFloor(last_guest_system_time_, candidate);
-    if (snap.epoch.system_time_gen != system_time_gen_.load(std::memory_order_acquire)) {
+    std::uint64_t floored = 0ULL;
+    if (!TryEnforceMonotonicFloor(floor_writers_, seq_, snap.seq, last_guest_system_time_,
+                                  candidate, &floored)) {
       continue;
     }
     return floored;
@@ -308,11 +357,10 @@ void GuestClock::SetPaused(bool paused) noexcept {
   if (writer_epoch_.paused == paused) {
     return;
   }
-  const std::uint64_t seq = seq_.load(std::memory_order_relaxed);
+  const std::uint64_t seq = seq_.fetch_add(1ULL, std::memory_order_acq_rel);
+  (void)fast_inline_.seq.fetch_add(1ULL, std::memory_order_acq_rel);
   fast_inline_.fast_inline_ok.store(0U, std::memory_order_relaxed);
-  fast_inline_.seq.store(seq + 1ULL, std::memory_order_seq_cst);
-  seq_.store(seq + 1ULL, std::memory_order_seq_cst);
-  std::atomic_thread_fence(std::memory_order_release);
+  std::atomic_thread_fence(std::memory_order_seq_cst);
 
   const std::uint64_t now = ReadCounter();
   if (!writer_epoch_.paused && now > writer_epoch_.base_host_counter) {
@@ -340,11 +388,10 @@ void GuestClock::SetScale(double scale) noexcept {
   if (writer_epoch_.scale_ppm == new_ppm && writer_epoch_.scale == clamped) {
     return;
   }
-  const std::uint64_t seq = seq_.load(std::memory_order_relaxed);
+  const std::uint64_t seq = seq_.fetch_add(1ULL, std::memory_order_acq_rel);
+  (void)fast_inline_.seq.fetch_add(1ULL, std::memory_order_acq_rel);
   fast_inline_.fast_inline_ok.store(0U, std::memory_order_relaxed);
-  fast_inline_.seq.store(seq + 1ULL, std::memory_order_seq_cst);
-  seq_.store(seq + 1ULL, std::memory_order_seq_cst);
-  std::atomic_thread_fence(std::memory_order_release);
+  std::atomic_thread_fence(std::memory_order_seq_cst);
 
   const std::uint64_t now = ReadCounter();
   if (!writer_epoch_.paused && now > writer_epoch_.base_host_counter) {
@@ -367,11 +414,12 @@ double GuestClock::GetScale() const noexcept {
 
 void GuestClock::SetGuestSystemTimeBase(std::uint64_t filetime) noexcept {
   std::scoped_lock lock(writer_mutex_);
-  const std::uint64_t seq = seq_.load(std::memory_order_relaxed);
+  const std::uint64_t seq = seq_.fetch_add(1ULL, std::memory_order_seq_cst);
+  (void)fast_inline_.seq.fetch_add(1ULL, std::memory_order_acq_rel);
   fast_inline_.fast_inline_ok.store(0U, std::memory_order_relaxed);
-  fast_inline_.seq.store(seq + 1ULL, std::memory_order_seq_cst);
-  seq_.store(seq + 1ULL, std::memory_order_seq_cst);
-  std::atomic_thread_fence(std::memory_order_release);
+  while (floor_writers_.load(std::memory_order_acquire) != 0ULL) {
+    asm volatile("yield" ::: "memory");
+  }
 
   const std::uint64_t now = ReadCounter();
   if (!writer_epoch_.paused && now > writer_epoch_.base_host_counter) {
@@ -393,11 +441,15 @@ void GuestClock::SetGuestSystemTimeBase(std::uint64_t filetime) noexcept {
 
 void GuestClock::Reset() noexcept {
   std::scoped_lock lock(writer_mutex_);
-  const std::uint64_t seq = seq_.load(std::memory_order_relaxed);
+  // [P1-BASE-07]: Enter odd seqlock window via fetch_add(1, seq_cst) and drain all in-flight
+  // monotonic-floor writers before zeroing last_* so pre-Reset snapshots can never poison
+  // post-Reset floors.
+  const std::uint64_t seq = seq_.fetch_add(1ULL, std::memory_order_seq_cst);
+  (void)fast_inline_.seq.fetch_add(1ULL, std::memory_order_acq_rel);
   fast_inline_.fast_inline_ok.store(0U, std::memory_order_relaxed);
-  fast_inline_.seq.store(seq + 1ULL, std::memory_order_seq_cst);
-  seq_.store(seq + 1ULL, std::memory_order_seq_cst);
-  std::atomic_thread_fence(std::memory_order_release);
+  while (floor_writers_.load(std::memory_order_acquire) != 0ULL) {
+    asm volatile("yield" ::: "memory");
+  }
 
   const std::uint64_t now = ReadCounter();
   const std::uint64_t wall_ft = CurrentWallClockFiletime();

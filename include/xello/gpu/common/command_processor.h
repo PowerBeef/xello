@@ -269,13 +269,13 @@ class CommandProcessor {
   void CommitInstructionMemoryLoad(ShaderType shader_type, std::uint32_t guest_addr,
                                    std::uint32_t start_dwords,
                                    std::span<const std::uint32_t> loaded_words);
-  void ExecuteDrawIndx(std::span<const std::uint32_t> payload);
-  void ExecuteDrawIndx2(std::span<const std::uint32_t> payload);
-  void ExecuteDrawIndxBin(std::span<const std::uint32_t> payload);
-  void ExecuteDrawIndx2Bin(std::span<const std::uint32_t> payload);
+  void ExecuteDrawIndx(std::span<const std::uint32_t> payload, bool predicated = false);
+  void ExecuteDrawIndx2(std::span<const std::uint32_t> payload, bool predicated = false);
+  void ExecuteDrawIndxBin(std::span<const std::uint32_t> payload, bool predicated = false);
+  void ExecuteDrawIndx2Bin(std::span<const std::uint32_t> payload, bool predicated = false);
   void ExecuteXeSwap(std::span<const std::uint32_t> payload);
 
-  void DispatchDrawOrResolve(const DrawCallInfo& draw_info);
+  void DispatchDrawOrResolve(const DrawCallInfo& draw_info, bool predicated = false);
   [[nodiscard]] ResolveInfo BuildResolveInfo() const noexcept;
   [[nodiscard]] bool IsPredicatePassing() const noexcept;
 

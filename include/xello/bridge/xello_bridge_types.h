@@ -33,6 +33,8 @@ typedef struct XelloHostTelemetry {
   uint8_t jit_write_protect_supported;
   uint8_t reserved;
   char cpu_brand[128];
+  uint8_t has_feat_rpres;
+  uint8_t reserved_tail[7];
 } XelloHostTelemetry;
 
 typedef enum XelloGuideButtonAction XELLO_ENUM_U32 {

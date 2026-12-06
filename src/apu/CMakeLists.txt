@@ -22,8 +22,8 @@ xello_add_library(xello-apu
     ${PROJECT_SOURCE_DIR}/include/xello/apu/xma_decoder.h
   PUBLIC_DEPS
     xello::base
-    xello::memory
   PRIVATE_DEPS
+    xello::memory
     ffmpeg_xma::avcodec
     ffmpeg_xma::avutil
   FRAMEWORKS

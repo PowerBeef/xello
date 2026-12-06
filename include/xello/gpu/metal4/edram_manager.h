@@ -153,6 +153,8 @@ struct EdramDepthTransferRequest {
   bool guest_tiled = false;
   bool include_stencil = true;
   bool clear_after_resolve = false;
+  float clear_depth_value = 1.0F;
+  std::uint8_t clear_stencil_value = 0U;
 };
 
 // Telemetry counters for Two-Tier 10 MiB eDRAM (Tier-A Native TBDR + Tier-B Bit-Exact ROV).
@@ -253,6 +255,15 @@ class EdramManager {
   // D24FS8 20e4 / D24S8). Caller must NOT have an active MTL4RenderCommandEncoder open.
   [[nodiscard]] bool ResolveDepthToGuestRam(const EdramDepthTransferRequest& request,
                                             Metal4BarrierTracker* barrier_tracker);
+
+  // Performs a rect-bounded depth+stencil clear on the persistent Tier-A Depth32Float_Stencil8
+  // surface at `edram_base`, preserving all surrounding depth/stencil pixels outside the rect.
+  // Caller must NOT have an active MTL4RenderCommandEncoder open.
+  [[nodiscard]] bool ClearDepthRect(std::uint32_t edram_base, MsaaSamples msaa_samples,
+                                    std::uint32_t rect_x, std::uint32_t rect_y,
+                                    std::uint32_t rect_width, std::uint32_t rect_height,
+                                    float clear_depth_value, std::uint8_t clear_stencil_value,
+                                    Metal4BarrierTracker* barrier_tracker);
 
   // Dispatches unified MTL4ComputeCommandEncoder depth upload (Guest RAM D24FS8 20e4 / D24S8 ->
   // persistent Depth32Float_Stencil8 eDRAM texture). Caller must NOT have a render encoder open.

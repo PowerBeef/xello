@@ -140,15 +140,28 @@ class Metal4BarrierTracker {
   // Plans the minimal barrier required before consumer_stage reads from domain (either intra-pass
   // if produced in the current encoder, queue consumer barrier if produced in an earlier encoder,
   // or no-op if already coherent). Clears satisfied hazard bits to elide duplicate barriers.
+  // NOTE: Prefer PlanReadBarriers() so cross-encoder kConsumerQueue barriers are never dropped
+  // when intra-encoder writes also exist.
   [[nodiscard]] BarrierRecord PlanReadBarrier(ResourceDomain domain, GpuStage consumer_stage,
                                               bool aliased_read = false) noexcept;
 
   // Plans all barriers required before consumer_stage reads from domain (handles cases where
   // both an earlier encoder and the active encoder wrote to the same domain). Returns the count
   // of non-noop records written into out_records (0, 1, or 2).
+  // When the active encoder is a render encoder and has unsynchronizable Fragment/Tile writes to
+  // domain (which MTL4RenderCommandEncoder::barrierAfterEncoderStages cannot synchronize), those
+  // Fragment/Tile writes are NEVER marked satisfied and *out_requires_encoder_split is set to true
+  // so the caller can split the render encoder and emit a kConsumerQueue barrier.
   [[nodiscard]] std::size_t PlanReadBarriers(ResourceDomain domain, GpuStage consumer_stage,
                                              bool aliased_read,
-                                             std::array<BarrierRecord, 2U>& out_records) noexcept;
+                                             std::array<BarrierRecord, 2U>& out_records,
+                                             bool* out_requires_encoder_split = nullptr) noexcept;
+
+  // Returns true if the active render encoder has unsynchronizable Fragment/Tile writes to domain
+  // that require splitting the render encoder (EndEncoder + new render encoder + kConsumerQueue
+  // barrier) before consumer_stage reads domain.
+  [[nodiscard]] bool NeedsRenderEncoderSplitForRead(ResourceDomain domain, GpuStage consumer_stage,
+                                                    bool aliased_read = false) const noexcept;
 
   // Plans an explicit producer barrier (e.g., memexport or tile resolve -> subsequent encoders)
   // and records which downstream queue stages were satisfied by the producer flush.
@@ -166,6 +179,22 @@ class Metal4BarrierTracker {
     switch (domain) {
       case EncoderDomain::kRender:
         return GpuStage::kAllRender;
+      case EncoderDomain::kCompute:
+        return GpuStage::kAllCompute;
+      case EncoderDomain::kNone:
+        return GpuStage::kNone;
+    }
+    return GpuStage::kNone;
+  }
+
+  // Returns the valid `afterEncoderStages` mask for intra-pass barriers on an encoder domain.
+  // On Apple Silicon TBDR MTL4RenderCommandEncoder, only geometry stages (Vertex | Object | Mesh)
+  // are valid in barrierAfterEncoderStages; Fragment/Tile require splitting the render encoder.
+  [[nodiscard]] static constexpr GpuStage ValidIntraPassAfterStagesForEncoder(
+      EncoderDomain domain) noexcept {
+    switch (domain) {
+      case EncoderDomain::kRender:
+        return GpuStage::kVertex | GpuStage::kObject | GpuStage::kMesh;
       case EncoderDomain::kCompute:
         return GpuStage::kAllCompute;
       case EncoderDomain::kNone:

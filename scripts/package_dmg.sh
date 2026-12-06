@@ -331,13 +331,55 @@ scan_bundle_hygiene() {
       -iname 'FFFE07DF*' -o \
       -name 'games' -o \
       -name 'SystemUpdate' -o \
-      -name '.local-baselines' \
+      -name '.local-baselines' -o \
+      -name '.DS_Store' \
     \) -print)"
 
   if [[ -n "${forbidden_hits}" ]]; then
-    echo "[package_dmg] FATAL: Forbidden game/system-update/baseline artifacts detected inside bundle:" >&2
+    echo "[package_dmg] FATAL: Forbidden game/system-update/baseline/.DS_Store artifacts detected inside bundle:" >&2
     echo "${forbidden_hits}" >&2
     exit 1
+  fi
+
+  local app_root=""
+  if [[ "${target}" == *.app ]]; then
+    app_root="${target}"
+  elif [[ -d "${target}/Products/Applications/Xello.app" ]]; then
+    app_root="${target}/Products/Applications/Xello.app"
+  fi
+
+  # Reject any .DS_Store files inside Xello.app/Contents/Resources/ and scan Release
+  # Mach-O binaries for leaked local host /Users/ path strings (binary privacy gate).
+  if [[ -n "${app_root}" && -d "${app_root}" ]]; then
+    if [[ -d "${app_root}/Contents/Resources" ]]; then
+      local ds_hits
+      ds_hits="$(find "${app_root}/Contents/Resources" -name '.DS_Store' -print)"
+      if [[ -n "${ds_hits}" ]]; then
+        echo "[package_dmg] FATAL: .DS_Store files detected inside ${app_root}/Contents/Resources/:" >&2
+        echo "${ds_hits}" >&2
+        exit 1
+      fi
+    fi
+
+    local bin_leaks=""
+    local bin_path bin_matches
+    for bin_path in \
+      "${app_root}/Contents/MacOS/Xello" \
+      "${app_root}/Contents/Frameworks/libmspack.dylib" \
+      "${app_root}/Contents/Frameworks/libavutil.dylib" \
+      "${app_root}/Contents/Frameworks/libavcodec.dylib"; do
+      if [[ -f "${bin_path}" ]]; then
+        bin_matches="$(/usr/bin/strings "${bin_path}" | grep -E '/Users/[A-Za-z0-9_.-]+' | head -n 10 || true)"
+        if [[ -n "${bin_matches}" ]]; then
+          bin_leaks+="${bin_path}:"$'\n'"${bin_matches}"$'\n'
+        fi
+      fi
+    done
+    if [[ -n "${bin_leaks}" ]]; then
+      echo "[package_dmg] FATAL: Leaked host /Users/ path string(s) detected in Release binary:" >&2
+      printf '%s' "${bin_leaks}" >&2
+      exit 1
+    fi
   fi
 
   # When scanning an .app bundle, confirm embedded LGPL-2.1 dylibs and expected release resources exist.
@@ -548,9 +590,10 @@ if [[ "${MODE}" == "dry-run" ]]; then
   3. Archive Release build:
        asc xcode archive --project ${PROJECT_PATH} --scheme ${SCHEME} --configuration Release --clean \\
          --archive-path ${ARCHIVE_PATH} \\
-         --xcodebuild-flag=-destination --xcodebuild-flag=generic/platform=macOS --output json
+         --xcodebuild-flag=-destination --xcodebuild-flag=generic/platform=macOS \\
+         --xcodebuild-flag=DEVELOPMENT_TEAM=${DISPLAY_TEAM} --xcodebuild-flag=ENABLE_HARDENED_RUNTIME=YES --output json
   4. Strict bundle hygiene scan on ${ARCHIVE_PATH}
-       (asserts ZERO *.iso, *.xiso, *.xex, *.lex, *.xzp, *.xtt, *.zar, *.god, *.svod, *.gputrace, *.memgraph, *.xlaot, *.mtl4archive, FFFE07DF*, games/, SystemUpdate/, .local-baselines/)
+       (asserts ZERO *.iso, *.xiso, *.xex, *.lex, *.xzp, *.xtt, *.zar, *.god, *.svod, *.gputrace, *.memgraph, *.xlaot, *.mtl4archive, FFFE07DF*, games/, SystemUpdate/, .local-baselines/, .DS_Store, and ZERO /Users/ string leaks in Release binaries)
   5. Stage release resources into archive Xello.app/Contents/Resources/
        (COMPATIBILITY_MATRIX.toml + Licenses/{THIRD_PARTY_LICENSES.md,libmspack-COPYING.LIB,ffmpeg-xma-COPYING.LGPLv2.1})
        and export Developer ID app (via xcodebuild -exportArchive):
@@ -635,6 +678,8 @@ asc xcode archive \
   --archive-path "${ARCHIVE_PATH}" \
   --xcodebuild-flag=-destination \
   --xcodebuild-flag=generic/platform=macOS \
+  --xcodebuild-flag="DEVELOPMENT_TEAM=${TEAM_ID}" \
+  --xcodebuild-flag=ENABLE_HARDENED_RUNTIME=YES \
   --output json
 
 scan_bundle_hygiene "${ARCHIVE_PATH}"

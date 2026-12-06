@@ -20,6 +20,13 @@ namespace {
 constexpr std::uint32_t input_flag_gamepad = 0x00000001U;
 constexpr std::uint32_t input_flag_any_user = 0x01000000U;
 
+[[nodiscard]] constexpr std::uint32_t ToOverlappedExtendedError(std::uint32_t err) noexcept {
+  if (err == x_error_success || (err & 0x80000000U) != 0U) {
+    return err;
+  }
+  return 0x80070000U | (err & 0x0000FFFFU);
+}
+
 [[nodiscard]] GuestXInputGamepad ToGuestGamepad(const hid::XInputGamepad& src) noexcept {
   GuestXInputGamepad dst{};
   dst.buttons = src.buttons;
@@ -169,7 +176,8 @@ void XamInputSetState_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       !detail::IsGuestRangeAccessible(*ks.memory(), vib_ptr, sizeof(GuestXInputVibration),
                                       /*require_write=*/false)) {
     if (overlapped_ptr != 0U) {
-      CompleteOverlapped(ks, overlapped_ptr, x_error_invalid_parameter, x_error_invalid_parameter);
+      CompleteOverlapped(ks, overlapped_ptr, x_error_invalid_parameter,
+                         ToOverlappedExtendedError(x_error_invalid_parameter));
       ReturnU32(ctx, x_error_io_pending);
     } else {
       ReturnU32(ctx, x_error_invalid_parameter);
@@ -181,7 +189,7 @@ void XamInputSetState_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   if (hid == nullptr) {
     if (overlapped_ptr != 0U) {
       CompleteOverlapped(ks, overlapped_ptr, x_error_device_not_connected,
-                         x_error_device_not_connected);
+                         ToOverlappedExtendedError(x_error_device_not_connected));
       ReturnU32(ctx, x_error_io_pending);
     } else {
       ReturnU32(ctx, x_error_device_not_connected);
@@ -201,7 +209,7 @@ void XamInputSetState_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t resolved_user = ResolveInputUserIndex(*hid, requested_user);
   const auto res = static_cast<std::uint32_t>(hid->SetState(resolved_user, host_vib));
   if (overlapped_ptr != 0U) {
-    CompleteOverlapped(ks, overlapped_ptr, res, res);
+    CompleteOverlapped(ks, overlapped_ptr, res, ToOverlappedExtendedError(res));
     ReturnU32(ctx, x_error_io_pending);
     return;
   }
@@ -226,8 +234,10 @@ void XamInputGetKeystroke_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
 
+  const std::uint32_t requested_user =
+      ((flags & input_flag_any_user) != 0U) ? hid::user_index_any : user_index;
   hid::XInputKeystroke host_ks{};
-  const hid::InputResult res = hid->GetKeystroke(user_index, flags, &host_ks);
+  const hid::InputResult res = hid->GetKeystroke(requested_user, flags, &host_ks);
   if (res != hid::InputResult::kSuccess) {
     ReturnU32(ctx, static_cast<std::uint32_t>(res));
     return;
@@ -266,7 +276,7 @@ void XamInputRawState_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   }
   hid::XInputState host_state{};
   const std::uint32_t resolved_user = ResolveInputUserIndex(*hid, user_index);
-  const hid::InputResult res = hid->GetState(resolved_user, &host_state);
+  const hid::InputResult res = hid->GetRawState(resolved_user, &host_state);
   if (res != hid::InputResult::kSuccess) {
     ReturnU32(ctx, static_cast<std::uint32_t>(res));
     return;
@@ -299,8 +309,10 @@ void XamInputGetKeystrokeEx_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   }
 
   const auto user_index = ks.memory()->Read<std::uint32_t>(user_index_ptr);
+  const std::uint32_t requested_user =
+      ((flags & input_flag_any_user) != 0U) ? hid::user_index_any : user_index;
   hid::XInputKeystroke host_ks{};
-  const hid::InputResult res = hid->GetKeystroke(user_index, flags, &host_ks);
+  const hid::InputResult res = hid->GetKeystroke(requested_user, flags, &host_ks);
   if (res != hid::InputResult::kSuccess) {
     ReturnU32(ctx, static_cast<std::uint32_t>(res));
     return;

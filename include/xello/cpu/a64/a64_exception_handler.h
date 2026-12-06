@@ -23,12 +23,16 @@ class ReservationTable;
 
 inline constexpr std::size_t max_guest_unwind_frames = 64U;
 
+inline constexpr std::uint32_t k_status_guard_page_violation = 0x80000001U;
+inline constexpr std::uint32_t k_status_access_violation = 0xC0000005U;
+
 enum class GuestFaultKind : std::uint8_t {
   kNone = 0,
   kGuestMemoryFault = 1,
   kGuestSmcWrite = 2,
   kGuestTrap = 3,
   kUnknownHostFault = 4,
+  kGuestGuardPage = 5,
 };
 
 // Signal-safe fault record captured when SIGSEGV/SIGBUS/SIGTRAP fires inside guest execution.
@@ -41,6 +45,7 @@ struct GuestFaultRecord {
   bool reservation_released = false;
   bool handled = false;
   std::uintptr_t host_fp = 0U;
+  std::uint32_t nt_status = 0U;
 };
 
 // Lightweight Xbox 360 PE/COFF .pdata RUNTIME_FUNCTION descriptor passed by callers (such as
@@ -125,8 +130,15 @@ enum class FastmemMmioOpKind : std::uint8_t {
   kDcZva = 12U,             // DC ZVA, Xt (dcbz128)
 };
 
+enum class FastmemTrapReason : std::uint8_t {
+  kMmio = 0U,
+  kGuardedHostPage = 1U,
+  kSmcWrite = 2U,
+};
+
 // Lock-free per-thread register + instruction snapshot populated inside SignalHandler and consumed
-// in normal thread context by the MAP_JIT FastmemMmioTrampoline ([S6-CPU-04]).
+// in normal thread context by the MAP_JIT FastmemMmioTrampoline ([S6-CPU-04], [P1-MEM-06],
+// [P1-CPU-05]).
 struct alignas(16) FastmemMmioTrapContext {
   std::array<std::uint64_t, 32> gpr{};                    // x0..x30 (x18 untouched, [31] pad)
   alignas(16) std::array<std::uint8_t, 32U * 16U> vec{};  // q0..q31 (512 bytes)
@@ -144,6 +156,16 @@ struct alignas(16) FastmemMmioTrapContext {
   std::uint8_t jump_reg = 0U;  // 0 = x30 (JIT/AOT frames), 1 = x16, 2 = x17 (raw stubs)
   std::uint8_t active = 0U;
   std::array<std::uint8_t, 2> pad{};
+  // Off-signal metadata for [P1-MEM-06] guarded 16 KiB host pages & [P1-CPU-05] SMC write traps:
+  FastmemTrapReason reason = FastmemTrapReason::kMmio;
+  std::uint8_t reservation_released = 0U;
+  std::uint8_t deliver_guard_fault = 0U;
+  std::uint8_t meta_pad = 0U;
+  int signal_number = 0;
+  std::uint32_t fault_guest_addr = 0U;
+  std::uintptr_t fault_host_pc = 0U;
+  std::uintptr_t fault_host_fp = 0U;
+  std::uintptr_t fault_addr = 0U;
 };
 
 static_assert(offsetof(FastmemMmioTrapContext, gpr) == 0U);
@@ -254,8 +276,8 @@ class ScopedHostFaultGuard {
   ppc::PPCContext* ctx_ = nullptr;
 };
 
-// Optional SMC write notification callback (must be async-signal-safe if invoked directly or
-// used to resume after unprotecting).
+// Optional SMC write notification callback invoked in normal thread context via the MAP_JIT
+// FastmemMmioTrampoline (never inside SIGSEGV/SIGBUS signal context — [P1-CPU-05]).
 using SmcFaultHandler = bool (*)(std::uint32_t guest_addr, void* user_data) noexcept;
 
 // Process-wide POSIX/Mach signal hook (SIGSEGV / SIGBUS / SIGTRAP) that:
@@ -304,6 +326,7 @@ class A64ExceptionHandler {
   // Async-signal-safe registry of additional MAP_JIT guest code arenas (e.g. the Tier-2 AotLoader
   // warm-boot arena) so traps/faults raised inside them are recognized as guest code exactly like
   // the Tier-1 A64CodeCache pool. Returns false if all registry slots are in use.
+  static constexpr std::size_t MaxGuestCodeArenas() noexcept { return 8U; }
   static bool RegisterGuestCodeArena(const void* base, std::size_t size) noexcept;
   static void UnregisterGuestCodeArena(const void* base) noexcept;
   [[nodiscard]] static bool IsRegisteredGuestCodePc(std::uintptr_t host_pc) noexcept;

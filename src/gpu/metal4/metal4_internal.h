@@ -59,7 +59,8 @@ struct Metal4Context::Impl {
   std::size_t guest_ram_size_bytes = 0U;
   void* guest_ram_cpu_ptr = nullptr;
 
-  // 16 MiB shared constant/index staging ring partitioned into max_frames_in_flight equal slices.
+  // Shared constant/index staging ring (default 64 MiB) partitioned into max_frames_in_flight
+  // equal slices.
   id<MTLBuffer> constant_ring_buffer = nil;
   std::uint8_t* constant_ring_cpu_base = nullptr;
   std::uint64_t constant_ring_gpu_base = 0U;
@@ -190,6 +191,10 @@ struct Metal4Context::Impl {
 [[nodiscard]] MTLStages ToMtlStages(GpuStage stages) noexcept;
 [[nodiscard]] MTL4VisibilityOptions ToMtl4Visibility(BarrierVisibility visibility) noexcept;
 void EmitBarrierOnEncoder(id<MTL4CommandEncoder> encoder, const BarrierRecord& record) noexcept;
+std::size_t EmitReadBarriersOnEncoder(id<MTL4CommandEncoder> encoder,
+                                      Metal4BarrierTracker* barrier_tracker, ResourceDomain domain,
+                                      GpuStage consumer_stage, bool aliased_read = false,
+                                      bool* out_requires_encoder_split = nullptr) noexcept;
 
 // Internal Obj-C++23 lookup for PipelineCache (pipeline_cache.mm).
 [[nodiscard]] id<MTLRenderPipelineState> LookupPipelineStateObject(

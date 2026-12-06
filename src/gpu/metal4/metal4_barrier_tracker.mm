@@ -109,6 +109,30 @@ void Metal4BarrierTracker::RecordWrite(ResourceDomain domain, GpuStage producer_
   }
 }
 
+bool Metal4BarrierTracker::NeedsRenderEncoderSplitForRead(ResourceDomain domain,
+                                                          GpuStage consumer_stage,
+                                                          bool aliased_read) const noexcept {
+  if (active_encoder_ != EncoderDomain::kRender || consumer_stage == GpuStage::kNone) {
+    return false;
+  }
+  const auto idx = static_cast<std::size_t>(domain);
+  if (idx >= domain_count) {
+    return false;
+  }
+  const DomainHazardState& state = domains_[idx];
+  const GpuStage valid_mask = ValidStagesForEncoder(EncoderDomain::kRender);
+  const GpuStage valid_after = ValidIntraPassAfterStagesForEncoder(EncoderDomain::kRender);
+  const GpuStage unsyncable_after = (state.encoder_dirty_stages & valid_mask) & ~valid_after;
+  if (unsyncable_after == GpuStage::kNone) {
+    return false;
+  }
+  const bool need_alias = state.encoder_aliased || aliased_read;
+  const GpuStage already_satisfied =
+      need_alias ? state.encoder_satisfied_alias_consumers : state.encoder_satisfied_consumers;
+  const GpuStage unsatisfied = (consumer_stage & valid_mask) & ~already_satisfied;
+  return unsatisfied != GpuStage::kNone;
+}
+
 BarrierRecord Metal4BarrierTracker::PlanReadBarrier(ResourceDomain domain, GpuStage consumer_stage,
                                                     bool aliased_read) noexcept {
   const auto idx = static_cast<std::size_t>(domain);
@@ -120,10 +144,13 @@ BarrierRecord Metal4BarrierTracker::PlanReadBarrier(ResourceDomain domain, GpuSt
   DomainHazardState& state = domains_[idx];
 
   // Priority 1: Intra-pass dependency (write happened earlier in the SAME encoder).
-  // Satisfying consumer_stage NEVER erases dirty state for other stages or later aliased reads.
+  // On MTL4RenderCommandEncoder, ONLY Vertex|Object|Mesh are valid in barrierAfterEncoderStages;
+  // Fragment/Tile writes can NEVER be satisfied via kIntraPass and require splitting the encoder.
   if (state.encoder_dirty_stages != GpuStage::kNone && active_encoder_ != EncoderDomain::kNone) {
     const GpuStage valid_mask = ValidStagesForEncoder(active_encoder_);
-    const GpuStage after = state.encoder_dirty_stages & valid_mask;
+    const GpuStage valid_after = ValidIntraPassAfterStagesForEncoder(active_encoder_);
+    const GpuStage after = state.encoder_dirty_stages & valid_after;
+    const GpuStage unsyncable_after = (state.encoder_dirty_stages & valid_mask) & ~valid_after;
     const GpuStage before = consumer_stage & valid_mask;
     const bool need_alias = state.encoder_aliased || aliased_read;
     const GpuStage already_satisfied =
@@ -132,9 +159,12 @@ BarrierRecord Metal4BarrierTracker::PlanReadBarrier(ResourceDomain domain, GpuSt
     if (after != GpuStage::kNone && unsatisfied != GpuStage::kNone) {
       const BarrierVisibility vis =
           need_alias ? BarrierVisibility::kDeviceAndAlias : BarrierVisibility::kDevice;
-      state.encoder_satisfied_consumers |= unsatisfied;
-      if (need_alias) {
-        state.encoder_satisfied_alias_consumers |= unsatisfied;
+      // Only mark satisfied when no unsynchronizable Fragment/Tile write remains in this encoder.
+      if (unsyncable_after == GpuStage::kNone) {
+        state.encoder_satisfied_consumers |= unsatisfied;
+        if (need_alias) {
+          state.encoder_satisfied_alias_consumers |= unsatisfied;
+        }
       }
       ++stats_.intrapass_barriers;
       RecordVisibilityStats(vis);
@@ -177,10 +207,14 @@ BarrierRecord Metal4BarrierTracker::PlanReadBarrier(ResourceDomain domain, GpuSt
   return BarrierRecord{};
 }
 
-std::size_t Metal4BarrierTracker::PlanReadBarriers(
-    ResourceDomain domain, GpuStage consumer_stage, bool aliased_read,
-    std::array<BarrierRecord, 2U>& out_records) noexcept {
+std::size_t Metal4BarrierTracker::PlanReadBarriers(ResourceDomain domain, GpuStage consumer_stage,
+                                                   bool aliased_read,
+                                                   std::array<BarrierRecord, 2U>& out_records,
+                                                   bool* out_requires_encoder_split) noexcept {
   out_records = {};
+  if (out_requires_encoder_split != nullptr) {
+    *out_requires_encoder_split = false;
+  }
   const auto idx = static_cast<std::size_t>(domain);
   if (idx >= domain_count || consumer_stage == GpuStage::kNone) {
     ++stats_.elided_barriers;
@@ -215,20 +249,30 @@ std::size_t Metal4BarrierTracker::PlanReadBarriers(
   }
 
   // Intra-pass barrier second (synchronizes writes from earlier draws/dispatches in THIS encoder).
+  // On MTL4RenderCommandEncoder, Fragment/Tile writes CANNOT be synchronized by kIntraPass; never
+  // mark them satisfied and signal *out_requires_encoder_split so caller splits for kConsumerQueue.
   if (state.encoder_dirty_stages != GpuStage::kNone && active_encoder_ != EncoderDomain::kNone) {
     const GpuStage valid_mask = ValidStagesForEncoder(active_encoder_);
-    const GpuStage after = state.encoder_dirty_stages & valid_mask;
+    const GpuStage valid_after = ValidIntraPassAfterStagesForEncoder(active_encoder_);
+    const GpuStage after = state.encoder_dirty_stages & valid_after;
+    const GpuStage unsyncable_after = (state.encoder_dirty_stages & valid_mask) & ~valid_after;
     const GpuStage before = consumer_stage & valid_mask;
     const bool need_alias = state.encoder_aliased || aliased_read;
     const GpuStage already_satisfied =
         need_alias ? state.encoder_satisfied_alias_consumers : state.encoder_satisfied_consumers;
     const GpuStage unsatisfied = before & ~already_satisfied;
+    if (unsyncable_after != GpuStage::kNone && unsatisfied != GpuStage::kNone &&
+        out_requires_encoder_split != nullptr) {
+      *out_requires_encoder_split = true;
+    }
     if (after != GpuStage::kNone && unsatisfied != GpuStage::kNone) {
       const BarrierVisibility vis =
           need_alias ? BarrierVisibility::kDeviceAndAlias : BarrierVisibility::kDevice;
-      state.encoder_satisfied_consumers |= unsatisfied;
-      if (need_alias) {
-        state.encoder_satisfied_alias_consumers |= unsatisfied;
+      if (unsyncable_after == GpuStage::kNone) {
+        state.encoder_satisfied_consumers |= unsatisfied;
+        if (need_alias) {
+          state.encoder_satisfied_alias_consumers |= unsatisfied;
+        }
       }
       ++stats_.intrapass_barriers;
       RecordVisibilityStats(vis);
@@ -293,7 +337,8 @@ BarrierRecord Metal4BarrierTracker::PlanExecutionBarrier(GpuStage after_stages,
   }
   if (intra_pass) {
     const GpuStage valid_mask = ValidStagesForEncoder(active_encoder_);
-    const GpuStage after = after_stages & valid_mask;
+    const GpuStage valid_after = ValidIntraPassAfterStagesForEncoder(active_encoder_);
+    const GpuStage after = after_stages & valid_after;
     const GpuStage before = before_stages & valid_mask;
     if (after == GpuStage::kNone || before == GpuStage::kNone) {
       ++stats_.elided_barriers;
@@ -397,6 +442,25 @@ void EmitBarrierOnEncoder(id<MTL4CommandEncoder> encoder, const BarrierRecord& r
     case BarrierKind::kNone:
       break;
   }
+}
+
+std::size_t EmitReadBarriersOnEncoder(id<MTL4CommandEncoder> encoder,
+                                      Metal4BarrierTracker* barrier_tracker, ResourceDomain domain,
+                                      GpuStage consumer_stage, bool aliased_read,
+                                      bool* out_requires_encoder_split) noexcept {
+  if (out_requires_encoder_split != nullptr) {
+    *out_requires_encoder_split = false;
+  }
+  if (encoder == nil || barrier_tracker == nullptr) {
+    return 0U;
+  }
+  std::array<BarrierRecord, 2U> records{};
+  const std::size_t count = barrier_tracker->PlanReadBarriers(domain, consumer_stage, aliased_read,
+                                                              records, out_requires_encoder_split);
+  for (std::size_t i = 0U; i < count; ++i) {
+    EmitBarrierOnEncoder(encoder, records[i]);
+  }
+  return count;
 }
 
 }  // namespace xello::gpu::metal4

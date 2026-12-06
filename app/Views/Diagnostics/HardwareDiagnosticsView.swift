@@ -140,7 +140,7 @@ struct HardwareDiagnosticsView: View {
             .monospacedDigit()
           }
           LabeledContent("ARM64 ISA Features") {
-            Text(isaSummary(for: capabilities.telemetry))
+            Text(Self.isaSummary(for: capabilities.telemetry))
               .font(DesignTokens.monoTelemetryFont)
           }
         }
@@ -151,7 +151,7 @@ struct HardwareDiagnosticsView: View {
     .accessibilityIdentifier(AccessibilityID.diagnosticsSheet)
   }
 
-  private func isaSummary(for telemetry: HostBridgeTelemetry) -> String {
+  nonisolated static func isaSummary(for telemetry: HostBridgeTelemetry) -> String {
     let flags: [(String, Bool)] = [
       ("LSE", telemetry.hasFeatLSE),
       ("LSE2", telemetry.hasFeatLSE2),
@@ -159,6 +159,7 @@ struct HardwareDiagnosticsView: View {
       ("FRINTTS", telemetry.hasFeatFRINTTS),
       ("AFP", telemetry.hasFeatAFP),
       ("CSSC", telemetry.hasFeatCSSC),
+      ("FEAT_RPRES", telemetry.hasFeatRPRES),
     ]
     let active = flags.filter(\.1).map(\.0)
     return active.isEmpty ? "None" : active.joined(separator: ", ")

@@ -15,7 +15,7 @@ struct AudioSettingsView: View {
         Toggle(
           "Force Stereo Downmix (5.1 → 2.0 via vDSP)",
           isOn: Binding(
-            get: { session.preferences.audioForceStereo },
+            get: { session.effectiveAudioForceStereo },
             set: { session.updateAudioForceStereo($0) }
           )
         )
@@ -24,7 +24,7 @@ struct AudioSettingsView: View {
         Toggle(
           "Mute Audio Output",
           isOn: Binding(
-            get: { session.preferences.audioMuted },
+            get: { session.effectiveAudioMuted },
             set: { session.updateAudioMuted($0) }
           )
         )

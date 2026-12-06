@@ -1561,4 +1561,85 @@ TEST_CASE("Sprint #11: 3D tiled 32-row storage alignment, packed mip offsets, an
   CHECK(s_10.FormatId() != s_7e3.FormatId());
 }
 
+TEST_CASE(
+    "Sprint #13 P0-GPU-05: Format-aware UnpackEdramClearColor across RB_COLOR_CLEAR + "
+    "RB_COLOR_CLEAR_HI",
+    "[gpu][common][edram][sprint13]") {
+  // 1. k_8_8_8_8
+  {
+    const auto c = UnpackEdramClearColor(ColorRenderTargetFormat::k_8_8_8_8, 0xFF804020U, 0U);
+    CHECK(c[0] == Catch::Approx(32.0F / 255.0F).margin(1e-5F));
+    CHECK(c[1] == Catch::Approx(64.0F / 255.0F).margin(1e-5F));
+    CHECK(c[2] == Catch::Approx(128.0F / 255.0F).margin(1e-5F));
+    CHECK(c[3] == Catch::Approx(1.0F).margin(1e-5F));
+  }
+
+  // 2. k_8_8_8_8_GAMMA (PWL gamma -> linear on RGB, linear alpha)
+  {
+    // PWL gamma 0.75 (~191/255) -> linear 0.5; gamma 0.25 (~64/255) -> linear ~0.0625.
+    const std::uint32_t raw = (191U << 0U) | (64U << 8U) | (255U << 16U) | (128U << 24U);
+    const auto c = UnpackEdramClearColor(ColorRenderTargetFormat::k_8_8_8_8_GAMMA, raw, 0U);
+    CHECK(c[0] == Catch::Approx(PwlGammaToLinear(191.0F / 255.0F)).margin(1e-5F));
+    CHECK(c[1] == Catch::Approx(PwlGammaToLinear(64.0F / 255.0F)).margin(1e-5F));
+    CHECK(c[2] == Catch::Approx(1.0F).margin(1e-5F));
+    CHECK(c[3] == Catch::Approx(128.0F / 255.0F).margin(1e-5F));
+  }
+
+  // 3. k_2_10_10_10_FLOAT (7e3 HDR) & k_2_10_10_10_FLOAT_AS_16_16_16_16
+  {
+    const std::uint32_t packed = Pack7e3Rgb10A2(Float4{4.0F, 0.5F, 16.0F, 1.0F});
+    const auto c1 = UnpackEdramClearColor(ColorRenderTargetFormat::k_2_10_10_10_FLOAT, packed, 0U);
+    const auto c2 = UnpackEdramClearColor(
+        ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16, packed, 0U);
+    CHECK(c1[0] == Catch::Approx(4.0F).margin(1e-4F));
+    CHECK(c1[1] == Catch::Approx(0.5F).margin(1e-4F));
+    CHECK(c1[2] == Catch::Approx(16.0F).margin(1e-4F));
+    CHECK(c1[3] == Catch::Approx(1.0F).margin(1e-4F));
+    CHECK(c1 == c2);
+  }
+
+  // 4. k_16_16_16_16_FLOAT (uses BOTH RB_COLOR_CLEAR and RB_COLOR_CLEAR_HI!)
+  {
+    // IEEE binary16: 1.5 = 0x3E00, -2.0 = 0xC000, 0.25 = 0x3400, 8.0 = 0x4800
+    const std::uint32_t lo = 0x3E00U | (0xC000U << 16U);
+    const std::uint32_t hi = 0x3400U | (0x4800U << 16U);
+    const auto c = UnpackEdramClearColor(ColorRenderTargetFormat::k_16_16_16_16_FLOAT, lo, hi);
+    CHECK(c[0] == Catch::Approx(1.5F).margin(1e-5F));
+    CHECK(c[1] == Catch::Approx(-2.0F).margin(1e-5F));
+    CHECK(c[2] == Catch::Approx(0.25F).margin(1e-5F));
+    CHECK(c[3] == Catch::Approx(8.0F).margin(1e-5F));
+  }
+
+  // 5. k_16_16_16_16 EXPAND [-32, +32] (uses BOTH lo and hi!)
+  {
+    const auto r = static_cast<std::uint16_t>(FloatToExpand16(16.0F));
+    const auto g = static_cast<std::uint16_t>(FloatToExpand16(-8.0F));
+    const auto b = static_cast<std::uint16_t>(FloatToExpand16(32.0F));
+    const auto a = static_cast<std::uint16_t>(FloatToExpand16(-32.0F));
+    const std::uint32_t lo = static_cast<std::uint32_t>(r) | (static_cast<std::uint32_t>(g) << 16U);
+    const std::uint32_t hi = static_cast<std::uint32_t>(b) | (static_cast<std::uint32_t>(a) << 16U);
+    const auto c = UnpackEdramClearColor(ColorRenderTargetFormat::k_16_16_16_16, lo, hi);
+    CHECK(c[0] == Catch::Approx(16.0F).margin(1e-2F));
+    CHECK(c[1] == Catch::Approx(-8.0F).margin(1e-2F));
+    CHECK(c[2] == Catch::Approx(32.0F).margin(1e-2F));
+    CHECK(c[3] == Catch::Approx(-32.0F).margin(1e-2F));
+  }
+
+  // 6. k_32_FLOAT & k_32_32_FLOAT
+  {
+    const std::uint32_t f1 = std::bit_cast<std::uint32_t>(123.5F);
+    const std::uint32_t f2 = std::bit_cast<std::uint32_t>(-42.25F);
+    const auto c32 = UnpackEdramClearColor(ColorRenderTargetFormat::k_32_FLOAT, f1, f2);
+    CHECK(c32[0] == Catch::Approx(123.5F));
+    CHECK(c32[1] == 0.0F);
+    CHECK(c32[3] == 1.0F);
+
+    const auto c3232 = UnpackEdramClearColor(ColorRenderTargetFormat::k_32_32_FLOAT, f1, f2);
+    CHECK(c3232[0] == Catch::Approx(123.5F));
+    CHECK(c3232[1] == Catch::Approx(-42.25F));
+    CHECK(c3232[2] == 0.0F);
+    CHECK(c3232[3] == 1.0F);
+  }
+}
+
 }  // namespace xello::gpu

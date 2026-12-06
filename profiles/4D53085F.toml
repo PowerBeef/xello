@@ -1,0 +1,30 @@
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Declarative baseline per-TitleID compatibility profile for Viva Pinata: Trouble in Paradise (Rare Engine).
+
+title_name = "Viva Pinata: Trouble in Paradise"
+title_id = "4D53085F"
+notes = """Rare Engine (Rare / Microsoft Game Studios):
+- Native 1280x720 2x MSAA framebuffer with ATI Xenos hardware tessellation (diggable garden terrain, ponds, and procedural fur shells lowered via Metal 4 Object+Mesh shaders) and 7e3 FP10 HDR daylight lighting.
+- Clean-room hardware-accurate baseline defaults (zero title-specific hacks)."""
+
+[engine]
+family = "Rare Engine"
+developer = "Rare"
+uses_memexport = true
+uses_tessellation = true
+uses_edram_aliasing = false
+uses_7e3_hdr = true
+
+[cvars.gpu]
+edram_mode = "auto"
+readback_mode = "auto"
+clear_memory_page_state = false
+
+[cvars.memory]
+protect_zero = true
+scribble_heap = false
+
+[cvars.apu]
+force_stereo = false

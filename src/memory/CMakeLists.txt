@@ -16,7 +16,7 @@ xello_add_library(xello-memory
     ${PROJECT_SOURCE_DIR}/include/xello/memory/memory.h
     ${PROJECT_SOURCE_DIR}/include/xello/memory/mmio.h
     ${PROJECT_SOURCE_DIR}/include/xello/memory/module_info.h
-  PUBLIC_DEPS
+  PRIVATE_DEPS
     xello::base
     tlsf::tlsf
 )

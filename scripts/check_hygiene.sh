@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # Fast (<2s), 100% offline, sandbox-safe deterministic hygiene gate for Xello.
-# Verifies all architectural, licensing, config, plist, documentation, and
-# read-only corpus invariants in a single command (exit 0 iff all 11 checks pass).
+# Verifies all architectural, licensing, config, plist, documentation, DAG, and
+# read-only corpus invariants in a single command (exit 0 iff all 12 checks pass).
 #
 # Usage:
 #   ./scripts/check_hygiene.sh
@@ -27,16 +27,17 @@ import urllib.parse
 from pathlib import Path
 
 repo_root = Path(sys.argv[1]).resolve()
+TOTAL_CHECKS = 12
 failures: list[str] = []
 
 
 def ok(num: int, label: str, detail: str = "") -> None:
     suffix = f" ({detail})" if detail else ""
-    print(f"[hygiene] PASS [{num:02d}/11] {label}{suffix}")
+    print(f"[hygiene] PASS [{num:02d}/{TOTAL_CHECKS:02d}] {label}{suffix}")
 
 
 def fail(num: int, label: str, details: list[str]) -> None:
-    print(f"[hygiene] FAIL [{num:02d}/11] {label}")
+    print(f"[hygiene] FAIL [{num:02d}/{TOTAL_CHECKS:02d}] {label}")
     for line in details[:25]:
         print(f"          - {line}")
     if len(details) > 25:
@@ -110,7 +111,7 @@ def walk_files(roots: list[str], exts: set[str] | None = None, names: set[str] |
 
 
 # ---------------------------------------------------------------------------
-# [01/11] AGENTS.md prompt-injection byte ceiling (<= 19,500 bytes)
+# [01/12] AGENTS.md prompt-injection byte ceiling (<= 19,500 bytes)
 # ---------------------------------------------------------------------------
 agents_path = repo_root / "AGENTS.md"
 max_agents_bytes = 19500
@@ -124,7 +125,7 @@ else:
         fail(1, "AGENTS.md prompt budget", [f"AGENTS.md is {size} bytes (ceiling {max_agents_bytes})"])
 
 # ---------------------------------------------------------------------------
-# [02/11] Zero stray control bytes (\x01..\x08) or rename artifacts
+# [02/12] Zero stray control bytes (\x01..\x08) or rename artifacts
 # ---------------------------------------------------------------------------
 ctrl_hits: list[str] = []
 scan_text_files = walk_files(
@@ -176,7 +177,7 @@ else:
     ok(2, "Zero control-byte / rename artifacts", f"{len(scan_text_files)} files clean")
 
 # ---------------------------------------------------------------------------
-# [03/11] Zero deprecated macOS 27 Metal/Plist APIs & zero swift-mlx
+# [03/12] Zero deprecated macOS 27 Metal/Plist APIs & zero swift-mlx
 # ---------------------------------------------------------------------------
 deprecated_tokens = [
     "MTLStorageModeManaged",
@@ -252,7 +253,7 @@ else:
     ok(3, "Zero deprecated macOS 27 APIs, swift-mlx, raw JIT W^X & anchor AddHandle", f"{len(code_files)} files clean")
 
 # ---------------------------------------------------------------------------
-# [04/11] Zero hardcoded /Users/ (code + docs) or games/SystemUpdate asset paths
+# [04/12] Zero hardcoded /Users/ (code + docs) or games/SystemUpdate asset paths
 # ---------------------------------------------------------------------------
 path_hits: list[str] = []
 user_path_scan_files = walk_files(
@@ -313,7 +314,7 @@ else:
     ok(4, "Zero hardcoded /Users/ or corpus paths", f"{len(user_path_scan_files)} files clean")
 
 # ---------------------------------------------------------------------------
-# [05/11] 100% SPDX BSD-3-Clause headers on all Xello source/script files
+# [05/12] 100% SPDX BSD-3-Clause headers on all Xello source/script files
 # ---------------------------------------------------------------------------
 spdx_missing: list[str] = []
 spdx_files = walk_files(
@@ -332,7 +333,7 @@ else:
     ok(5, "100% SPDX BSD-3-Clause headers", f"{len(spdx_files)}/{len(spdx_files)} files compliant")
 
 # ---------------------------------------------------------------------------
-# [06/11] Zero LGPL-2.1 symbols in libxello_core.a (when present)
+# [06/12] Zero LGPL-2.1 symbols in libxello_core.a (when present)
 # ---------------------------------------------------------------------------
 lgpl_hits: list[str] = []
 core_libs = sorted(repo_root.glob("build/macos-arm64-*/lib/libxello_core.a"))
@@ -352,7 +353,7 @@ else:
     ok(6, "Zero LGPL symbols in libxello_core.a", detail)
 
 # ---------------------------------------------------------------------------
-# [07/11] Plist & Entitlements contract (plutil -lint or plistlib + exact keys)
+# [07/12] Plist, Entitlements, Matrix & Reference Specs contract
 # ---------------------------------------------------------------------------
 plist_errors: list[str] = []
 plutil_bin = shutil.which("plutil")
@@ -440,6 +441,7 @@ else:
             valid_genres = {"shooter", "racer", "rpg", "action_adventure", "open_world", "fighter", "xbla"}
             title_id_re = re.compile(r"^[0-9A-F]{8}$")
             seen_ids: set[str] = set()
+            seen_aliases: set[str] = set()
             seen_names: set[str] = set()
             for idx, entry in enumerate(titles):
                 if not isinstance(entry, dict):
@@ -448,10 +450,22 @@ else:
                 tid = entry.get("title_id")
                 if not isinstance(tid, str) or not title_id_re.match(tid):
                     plist_errors.append(f"COMPATIBILITY_MATRIX titles[{idx}] invalid title_id={tid!r}")
-                elif tid in seen_ids:
+                elif tid in seen_ids or tid in seen_aliases:
                     plist_errors.append(f"COMPATIBILITY_MATRIX duplicate title_id '{tid}'")
                 else:
                     seen_ids.add(tid)
+                alias_ids = entry.get("alias_title_ids")
+                if alias_ids is not None:
+                    if not isinstance(alias_ids, list) or not alias_ids:
+                        plist_errors.append(f"COMPATIBILITY_MATRIX {tid}: alias_title_ids must be non-empty list[str]")
+                    else:
+                        for alias in alias_ids:
+                            if not isinstance(alias, str) or not title_id_re.match(alias):
+                                plist_errors.append(f"COMPATIBILITY_MATRIX {tid}: invalid alias_title_id={alias!r}")
+                            elif alias in seen_ids or alias in seen_aliases:
+                                plist_errors.append(f"COMPATIBILITY_MATRIX {tid}: duplicate alias_title_id '{alias}'")
+                            else:
+                                seen_aliases.add(alias)
                 tname = entry.get("name")
                 if not isinstance(tname, str) or not tname.strip():
                     plist_errors.append(f"COMPATIBILITY_MATRIX titles[{idx}] missing non-empty name")
@@ -477,6 +491,11 @@ else:
 
             for prof_fp in sorted((repo_root / "profiles").glob("*.toml")):
                 stem_tid = prof_fp.stem.upper()
+                if not title_id_re.match(stem_tid):
+                    plist_errors.append(
+                        f"profiles/{prof_fp.name}: filename stem '{stem_tid}' is not an 8-hex TitleID"
+                    )
+                    continue
                 try:
                     prof_tbl = tomllib.loads(prof_fp.read_text(encoding="utf-8"))
                 except Exception as exc:
@@ -487,18 +506,73 @@ else:
                     plist_errors.append(
                         f"profiles/{prof_fp.name}: title_id={decl_tid!r} does not match filename stem '{stem_tid}'"
                     )
-                if stem_tid not in seen_ids:
+
+            # Cross-check tests/playtest/reference_specs/*.reference.toml ⊆ COMPATIBILITY_MATRIX.toml & README sync.
+            ref_specs_dir = repo_root / "tests/playtest/reference_specs"
+            ref_spec_files = sorted(ref_specs_dir.glob("*.reference.toml")) if ref_specs_dir.is_dir() else []
+            ref_spec_ids: set[str] = set()
+            if not ref_spec_files:
+                plist_errors.append("tests/playtest/reference_specs: no *.reference.toml manifests found")
+            for spec_fp in ref_spec_files:
+                spec_tid = spec_fp.name[: -len(".reference.toml")].upper()
+                if not title_id_re.match(spec_tid):
                     plist_errors.append(
-                        f"profiles/{prof_fp.name}: bundled profile TitleID '{stem_tid}' missing from docs/COMPATIBILITY_MATRIX.toml"
+                        f"tests/playtest/reference_specs/{spec_fp.name}: filename stem '{spec_tid}' is not an 8-hex TitleID"
+                    )
+                    continue
+                ref_spec_ids.add(spec_tid)
+                try:
+                    spec_tbl = tomllib.loads(spec_fp.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    plist_errors.append(f"tests/playtest/reference_specs/{spec_fp.name}: parse error: {exc}")
+                    continue
+                title_tbl = spec_tbl.get("title")
+                decl_spec_tid = (
+                    str(title_tbl.get("title_id", "")).upper()
+                    if isinstance(title_tbl, dict)
+                    else str(spec_tbl.get("title_id", "")).upper()
+                )
+                if decl_spec_tid != spec_tid:
+                    plist_errors.append(
+                        f"tests/playtest/reference_specs/{spec_fp.name}: title_id={decl_spec_tid!r} != filename stem '{spec_tid}'"
+                    )
+                if spec_tid not in seen_ids:
+                    plist_errors.append(
+                        f"tests/playtest/reference_specs/{spec_fp.name}: TitleID '{spec_tid}' missing from docs/COMPATIBILITY_MATRIX.toml"
+                    )
+            ref_readme = ref_specs_dir / "README.md"
+            if ref_readme.is_file():
+                ref_readme_txt = ref_readme.read_text(encoding="utf-8", errors="replace")
+                m_cnt = re.search(r"\((\d+)\s+Active\s+Titles\)", ref_readme_txt)
+                if not m_cnt:
+                    plist_errors.append("tests/playtest/reference_specs/README.md: missing '(<N> Active Titles)' count heading")
+                elif int(m_cnt.group(1)) != len(ref_spec_files):
+                    plist_errors.append(
+                        f"tests/playtest/reference_specs/README.md claims {m_cnt.group(1)} Active Titles, "
+                        f"but found {len(ref_spec_files)} *.reference.toml files"
+                    )
+                readme_spec_ids = {
+                    m.group(1).upper()
+                    for m in re.finditer(r"\b([0-9A-Fa-f]{8})\.reference\.toml\b", ref_readme_txt)
+                }
+                missing_in_readme = sorted(ref_spec_ids - readme_spec_ids)
+                extra_in_readme = sorted(readme_spec_ids - ref_spec_ids)
+                if missing_in_readme:
+                    plist_errors.append(
+                        f"tests/playtest/reference_specs/README.md missing reference spec link(s): {', '.join(missing_in_readme)}"
+                    )
+                if extra_in_readme:
+                    plist_errors.append(
+                        f"tests/playtest/reference_specs/README.md lists non-existent reference spec(s): {', '.join(extra_in_readme)}"
                     )
 
 if plist_errors:
-    fail(7, "Plist, Entitlements & Compatibility Matrix contract", plist_errors)
+    fail(7, "Plist, Entitlements, Matrix & Reference Specs contract", plist_errors)
 else:
-    ok(7, "Plist, Entitlements & Compatibility Matrix contract", "3 plists + 50-title matrix & profiles verified")
+    ok(7, "Plist, Entitlements, Matrix & Reference Specs contract", f"3 plists + 50-title matrix + {len(ref_spec_files)} ref specs verified")
 
 # ---------------------------------------------------------------------------
-# [08/11] TOML manifests & config/profiles CVar parity
+# [08/12] TOML manifests & config/profiles CVar parity
 # ---------------------------------------------------------------------------
 toml_errors: list[str] = []
 toml_files = walk_files(["config", "profiles", "patches", "tests/playtest", "tests/hw_fixtures"], exts={".toml"})
@@ -608,7 +682,7 @@ else:
     ok(8, "TOML manifests & config/profiles CVar parity", f"{len(toml_files)} TOMLs valid, {len(default_keys)} config + {profile_cvar_total} profile keys synced ({len(registered_cvars)} live CVars)")
 
 # ---------------------------------------------------------------------------
-# [09/11] Markdown repo-relative & file:// links + heading anchors
+# [09/12] Markdown repo-relative & file:// links + heading anchors
 # ---------------------------------------------------------------------------
 link_errors: list[str] = []
 md_files = walk_files(
@@ -728,7 +802,7 @@ else:
     ok(9, "Markdown relative/file:// links, anchors & README prose", f"{total_links} links across {len(md_files)} docs verified")
 
 # ---------------------------------------------------------------------------
-# [10/11] Xcode .xcfilelist freshness (when build/xello_core_inputs.xcfilelist exists)
+# [10/12] Xcode .xcfilelist freshness (when build/xello_core_inputs.xcfilelist exists)
 # ---------------------------------------------------------------------------
 inputs_xcf = repo_root / "build/xello_core_inputs.xcfilelist"
 gen_script = repo_root / "scripts/gen_xcfilelists.sh"
@@ -743,7 +817,7 @@ else:
     ok(10, "Xcode .xcfilelist freshness", "no build/xello_core_inputs.xcfilelist yet (skipped)")
 
 # ---------------------------------------------------------------------------
-# [11/11] Git read-only corpus ignore & clean-tracking check
+# [11/12] Git read-only corpus ignore & clean-tracking check
 # ---------------------------------------------------------------------------
 git_errors: list[str] = []
 for corpus in ("games", "SystemUpdate", ".local-baselines"):
@@ -765,9 +839,138 @@ if git_errors:
 else:
     ok(11, "Git read-only corpus hygiene", "games/, SystemUpdate/, .local-baselines/ ignored & untracked")
 
+# ---------------------------------------------------------------------------
+# [12/12] 16-target #include DAG acyclicity & Apple-framework isolation
+# ---------------------------------------------------------------------------
+dag_errors: list[str] = []
+dag_modules = [
+    ("base", "include/xello/base", "src/base"),
+    ("memory", "include/xello/memory", "src/memory"),
+    ("cpu-hir", "include/xello/cpu/hir", "src/cpu/hir"),
+    ("cpu-ppc", "include/xello/cpu/ppc", "src/cpu/ppc"),
+    ("cpu-a64", "include/xello/cpu/a64", "src/cpu/a64"),
+    ("cpu-aot", "include/xello/cpu/aot", "src/cpu/aot"),
+    ("vfs", "include/xello/vfs", "src/vfs"),
+    ("gpu-common", "include/xello/gpu/common", "src/gpu/common"),
+    ("gpu-ucode", "include/xello/gpu/ucode", "src/gpu/ucode"),
+    ("gpu-metal4", "include/xello/gpu/metal4", "src/gpu/metal4"),
+    ("apu", "include/xello/apu", "src/apu"),
+    ("hid", "include/xello/hid", "src/hid"),
+    ("net", "include/xello/net", "src/net"),
+    ("kernel", "include/xello/kernel", "src/kernel"),
+    ("runtime", "include/xello/runtime", "src/runtime"),
+    ("bridge", "include/xello/bridge", "src/bridge"),
+]
+mod_rank = {name: idx for idx, (name, _, _) in enumerate(dag_modules)}
+apple_frameworks = {
+    "Metal", "MetalFX", "QuartzCore", "AudioToolbox", "CoreAudio", "Accelerate",
+    "GameController", "CoreHaptics", "Network", "AppKit", "Foundation",
+    "CoreGraphics", "CoreFoundation", "AVFoundation", "CoreMedia", "CoreVideo",
+    "UniformTypeIdentifiers", "Cocoa", "IOKit", "Security", "Carbon",
+}
+allowed_src_frameworks: dict[str, set[str]] = {
+    "apu": {"AudioToolbox", "CoreAudio", "Accelerate", "CoreFoundation"},
+    "gpu-metal4": {"Metal", "MetalFX", "QuartzCore", "CoreGraphics", "Foundation", "CoreFoundation"},
+    "hid": {"GameController", "CoreHaptics", "AppKit", "Foundation", "CoreFoundation"},
+    "net": {"Network", "Foundation", "CoreFoundation"},
+    "bridge": {"CoreFoundation"},
+}
+dag_inc_re = re.compile(
+    r'^\s*(?:#\s*(?:include|import)\s*[<"]([^>"]+)[>"]|@import\s+([A-Za-z0-9_]+))',
+    re.M,
+)
+
+
+def map_xello_include_to_module(inc: str) -> str | None:
+    if not inc.startswith("xello/"):
+        return None
+    rest = inc[len("xello/") :]
+    for prefix, target_mod in (
+        ("cpu/hir/", "cpu-hir"),
+        ("cpu/ppc/", "cpu-ppc"),
+        ("cpu/a64/", "cpu-a64"),
+        ("cpu/aot/", "cpu-aot"),
+        ("gpu/common/", "gpu-common"),
+        ("gpu/ucode/", "gpu-ucode"),
+        ("gpu/metal4/", "gpu-metal4"),
+    ):
+        if rest.startswith(prefix):
+            return target_mod
+    top = rest.split("/", 1)[0]
+    return top if top in mod_rank else None
+
+
+dag_edges: dict[str, set[str]] = {name: set() for name, _, _ in dag_modules}
+dag_files_checked = 0
+for mod_name, inc_dir, src_dir in dag_modules:
+    for is_header_tree, root_dir in ((True, inc_dir), (False, src_dir)):
+        for fp in walk_files([root_dir], exts={".h", ".hpp", ".c", ".cc", ".cpp", ".mm"}):
+            dag_files_checked += 1
+            rel = fp.relative_to(repo_root).as_posix()
+            stripped = strip_c_comments(fp.read_text(encoding="utf-8", errors="replace"))
+            for m in dag_inc_re.finditer(stripped):
+                inc = m.group(1) or m.group(2)
+                line_no = stripped[: m.start()].count("\n") + 1
+                target_mod = map_xello_include_to_module(inc)
+                if target_mod is not None and target_mod != mod_name:
+                    dag_edges[mod_name].add(target_mod)
+                    if mod_name == "cpu-hir" and target_mod != "base":
+                        dag_errors.append(
+                            f"{rel}:{line_no}: cpu-hir may depend ONLY on base (found '#include \"{inc}\"')"
+                        )
+                    elif mod_name == "kernel" and target_mod in ("gpu-metal4", "gpu-ucode"):
+                        dag_errors.append(
+                            f"{rel}:{line_no}: kernel must not depend on {target_mod} (use gpu-common IGraphicsSystem)"
+                        )
+                    elif mod_rank[target_mod] >= mod_rank[mod_name]:
+                        dag_errors.append(
+                            f"{rel}:{line_no}: topological DAG violation {mod_name} -> {target_mod} ('{inc}')"
+                        )
+                else:
+                    fw = inc.split("/", 1)[0]
+                    if fw in apple_frameworks:
+                        if is_header_tree:
+                            dag_errors.append(
+                                f"{rel}:{line_no}: Apple framework '{fw}' leaked into public header include/xello/"
+                            )
+                        else:
+                            allowed = allowed_src_frameworks.get(mod_name, set())
+                            if fw not in allowed:
+                                dag_errors.append(
+                                    f"{rel}:{line_no}: forbidden Apple framework '{fw}' included in module '{mod_name}'"
+                                )
+
+# Explicit DFS cycle verification over the 16-target include graph.
+color: dict[str, int] = {m: 0 for m in dag_edges}
+dfs_stack: list[str] = []
+
+
+def dfs_check(node: str) -> None:
+    color[node] = 1
+    dfs_stack.append(node)
+    for nxt in sorted(dag_edges[node]):
+        if color[nxt] == 1:
+            cyc = " -> ".join(dfs_stack[dfs_stack.index(nxt) :] + [nxt])
+            dag_errors.append(f"Cycle detected in 16-target #include graph: {cyc}")
+        elif color[nxt] == 0:
+            dfs_check(nxt)
+    dfs_stack.pop()
+    color[node] = 2
+
+
+for mod_name in sorted(dag_edges):
+    if color[mod_name] == 0:
+        dfs_check(mod_name)
+
+edge_count = sum(len(v) for v in dag_edges.values())
+if dag_errors:
+    fail(12, "16-target #include DAG acyclicity & Apple-framework isolation", dag_errors)
+else:
+    ok(12, "16-target #include DAG acyclicity & Apple-framework isolation", f"16 targets, {edge_count} acyclic edges across {dag_files_checked} files")
+
 if failures:
-    print(f"\n[hygiene] FAILED ({len(failures)}/11 checks failed: {', '.join(failures)})", file=sys.stderr)
+    print(f"\n[hygiene] FAILED ({len(failures)}/{TOTAL_CHECKS} checks failed: {', '.join(failures)})", file=sys.stderr)
     sys.exit(1)
 
-print("\n[hygiene] ALL 11 CHECKS PASSED.")
+print(f"\n[hygiene] ALL {TOTAL_CHECKS} CHECKS PASSED.")
 PYEOF

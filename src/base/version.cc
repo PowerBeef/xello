@@ -15,7 +15,7 @@ namespace xello::base {
 
 namespace {
 
-constexpr std::uint32_t total_module_count = 15U;
+constexpr std::uint32_t total_module_count = 16U;
 
 }  // namespace
 

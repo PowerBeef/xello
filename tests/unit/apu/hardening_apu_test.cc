@@ -210,10 +210,11 @@ TEST_CASE(
     "without OOB writes (CRIT-19)",
     "[apu][hardening]") {
   const AudioFrame frame = MakeConstantChannelFrame(0.6F, 0.2F, 0.0F, 0.4F, 0.0F, 0.0F);
+  constexpr float norm = VdspMixer::DownmixNormGain(0.0F);
   constexpr std::uint32_t out_frames = 64U;
   constexpr std::size_t canary_count = 32U;
 
-  // 1. Mono (1ch): exact (L + R) * 0.5 downmix, zero OOB past 1-ch buffer.
+  // 1. Mono (1ch): exact normalized (L + R) * 0.5 downmix, zero OOB past 1-ch buffer.
   {
     VdspMixer mixer;
     mixer.PushReservoirFrame(frame);
@@ -221,9 +222,9 @@ TEST_CASE(
     const MixerConfig cfg{.force_stereo = false, .output_channels = 1U};
     mixer.RenderFromReservoir(out.data(), out_frames, cfg, 1.0);
 
-    // Steady-state after 2-sample cubic Hermite warmup: (0.6 + 0.2) * 0.5 = 0.4F.
+    // Steady-state after 2-sample cubic Hermite warmup: (0.6 + 0.2) * 0.5 * norm.
     for (std::uint32_t i = 4U; i < out_frames; ++i) {
-      CHECK(out[i] == Catch::Approx(0.4F).margin(1e-4F));
+      CHECK(out[i] == Catch::Approx(0.4F * norm).margin(1e-4F));
     }
     for (std::size_t c = 0U; c < canary_count; ++c) {
       CHECK(out[out_frames + c] == guard_canary);
@@ -240,8 +241,8 @@ TEST_CASE(
     mixer.RenderFromReservoir(out.data(), out_frames, cfg, 1.0);
 
     for (std::uint32_t i = 4U; i < out_frames; ++i) {
-      CHECK(out[(i * ch_count) + 0U] == Catch::Approx(0.6F).margin(1e-4F));
-      CHECK(out[(i * ch_count) + 1U] == Catch::Approx(0.2F).margin(1e-4F));
+      CHECK(out[(i * ch_count) + 0U] == Catch::Approx(0.6F * norm).margin(1e-4F));
+      CHECK(out[(i * ch_count) + 1U] == Catch::Approx(0.2F * norm).margin(1e-4F));
       for (std::uint32_t ch = 2U; ch < ch_count; ++ch) {
         CHECK(out[(i * ch_count) + ch] == 0.0F);
       }
@@ -274,8 +275,8 @@ TEST_CASE(
     mixer_fs.RenderFromReservoir(out_fs.data(), out_frames,
                                  MixerConfig{.force_stereo = true, .output_channels = 6U}, 1.0);
     for (std::uint32_t i = 4U; i < out_frames; ++i) {
-      CHECK(out_fs[(i * 6U) + 0U] == Catch::Approx(0.6F).margin(1e-4F));
-      CHECK(out_fs[(i * 6U) + 1U] == Catch::Approx(0.2F).margin(1e-4F));
+      CHECK(out_fs[(i * 6U) + 0U] == Catch::Approx(0.6F * norm).margin(1e-4F));
+      CHECK(out_fs[(i * 6U) + 1U] == Catch::Approx(0.2F * norm).margin(1e-4F));
       for (std::uint32_t ch = 2U; ch < 6U; ++ch) {
         CHECK(out_fs[(i * 6U) + ch] == 0.0F);
       }
@@ -294,9 +295,10 @@ TEST_CASE(
     mixer.RenderFromReservoir(out.data(), out_frames,
                               MixerConfig{.force_stereo = force_stereo, .output_channels = 8U},
                               1.0);
+    const float expected_scale = force_stereo ? norm : 1.0F;
     for (std::uint32_t i = 4U; i < out_frames; ++i) {
-      CHECK(out[(i * 8U) + 0U] == Catch::Approx(0.6F).margin(1e-4F));
-      CHECK(out[(i * 8U) + 1U] == Catch::Approx(0.2F).margin(1e-4F));
+      CHECK(out[(i * 8U) + 0U] == Catch::Approx(0.6F * expected_scale).margin(1e-4F));
+      CHECK(out[(i * 8U) + 1U] == Catch::Approx(0.2F * expected_scale).margin(1e-4F));
       if (force_stereo) {
         for (std::uint32_t ch = 2U; ch < 8U; ++ch) {
           CHECK(out[(i * 8U) + ch] == 0.0F);
@@ -326,8 +328,8 @@ TEST_CASE(
     }
     CHECK_FALSE(driver.InvokeRenderCallbackForTest(plane_ptrs.data(), 5U, 1U, out_frames));
     for (std::uint32_t i = 4U; i < out_frames; ++i) {
-      CHECK(planes[0U][i] == Catch::Approx(0.6F).margin(1e-4F));
-      CHECK(planes[1U][i] == Catch::Approx(0.2F).margin(1e-4F));
+      CHECK(planes[0U][i] == Catch::Approx(0.6F * norm).margin(1e-4F));
+      CHECK(planes[1U][i] == Catch::Approx(0.2F * norm).margin(1e-4F));
       CHECK(planes[2U][i] == 0.0F);
       CHECK(planes[3U][i] == 0.0F);
       CHECK(planes[4U][i] == 0.0F);
@@ -917,4 +919,79 @@ TEST_CASE(
     CHECK(apu.ring_buffer().QueuedFrames() <= 4U);
     apu.Shutdown();
   }
+}
+
+TEST_CASE(
+    "Sprint13 [P1-APU-04]: XAudioBridge PumpThreadMain 25 ms HW stall fallback, hot-swap rebase, "
+    "and WorkgroupJoinToken lifecycle",
+    "[apu][hardening][sprint13]") {
+  Memory mem;
+  REQUIRE(mem.Initialize(MemoryConfig{.protect_zero = true}));
+
+  SpscAudioRingBuffer ring(4U);
+  AuhalDriver driver(&ring);
+  REQUIRE(driver.StartHeadless(AuhalDriverConfig{.force_stereo = true, .headless_only = true}));
+
+  // Simulate live hardware mode with a stalled DAC counter (frames_rendered == 0).
+  driver.ConfigureSimulatedHardwareForTest(/*live_hw_mode=*/true, /*initial_frames=*/0U);
+
+  XAudioBridge bridge;
+  REQUIRE(bridge.Initialize(&mem, &ring, &driver,
+                            XAudioBridgeConfig{
+                                .enable_pump_thread = true,
+                                .frame_interval_us = 5333U,
+                            }));
+
+  std::atomic<std::uint32_t> callbacks{0U};
+  std::uint32_t client_idx = 0xFFU;
+  REQUIRE(bridge.RegisterClient(
+      [&](std::uint32_t) { callbacks.fetch_add(1U, std::memory_order_acq_rel); }, 0x82001000U,
+      &client_idx));
+
+  // Even with frames_rendered stuck at 0, PumpThreadMain MUST time out after ~25 ms and fall back
+  // to steady_clock pacing so guest XAudio2 callbacks keep firing.
+  const auto stall_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
+  while (callbacks.load(std::memory_order_acquire) < 4U &&
+         std::chrono::steady_clock::now() < stall_deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  const std::uint32_t after_stall = callbacks.load(std::memory_order_acquire);
+  CHECK(after_stall >= 4U);
+
+  // Now simulate hardware hot-swap (device_epoch bump) & live counter advancing: PumpThreadMain
+  // MUST rebase next_hw_sample cleanly and continue pumping without stalling or bursting.
+  driver.BumpDeviceEpochForTest();
+  driver.AdvanceSimulatedFramesRenderedForTest(256U);
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  driver.AdvanceSimulatedFramesRenderedForTest(256U);
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  driver.AdvanceSimulatedFramesRenderedForTest(256U);
+  const auto resume_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+  while (callbacks.load(std::memory_order_acquire) < after_stall + 2U &&
+         std::chrono::steady_clock::now() < resume_deadline) {
+    driver.AdvanceSimulatedFramesRenderedForTest(256U);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  CHECK(callbacks.load(std::memory_order_acquire) >= after_stall + 2U);
+
+  // Verify WorkgroupJoinToken safe join/leave across Stop() if host has an audio workgroup.
+  bridge.Shutdown();
+  driver.Stop();
+
+  AuhalDriver live_drv(&ring);
+  if (live_drv.Start(AuhalDriverConfig{.force_stereo = true, .headless_only = false}) &&
+      live_drv.HasDeviceWorkgroup()) {
+    xello::apu::WorkgroupJoinToken tok{};
+    if (live_drv.JoinDeviceWorkgroup(&tok)) {
+      CHECK(tok.joined);
+      CHECK(tok.workgroup != nullptr);
+      // Stopping driver destroys driver's reference to device_workgroup_, while tok retains its
+      // own os_workgroup_t reference so LeaveDeviceWorkgroup leaves & releases cleanly!
+      live_drv.Stop();
+      live_drv.LeaveDeviceWorkgroup(&tok);
+      CHECK_FALSE(tok.joined);
+      CHECK(tok.workgroup == nullptr);
+    }
+  }
+  live_drv.Stop();
 }

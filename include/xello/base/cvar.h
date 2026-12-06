@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <concepts>
 #include <cstddef>
@@ -40,6 +41,8 @@ enum class CVarSource : std::uint8_t {
   kCli = 4,
   kRuntimeOverride = 5,
 };
+
+inline constexpr std::size_t cvar_source_count = 6U;
 
 using CVarValue = std::variant<bool, std::int64_t, std::uint64_t, double, std::string>;
 
@@ -137,6 +140,7 @@ struct CVarEntry {
   mutable std::mutex mutex;
   CVarValue value{false};
   CVarValue default_value{false};
+  std::array<std::optional<CVarValue>, cvar_source_count> layers{};
   std::atomic<std::uint8_t> source{static_cast<std::uint8_t>(CVarSource::kDefault)};
 
   // Lock-free relaxed mirrors for hot scalar reads.
@@ -148,8 +152,10 @@ struct CVarEntry {
   std::vector<CVarChangeCallback> callbacks;
 
   void SyncScalarCacheLocked() noexcept;
+  bool RecomputeEffectiveLocked();
   [[nodiscard]] CVarSnapshot SnapshotLocked() const;
   bool ApplyValue(const CVarValue& new_value, CVarSource new_source);
+  bool ClearLayer(CVarSource layer_source);
   void ResetToDefault();
 };
 
@@ -219,6 +225,8 @@ class CVar {
   [[nodiscard]] std::string_view Description() const noexcept {
     return entry_ ? std::string_view(entry_->description) : std::string_view{};
   }
+
+  bool ClearLayer(CVarSource source) { return entry_ ? entry_->ClearLayer(source) : false; }
 
   void ResetToDefault() {
     if (entry_) {
@@ -307,6 +315,15 @@ class CVarRegistry {
 
   CliParseResult ParseCommandLine(int argc, const char* const* argv);
   CliParseResult ParseCommandLine(std::span<const std::string_view> args);
+
+  // Clears `source` across every registered CVar entry (recomputing each entry's effective value
+  // and source from remaining lower layers and invoking change callbacks outside locks when the
+  // effective value changes) AND clears the corresponding pending map for late registrations.
+  // Returns the number of registered entries that had an active value in `source`.
+  std::size_t ClearLayer(CVarSource source);
+
+  // Clears `source` on a single entry (and removes any matching pending entry for `source`).
+  bool ClearEntryLayer(std::string_view full_name, CVarSource source);
 
   void ResetForTesting();
 

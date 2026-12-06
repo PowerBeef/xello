@@ -389,6 +389,9 @@ class SyntheticHapticEngineAdapter final : public IHapticEngineAdapter {
   }
 
   bool StartPlayer() override {
+    if (fail_next_start_player_.exchange(false, std::memory_order_acq_rel)) {
+      return false;
+    }
     std::scoped_lock lock(log_->mutex);
     ++log_->player_starts;
     return true;
@@ -426,10 +429,15 @@ class SyntheticHapticEngineAdapter final : public IHapticEngineAdapter {
     }
   }
 
+  void FailNextStartPlayer() noexcept {
+    fail_next_start_player_.store(true, std::memory_order_release);
+  }
+
  private:
   std::shared_ptr<SyntheticChannelLog> log_;
   std::function<void(bool permanent)> on_stopped_;
   std::function<void()> on_reset_;
+  std::atomic<bool> fail_next_start_player_{false};
   bool has_player_ = false;
 };
 
@@ -516,6 +524,8 @@ class HapticMotorChannel {
     }
     if (action.should_start_player) {
       if (!adapter_->StartPlayer()) {
+        std::scoped_lock lock(state_->mutex);
+        state_->fsm.MarkSendFailed();
         return;
       }
       std::scoped_lock lock(state_->mutex);
@@ -785,8 +795,6 @@ struct ControllerSlotMeta {
   std::shared_ptr<ControllerHapticsBundle> haptics;
 };
 
-constexpr std::size_t k_max_driver_keystrokes = 128U;
-
 }  // namespace
 
 struct GCInputDriver::Impl : public std::enable_shared_from_this<GCInputDriver::Impl> {
@@ -795,12 +803,12 @@ struct GCInputDriver::Impl : public std::enable_shared_from_this<GCInputDriver::
   std::atomic<bool> rumble_enabled{true};
 
   std::array<AtomicGamepadSlot, max_input_users> atomic_slots{};
+  std::array<AtomicGamepadSlot, max_input_users> raw_atomic_slots{};
 
   mutable std::mutex mutex;
   GCDriverConfig config{};
   KeystrokeRepeatConfig repeat_config{};
   std::array<ControllerSlotMeta, max_input_users> meta{};
-  std::deque<XInputKeystroke> keystroke_queue;
   GuideButtonCallback guide_callback;
   GuideSettingsChangedCallback guide_settings_callback;
   ControllerConnectionCallback connection_callback;
@@ -845,8 +853,20 @@ struct GCInputDriver::Impl : public std::enable_shared_from_this<GCInputDriver::
 
     const RawGamepadSample raw = ExtractRawSampleFromController(controller, kind);
     const XInputGamepad xinput = ConvertRawSampleToXInputGamepad(raw, mapping_copy);
+    GamepadMappingConfig raw_mapping = mapping_copy;
+    raw_mapping.left_deadzone = 0;
+    raw_mapping.right_deadzone = 0;
+    raw_mapping.trigger_threshold = 0U;
+    raw_mapping.deadzone_mode = DeadzoneMode::kNone;
+    raw_mapping.left_outer_deadzone = 0;
+    raw_mapping.right_outer_deadzone = 0;
+    raw_mapping.left_response_exponent = default_response_exponent;
+    raw_mapping.right_response_exponent = default_response_exponent;
+    raw_mapping.trigger_response_exponent = default_response_exponent;
+    const XInputGamepad raw_xinput = ConvertRawSampleToXInputGamepad(raw, raw_mapping);
     const std::uint64_t now_ns = xello::base::QueryHostUptimeNs();
 
+    (void)raw_atomic_slots[slot_index].Publish(raw_xinput, true, raw.guide_pressed, kind, now_ns);
     (void)atomic_slots[slot_index].Publish(xinput, true, raw.guide_pressed, kind, now_ns);
 
     std::array<XInputKeystroke, 24U> emitted{};
@@ -860,12 +880,6 @@ struct GCInputDriver::Impl : public std::enable_shared_from_this<GCInputDriver::
         emitted_count = slot_meta.keystroke_synth.ProcessGamepadState(
             static_cast<std::uint8_t>(slot_index), xinput, mapping_copy.trigger_threshold, now_ns,
             emitted.data(), emitted.size(), /*include_triggers_and_sticks=*/true);
-        for (std::size_t i = 0U; i < emitted_count; ++i) {
-          if (keystroke_queue.size() >= k_max_driver_keystrokes) {
-            keystroke_queue.pop_front();
-          }
-          keystroke_queue.push_back(emitted[i]);
-        }
 
         if (emitted_count > 0U && keystroke_callback) {
           ks_cb = keystroke_callback;
@@ -1126,9 +1140,6 @@ struct GCInputDriver::Impl : public std::enable_shared_from_this<GCInputDriver::
       slot_meta.last_vibration = XInputVibration{};
       slot_meta.last_guide_pressed = false;
       slot_meta.keystroke_synth.Reset();
-      std::erase_if(keystroke_queue, [slot_index](const XInputKeystroke& ks) noexcept {
-        return ks.user_index == static_cast<std::uint8_t>(slot_index);
-      });
       conn_cb = connection_callback;
     }
 
@@ -1151,7 +1162,9 @@ struct GCInputDriver::Impl : public std::enable_shared_from_this<GCInputDriver::
       }
     }
 
-    atomic_slots[slot_index].PublishDisconnected(xello::base::QueryHostUptimeNs());
+    const std::uint64_t disc_ts = xello::base::QueryHostUptimeNs();
+    raw_atomic_slots[slot_index].PublishDisconnected(disc_ts);
+    atomic_slots[slot_index].PublishDisconnected(disc_ts);
 
     XELLO_LOG_INFO(base::LogCategory::kHid, "Detached GameController slot {}: '{}'", slot_index,
                    prev_info.vendor_name);
@@ -1502,6 +1515,7 @@ void GCInputDriver::Shutdown() {
     for (std::uint32_t i = 0U; i < max_input_users; ++i) {
       (void)impl_->DetachControllerBySlot(i);
       impl_->atomic_slots[i].Reset();
+      impl_->raw_atomic_slots[i].Reset();
     }
 
     // Drain any in-flight blocks on handler and haptics queues before releasing them, skipping
@@ -1532,6 +1546,26 @@ InputResult GCInputDriver::GetState(std::uint32_t user_index, XInputState* out_s
 
   // Zero locks, zero Objective-C message sends: pure lock-free atomic snapshot read.
   const GamepadSlotSnapshot snap = impl_->atomic_slots[user_index].ReadSnapshot();
+  if (!snap.connected) {
+    return InputResult::kDeviceNotConnected;
+  }
+  *out_state = snap.state;
+  if (out_sample_timestamp_ns != nullptr) {
+    *out_sample_timestamp_ns = snap.timestamp_ns;
+  }
+  return InputResult::kSuccess;
+}
+
+InputResult GCInputDriver::GetRawState(std::uint32_t user_index, XInputState* out_state,
+                                       std::uint64_t* out_sample_timestamp_ns) const noexcept {
+  if (out_state == nullptr) {
+    return InputResult::kInvalidParameter;
+  }
+  if (user_index >= max_input_users) {
+    return InputResult::kDeviceNotConnected;
+  }
+
+  const GamepadSlotSnapshot snap = impl_->raw_atomic_slots[user_index].ReadSnapshot();
   if (!snap.connected) {
     return InputResult::kDeviceNotConnected;
   }
@@ -1820,42 +1854,6 @@ InputResult GCInputDriver::GetCapabilities(std::uint32_t user_index, std::uint32
   return InputResult::kSuccess;
 }
 
-InputResult GCInputDriver::PollKeystroke(std::uint32_t user_index, std::uint32_t flags,
-                                         XInputKeystroke* out_keystroke) {
-  if (out_keystroke == nullptr) {
-    return InputResult::kInvalidParameter;
-  }
-  if (flags != 0U && (flags & xinput_flag_gamepad) == 0U) {
-    return InputResult::kInvalidParameter;
-  }
-  if (user_index != user_index_any) {
-    if (user_index >= max_input_users || !IsControllerConnected(user_index)) {
-      return InputResult::kDeviceNotConnected;
-    }
-  } else if (ConnectedCount() == 0U) {
-    return InputResult::kDeviceNotConnected;
-  }
-
-  {
-    std::scoped_lock lock(impl_->mutex);
-    for (auto it = impl_->keystroke_queue.begin(); it != impl_->keystroke_queue.end(); ++it) {
-      const bool matches = (user_index == user_index_any)
-                               ? (it->user_index < max_input_users &&
-                                  impl_->atomic_slots[it->user_index].IsConnected())
-                               : (it->user_index == user_index);
-      if (matches) {
-        *out_keystroke = *it;
-        impl_->keystroke_queue.erase(it);
-        return InputResult::kSuccess;
-      }
-    }
-  }
-  if (PollRepeatKeystroke(user_index, xello::base::QueryHostUptimeNs(), out_keystroke)) {
-    return InputResult::kSuccess;
-  }
-  return InputResult::kEmpty;
-}
-
 bool GCInputDriver::PollRepeatKeystroke(std::uint32_t user_index, std::uint64_t now_ns,
                                         XInputKeystroke* out_keystroke) {
   if (out_keystroke == nullptr) {
@@ -1930,6 +1928,12 @@ GuideButtonSettingsResult GCInputDriver::QueryGuideButtonSettingDetailed() const
 }
 
 bool GCInputDriver::OpenGuideButtonSettings(std::string* out_error) const {
+  if (ConnectedCount() == 0U) {
+    if (out_error != nullptr) {
+      *out_error = "No game controller connected";
+    }
+    return false;
+  }
   @autoreleasepool {
     GCControllerHomeButtonSettingsManager* mgr = nil;
     {
@@ -2269,6 +2273,30 @@ bool GCInputDriver::TriggerSyntheticHapticsResetForTesting(std::uint32_t user_in
   if (auto* left =
           dynamic_cast<SyntheticHapticEngineAdapter*>(haptics_bundle->left_handle.adapter())) {
     left->SimulateReset(permanent_stop);
+    return true;
+  }
+  return false;
+}
+
+bool GCInputDriver::FailNextSyntheticStartPlayerForTesting(std::uint32_t user_index) {
+  if (user_index >= max_input_users) {
+    return false;
+  }
+  std::shared_ptr<ControllerHapticsBundle> haptics_bundle;
+  {
+    std::scoped_lock lock(impl_->mutex);
+    haptics_bundle = impl_->meta[user_index].haptics;
+  }
+  if (haptics_bundle == nullptr) {
+    return false;
+  }
+  std::scoped_lock haptics_lock(haptics_bundle->mutex);
+  if (haptics_bundle->torn_down) {
+    return false;
+  }
+  if (auto* left =
+          dynamic_cast<SyntheticHapticEngineAdapter*>(haptics_bundle->left_handle.adapter())) {
+    left->FailNextStartPlayer();
     return true;
   }
   return false;

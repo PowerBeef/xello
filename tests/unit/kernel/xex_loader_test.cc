@@ -8,6 +8,7 @@
 #include "xello/kernel/xex_module.h"
 #include "xello/memory/memory.h"
 #include "xello/vfs/host_path_device.h"
+#include "xello/vfs/overlay_device.h"
 #include "xello/vfs/virtual_file_system.h"
 
 #include <array>
@@ -1964,4 +1965,315 @@ TEST_CASE("XexLoader parses imagexex directory-relative IMAGE_EXPORT_DIRECTORY n
   CHECK(by_ord->name == "HostLoader_CreateInstance");
   CHECK(by_ord->guest_address == opts.base_address + 0x1040U);
   CHECK(mod.FindExportByName("DoesNotExist") == nullptr);
+}
+
+TEST_CASE("Sprint 13 [P1-LDR-01] & ModuleManager: XEX2 default.xexp delta patch & !is_loaded guard",
+          "[kernel][xex][delta][sprint13]") {
+  struct LzxBitWriter {
+    std::vector<std::byte> out;
+    std::uint16_t cur_word = 0U;
+    int bits_used = 0;
+
+    void WriteBits(std::uint32_t value, int count) {
+      for (int i = count - 1; i >= 0; --i) {
+        cur_word = static_cast<std::uint16_t>((cur_word << 1U) | ((value >> i) & 1U));
+        ++bits_used;
+        if (bits_used == 16) {
+          out.push_back(static_cast<std::byte>(cur_word & 0xFFU));
+          out.push_back(static_cast<std::byte>((cur_word >> 8U) & 0xFFU));
+          cur_word = 0U;
+          bits_used = 0;
+        }
+      }
+    }
+
+    void FlushWordForUncompressed() {
+      if (bits_used == 0) {
+        WriteBits(0U, 16);
+      } else {
+        WriteBits(0U, 16 - bits_used);
+      }
+    }
+
+    void WriteRawByte(std::byte b) { out.push_back(b); }
+    void WriteRawLe32(std::uint32_t v) {
+      out.push_back(static_cast<std::byte>(v & 0xFFU));
+      out.push_back(static_cast<std::byte>((v >> 8U) & 0xFFU));
+      out.push_back(static_cast<std::byte>((v >> 16U) & 0xFFU));
+      out.push_back(static_cast<std::byte>((v >> 24U) & 0xFFU));
+    }
+    void FlushTail() {
+      if (bits_used > 0) {
+        WriteBits(0U, 16 - bits_used);
+      }
+      WriteBits(0U, 16);
+    }
+  };
+
+  const auto encode_lzx_delta_splice = [](std::span<const std::byte> ref_pe,
+                                          std::uint32_t patch_offset,
+                                          std::uint32_t patched_be_word) -> std::vector<std::byte> {
+    REQUIRE(ref_pe.size() <= 32768U);
+    REQUIRE(patch_offset >= 2U);
+    REQUIRE((patch_offset & 1U) == 0U);
+    REQUIRE(patch_offset + 4U <= ref_pe.size());
+    REQUIRE(((ref_pe.size() - (patch_offset + 4U)) & 1U) == 0U);
+
+    LzxBitWriter bw;
+    bw.WriteBits(0U, 16);
+    bw.WriteBits(0U, 1);
+
+    const auto emit_uncompressed = [&](std::span<const std::byte> raw, std::uint32_t r0) {
+      bw.WriteBits(3U, 3);
+      bw.WriteBits(static_cast<std::uint32_t>(raw.size()), 24);
+      bw.FlushWordForUncompressed();
+      bw.WriteRawLe32(r0);
+      bw.WriteRawLe32(1U);
+      bw.WriteRawLe32(1U);
+      for (const std::byte b : raw) {
+        bw.WriteRawByte(b);
+      }
+      if ((raw.size() & 1U) != 0U) {
+        bw.WriteRawByte(std::byte{0});
+      }
+    };
+
+    const auto emit_all_zero_tree = [&](int sym_count) {
+      for (int s = 0; s < 20; ++s) {
+        bw.WriteBits((s == 0 || s == 18) ? 1U : 0U, 4);
+      }
+      int rem = sym_count;
+      while (rem >= 20) {
+        const int run = std::min(rem, 51);
+        bw.WriteBits(1U, 1);
+        bw.WriteBits(static_cast<std::uint32_t>(run - 20), 5);
+        rem -= run;
+      }
+      while (rem > 0) {
+        bw.WriteBits(0U, 1);
+        --rem;
+      }
+    };
+
+    const auto emit_r0_copy_block = [&](std::uint32_t copy_len, bool first_verbatim) {
+      bw.WriteBits(1U, 3);
+      bw.WriteBits(copy_len, 24);
+      emit_all_zero_tree(256);
+      if (first_verbatim) {
+        for (int s = 0; s < 20; ++s) {
+          const std::uint32_t len = (s == 0 || s == 16 || s == 17 || s == 18) ? 2U : 0U;
+          bw.WriteBits(len, 4);
+        }
+        bw.WriteBits(1U, 2);  // sym 256: 0 -> 1
+        bw.WriteBits(2U, 2);  // sym 17: 5 zeros (257..261)
+        bw.WriteBits(1U, 4);
+        bw.WriteBits(1U, 2);  // sym 262: 0 -> 1
+        int rem = 272 - 7;
+        while (rem >= 20) {
+          const int run = std::min(rem, 51);
+          bw.WriteBits(3U, 2);
+          bw.WriteBits(static_cast<std::uint32_t>(run - 20), 5);
+          rem -= run;
+        }
+        while (rem > 0) {
+          bw.WriteBits(0U, 2);
+          --rem;
+        }
+      } else {
+        // Keep existing MAINTREE[256]=1 and MAINTREE[262]=1 via delta=0 (sym 0) while zeroing rest.
+        for (int s = 0; s < 20; ++s) {
+          const std::uint32_t len = (s == 0 || s == 16 || s == 17 || s == 18) ? 2U : 0U;
+          bw.WriteBits(len, 4);
+        }
+        bw.WriteBits(0U, 2);  // sym 256: delta 0 -> keeps 1
+        bw.WriteBits(2U, 2);  // sym 17: 5 zeros (257..261)
+        bw.WriteBits(1U, 4);
+        bw.WriteBits(0U, 2);  // sym 262: delta 0 -> keeps 1
+        int rem = 272 - 7;
+        while (rem >= 20) {
+          const int run = std::min(rem, 51);
+          bw.WriteBits(3U, 2);
+          bw.WriteBits(static_cast<std::uint32_t>(run - 20), 5);
+          rem -= run;
+        }
+        while (rem > 0) {
+          bw.WriteBits(0U, 2);
+          --rem;
+        }
+      }
+      emit_all_zero_tree(249);
+
+      std::uint32_t rem = copy_len;
+      while (rem >= 8U) {
+        bw.WriteBits(1U, 1);
+        rem -= 8U;
+      }
+      while (rem >= 2U) {
+        bw.WriteBits(0U, 1);
+        rem -= 2U;
+      }
+    };
+
+    emit_uncompressed(ref_pe.subspan(0U, 2U), static_cast<std::uint32_t>(ref_pe.size()));
+    emit_r0_copy_block(patch_offset - 2U, /*first_verbatim=*/true);
+    std::array<std::byte, 4> patch_bytes{};
+    StoreBigEndian<std::uint32_t>(patch_bytes.data(), patched_be_word);
+    emit_uncompressed(patch_bytes, static_cast<std::uint32_t>(ref_pe.size()));
+    emit_r0_copy_block(static_cast<std::uint32_t>(ref_pe.size()) - (patch_offset + 4U),
+                       /*first_verbatim=*/false);
+    bw.FlushTail();
+    return bw.out;
+  };
+
+  SyntheticXexOptions base_opts{};
+  base_opts.base_address = 0x82000000U;
+  base_opts.image_size = 0x6000U;
+  base_opts.encryption = Xex2EncryptionType::kNotEncrypted;
+  base_opts.compression = Xex2CompressionType::kNone;
+  auto base_built = BuildSyntheticXex2(base_opts);
+
+  constexpr std::uint32_t k_patched_insn = 0x38601337U;
+  const std::vector<std::byte> delta_stream =
+      encode_lzx_delta_splice(base_built.expected_pe_image, 0x1000U, k_patched_insn);
+  REQUIRE(delta_stream.size() < 1024U);
+  {
+    std::vector<std::byte> out_img;
+    std::string err;
+    REQUIRE(DecompressXexLzxDelta(delta_stream, base_built.expected_pe_image, 0x20000U, 0x6000U,
+                                  &out_img, &err) == XexLoadStatus::kSuccess);
+    REQUIRE(out_img.size() == 0x6000U);
+    CHECK(xello::base::LoadBigEndian<std::uint32_t>(out_img.data() + 0x1000U) == k_patched_insn);
+    CHECK(std::memcmp(out_img.data(), base_built.expected_pe_image.data(), 0x1000U) == 0);
+    CHECK(std::memcmp(out_img.data() + 0x1004U, base_built.expected_pe_image.data() + 0x1004U,
+                      0x6000U - 0x1004U) == 0);
+  }
+
+  const auto base_pe_off =
+      xello::base::LoadBigEndian<std::uint32_t>(base_built.xex_bytes.data() + 0x08U);
+  Xex2ParsedHeaders base_hdrs{};
+  REQUIRE(ParseXex2Headers(base_built.xex_bytes, &base_hdrs) == XexLoadStatus::kSuccess);
+  std::uint32_t exec_info_off = 0U;
+  for (const auto& opt : base_hdrs.opt_headers) {
+    if (opt.key == static_cast<std::uint32_t>(Xex2OptHeaderKey::kExecutionInfo)) {
+      exec_info_off = opt.value;
+      break;
+    }
+  }
+  REQUIRE(exec_info_off != 0U);
+  constexpr std::uint32_t k_patched_version = (2U << 28U) | (500U << 8U) | 1U;
+
+  std::vector<std::byte> hdr_patch_chunks(12U + 4U + 12U, std::byte{0});
+  StoreBigEndian<std::uint32_t>(hdr_patch_chunks.data() + 0U, exec_info_off + 4U);
+  StoreBigEndian<std::uint32_t>(hdr_patch_chunks.data() + 4U, exec_info_off + 4U);
+  StoreBigEndian<std::uint16_t>(hdr_patch_chunks.data() + 8U, 0U);
+  StoreBigEndian<std::uint16_t>(hdr_patch_chunks.data() + 10U, 4U);
+  StoreBigEndian<std::uint32_t>(hdr_patch_chunks.data() + 12U, k_patched_version);
+
+  constexpr std::uint32_t k_xexp_pe_off = 0x400U;
+  constexpr std::uint32_t k_xexp_sec_off = 0x180U;
+  constexpr std::uint32_t k_xexp_fmt_off = 0x050U;
+  constexpr std::uint32_t k_xexp_delta_off = 0x080U;
+  std::vector<std::byte> xexp(k_xexp_pe_off + delta_stream.size(), std::byte{0});
+  xexp[0] = std::byte{'X'};
+  xexp[1] = std::byte{'E'};
+  xexp[2] = std::byte{'X'};
+  xexp[3] = std::byte{'2'};
+  StoreBigEndian<std::uint32_t>(
+      xexp.data() + 0x04U,
+      static_cast<std::uint32_t>(Xex2ModuleFlags::kTitle | Xex2ModuleFlags::kDeltaPatch));
+  StoreBigEndian<std::uint32_t>(xexp.data() + 0x08U, k_xexp_pe_off);
+  StoreBigEndian<std::uint32_t>(xexp.data() + 0x10U, k_xexp_sec_off);
+  StoreBigEndian<std::uint32_t>(xexp.data() + 0x14U, 2U);
+  StoreBigEndian<std::uint32_t>(xexp.data() + 0x18U,
+                                static_cast<std::uint32_t>(Xex2OptHeaderKey::kBaseFileFormat));
+  StoreBigEndian<std::uint32_t>(xexp.data() + 0x1CU, k_xexp_fmt_off);
+  StoreBigEndian<std::uint32_t>(
+      xexp.data() + 0x20U, static_cast<std::uint32_t>(Xex2OptHeaderKey::kDeltaPatchDescriptor));
+  StoreBigEndian<std::uint32_t>(xexp.data() + 0x24U, k_xexp_delta_off);
+  StoreBigEndian<std::uint32_t>(xexp.data() + k_xexp_fmt_off + 0U,
+                                8U + sizeof(Xex2RawNormalCompressionInfo));
+  StoreBigEndian<std::uint16_t>(xexp.data() + k_xexp_fmt_off + 4U, 0U);
+  StoreBigEndian<std::uint16_t>(xexp.data() + k_xexp_fmt_off + 6U,
+                                static_cast<std::uint16_t>(Xex2CompressionType::kDeltaCompression));
+  StoreBigEndian<std::uint32_t>(xexp.data() + k_xexp_fmt_off + 8U, 0x20000U);
+  StoreBigEndian<std::uint32_t>(xexp.data() + k_xexp_fmt_off + 12U, 0U);
+  const auto desc_total_size =
+      static_cast<std::uint32_t>(sizeof(Xex2RawDeltaPatchDescriptor) + hdr_patch_chunks.size());
+  StoreBigEndian<std::uint32_t>(xexp.data() + k_xexp_delta_off + 0x00U, desc_total_size);
+  StoreBigEndian<std::uint32_t>(xexp.data() + k_xexp_delta_off + 0x04U, k_patched_version);
+  StoreBigEndian<std::uint32_t>(xexp.data() + k_xexp_delta_off + 0x08U,
+                                base_hdrs.execution_info->version.raw);
+  StoreBigEndian<std::uint32_t>(xexp.data() + k_xexp_delta_off + 0x30U, base_pe_off);
+  StoreBigEndian<std::uint32_t>(xexp.data() + k_xexp_delta_off + 0x34U, 0U);
+  StoreBigEndian<std::uint32_t>(xexp.data() + k_xexp_delta_off + 0x38U, base_pe_off);
+  StoreBigEndian<std::uint32_t>(xexp.data() + k_xexp_delta_off + 0x3CU, 0U);
+  StoreBigEndian<std::uint32_t>(xexp.data() + k_xexp_delta_off + 0x40U, 0U);
+  StoreBigEndian<std::uint32_t>(xexp.data() + k_xexp_delta_off + 0x44U, 0x6000U);
+  StoreBigEndian<std::uint32_t>(xexp.data() + k_xexp_delta_off + 0x48U, 0U);
+  std::memcpy(xexp.data() + k_xexp_delta_off + sizeof(Xex2RawDeltaPatchDescriptor),
+              hdr_patch_chunks.data(), hdr_patch_chunks.size());
+  StoreBigEndian<std::uint32_t>(xexp.data() + k_xexp_sec_off + 0x00U, 0x184U);
+  StoreBigEndian<std::uint32_t>(xexp.data() + k_xexp_sec_off + 0x04U, 0x6000U);
+  std::memcpy(xexp.data() + k_xexp_pe_off, delta_stream.data(), delta_stream.size());
+
+  const fs::path tmp_root =
+      fs::temp_directory_path() / ("xello_xexp_test_" + std::to_string(std::rand()));
+  const fs::path disc_dir = tmp_root / "disc";
+  const fs::path tu_dir = tmp_root / "tu";
+  fs::create_directories(disc_dir);
+  fs::create_directories(tu_dir);
+  {
+    std::ofstream f_base(disc_dir / "default.xex", std::ios::binary);
+    f_base.write(reinterpret_cast<const char*>(base_built.xex_bytes.data()),
+                 static_cast<std::streamsize>(base_built.xex_bytes.size()));
+    std::ofstream f_tu(tu_dir / "default.xexp", std::ios::binary);
+    f_tu.write(reinterpret_cast<const char*>(xexp.data()),
+               static_cast<std::streamsize>(xexp.size()));
+  }
+
+  auto disc_dev = std::make_shared<xello::vfs::HostPathDevice>("disc:", disc_dir, /*ro=*/true);
+  auto tu_dev = std::make_shared<xello::vfs::HostPathDevice>("tu:", tu_dir, /*ro=*/true);
+  REQUIRE(disc_dev->Mount() == xello::vfs::VfsStatus::kSuccess);
+  REQUIRE(tu_dev->Mount() == xello::vfs::VfsStatus::kSuccess);
+
+  xello::vfs::VirtualFileSystem vfs;
+  auto overlay = std::make_unique<xello::vfs::OverlayDevice>(
+      R"(\Device\Game)", std::vector<std::shared_ptr<xello::vfs::VfsDevice>>{tu_dev, disc_dev});
+  REQUIRE(vfs.MountDevice(R"(\Device\Game)", std::move(overlay)) ==
+          xello::vfs::VfsStatus::kSuccess);
+  vfs.RegisterSymbolicLink("game:", R"(\Device\Game)");
+
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+  XexModule patched_mod;
+  const XexLoadResult patch_res =
+      patched_mod.LoadFromVfs(R"(game:\default.xex)", vfs, &mem, XexKeyRing{});
+  INFO(patch_res.error_detail);
+  REQUIRE(patch_res.ok());
+  REQUIRE(patched_mod.is_loaded());
+  REQUIRE(patched_mod.headers().execution_info.has_value());
+  CHECK(patched_mod.headers().execution_info->version.raw == k_patched_version);
+  CHECK(mem.Read<std::uint32_t>(0x82001000U) == k_patched_insn);
+  patched_mod.Unload(mem);
+
+  SyntheticXexOptions enc_opts{};
+  enc_opts.encryption = Xex2EncryptionType::kNormalEncrypted;
+  enc_opts.compression = Xex2CompressionType::kNone;
+  enc_opts.master_key = XexKeyRing::kDefaultRetailKey;
+  auto enc_built = BuildSyntheticXex2(enc_opts);
+
+  ExportResolver resolver;
+  ModuleManager mgr(&mem, &resolver);
+  XexLoadResult fail_res{};
+  XexModule* rejected = mgr.LoadModuleFromBuffer("locked.xex", enc_built.xex_bytes,
+                                                 XexKeyRing::WithoutRetailKey(), &fail_res);
+  CHECK(rejected == nullptr);
+  CHECK(fail_res.headers_parsed);
+  CHECK_FALSE(fail_res.image_loaded);
+  CHECK(mgr.FindModule("locked.xex") == nullptr);
+  CHECK(mgr.SnapshotModules().empty());
+
+  mem.Shutdown();
+  std::error_code ec;
+  fs::remove_all(tmp_root, ec);
 }

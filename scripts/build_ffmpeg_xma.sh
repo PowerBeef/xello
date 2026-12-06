@@ -41,7 +41,7 @@ case "${PRESET_LOWER}" in
     ;;
   profile|relwithdebinfo|macos-arm64-profile)
     PRESET="macos-arm64-profile"
-    OPT_CFLAGS="-O2 -g -fno-omit-frame-pointer -DXELLO_PROFILE=1"
+    OPT_CFLAGS="-O2 -g -fno-omit-frame-pointer -DNDEBUG -DXELLO_PROFILE=1"
     ;;
   release|macos-arm64-release)
     PRESET="macos-arm64-release"
@@ -80,10 +80,11 @@ fi
 export CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-/tmp/clang-module-cache}"
 mkdir -p "${CLANG_MODULE_CACHE_PATH}" "${BUILD_DIR}" "${STAGED_INCLUDE_DIR}" "${OUT_DYLIB_DIR}" "${OUTPUT_LIB_DIR}"
 
-# Compute deterministic stamp from submodule HEAD + script contents + preset + SDK path.
+# Compute deterministic stamp from submodule HEAD + uncommitted diff + script contents + preset + SDK path.
 FFMPEG_HEAD="$(git -C "${FFMPEG_SRC}" rev-parse HEAD 2>/dev/null || echo unknown)"
+FFMPEG_DIRTY="$(git -C "${FFMPEG_SRC}" diff -- configure libavcodec libavutil 2>/dev/null | /usr/bin/shasum -a 256 | awk '{print $1}')"
 SCRIPT_HASH="$(/usr/bin/shasum -a 256 "${BASH_SOURCE[0]}" | awk '{print $1}')"
-EXPECTED_STAMP="v1|${PRESET}|${FFMPEG_HEAD}|${SCRIPT_HASH}|${SDKROOT}"
+EXPECTED_STAMP="v2|${PRESET}|${FFMPEG_HEAD}|${FFMPEG_DIRTY}|${SCRIPT_HASH}|${SDKROOT}"
 
 sync_outputs_to_lib_dir() {
   local name src dst
@@ -96,17 +97,51 @@ sync_outputs_to_lib_dir() {
   done
 }
 
+is_stamp_current() {
+  [[ -f "${STAMP_FILE}" \
+     && -f "${OUT_DYLIB_DIR}/libavutil.dylib" \
+     && -f "${OUT_DYLIB_DIR}/libavcodec.dylib" \
+     && -f "${STAGED_INCLUDE_DIR}/libavcodec/avcodec.h" \
+     && -f "${STAGED_INCLUDE_DIR}/libavutil/avconfig.h" ]] || return 1
+  local current_stamp
+  current_stamp="$(cat "${STAMP_FILE}" 2>/dev/null || true)"
+  [[ "${current_stamp}" == "${EXPECTED_STAMP}" ]]
+}
+
 # Fast idempotent no-op path.
-if [[ -f "${STAMP_FILE}" \
-   && -f "${OUT_DYLIB_DIR}/libavutil.dylib" \
-   && -f "${OUT_DYLIB_DIR}/libavcodec.dylib" \
-   && -f "${STAGED_INCLUDE_DIR}/libavcodec/avcodec.h" \
-   && -f "${STAGED_INCLUDE_DIR}/libavutil/avconfig.h" ]]; then
-  CURRENT_STAMP="$(cat "${STAMP_FILE}")"
-  if [[ "${CURRENT_STAMP}" == "${EXPECTED_STAMP}" ]]; then
-    sync_outputs_to_lib_dir
-    exit 0
+if is_stamp_current; then
+  sync_outputs_to_lib_dir
+  exit 0
+fi
+
+# Serialize concurrent out-of-tree rebuilds targeting the same preset directory.
+LOCK_DIR="${BUILD_DIR}.lock"
+LOCK_HELD=0
+release_lock() {
+  if [[ "${LOCK_HELD}" -eq 1 ]]; then
+    rm -rf "${LOCK_DIR}"
+    LOCK_HELD=0
   fi
+}
+trap release_lock EXIT
+
+while ! mkdir "${LOCK_DIR}" 2>/dev/null; do
+  if [[ -f "${LOCK_DIR}/pid" ]]; then
+    LOCK_PID="$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)"
+    if [[ -n "${LOCK_PID}" ]] && ! kill -0 "${LOCK_PID}" 2>/dev/null; then
+      rm -rf "${LOCK_DIR}"
+      continue
+    fi
+  fi
+  sleep 0.2
+done
+LOCK_HELD=1
+printf '%s\n' "$$" > "${LOCK_DIR}/pid"
+
+# Re-check after acquiring lock in case another process just completed this exact build.
+if is_stamp_current; then
+  sync_outputs_to_lib_dir
+  exit 0
 fi
 
 # Maintain a relative symlink `src -> ../../../third_party/ffmpeg-xma` inside
@@ -132,7 +167,7 @@ echo "[build_ffmpeg_xma] Configuring minimal LGPL-2.1 XMA1/XMA2/WMAPro FFmpeg ($
     --strip="${STRIP}" \
     --sysroot="${SDKROOT}" \
     --extra-cflags="-arch arm64 -mmacosx-version-min=27.0 ${OPT_CFLAGS}" \
-    --extra-ldflags="-arch arm64 -mmacosx-version-min=27.0 -Wl,-headerpad_max_install_names" \
+    --extra-ldflags="-arch arm64 -mmacosx-version-min=27.0 -Wl,-headerpad_max_install_names -Wl,-dead_strip_dylibs" \
     --install-name-dir=@rpath \
     --enable-shared \
     --disable-static \
@@ -148,6 +183,9 @@ echo "[build_ffmpeg_xma] Configuring minimal LGPL-2.1 XMA1/XMA2/WMAPro FFmpeg ($
     --disable-swscale \
     --disable-swresample \
     --disable-network \
+    --disable-videotoolbox \
+    --disable-audiotoolbox \
+    --disable-coreimage \
     --disable-autodetect
 )
 
@@ -216,14 +254,13 @@ BAD_DEPS="$(/usr/bin/otool -L "${AVUTIL_OUT}" "${AVCODEC_OUT}" | awk '
     dep = $1
     if (dep != "@rpath/libavutil.dylib" &&
         dep != "@rpath/libavcodec.dylib" &&
-        dep !~ /^\/usr\/lib\/libSystem\.B\.dylib$/ &&
-        dep !~ /^\/System\/Library\/Frameworks\//) {
+        dep !~ /^\/usr\/lib\/libSystem\.B\.dylib$/) {
       print dep
     }
   }
 ')"
 if [[ -n "${BAD_DEPS}" ]]; then
-  echo "[build_ffmpeg_xma] Error: Unexpected non-system dependencies in ffmpeg-xma dylibs:" >&2
+  echo "[build_ffmpeg_xma] Error: Unexpected external/framework dependencies in ffmpeg-xma dylibs (expected libSystem + @rpath/libavutil only):" >&2
   echo "${BAD_DEPS}" >&2
   exit 1
 fi

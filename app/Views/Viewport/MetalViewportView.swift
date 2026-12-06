@@ -5,12 +5,12 @@ import AppKit
 import QuartzCore
 import SwiftUI
 
-/// Native AppKit host for the Metal 4.1 `CAMetalLayer` viewport and summonable AppKit Liquid Glass
-/// pause badge (`NSGlassEffectContainerView` + `NSGlassEffectView`).
+/// Native AppKit host for the Metal 4.1 `CAMetalLayer` viewport (`viewport.metalHost`).
 ///
-/// Enforces the hard Zero-Gameplay-Glass invariant: `NSGlassEffectContainerView` is inserted via
-/// `addSubview(_:)` ONLY while paused and is completely removed via `removeFromSuperview()`
-/// (`activeGlassOverlayCount == 0`) during idle and active unpaused gameplay.
+/// Enforces the hard Zero-Gameplay-Glass invariant (`activeGlassOverlayCount == 0`) while
+/// SwiftUI's `QuickPauseOverlay` owns the sole Liquid Glass container during Pause, and tracks
+/// `isSessionPaused` independently so `didBecomeKeyNotification` never steals keyboard focus
+/// from `QuickPauseOverlay` buttons (`[P2-APP-02]`).
 final class MetalViewportNSView: NSView {
   private enum ModifierKeyCode {
     static let leftShift: UInt16 = 0x38
@@ -28,39 +28,30 @@ final class MetalViewportNSView: NSView {
   var onBackingPropertiesChanged: ((Float) -> Void)?
 
   private var isLayerAttached = false
-  private var isPausedOverlayActive = false
-  private var lastPauseTitle = ""
+  private(set) var isSessionPaused = false
   private var lastHandledFocusNonce: UInt64 = 0
   private var shiftDown = false
   private var controlDown = false
   private var optionDown = false
-  private var glassOverlayContainer: NSGlassEffectContainerView?
-  private var pauseBadgeGlassView: NSGlassEffectView?
   private var windowObservers: [any NSObjectProtocol] = []
-  private var accessibilityObserver: (any NSObjectProtocol)?
 
   override init(frame frameRect: NSRect) {
     super.init(frame: frameRect)
     configureMetalBacking()
-    installAccessibilityObserver()
   }
 
   required init?(coder: NSCoder) {
     super.init(coder: coder)
     configureMetalBacking()
-    installAccessibilityObserver()
   }
 
   isolated deinit {
     removeWindowObservers()
-    if let accessibilityObserver {
-      NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver)
-    }
     tearDown()
   }
 
   override var acceptsFirstResponder: Bool {
-    true
+    !isSessionPaused
   }
 
   override func makeBackingLayer() -> CALayer {
@@ -86,8 +77,8 @@ final class MetalViewportNSView: NSView {
     layer as? CAMetalLayer
   }
 
-  /// Dynamically walks the live AppKit subview hierarchy to count mounted Liquid Glass views.
-  /// Guaranteed `0` during active unpaused gameplay and after stop/resume.
+  /// Dynamically walks the live AppKit subview hierarchy to verify zero Liquid Glass views are
+  /// mounted onto the Metal viewport host (0% WindowServer glass overhead during gameplay).
   var activeGlassOverlayCount: Int {
     Self.countGlassViews(in: self)
   }
@@ -144,9 +135,9 @@ final class MetalViewportNSView: NSView {
   }
 
   func requestFirstResponderDeferred() {
-    guard !isPausedOverlayActive else { return }
+    guard !isSessionPaused else { return }
     DispatchQueue.main.async { [weak self] in
-      guard let self, !self.isPausedOverlayActive, let window = self.window else { return }
+      guard let self, !self.isSessionPaused, let window = self.window else { return }
       if window.firstResponder !== self {
         window.makeFirstResponder(self)
       }
@@ -154,7 +145,7 @@ final class MetalViewportNSView: NSView {
   }
 
   func syncFocusIfNeeded(focusNonce: UInt64) {
-    guard focusNonce != lastHandledFocusNonce else { return }
+    guard !isSessionPaused, focusNonce != lastHandledFocusNonce else { return }
     lastHandledFocusNonce = focusNonce
     requestFirstResponderDeferred()
   }
@@ -174,33 +165,19 @@ final class MetalViewportNSView: NSView {
   func tearDown() {
     removeWindowObservers()
     resetModifierState()
-    removeAppKitGlassOverlay()
     detachLayerIfNeeded()
   }
 
-  /// Mounts or completely removes the AppKit `NSGlassEffectContainerView` + `NSGlassEffectView`.
-  /// Positioned top-leading so it never overlaps or nests with the centered SwiftUI Quick Pause HUD.
-  func setPausedOverlayMounted(_ mounted: Bool, title: String) {
-    let wasPaused = isPausedOverlayActive
-    isPausedOverlayActive = mounted
-    lastPauseTitle = title
-
-    guard mounted else {
-      removeAppKitGlassOverlay()
-      if wasPaused {
-        requestFirstResponderDeferred()
-      }
-      return
-    }
-    resetModifierState()
-    if NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
-      removeAppKitGlassOverlay()
-      return
-    }
-    if glassOverlayContainer == nil {
-      mountAppKitGlassOverlay(title: title)
-    } else if let label = pauseBadgeGlassView?.contentView as? NSTextField {
-      label.stringValue = Self.badgeText(for: title)
+  /// Tracks paused state independently so `didBecomeKeyNotification` never steals keyboard focus
+  /// away from `QuickPauseOverlay` buttons (`[P2-APP-02]`).
+  func setSessionPaused(_ paused: Bool) {
+    let wasPaused = isSessionPaused
+    isSessionPaused = paused
+    if paused {
+      resetModifierState()
+      onResetKeyboard?()
+    } else if wasPaused {
+      requestFirstResponderDeferred()
     }
   }
 
@@ -213,7 +190,8 @@ final class MetalViewportNSView: NSView {
       queue: .main
     ) { [weak self] _ in
       MainActor.assumeIsolated {
-        self?.requestFirstResponderDeferred()
+        guard let self, !self.isSessionPaused else { return }
+        self.requestFirstResponderDeferred()
       }
     }
     let resignedKey = center.addObserver(
@@ -247,19 +225,6 @@ final class MetalViewportNSView: NSView {
     windowObservers.removeAll()
   }
 
-  private func installAccessibilityObserver() {
-    accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
-      forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
-      object: nil,
-      queue: .main
-    ) { [weak self] _ in
-      MainActor.assumeIsolated {
-        guard let self else { return }
-        self.setPausedOverlayMounted(self.isPausedOverlayActive, title: self.lastPauseTitle)
-      }
-    }
-  }
-
   private func notifyBackingPropertiesChanged() {
     let screen = window?.screen ?? NSScreen.main
     let headroom = Float(screen?.maximumExtendedDynamicRangeColorComponentValue ?? 1.0)
@@ -270,65 +235,6 @@ final class MetalViewportNSView: NSView {
     shiftDown = false
     controlDown = false
     optionDown = false
-  }
-
-  private func mountAppKitGlassOverlay(title: String) {
-    let container = NSGlassEffectContainerView(frame: .zero)
-    container.translatesAutoresizingMaskIntoConstraints = false
-    container.spacing = 16.0
-
-    let containerContent = NSView(frame: .zero)
-    containerContent.translatesAutoresizingMaskIntoConstraints = false
-    container.contentView = containerContent
-
-    let glassView = NSGlassEffectView(frame: .zero)
-    glassView.translatesAutoresizingMaskIntoConstraints = false
-    glassView.cornerRadius = 12.0
-    glassView.style = .regular
-    glassView.tintColor = DesignTokens.accentTintNSColor
-    glassView.effectIsInteractive = false
-
-    // AppKit Liquid Glass invariant: place content strictly inside `glassView.contentView`.
-    let label = NSTextField(labelWithString: Self.badgeText(for: title))
-    label.translatesAutoresizingMaskIntoConstraints = false
-    label.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
-    label.textColor = .labelColor
-    label.alignment = .center
-    glassView.contentView = label
-
-    containerContent.addSubview(glassView)
-    addSubview(container)
-
-    NSLayoutConstraint.activate([
-      container.topAnchor.constraint(equalTo: topAnchor, constant: 16),
-      container.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-
-      containerContent.topAnchor.constraint(equalTo: container.topAnchor),
-      containerContent.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-      containerContent.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-      containerContent.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-
-      glassView.topAnchor.constraint(equalTo: containerContent.topAnchor),
-      glassView.leadingAnchor.constraint(equalTo: containerContent.leadingAnchor),
-      glassView.trailingAnchor.constraint(equalTo: containerContent.trailingAnchor),
-      glassView.bottomAnchor.constraint(equalTo: containerContent.bottomAnchor),
-      glassView.heightAnchor.constraint(equalToConstant: 32),
-      glassView.widthAnchor.constraint(greaterThanOrEqualToConstant: 148),
-    ])
-
-    glassOverlayContainer = container
-    pauseBadgeGlassView = glassView
-  }
-
-  private func removeAppKitGlassOverlay() {
-    glassOverlayContainer?.removeFromSuperview()
-    glassOverlayContainer = nil
-    pauseBadgeGlassView = nil
-  }
-
-  private static func badgeText(for title: String) -> String {
-    let shortTitle = title.isEmpty ? "Session" : String(title.prefix(24))
-    return "  PAUSED · \(shortTitle)  "
   }
 
   private static func countGlassViews(in root: NSView) -> Int {
@@ -349,6 +255,10 @@ final class MetalViewportNSView: NSView {
       super.keyDown(with: event)
       return
     }
+    guard !isSessionPaused || event.keyCode == 0x35 else {
+      super.keyDown(with: event)
+      return
+    }
     guard !event.isARepeat else { return }
     onKeyEvent?(event.keyCode, true)
   }
@@ -358,10 +268,19 @@ final class MetalViewportNSView: NSView {
       super.keyUp(with: event)
       return
     }
+    guard !isSessionPaused else {
+      super.keyUp(with: event)
+      return
+    }
     onKeyEvent?(event.keyCode, false)
   }
 
   override func flagsChanged(with event: NSEvent) {
+    guard !isSessionPaused else {
+      resetModifierState()
+      super.flagsChanged(with: event)
+      return
+    }
     let flags = event.modifierFlags
     let keyCode = event.keyCode
     let nextShift = flags.contains(.shift)
@@ -416,16 +335,16 @@ struct MetalViewportRepresentable: NSViewRepresentable {
     view.onBackingPropertiesChanged = { [weak session] headroom in
       session?.reconfigureMetalLayer(maxEdrHeadroom: headroom)
     }
-    view.setPausedOverlayMounted(false, title: session.activeGameTitle)
+    view.setSessionPaused(session.isPausedOverlayMounted)
     view.syncFocusIfNeeded(focusNonce: session.viewportFocusRequestNonce)
     return view
   }
 
   func updateNSView(_ nsView: MetalViewportNSView, context: Context) {
-    // Keep single Liquid Glass container during Pause (SwiftUI QuickPauseOverlay owns the glass
-    // container; AppKit badge stays unmounted in SwiftUI Experience mode per MED-1).
-    nsView.setPausedOverlayMounted(false, title: session.activeGameTitle)
-    if !session.isPausedOverlayMounted {
+    // Only observe pause + focus nonce so 4 Hz telemetry never invalidates the viewport representable.
+    let paused = session.isPausedOverlayMounted
+    nsView.setSessionPaused(paused)
+    if !paused {
       nsView.syncFocusIfNeeded(focusNonce: session.viewportFocusRequestNonce)
     }
   }

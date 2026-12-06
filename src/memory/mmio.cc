@@ -336,7 +336,9 @@ bool MmioRegistry::Read32(std::uint32_t guest_address, std::uint32_t* out_value)
   if (guard.entry->typed_read_callback) {
     result = static_cast<std::uint32_t>(guard.entry->typed_read_callback(guest_address, 4U));
   } else if (guard.entry->read_callback) {
-    result = guard.entry->read_callback(guest_address);
+    // [P2-MEM-11]: Align non-typed 32-bit MMIO reads to & ~3U consistently with Read8/Read16
+    // and FastmemMmioTrampoline.
+    result = guard.entry->read_callback(guest_address & ~3U);
   }
   if (out_value != nullptr) {
     *out_value = result;
@@ -521,7 +523,9 @@ bool MmioRegistry::Write32(std::uint32_t guest_address, std::uint32_t value) con
   if (guard.entry->typed_write_callback) {
     guard.entry->typed_write_callback(guest_address, value, 4U);
   } else if (guard.entry->write_callback) {
-    guard.entry->write_callback(guest_address, value);
+    // [P2-MEM-11]: Align non-typed 32-bit MMIO writes to & ~3U consistently with Write8/Write16
+    // and FastmemMmioTrampoline.
+    guard.entry->write_callback(guest_address & ~3U, value);
   }
   return true;
 }

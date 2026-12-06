@@ -30,8 +30,10 @@ struct AuhalDriverConfig {
 };
 
 // Pure C++23 opaque wrapper around macOS os_workgroup_join_token_s (zero Obj-C / header leakage).
+// Retains the exact os_workgroup_t joined so LeaveDeviceWorkgroup remains safe across hot-swaps.
 struct WorkgroupJoinToken {
   alignas(8) std::array<std::byte, 64> storage{};
+  void* workgroup = nullptr;
   bool joined = false;
 };
 
@@ -139,6 +141,16 @@ class AuhalDriver {
   [[nodiscard]] std::uint64_t render_callbacks() const noexcept {
     return render_callbacks_.load(std::memory_order_relaxed);
   }
+  [[nodiscard]] std::uint64_t device_epoch() const noexcept {
+    return device_epoch_.load(std::memory_order_acquire);
+  }
+
+  // Deterministic unit-test hooks for exercising XAudioBridge hardware-counter stall fallback and
+  // hot-swap rebasing without depending on host audio hardware behavior.
+  void ConfigureSimulatedHardwareForTest(bool live_hw_mode,
+                                         std::uint64_t initial_frames = 0U) noexcept;
+  void AdvanceSimulatedFramesRenderedForTest(std::uint64_t delta_frames) noexcept;
+  void BumpDeviceEpochForTest() noexcept;
 
  private:
   struct CoreAudioHandles;
@@ -150,9 +162,14 @@ class AuhalDriver {
 
   bool TryStartHardwareLocked(const AuhalDriverConfig& config);
   void TeardownHardwareLocked() noexcept;
+  void InstallDevicePropertyListenersLocked(CoreAudioHandles* handles) noexcept;
+  void RemoveDevicePropertyListenersLocked(CoreAudioHandles* handles) noexcept;
+  void EnsureHotplugQueueLocked() noexcept;
   void InstallDefaultDeviceListener() noexcept;
   void RemoveDefaultDeviceListener() noexcept;
-  void HandleDefaultDeviceChanged() noexcept;
+  void EnqueueReconfigureFromListener(bool force_reconfig) noexcept;
+  void DrainHotplugWorker() noexcept;
+  void HandleDefaultDeviceChanged(bool force_reconfig) noexcept;
 
   SpscAudioRingBuffer* ring_buffer_ = nullptr;
   VdspMixer mixer_;
@@ -171,7 +188,11 @@ class AuhalDriver {
   std::atomic<bool> hotplug_stopping_{false};
   mutable std::mutex hotplug_inflight_mutex_;
   std::condition_variable hotplug_inflight_cv_;
+  void* hotplug_queue_ = nullptr;  // Pure C serial dispatch_queue_t (released in ~AuhalDriver).
   std::uint32_t hotplug_callbacks_in_flight_ = 0U;
+  bool hotplug_worker_scheduled_ = false;
+  bool hotplug_reconfig_pending_ = false;
+  bool hotplug_force_reconfig_ = false;
 
   std::atomic<std::uint32_t> sample_rate_hz_{xaudio_sample_rate_hz};
   std::atomic<std::uint32_t> output_channels_{2U};
@@ -188,6 +209,7 @@ class AuhalDriver {
   std::atomic<double> last_resample_ratio_{1.0};
   std::atomic<std::uint64_t> frames_rendered_{0U};
   std::atomic<std::uint64_t> render_callbacks_{0U};
+  std::atomic<std::uint64_t> device_epoch_{0U};
 
   friend struct AuhalRenderTrampoline;
 };

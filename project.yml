@@ -33,7 +33,6 @@ settings:
     MTL_LANGUAGE_REVISION: Metal41
     MTL_MATH_MODE: SAFE
     MTL_FAST_MATH: NO
-    ENABLE_HARDENED_RUNTIME: YES
   configs:
     Debug:
       XELLO_CMAKE_PRESET: macos-arm64-debug
@@ -41,11 +40,24 @@ settings:
       GCC_OPTIMIZATION_LEVEL: 0
       SWIFT_OPTIMIZATION_LEVEL: -Onone
       ENABLE_TESTABILITY: YES
+      GCC_PREPROCESSOR_DEFINITIONS:
+        - "$(inherited)"
+        - "XELLO_DEBUG=1"
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS:
+        - "$(inherited)"
+        - "XELLO_DEBUG"
     Profile:
       XELLO_CMAKE_PRESET: macos-arm64-profile
       DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
       GCC_OPTIMIZATION_LEVEL: 2
       SWIFT_OPTIMIZATION_LEVEL: -O
+      GCC_PREPROCESSOR_DEFINITIONS:
+        - "$(inherited)"
+        - "NDEBUG=1"
+        - "XELLO_PROFILE=1"
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS:
+        - "$(inherited)"
+        - "XELLO_PROFILE"
       OTHER_CFLAGS:
         - "$(inherited)"
         - "-fno-omit-frame-pointer"
@@ -54,10 +66,14 @@ settings:
         - "-fno-omit-frame-pointer"
     Release:
       XELLO_CMAKE_PRESET: macos-arm64-release
+      ENABLE_HARDENED_RUNTIME: YES
       DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
       GCC_OPTIMIZATION_LEVEL: 3
       SWIFT_OPTIMIZATION_LEVEL: -O
       LLVM_LTO: YES_THIN
+      GCC_PREPROCESSOR_DEFINITIONS:
+        - "$(inherited)"
+        - "NDEBUG=1"
 
 targets:
   XelloApp:
@@ -75,9 +91,13 @@ targets:
       - path: profiles
         type: folder
         buildPhase: resources
+        excludes:
+          - "**/.DS_Store"
       - path: patches
         type: folder
         buildPhase: resources
+        excludes:
+          - "**/.DS_Store"
       - path: docs/COMPATIBILITY_MATRIX.toml
         buildPhase: resources
     preBuildScripts:
@@ -115,7 +135,6 @@ targets:
         PRODUCT_MODULE_NAME: XelloApp
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         METAL_LIBRARY_FILE_BASE: XelloShaders
-        MTL_ENABLE_DEBUG_INFO: INCLUDE_SOURCE
         SWIFT_INCLUDE_PATHS:
           - "$(inherited)"
           - "$(SRCROOT)/include/xello/bridge"
@@ -134,14 +153,17 @@ targets:
           - "-lc++"
       configs:
         Debug:
+          MTL_ENABLE_DEBUG_INFO: INCLUDE_SOURCE
           LIBRARY_SEARCH_PATHS:
             - "$(inherited)"
             - "$(SRCROOT)/build/macos-arm64-debug/lib"
         Profile:
+          MTL_ENABLE_DEBUG_INFO: INCLUDE_SOURCE
           LIBRARY_SEARCH_PATHS:
             - "$(inherited)"
             - "$(SRCROOT)/build/macos-arm64-profile/lib"
         Release:
+          MTL_ENABLE_DEBUG_INFO: NO
           LIBRARY_SEARCH_PATHS:
             - "$(inherited)"
             - "$(SRCROOT)/build/macos-arm64-release/lib"

@@ -336,8 +336,8 @@ void NotifyAllCompilerGates() {
 }
 
 constexpr std::string_view k_archive_meta_magic = "XLM4META";
-// Bumped 3 -> 4 for Sprint #11 signed 4.1 half-texel tfetch offsets and RGB-only color_exp_bias.
-constexpr std::uint32_t k_archive_meta_schema = 4U;
+// Bumped 4 -> 5 for Sprint #13 Tier-A k_2_10_10_10_AS_16_16_16_16 -> RGB10A2Unorm parity.
+constexpr std::uint32_t k_archive_meta_schema = 5U;
 constexpr std::size_t k_max_latency_samples = 256U;
 
 [[nodiscard]] std::string QueryMacOsBuildVersion() {

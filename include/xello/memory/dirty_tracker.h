@@ -208,9 +208,11 @@ class ShadowPageTable {
     return UpdateEntry(guest_address >> guest_page_shift_4k, std::forward<Fn>(transform));
   }
 
-  // Computes the host-level R/W union across the 4 constituent 4 KiB guest pages inside the
-  // 16 KiB host page containing guest_address, and updates their mixed-host-page flags.
+  // Computes the host-level R/W protection across the 4 constituent 4 KiB guest pages inside the
+  // 16 KiB host page containing guest_address (restricting to kNoAccess intersection whenever any
+  // constituent 4 KiB sub-page has IsGuard() active), and updates their mixed-host-page flags.
   [[nodiscard]] PageAccess ComputeHostPage16KUnion(std::uint32_t guest_address) const noexcept;
+  [[nodiscard]] bool HasGuardedSubPageInHostPage16K(std::uint32_t guest_address) const noexcept;
   [[nodiscard]] bool HasMixedSubPageState(std::uint32_t guest_address) const noexcept;
   void UpdateHostPage16KMixedFlags(std::uint32_t guest_address) noexcept;
 
