@@ -92,10 +92,15 @@ constexpr FunctionOrdinalEntry k_function_table[] = {
     {.ordinal = 0x0052U, .name = "KeBugCheck", .handler = KeBugCheck},
     {.ordinal = 0x0053U, .name = "KeBugCheckEx", .handler = KeBugCheckEx},
     {.ordinal = 0x0054U, .name = "KeCancelTimer", .handler = KeCancelTimer},
+    {.ordinal = 0x0056U, .name = "KeContextFromKframes", .handler = KeContextFromKframes},
+    {.ordinal = 0x0058U, .name = "KeCreateUserMode", .handler = KeCreateUserMode},
     {.ordinal = 0x005AU, .name = "KeDelayExecutionThread", .handler = KeDelayExecutionThread},
+    {.ordinal = 0x005BU, .name = "KeDeleteUserMode", .handler = KeDeleteUserMode},
     {.ordinal = 0x005DU, .name = "KeEnableFpuExceptions", .handler = KeEnableFpuExceptions},
     {.ordinal = 0x005FU, .name = "KeEnterCriticalRegion", .handler = KeEnterCriticalRegion},
+    {.ordinal = 0x0060U, .name = "KeEnterUserMode", .handler = KeEnterUserMode},
     {.ordinal = 0x0061U, .name = "KeFlushCacheRange", .handler = KeFlushCacheRange},
+    {.ordinal = 0x0064U, .name = "KeFlushUserModeCurrentTb", .handler = KeFlushUserModeCurrentTb},
     {.ordinal = 0x0066U, .name = "KeGetCurrentProcessType", .handler = KeGetCurrentProcessType},
     {.ordinal = 0x006BU, .name = "KeLockL2", .handler = KeLockL2},
     {.ordinal = 0x006CU, .name = "KeUnlockL2", .handler = KeUnlockL2},
@@ -108,6 +113,7 @@ constexpr FunctionOrdinalEntry k_function_table[] = {
     {.ordinal = 0x007AU, .name = "KeInsertQueueApc", .handler = KeInsertQueueApc},
     {.ordinal = 0x007BU, .name = "KeInsertQueueDpc", .handler = KeInsertQueueDpc},
     {.ordinal = 0x007DU, .name = "KeLeaveCriticalRegion", .handler = KeLeaveCriticalRegion},
+    {.ordinal = 0x007EU, .name = "KeLeaveUserMode", .handler = KeLeaveUserMode},
     {.ordinal = 0x007FU, .name = "KePulseEvent", .handler = KePulseEvent},
     {.ordinal = 0x0081U, .name = "KeQueryBasePriorityThread", .handler = KeQueryBasePriorityThread},
     {.ordinal = 0x0082U, .name = "KeQueryInterruptTime", .handler = KeQueryInterruptTime},
@@ -183,6 +189,7 @@ constexpr FunctionOrdinalEntry k_function_table[] = {
     {.ordinal = 0x00EEU, .name = "NtQueryVirtualMemory", .handler = NtQueryVirtualMemory},
     {.ordinal = 0x028AU, .name = "NtAllocateEncryptedMemory", .handler = NtAllocateEncryptedMemory},
     {.ordinal = 0x028BU, .name = "NtFreeEncryptedMemory", .handler = NtFreeEncryptedMemory},
+    {.ordinal = 0x02A4U, .name = "KeGetImagePageTableEntry", .handler = KeGetImagePageTableEntry},
 
     // NT Sync, Timers, File I/O & Object Manager (Nt* / Ob*)
     {.ordinal = 0x00CDU, .name = "NtCancelTimer", .handler = NtCancelTimer},
@@ -416,6 +423,16 @@ constexpr FunctionOrdinalEntry k_function_table[] = {
      .name = "XAudioGetDuckerReleaseTime",
      .handler = XAudioGetDuckerReleaseTime},
     {.ordinal = 0x0357U, .name = "XAudioGetDuckerHoldTime", .handler = XAudioGetDuckerHoldTime},
+    {.ordinal = 0x021AU, .name = "XUsbcamSetCaptureMode", .handler = XUsbcamSetCaptureMode},
+    {.ordinal = 0x021BU, .name = "XUsbcamGetConfig", .handler = XUsbcamGetConfig},
+    {.ordinal = 0x021CU, .name = "XUsbcamSetConfig", .handler = XUsbcamSetConfig},
+    {.ordinal = 0x021DU, .name = "XUsbcamGetState", .handler = XUsbcamGetState},
+    {.ordinal = 0x021EU, .name = "XUsbcamReadFrame", .handler = XUsbcamReadFrame},
+    {.ordinal = 0x021FU, .name = "XUsbcamSnapshot", .handler = XUsbcamSnapshot},
+    {.ordinal = 0x0220U, .name = "XUsbcamSetView", .handler = XUsbcamSetView},
+    {.ordinal = 0x0221U, .name = "XUsbcamGetView", .handler = XUsbcamGetView},
+    {.ordinal = 0x0222U, .name = "XUsbcamCreate", .handler = XUsbcamCreate},
+    {.ordinal = 0x0223U, .name = "XUsbcamDestroy", .handler = XUsbcamDestroy},
     {.ordinal = 0x0224U, .name = "XMACreateContext", .handler = XMACreateContext},
     {.ordinal = 0x0225U, .name = "XMAInitializeContext", .handler = XMAInitializeContext},
     {.ordinal = 0x0226U, .name = "XMAReleaseContext", .handler = XMAReleaseContext},
@@ -811,13 +828,27 @@ std::uint32_t EnsureModuleLdrEntry(KernelState& ks, XexModule* mod) {
   ldr.in_closure_order_blink = ldr_va + 0x08U;
   ldr.in_init_order_flink = ldr_va + 0x10U;
   ldr.in_init_order_blink = ldr_va + 0x10U;
-  ldr.image_base = mod->base_address();
-  ldr.entry_point = mod->entry_point();
-  ldr.size_of_full_image = mod->image_size();
+  const std::uint32_t base_addr = mod->base_address();
+  std::uint32_t nt_hdrs_va = base_addr;
+  if (base_addr != 0U && mod->mapped_size() >= 0x40U &&
+      mem->QueryProtect(base_addr) != memory::PageAccess::kNoAccess) {
+    const std::uint8_t* dos_bytes = mem->TranslateVirtual(base_addr);
+    if (dos_bytes != nullptr && dos_bytes[0] == 'M' && dos_bytes[1] == 'Z') {
+      const auto e_lfanew = base::LoadLittleEndian<std::uint32_t>(
+          reinterpret_cast<const std::byte*>(dos_bytes + 0x3CU));
+      if (e_lfanew < mod->mapped_size() && e_lfanew + 4U <= mod->mapped_size()) {
+        nt_hdrs_va = base_addr + e_lfanew;
+      }
+    }
+  }
+  ldr.nt_headers_base = nt_hdrs_va;
+  ldr.image_base = base_addr;
+  ldr.size_of_nt_image = (mod->mapped_size() != 0U) ? mod->mapped_size() : mod->image_size();
   ldr.full_dll_name = write_utf16_string(full_name, existing.full_dll_name.buffer);
   ldr.base_dll_name = write_utf16_string(base_name, existing.base_dll_name.buffer);
   ldr.flags = 0x00004000U;
-  ldr.size_of_nt_image = (mod->mapped_size() != 0U) ? mod->mapped_size() : mod->image_size();
+  ldr.size_of_full_image = mod->image_size();
+  ldr.entry_point = mod->entry_point();
   ldr.load_count = 1U;
   const std::string key = ExportResolver::NormalizeLibraryName(mod->name());
   std::uint16_t tls_idx = ks.GetOrAssignModuleTlsIndex(mod);
@@ -827,6 +858,7 @@ std::uint32_t EnsureModuleLdrEntry(KernelState& ks, XexModule* mod) {
                                                         static_cast<std::uint16_t>(tls_idx + 1U));
   }
   ldr.tls_index = tls_idx;
+  ldr.dll_base_original = base_addr;
   ldr.checksum = mod->headers().checksum;
   ldr.time_date_stamp = mod->headers().timestamp;
   ldr.xex_header_base = mod->xex_header_guest_addr();

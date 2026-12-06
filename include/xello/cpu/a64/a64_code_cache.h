@@ -144,12 +144,26 @@ class A64CodeCache {
   void RegisterGuestEntry(std::uint32_t guest_addr, std::uint32_t guest_size, void* host_code,
                           memory::ShadowPageTable* shadow_table = nullptr);
 
-  // Atomically publishes host_code ONLY if smc_generation_ still equals `expected_smc_generation`
-  // while holding page_map_mutex_ (BUG-04 linearizable SMC publication fence). Returns false
-  // without touching the indirection table or ShadowPageTable if an SMC invalidation raced.
+  // Atomically publishes host_code ONLY if no SMC invalidation intersected [guest_addr,
+  // +guest_size) since `expected_smc_generation` while holding page_map_mutex_ (BUG-04 linearizable
+  // SMC publication fence). Returns false without touching the indirection table or ShadowPageTable
+  // if an overlapping SMC invalidation raced.
   [[nodiscard]] bool TryRegisterGuestEntry(std::uint32_t guest_addr, std::uint32_t guest_size,
                                            void* host_code, std::uint64_t expected_smc_generation,
                                            memory::ShadowPageTable* shadow_table = nullptr);
+
+  // Span-explicit variant of TryRegisterGuestEntry for functions whose lowest reachable block PC
+  // `span_start` precedes `guest_addr`.
+  [[nodiscard]] bool TryRegisterGuestEntrySpan(std::uint32_t guest_addr, std::uint32_t span_start,
+                                               std::uint32_t span_size, void* host_code,
+                                               std::uint64_t expected_smc_generation,
+                                               memory::ShadowPageTable* shadow_table = nullptr);
+
+  // Returns true if any InvalidateGuestRange call after `expected_smc_generation` intersected
+  // [guest_addr, guest_addr + max(guest_size, 4)).
+  [[nodiscard]] bool HasRangeBeenInvalidatedSince(
+      std::uint32_t guest_addr, std::uint32_t guest_size,
+      std::uint64_t expected_smc_generation) const noexcept;
 
   // Looks up the host code pointer for guest_addr. Returns nullptr if uncompiled or invalidated
   // (i.e. raw slot is null or equals resolve_thunk_).
@@ -241,10 +255,22 @@ class A64CodeCache {
     std::uint32_t first_page = 0U;
     std::uint32_t last_page = 0U;
   };
+  struct SmcInvalidationRecord {
+    std::uint64_t generation = 0U;
+    std::uint32_t guest_start = 0U;
+    std::uint64_t guest_end = 0U;
+  };
+  static constexpr std::size_t smc_history_capacity = 4096U;
+
+  [[nodiscard]] bool HasRangeBeenInvalidatedSinceLocked(
+      std::uint32_t range_start, std::uint64_t range_end,
+      std::uint64_t expected_smc_generation) const noexcept;
+
   mutable std::shared_mutex page_map_mutex_;
   std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> page_to_guest_entries_;
   std::unordered_map<std::uint32_t, GuestPageRange> entry_page_ranges_;
   std::unordered_map<std::uint32_t, void*> fallback_entries_;
+  std::vector<SmcInvalidationRecord> smc_history_;
   std::atomic<std::uint64_t> smc_generation_{0U};
 };
 

@@ -12,6 +12,7 @@
 #include <bit>
 #include <cassert>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <utility>
 
@@ -44,6 +45,14 @@ consteval bool ValidateTier1DispatchTable() noexcept {
 
 static_assert(ValidateTier1DispatchTable(),
               "Every hir::Opcode must have a deterministic constinit A64Lowerer handler");
+
+[[nodiscard]] constexpr std::uint32_t EncodeLogicalImmWord(std::uint32_t sf, std::uint32_t opc,
+                                                           std::uint32_t rd_idx,
+                                                           std::uint32_t rn_idx,
+                                                           std::uint32_t n_immr_imms) noexcept {
+  return (sf << 31U) | (opc << 29U) | (0x24U << 23U) | (n_immr_imms << 10U) |
+         ((rn_idx & 0x1FU) << 5U) | (rd_idx & 0x1FU);
+}
 
 [[nodiscard]] std::uint32_t CountBits(std::uint32_t mask) noexcept {
   return static_cast<std::uint32_t>(std::popcount(mask));
@@ -137,19 +146,79 @@ A64LowererBase::A64LowererBase(const A64CpuFeatures& features, std::size_t initi
   ResetScratchBuffer(initial_buffer_bytes);
 }
 
+A64LowererBase::~A64LowererBase() {
+  // Detach all member Labels in O(1) before C++ runs ~Label() on block_labels_vec_ /
+  // cold_labels_ / maps, avoiding O(N) individual LabelManager hash-table erasures on teardown.
+  if (cg_ != nullptr) {
+    cg_->reset();
+  }
+}
+
 void A64LowererBase::ResetScratchBuffer(std::size_t min_bytes) {
   const std::size_t aligned_bytes = base::AlignUp(min_bytes, std::size_t{4096});
   const std::size_t words = aligned_bytes / sizeof(std::uint32_t);
-  if (code_buffer_.size() < words) {
-    code_buffer_.resize(words);
-    cg_ = std::make_unique<CodeGenerator>(code_buffer_.size() * sizeof(std::uint32_t),
-                                          code_buffer_.data(), &GetNoProtectAllocator());
+  if (code_buffer_words_ < words) {
+    if (cg_ != nullptr) {
+      cg_->reset();
+    }
+    code_buffer_ = std::make_unique_for_overwrite<std::uint32_t[]>(words);
+    code_buffer_words_ = words;
+    cg_ = std::make_unique<CodeGenerator>(code_buffer_words_ * sizeof(std::uint32_t),
+                                          code_buffer_.get(), &GetNoProtectAllocator());
   } else if (cg_ == nullptr) {
-    cg_ = std::make_unique<CodeGenerator>(code_buffer_.size() * sizeof(std::uint32_t),
-                                          code_buffer_.data(), &GetNoProtectAllocator());
+    cg_ = std::make_unique<CodeGenerator>(code_buffer_words_ * sizeof(std::uint32_t),
+                                          code_buffer_.get(), &GetNoProtectAllocator());
   } else {
     cg_->reset();
   }
+}
+
+void A64LowererBase::BuildLiveRangeIndex() {
+  const std::size_t n = live_ranges_.size();
+  if (n <= k_live_linear_threshold) {
+    live_index_built_ = false;
+    live_tree_base_ = 0U;
+    return;
+  }
+
+  bool already_sorted = true;
+  for (std::size_t i = 1U; i < n; ++i) {
+    if (live_ranges_[i].live_start < live_ranges_[i - 1U].live_start) {
+      already_sorted = false;
+      break;
+    }
+  }
+  if (!already_sorted) {
+    std::ranges::sort(live_ranges_, [](const LiveRangeEntry& a, const LiveRangeEntry& b) noexcept {
+      return a.live_start < b.live_start;
+    });
+  }
+
+  const std::size_t num_chunks = (n + k_live_chunk_size - 1U) / k_live_chunk_size;
+  live_chunk_min_start_.resize(num_chunks);
+
+  const auto tree_base = static_cast<std::uint32_t>(std::bit_ceil(num_chunks));
+  live_tree_base_ = tree_base;
+  live_tree_max_end_.assign(static_cast<std::size_t>(tree_base) * 2U, 0U);
+
+  for (std::size_t c = 0U; c < num_chunks; ++c) {
+    const std::size_t begin = c * k_live_chunk_size;
+    const std::size_t end = std::min(begin + k_live_chunk_size, n);
+    live_chunk_min_start_[c] = live_ranges_[begin].live_start;
+    std::uint32_t max_end = 0U;
+    for (std::size_t i = begin; i < end; ++i) {
+      if (live_ranges_[i].live_end > max_end) {
+        max_end = live_ranges_[i].live_end;
+      }
+    }
+    live_tree_max_end_[tree_base + c] = max_end;
+  }
+
+  for (std::uint32_t node = tree_base - 1U; node >= 1U; --node) {
+    live_tree_max_end_[node] =
+        std::max(live_tree_max_end_[node << 1U], live_tree_max_end_[(node << 1U) | 1U]);
+  }
+  live_index_built_ = true;
 }
 
 bool A64LowererBase::OpcodeNeedsHelperSave(hir::Opcode opcode) noexcept {
@@ -461,8 +530,8 @@ void A64LowererBase::EmitAndImmSafe(const XReg& dst, const XReg& src, std::uint6
     }
     return;
   }
-  if (IsArm64BitmaskImm(imm, 64U)) {
-    cg_->and_(dst, src, imm);
+  if (const auto enc = EncodeArm64BitmaskImm(imm, 64U); enc.has_value()) {
+    cg_->dd(EncodeLogicalImmWord(1U, 0U, dst.getIdx(), src.getIdx(), *enc));
     return;
   }
   const XReg scratch = (src.getIdx() == reg_idx_scratch0) ? cg_->x17 : cg_->x16;
@@ -482,8 +551,8 @@ void A64LowererBase::EmitAndImmSafe(const WReg& dst, const WReg& src, std::uint3
     }
     return;
   }
-  if (IsArm64BitmaskImm(imm, 32U)) {
-    cg_->and_(dst, src, imm);
+  if (const auto enc = EncodeArm64BitmaskImm(imm, 32U); enc.has_value()) {
+    cg_->dd(EncodeLogicalImmWord(0U, 0U, dst.getIdx(), src.getIdx(), *enc));
     return;
   }
   const WReg scratch = (src.getIdx() == reg_idx_scratch0) ? cg_->w17 : cg_->w16;
@@ -503,8 +572,8 @@ void A64LowererBase::EmitOrrImmSafe(const XReg& dst, const XReg& src, std::uint6
     EmitLoadImm64(dst, ~0ULL);
     return;
   }
-  if (IsArm64BitmaskImm(imm, 64U)) {
-    cg_->orr(dst, src, imm);
+  if (const auto enc = EncodeArm64BitmaskImm(imm, 64U); enc.has_value()) {
+    cg_->dd(EncodeLogicalImmWord(1U, 1U, dst.getIdx(), src.getIdx(), *enc));
     return;
   }
   const XReg scratch = (src.getIdx() == reg_idx_scratch0) ? cg_->x17 : cg_->x16;
@@ -524,8 +593,8 @@ void A64LowererBase::EmitOrrImmSafe(const WReg& dst, const WReg& src, std::uint3
     EmitLoadImm32(dst, 0xFFFFFFFFU);
     return;
   }
-  if (IsArm64BitmaskImm(imm, 32U)) {
-    cg_->orr(dst, src, imm);
+  if (const auto enc = EncodeArm64BitmaskImm(imm, 32U); enc.has_value()) {
+    cg_->dd(EncodeLogicalImmWord(0U, 1U, dst.getIdx(), src.getIdx(), *enc));
     return;
   }
   const WReg scratch = (src.getIdx() == reg_idx_scratch0) ? cg_->w17 : cg_->w16;
@@ -545,8 +614,8 @@ void A64LowererBase::EmitEorImmSafe(const XReg& dst, const XReg& src, std::uint6
     cg_->mvn(dst, src);
     return;
   }
-  if (IsArm64BitmaskImm(imm, 64U)) {
-    cg_->eor(dst, src, imm);
+  if (const auto enc = EncodeArm64BitmaskImm(imm, 64U); enc.has_value()) {
+    cg_->dd(EncodeLogicalImmWord(1U, 2U, dst.getIdx(), src.getIdx(), *enc));
     return;
   }
   const XReg scratch = (src.getIdx() == reg_idx_scratch0) ? cg_->x17 : cg_->x16;
@@ -566,13 +635,35 @@ void A64LowererBase::EmitEorImmSafe(const WReg& dst, const WReg& src, std::uint3
     cg_->mvn(dst, src);
     return;
   }
-  if (IsArm64BitmaskImm(imm, 32U)) {
-    cg_->eor(dst, src, imm);
+  if (const auto enc = EncodeArm64BitmaskImm(imm, 32U); enc.has_value()) {
+    cg_->dd(EncodeLogicalImmWord(0U, 2U, dst.getIdx(), src.getIdx(), *enc));
     return;
   }
   const WReg scratch = (src.getIdx() == reg_idx_scratch0) ? cg_->w17 : cg_->w16;
   EmitLoadImm32(scratch, imm);
   cg_->eor(dst, src, scratch);
+}
+
+void A64LowererBase::EmitTstImmSafe(const XReg& src, std::uint64_t imm) {
+  assert(src.getIdx() != reg_idx_forbidden_x18);
+  if (const auto enc = EncodeArm64BitmaskImm(imm, 64U); enc.has_value()) {
+    cg_->dd(EncodeLogicalImmWord(1U, 3U, 31U, src.getIdx(), *enc));
+    return;
+  }
+  const XReg scratch = (src.getIdx() == reg_idx_scratch0) ? cg_->x17 : cg_->x16;
+  EmitLoadImm64(scratch, imm);
+  cg_->tst(src, scratch);
+}
+
+void A64LowererBase::EmitTstImmSafe(const WReg& src, std::uint32_t imm) {
+  assert(src.getIdx() != reg_idx_forbidden_x18);
+  if (const auto enc = EncodeArm64BitmaskImm(imm, 32U); enc.has_value()) {
+    cg_->dd(EncodeLogicalImmWord(0U, 3U, 31U, src.getIdx(), *enc));
+    return;
+  }
+  const WReg scratch = (src.getIdx() == reg_idx_scratch0) ? cg_->w17 : cg_->w16;
+  EmitLoadImm32(scratch, imm);
+  cg_->tst(src, scratch);
 }
 
 void A64LowererBase::EmitLdrOffsetSafe(const WReg& dst, const XReg& base, std::int64_t offset,
@@ -878,12 +969,111 @@ void A64LowererBase::EmitStoreStack128(const QReg& src, std::int32_t sp_offset) 
 
 void A64LowererBase::EmitLoadImm64(const XReg& dst, std::uint64_t imm) {
   assert(dst.getIdx() != reg_idx_forbidden_x18);
-  cg_->mov_imm(dst, imm);
+  // Zero-allocation MOVZ / MOVN / ORR(bitmask) / MOVK materialization (avoids xbyak_aarch64
+  // MvImm -> getPtnSize -> checkPtn std::vector heap allocations on every 64-bit constant).
+  if (imm == 0ULL) {
+    cg_->movz(dst, 0U, 0U);
+    return;
+  }
+  if (imm == ~0ULL) {
+    cg_->movn(dst, 0U, 0U);
+    return;
+  }
+  std::uint32_t nonzero_chunks = 0U;
+  std::uint32_t last_nonzero_hw = 0U;
+  std::uint32_t non_ffff_chunks = 0U;
+  std::uint32_t last_non_ffff_hw = 0U;
+  for (std::uint32_t hw = 0U; hw < 4U; ++hw) {
+    const auto chunk = static_cast<std::uint32_t>((imm >> (hw * 16U)) & 0xFFFFULL);
+    if (chunk != 0U) {
+      ++nonzero_chunks;
+      last_nonzero_hw = hw;
+    }
+    if (chunk != 0xFFFFU) {
+      ++non_ffff_chunks;
+      last_non_ffff_hw = hw;
+    }
+  }
+  if (nonzero_chunks == 1U) {
+    const auto chunk = static_cast<std::uint32_t>((imm >> (last_nonzero_hw * 16U)) & 0xFFFFULL);
+    cg_->movz(dst, chunk, last_nonzero_hw * 16U);
+    return;
+  }
+  if (non_ffff_chunks == 1U) {
+    const auto inv_chunk =
+        static_cast<std::uint32_t>((~imm >> (last_non_ffff_hw * 16U)) & 0xFFFFULL);
+    cg_->movn(dst, inv_chunk, last_non_ffff_hw * 16U);
+    return;
+  }
+  if (const auto enc = EncodeArm64BitmaskImm(imm, 64U); enc.has_value()) {
+    cg_->dd(EncodeLogicalImmWord(1U, 1U, dst.getIdx(), 31U, *enc));
+    return;
+  }
+  if (non_ffff_chunks < nonzero_chunks) {
+    bool first = true;
+    for (std::uint32_t hw = 0U; hw < 4U; ++hw) {
+      const auto chunk = static_cast<std::uint32_t>((imm >> (hw * 16U)) & 0xFFFFULL);
+      if (chunk == 0xFFFFU) {
+        continue;
+      }
+      if (first) {
+        cg_->movn(dst, (~chunk) & 0xFFFFU, hw * 16U);
+        first = false;
+      } else {
+        cg_->movk(dst, chunk, hw * 16U);
+      }
+    }
+    return;
+  }
+  bool first = true;
+  for (std::uint32_t hw = 0U; hw < 4U; ++hw) {
+    const auto chunk = static_cast<std::uint32_t>((imm >> (hw * 16U)) & 0xFFFFULL);
+    if (chunk == 0U) {
+      continue;
+    }
+    if (first) {
+      cg_->movz(dst, chunk, hw * 16U);
+      first = false;
+    } else {
+      cg_->movk(dst, chunk, hw * 16U);
+    }
+  }
 }
 
 void A64LowererBase::EmitLoadImm32(const WReg& dst, std::uint32_t imm) {
   assert(dst.getIdx() != reg_idx_forbidden_x18);
-  cg_->mov_imm(dst, imm);
+  if (imm == 0U) {
+    cg_->movz(dst, 0U, 0U);
+    return;
+  }
+  if (imm == 0xFFFFFFFFU) {
+    cg_->movn(dst, 0U, 0U);
+    return;
+  }
+  const std::uint32_t lo = imm & 0xFFFFU;
+  const std::uint32_t hi = (imm >> 16U) & 0xFFFFU;
+  if (hi == 0U) {
+    cg_->movz(dst, lo, 0U);
+    return;
+  }
+  if (lo == 0U) {
+    cg_->movz(dst, hi, 16U);
+    return;
+  }
+  if (hi == 0xFFFFU) {
+    cg_->movn(dst, (~lo) & 0xFFFFU, 0U);
+    return;
+  }
+  if (lo == 0xFFFFU) {
+    cg_->movn(dst, (~hi) & 0xFFFFU, 16U);
+    return;
+  }
+  if (const auto enc = EncodeArm64BitmaskImm(imm, 32U); enc.has_value()) {
+    cg_->dd(EncodeLogicalImmWord(0U, 1U, dst.getIdx(), 31U, *enc));
+    return;
+  }
+  cg_->movz(dst, lo, 0U);
+  cg_->movk(dst, hi, 16U);
 }
 
 void A64LowererBase::EmitLoadVec128Const(const VReg& dst, const hir::Vec128& constant) {
@@ -1018,7 +1208,13 @@ A64LowererBase::ScopedTempGpr::ScopedTempGpr(A64LowererBase& lowerer, std::uint3
 
 A64LowererBase::ScopedTempGpr::~ScopedTempGpr() {
   if (save_offset_ >= 0) {
-    lowerer_.EmitLoadStack64(XRegFor(reg_idx_), save_offset_);
+    if (std::uncaught_exceptions() == 0) {
+      try {
+        lowerer_.EmitLoadStack64(XRegFor(reg_idx_), save_offset_);
+      } catch (...) {
+        lowerer_.dtor_emit_error_ = true;
+      }
+    }
     lowerer_.active_temp_gpr_slot_mask_ &= ~(1U << static_cast<std::uint32_t>(slot_idx_));
   }
   lowerer_.active_temp_gpr_mask_ &= ~(1U << reg_idx_);
@@ -1056,7 +1252,13 @@ A64LowererBase::ScopedTempVec::ScopedTempVec(A64LowererBase& lowerer, std::uint3
 
 A64LowererBase::ScopedTempVec::~ScopedTempVec() {
   if (save_offset_ >= 0) {
-    lowerer_.EmitLoadStack128(QRegFor(reg_idx_), save_offset_);
+    if (std::uncaught_exceptions() == 0) {
+      try {
+        lowerer_.EmitLoadStack128(QRegFor(reg_idx_), save_offset_);
+      } catch (...) {
+        lowerer_.dtor_emit_error_ = true;
+      }
+    }
     lowerer_.active_temp_vec_slot_mask_ &= ~(1U << static_cast<std::uint32_t>(slot_idx_));
   }
   lowerer_.active_temp_vec_mask_ &= ~(1U << reg_idx_);
@@ -1119,11 +1321,23 @@ A64LowererBase::ScopedTempVecPair::ScopedTempVecPair(A64LowererBase& lowerer,
 
 A64LowererBase::ScopedTempVecPair::~ScopedTempVecPair() {
   if (save_off0_ >= 0) {
-    lowerer_.EmitLoadStack128(QRegFor(first_idx_), save_off0_);
+    if (std::uncaught_exceptions() == 0) {
+      try {
+        lowerer_.EmitLoadStack128(QRegFor(first_idx_), save_off0_);
+      } catch (...) {
+        lowerer_.dtor_emit_error_ = true;
+      }
+    }
     lowerer_.active_temp_vec_slot_mask_ &= ~(1U << static_cast<std::uint32_t>(slot0_));
   }
   if (save_off1_ >= 0) {
-    lowerer_.EmitLoadStack128(QRegFor(first_idx_ + 1U), save_off1_);
+    if (std::uncaught_exceptions() == 0) {
+      try {
+        lowerer_.EmitLoadStack128(QRegFor(first_idx_ + 1U), save_off1_);
+      } catch (...) {
+        lowerer_.dtor_emit_error_ = true;
+      }
+    }
     lowerer_.active_temp_vec_slot_mask_ &= ~(1U << static_cast<std::uint32_t>(slot1_));
   }
   lowerer_.active_temp_vec_mask_ &= ~(3U << first_idx_);
@@ -1265,31 +1479,177 @@ void A64LowererBase::EmitPopLiveRegs(const LiveSaveState& state) {
   EmitAddImmSafe(cg_->sp, cg_->sp, static_cast<std::int64_t>(save_bytes));
 }
 
-Label& A64LowererBase::NewColdLabel() {
-  return cold_labels_.emplace_back();
+void A64LowererBase::ResetFastLabels(std::size_t prealloc_labels, std::size_t reserve_labels,
+                                     std::size_t reserve_branches) {
+  if (fast_label_word_offsets_.capacity() < reserve_labels) {
+    fast_label_word_offsets_.reserve(reserve_labels);
+  }
+  if (fast_label_patch_heads_.capacity() < reserve_labels) {
+    fast_label_patch_heads_.reserve(reserve_labels);
+  }
+  if (pending_fast_branches_.capacity() < reserve_branches) {
+    pending_fast_branches_.reserve(reserve_branches);
+  }
+  fast_label_word_offsets_.assign(prealloc_labels, k_invalid_fast_label);
+  fast_label_patch_heads_.assign(prealloc_labels, k_invalid_fast_label);
+  pending_fast_branches_.clear();
+  unresolved_fast_branch_count_ = 0U;
 }
 
-void A64LowererBase::EmitCondBranch(Cond cond, Label& target) {
-  if (!use_long_branches_) {
-    cg_->b(cond, target);
+A64LowererBase::FastLabelId A64LowererBase::AllocFastLabel() {
+  const auto id = static_cast<FastLabelId>(fast_label_word_offsets_.size());
+  fast_label_word_offsets_.push_back(k_invalid_fast_label);
+  fast_label_patch_heads_.push_back(k_invalid_fast_label);
+  return id;
+}
+
+std::uint32_t A64LowererBase::EncodeFastBranchWord(std::uint32_t base_encoding, FastBranchKind kind,
+                                                   std::int64_t diff_words) {
+  switch (kind) {
+    case FastBranchKind::kB: {
+      constexpr std::int64_t k_min = -static_cast<std::int64_t>(1ULL << 25U);
+      constexpr auto k_max = static_cast<std::int64_t>((1ULL << 25U) - 1ULL);
+      if (diff_words < k_min || diff_words > k_max) {
+        throw Xbyak_aarch64::Error(Xbyak_aarch64::ERR_LABEL_IS_TOO_FAR);
+      }
+      return base_encoding | (static_cast<std::uint32_t>(diff_words) & 0x03FFFFFFU);
+    }
+    case FastBranchKind::kBCond:
+    case FastBranchKind::kCbz: {
+      constexpr std::int64_t k_min = -static_cast<std::int64_t>(1ULL << 18U);
+      constexpr auto k_max = static_cast<std::int64_t>((1ULL << 18U) - 1ULL);
+      if (diff_words < k_min || diff_words > k_max) {
+        throw Xbyak_aarch64::Error(Xbyak_aarch64::ERR_LABEL_IS_TOO_FAR);
+      }
+      return base_encoding | ((static_cast<std::uint32_t>(diff_words) & 0x7FFFFU) << 5U);
+    }
+    case FastBranchKind::kTbz: {
+      constexpr std::int64_t k_min = -static_cast<std::int64_t>(1ULL << 13U);
+      constexpr auto k_max = static_cast<std::int64_t>((1ULL << 13U) - 1ULL);
+      if (diff_words < k_min || diff_words > k_max) {
+        throw Xbyak_aarch64::Error(Xbyak_aarch64::ERR_LABEL_IS_TOO_FAR);
+      }
+      return base_encoding | ((static_cast<std::uint32_t>(diff_words) & 0x3FFFU) << 5U);
+    }
+  }
+  throw Xbyak_aarch64::Error(Xbyak_aarch64::ERR_INTERNAL);
+}
+
+void A64LowererBase::EmitFastBranch(std::uint32_t base_encoding, FastBranchKind kind,
+                                    FastLabelId target) {
+  assert(target < fast_label_word_offsets_.size());
+  const auto cur_word = static_cast<std::uint32_t>(cg_->getSize() / sizeof(std::uint32_t));
+  const std::uint32_t target_word = fast_label_word_offsets_[target];
+  if (target_word != k_invalid_fast_label) {
+    const std::int64_t diff_words =
+        static_cast<std::int64_t>(target_word) - static_cast<std::int64_t>(cur_word);
+    cg_->dd(EncodeFastBranchWord(base_encoding, kind, diff_words));
     return;
   }
-  Label skip;
+  cg_->dd(base_encoding);
+  const auto patch_idx = static_cast<std::uint32_t>(pending_fast_branches_.size());
+  pending_fast_branches_.push_back(PendingFastBranch{
+      .branch_word = cur_word,
+      .base_encoding = base_encoding,
+      .next_patch = fast_label_patch_heads_[target],
+      .kind = kind,
+  });
+  fast_label_patch_heads_[target] = patch_idx;
+  ++unresolved_fast_branch_count_;
+}
+
+void A64LowererBase::BindFastLabel(FastLabelId label) {
+  assert(label < fast_label_word_offsets_.size());
+  if (fast_label_word_offsets_[label] != k_invalid_fast_label) {
+    throw Xbyak_aarch64::Error(Xbyak_aarch64::ERR_LABEL_IS_REDEFINED);
+  }
+  const auto target_word = static_cast<std::uint32_t>(cg_->getSize() / sizeof(std::uint32_t));
+  fast_label_word_offsets_[label] = target_word;
+
+  std::uint32_t idx = fast_label_patch_heads_[label];
+  fast_label_patch_heads_[label] = k_invalid_fast_label;
+  while (idx != k_invalid_fast_label) {
+    const PendingFastBranch& pb = pending_fast_branches_[idx];
+    const std::int64_t diff_words =
+        static_cast<std::int64_t>(target_word) - static_cast<std::int64_t>(pb.branch_word);
+    cg_->rewrite(pb.branch_word, EncodeFastBranchWord(pb.base_encoding, pb.kind, diff_words));
+    --unresolved_fast_branch_count_;
+    idx = pb.next_patch;
+  }
+}
+
+void A64LowererBase::EmitFastB(FastLabelId target) {
+  EmitFastBranch(0x14000000U, FastBranchKind::kB, target);
+}
+
+void A64LowererBase::EmitFastBCond(Cond cond, FastLabelId target) {
+  const std::uint32_t base = 0x54000000U | (static_cast<std::uint32_t>(cond) & 0xFU);
+  EmitFastBranch(base, FastBranchKind::kBCond, target);
+}
+
+void A64LowererBase::EmitFastCbz(const XReg& reg, FastLabelId target) {
+  const std::uint32_t base = 0xB4000000U | (reg.getIdx() & 0x1FU);
+  EmitFastBranch(base, FastBranchKind::kCbz, target);
+}
+
+void A64LowererBase::EmitFastCbnz(const XReg& reg, FastLabelId target) {
+  const std::uint32_t base = 0xB5000000U | (reg.getIdx() & 0x1FU);
+  EmitFastBranch(base, FastBranchKind::kCbz, target);
+}
+
+void A64LowererBase::EmitFastCbz(const WReg& reg, FastLabelId target) {
+  const std::uint32_t base = 0x34000000U | (reg.getIdx() & 0x1FU);
+  EmitFastBranch(base, FastBranchKind::kCbz, target);
+}
+
+void A64LowererBase::EmitFastCbnz(const WReg& reg, FastLabelId target) {
+  const std::uint32_t base = 0x35000000U | (reg.getIdx() & 0x1FU);
+  EmitFastBranch(base, FastBranchKind::kCbz, target);
+}
+
+void A64LowererBase::EmitFastTbz(const XReg& reg, std::uint32_t bit, FastLabelId target) {
+  assert(bit < 64U);
+  const std::uint32_t base =
+      (((bit >> 5U) & 1U) << 31U) | 0x36000000U | ((bit & 0x1FU) << 19U) | (reg.getIdx() & 0x1FU);
+  EmitFastBranch(base, FastBranchKind::kTbz, target);
+}
+
+void A64LowererBase::EmitFastTbnz(const XReg& reg, std::uint32_t bit, FastLabelId target) {
+  assert(bit < 64U);
+  const std::uint32_t base =
+      (((bit >> 5U) & 1U) << 31U) | 0x37000000U | ((bit & 0x1FU) << 19U) | (reg.getIdx() & 0x1FU);
+  EmitFastBranch(base, FastBranchKind::kTbz, target);
+}
+
+void A64LowererBase::EmitFastTbz(const WReg& reg, std::uint32_t bit, FastLabelId target) {
+  assert(bit < 32U);
+  const std::uint32_t base = 0x36000000U | ((bit & 0x1FU) << 19U) | (reg.getIdx() & 0x1FU);
+  EmitFastBranch(base, FastBranchKind::kTbz, target);
+}
+
+void A64LowererBase::EmitFastTbnz(const WReg& reg, std::uint32_t bit, FastLabelId target) {
+  assert(bit < 32U);
+  const std::uint32_t base = 0x37000000U | ((bit & 0x1FU) << 19U) | (reg.getIdx() & 0x1FU);
+  EmitFastBranch(base, FastBranchKind::kTbz, target);
+}
+
+void A64LowererBase::EmitCondBranch(Cond cond, FastLabelId target) {
+  if (!use_long_branches_) {
+    EmitFastBCond(cond, target);
+    return;
+  }
   const auto inv = static_cast<Cond>(static_cast<std::uint32_t>(cond) ^ 1U);
-  cg_->b(inv, skip);
-  cg_->b(target);
-  cg_->L(skip);
+  cg_->b(inv, 8);
+  EmitFastB(target);
 }
 
-void A64LowererBase::EmitCbzBranch(const XReg& reg, Label& target) {
+void A64LowererBase::EmitCbzBranch(const XReg& reg, FastLabelId target) {
   if (!use_long_branches_) {
-    cg_->cbz(reg, target);
+    EmitFastCbz(reg, target);
     return;
   }
-  Label skip;
-  cg_->cbnz(reg, skip);
-  cg_->b(target);
-  cg_->L(skip);
+  cg_->cbnz(reg, 8);
+  EmitFastB(target);
 }
 
 bool A64LowererBase::HasFlagConsumer(const hir::HIRValue* val,
@@ -1321,16 +1681,21 @@ void A64LowererBase::LoadFlagSlot(const hir::HIRValue* producer, const WReg& dst
   }
 }
 
-Label& A64LowererBase::LabelForBlock(const hir::HIRBlock* block) {
-  return block_labels_[block];
+A64LowererBase::FastLabelId A64LowererBase::FastLabelForBlock(const hir::HIRBlock* block) const {
+  if (block_ordinals_dense_) {
+    assert(block != nullptr && block->ordinal < module_block_count_);
+    return block->ordinal;
+  }
+  return block_fast_labels_.at(block);
 }
 
-Label& A64LowererBase::TargetLabelForCondBranch(const hir::HIRInstr* branch_instr,
-                                                const hir::HIRBlock* dst_block) {
-  if (module_has_vmx_fp_ && fpcr_plan_.redirect_cond_branches_to_vmx_stub.contains(branch_instr)) {
-    return vmx_entry_stub_labels_[dst_block];
+A64LowererBase::FastLabelId A64LowererBase::TargetLabelForCondBranch(
+    const hir::HIRInstr* branch_instr, const hir::HIRBlock* dst_block) const {
+  if (module_has_vmx_fp_ && !fpcr_plan_.redirect_cond_branches_to_vmx_stub.empty() &&
+      fpcr_plan_.redirect_cond_branches_to_vmx_stub.contains(branch_instr)) {
+    return vmx_entry_stub_fast_labels_.at(dst_block);
   }
-  return block_labels_[dst_block];
+  return FastLabelForBlock(dst_block);
 }
 
 // ============================================================================
@@ -1641,71 +2006,82 @@ bool A64LowererBase::InstrUsesVmxFpcrSync(const hir::HIRInstr* instr) noexcept {
 
 void A64LowererBase::EmitSyncScalarFpcr() {
   CodeGenerator& cg = *cg_;
-  Label non_default_fpscr;
-  Label apply_fpcr;
-  Label done;
 
   EmitMrsFpcr(cg.x16);
   cg.ldr(cg.w17, ptr(cg.x19, static_cast<std::uint32_t>(ppc::OffsetOfFpscr())));
-  cg.tst(cg.w17, 7U);
-  cg.b(NE, non_default_fpscr);
+  EmitTstImmSafe(cg.w17, 7U);
+  const std::size_t br_non_default = cg.getSize() / sizeof(std::uint32_t);
+  cg.dd(0U);
 
-  cg.and_(cg.x17, cg.x16, ~0x03C00000ULL);
-  cg.and_(cg.x17, cg.x17, ~0x00000003ULL);
-  cg.orr(cg.x17, cg.x17, 0x02000000ULL);
-  cg.b(apply_fpcr);
+  EmitAndImmSafe(cg.x17, cg.x16, ~0x03C00000ULL);
+  EmitAndImmSafe(cg.x17, cg.x17, ~0x00000003ULL);
+  EmitOrrImmSafe(cg.x17, cg.x17, 0x02000000ULL);
+  const std::size_t br_apply = cg.getSize() / sizeof(std::uint32_t);
+  cg.dd(0U);
 
-  cg.L(non_default_fpscr);
+  const std::size_t non_default_pos = cg.getSize() / sizeof(std::uint32_t);
+  cg.rewrite(br_non_default,
+             0x54000000U |
+                 ((static_cast<std::uint32_t>(non_default_pos - br_non_default) & 0x7FFFFU) << 5U) |
+                 static_cast<std::uint32_t>(NE));
+
   cg.eor(cg.w16, cg.w17, cg.w17, LSR, 1U);
-  cg.and_(cg.w16, cg.w16, 1U);
+  EmitAndImmSafe(cg.w16, cg.w16, 1U);
   cg.bfi(cg.w16, cg.w17, 1U, 1U);
   cg.lsr(cg.w17, cg.w17, 2U);
   cg.bfi(cg.w16, cg.w17, 2U, 1U);
   cg.lsl(cg.x16, cg.x16, 22U);
-  cg.orr(cg.x16, cg.x16, 0x02000000ULL);
+  EmitOrrImmSafe(cg.x16, cg.x16, 0x02000000ULL);
 
   EmitMrsFpcr(cg.x17);
-  cg.and_(cg.x17, cg.x17, ~0x03C00000ULL);
-  cg.and_(cg.x17, cg.x17, ~0x00000003ULL);
+  EmitAndImmSafe(cg.x17, cg.x17, ~0x03C00000ULL);
+  EmitAndImmSafe(cg.x17, cg.x17, ~0x00000003ULL);
   cg.orr(cg.x17, cg.x17, cg.x16);
   EmitMrsFpcr(cg.x16);
 
-  cg.L(apply_fpcr);
+  const std::size_t apply_pos = cg.getSize() / sizeof(std::uint32_t);
+  cg.rewrite(br_apply,
+             0x14000000U | (static_cast<std::uint32_t>(apply_pos - br_apply) & 0x03FFFFFFU));
+
   cg.cmp(cg.x16, cg.x17);
-  cg.b(EQ, done);
+  cg.b(EQ, 8);
   EmitMsrFpcr(cg.x17);
-  cg.L(done);
 }
 
 void A64LowererBase::EmitSyncVmxFpcr() {
   CodeGenerator& cg = *cg_;
-  Label java_mode;
-  Label apply_fpcr;
-  Label done;
 
   EmitMrsFpcr(cg.x16);
   cg.ldr(cg.w17, ptr(cg.x19, static_cast<std::uint32_t>(ppc::OffsetOfVscr())));
-  cg.tbz(cg.w17, 16U, java_mode);
+  const std::size_t br_java = cg.getSize() / sizeof(std::uint32_t);
+  cg.dd(0U);
 
-  cg.and_(cg.x17, cg.x16, ~0x03C00000ULL);
-  cg.orr(cg.x17, cg.x17, 0x03000000ULL);
+  EmitAndImmSafe(cg.x17, cg.x16, ~0x03C00000ULL);
+  EmitOrrImmSafe(cg.x17, cg.x17, 0x03000000ULL);
   if (features_.feat_afp) {
-    cg.orr(cg.x17, cg.x17, 0x00000003ULL);
+    EmitOrrImmSafe(cg.x17, cg.x17, 0x00000003ULL);
   } else {
-    cg.and_(cg.x17, cg.x17, ~0x00000003ULL);
+    EmitAndImmSafe(cg.x17, cg.x17, ~0x00000003ULL);
   }
-  cg.b(apply_fpcr);
+  const std::size_t br_apply = cg.getSize() / sizeof(std::uint32_t);
+  cg.dd(0U);
 
-  cg.L(java_mode);
-  cg.and_(cg.x17, cg.x16, ~0x03C00000ULL);
-  cg.and_(cg.x17, cg.x17, ~0x00000003ULL);
-  cg.orr(cg.x17, cg.x17, 0x02000000ULL);
+  const std::size_t java_pos = cg.getSize() / sizeof(std::uint32_t);
+  // TBZ w17, #16, +(java_pos - br_java) words (imm14 in [18:5], b5=0, op=0, b40=16, rt=17).
+  cg.rewrite(br_java, 0x36800000U |
+                          ((static_cast<std::uint32_t>(java_pos - br_java) & 0x3FFFU) << 5U) | 17U);
 
-  cg.L(apply_fpcr);
+  EmitAndImmSafe(cg.x17, cg.x16, ~0x03C00000ULL);
+  EmitAndImmSafe(cg.x17, cg.x17, ~0x00000003ULL);
+  EmitOrrImmSafe(cg.x17, cg.x17, 0x02000000ULL);
+
+  const std::size_t apply_pos = cg.getSize() / sizeof(std::uint32_t);
+  cg.rewrite(br_apply,
+             0x14000000U | (static_cast<std::uint32_t>(apply_pos - br_apply) & 0x03FFFFFFU));
+
   cg.cmp(cg.x16, cg.x17);
-  cg.b(EQ, done);
+  cg.b(EQ, 8);
   EmitMsrFpcr(cg.x17);
-  cg.L(done);
 }
 
 void A64LowererBase::EnsureFpcrMode(FpcrMode required) {
@@ -1796,27 +2172,109 @@ ModuleFpcrPlan A64LowererBase::ComputeModuleFpcrPlan(const hir::HIRModule& modul
     return plan;
   }
 
+  constexpr std::uint32_t k_invalid_idx = 0xFFFFFFFFU;
   std::vector<const hir::HIRBlock*> blocks;
-  std::unordered_map<const hir::HIRBlock*, std::uint32_t> block_to_idx;
+  blocks.reserve(module.BlockCount());
+  bool ordinals_dense = true;
   for (const hir::HIRBlock* b = module.EntryBlock(); b != nullptr; b = b->next) {
     const auto idx = static_cast<std::uint32_t>(blocks.size());
+    if (b->ordinal != idx) {
+      ordinals_dense = false;
+    }
     blocks.push_back(b);
-    block_to_idx.emplace(b, idx);
   }
   const auto num_blocks = static_cast<std::uint32_t>(blocks.size());
 
-  auto dominates = [&](const hir::HIRBlock* dom, const hir::HIRBlock* node) noexcept -> bool {
-    const hir::HIRBlock* cur = node;
-    for (std::uint32_t steps = 0U; cur != nullptr && steps <= num_blocks; ++steps) {
-      if (cur == dom) {
-        return true;
-      }
-      if (cur == cur->idom) {
-        break;
-      }
-      cur = cur->idom;
+  std::unordered_map<const hir::HIRBlock*, std::uint32_t> block_to_idx;
+  if (!ordinals_dense) {
+    block_to_idx.reserve(num_blocks);
+    for (std::uint32_t u = 0U; u < num_blocks; ++u) {
+      block_to_idx.emplace(blocks[u], u);
     }
-    return false;
+  }
+
+  auto find_block_idx = [&](const hir::HIRBlock* b) noexcept -> std::uint32_t {
+    if (b == nullptr) {
+      return k_invalid_idx;
+    }
+    if (ordinals_dense) {
+      return (b->ordinal < num_blocks && blocks[b->ordinal] == b) ? b->ordinal : k_invalid_idx;
+    }
+    const auto it = block_to_idx.find(b);
+    return (it != block_to_idx.end()) ? it->second : k_invalid_idx;
+  };
+
+  // O(1) dominance queries via HIRBlock Euler-tour [dom_tin, dom_tout] (computed in O(B) locally
+  // only when cfg_valid is set on a synthetic CFG whose dom_tout was not populated by CFA).
+  const bool cfg_valid = module.IsCfgValid();
+  const bool use_hir_dom_tour = cfg_valid && blocks[0U]->dom_tout != 0U;
+  std::vector<std::uint32_t> local_dom_tin;
+  std::vector<std::uint32_t> local_dom_tout;
+  if (cfg_valid && !use_hir_dom_tour) {
+    local_dom_tin.assign(num_blocks, 0U);
+    local_dom_tout.assign(num_blocks, 0U);
+    std::vector<std::uint32_t> first_child(num_blocks, k_invalid_idx);
+    std::vector<std::uint32_t> next_sibling(num_blocks, k_invalid_idx);
+    std::vector<std::uint8_t> is_root(num_blocks, 0U);
+
+    for (std::uint32_t u = 0U; u < num_blocks; ++u) {
+      const hir::HIRBlock* idom_blk = blocks[u]->idom;
+      if (idom_blk == nullptr || idom_blk == blocks[u]) {
+        is_root[u] = 1U;
+      } else {
+        const std::uint32_t parent = find_block_idx(idom_blk);
+        if (parent != k_invalid_idx && parent != u) {
+          next_sibling[u] = first_child[parent];
+          first_child[parent] = u;
+        } else {
+          is_root[u] = 1U;
+        }
+      }
+    }
+
+    struct DomDfsFrame {
+      std::uint32_t node = 0U;
+      std::uint32_t next_child = k_invalid_idx;
+    };
+    std::vector<DomDfsFrame> dom_stack;
+    dom_stack.reserve(num_blocks);
+    std::uint32_t timer = 0U;
+    for (std::uint32_t root = 0U; root < num_blocks; ++root) {
+      if (is_root[root] == 0U || local_dom_tout[root] != 0U) {
+        continue;
+      }
+      local_dom_tin[root] = ++timer;
+      dom_stack.push_back(DomDfsFrame{.node = root, .next_child = first_child[root]});
+      while (!dom_stack.empty()) {
+        auto& frame = dom_stack.back();
+        if (frame.next_child != k_invalid_idx) {
+          const std::uint32_t child = frame.next_child;
+          frame.next_child = next_sibling[child];
+          if (local_dom_tin[child] == 0U) {
+            local_dom_tin[child] = ++timer;
+            dom_stack.push_back(DomDfsFrame{.node = child, .next_child = first_child[child]});
+          }
+        } else {
+          local_dom_tout[frame.node] = timer;
+          dom_stack.pop_back();
+        }
+      }
+    }
+  }
+
+  auto dominates_idx = [&](std::uint32_t dom_idx, std::uint32_t node_idx) noexcept -> bool {
+    if (dom_idx == node_idx) {
+      return true;
+    }
+    if (use_hir_dom_tour) {
+      const hir::HIRBlock* d = blocks[dom_idx];
+      const hir::HIRBlock* n = blocks[node_idx];
+      return d->dom_tout != 0U && n->dom_tout != 0U && d->dom_tin <= n->dom_tin &&
+             n->dom_tout <= d->dom_tout;
+    }
+    return local_dom_tout[dom_idx] != 0U && local_dom_tout[node_idx] != 0U &&
+           local_dom_tin[dom_idx] <= local_dom_tin[node_idx] &&
+           local_dom_tout[node_idx] <= local_dom_tout[dom_idx];
   };
 
   auto is_uncond_stop = [](const hir::HIRInstr* instr) noexcept -> bool {
@@ -1838,102 +2296,169 @@ ModuleFpcrPlan A64LowererBase::ComputeModuleFpcrPlan(const hir::HIRModule& modul
     }
   };
 
+  // Compact CSR outgoing edge descriptor with precomputed 3-state FPCR transfer outputs so every
+  // HIRInstr in the module is scanned EXACTLY ONCE across loop check, dataflow, and edge passes.
   struct OutSite {
-    std::uint32_t src_idx = 0U;
     std::uint32_t dst_idx = 0U;
+    std::uint8_t mode_from_scalar : 2 = 0U;
+    std::uint8_t mode_from_vmx : 2 = 0U;
+    std::uint8_t mode_from_unknown : 2 = 0U;
+    std::uint8_t is_conditional : 1 = 0U;
+    std::uint8_t vmx_pure_from_vmx : 1 = 0U;
     const hir::HIRInstr* branch_instr = nullptr;
-    bool is_conditional = false;
-    bool is_back_edge = false;
+
+    [[nodiscard]] FpcrMode OutModeFor(FpcrMode entry_mode) const noexcept {
+      if (entry_mode == FpcrMode::kScalar) {
+        return static_cast<FpcrMode>(mode_from_scalar);
+      }
+      if (entry_mode == FpcrMode::kVmx) {
+        return static_cast<FpcrMode>(mode_from_vmx);
+      }
+      return static_cast<FpcrMode>(mode_from_unknown);
+    }
   };
 
-  std::vector<std::vector<OutSite>> out_sites(num_blocks);
-  std::vector<std::vector<std::uint32_t>> in_preds(num_blocks);
-  std::vector<std::vector<std::uint32_t>> back_edge_sources(num_blocks);
+  struct BackEdgeRecord {
+    std::uint32_t src_idx = 0U;
+    std::uint32_t hdr_idx = 0U;
+    std::uint8_t vmx_pure_from_vmx = 0U;
+  };
 
-  const bool cfg_valid = module.IsCfgValid();
+  std::vector<std::uint32_t> out_site_begin(num_blocks + 1U, 0U);
+  std::vector<OutSite> flat_out_sites;
+  flat_out_sites.reserve(static_cast<std::size_t>(num_blocks) * 2U);
+  std::vector<std::uint32_t> in_pred_count(num_blocks, 0U);
+  std::vector<std::uint32_t> back_edge_count(num_blocks, 0U);
+  std::vector<BackEdgeRecord> raw_back_edges;
+  std::vector<std::uint8_t> block_uses_vmx(num_blocks, 0U);
+  std::vector<std::uint8_t> has_unwind_target(num_blocks, 0U);
+  bool has_unwind_dispatch = false;
+
   for (std::uint32_t u = 0U; u < num_blocks; ++u) {
+    out_site_begin[u] = static_cast<std::uint32_t>(flat_out_sites.size());
     const hir::HIRBlock* blk = blocks[u];
+    FpcrMode cur_s = FpcrMode::kScalar;
+    FpcrMode cur_v = FpcrMode::kVmx;
+    FpcrMode cur_u = FpcrMode::kUnknown;
+    bool left_vmx_so_far = false;
     bool stopped = false;
+
+    auto emit_out_site = [&](std::uint32_t v, const hir::HIRInstr* branch_instr,
+                             bool is_conditional, bool is_back_edge) {
+      const std::uint8_t vmx_pure = (cur_v == FpcrMode::kVmx && !left_vmx_so_far) ? 1U : 0U;
+      flat_out_sites.push_back(OutSite{
+          .dst_idx = v,
+          .mode_from_scalar = static_cast<std::uint8_t>(cur_s),
+          .mode_from_vmx = static_cast<std::uint8_t>(cur_v),
+          .mode_from_unknown = static_cast<std::uint8_t>(cur_u),
+          .is_conditional = is_conditional ? std::uint8_t{1U} : std::uint8_t{0U},
+          .vmx_pure_from_vmx = vmx_pure,
+          .branch_instr = branch_instr,
+      });
+      ++in_pred_count[v];
+      if (is_back_edge) {
+        ++back_edge_count[v];
+        raw_back_edges.push_back(BackEdgeRecord{
+            .src_idx = u,
+            .hdr_idx = v,
+            .vmx_pure_from_vmx = vmx_pure,
+        });
+      }
+    };
+
     for (const hir::HIRInstr* instr = blk->instr_head; instr != nullptr; instr = instr->next) {
+      if (instr->opcode == hir::Opcode::kLocalUnwindTarget) {
+        has_unwind_target[u] = 1U;
+      } else if (instr->opcode == hir::Opcode::kLocalUnwindDispatch) {
+        has_unwind_dispatch = true;
+      }
+      if (stopped) {
+        continue;
+      }
+      if (InstrUsesVmxFpcrSync(instr)) {
+        block_uses_vmx[u] = 1U;
+      }
+      cur_s = StepInstrFpcrMode(instr, cur_s);
+      cur_v = StepInstrFpcrMode(instr, cur_v);
+      cur_u = StepInstrFpcrMode(instr, cur_u);
+      if (cur_v != FpcrMode::kVmx) {
+        left_vmx_so_far = true;
+      }
+
       if (instr->opcode == hir::Opcode::kBranchTrue || instr->opcode == hir::Opcode::kBranchFalse) {
         if (instr->src2.label != nullptr && instr->src2.label->block != nullptr) {
-          if (const auto it = block_to_idx.find(instr->src2.label->block);
-              it != block_to_idx.end()) {
-            const std::uint32_t v = it->second;
-            const bool back = cfg_valid ? dominates(blocks[v], blk) : (v <= u);
-            out_sites[u].push_back(OutSite{
-                .src_idx = u,
-                .dst_idx = v,
-                .branch_instr = instr,
-                .is_conditional = true,
-                .is_back_edge = back,
-            });
-            in_preds[v].push_back(u);
-            if (back) {
-              back_edge_sources[v].push_back(u);
-            }
+          const std::uint32_t v = find_block_idx(instr->src2.label->block);
+          if (v != k_invalid_idx) {
+            const bool back = cfg_valid ? dominates_idx(v, u) : (v <= u);
+            emit_out_site(v, instr, /*is_conditional=*/true, back);
           }
         }
       } else if (instr->opcode == hir::Opcode::kBranch) {
         if (instr->src1.label != nullptr && instr->src1.label->block != nullptr) {
-          if (const auto it = block_to_idx.find(instr->src1.label->block);
-              it != block_to_idx.end()) {
-            const std::uint32_t v = it->second;
-            const bool back = cfg_valid ? dominates(blocks[v], blk) : (v <= u);
-            out_sites[u].push_back(OutSite{
-                .src_idx = u,
-                .dst_idx = v,
-                .branch_instr = instr,
-                .is_conditional = false,
-                .is_back_edge = back,
-            });
-            in_preds[v].push_back(u);
-            if (back) {
-              back_edge_sources[v].push_back(u);
-            }
+          const std::uint32_t v = find_block_idx(instr->src1.label->block);
+          if (v != k_invalid_idx) {
+            const bool back = cfg_valid ? dominates_idx(v, u) : (v <= u);
+            emit_out_site(v, instr, /*is_conditional=*/false, back);
           }
         }
         stopped = true;
-        break;
       } else if (is_uncond_stop(instr)) {
         stopped = true;
-        break;
       }
     }
     if (!stopped && blk->next != nullptr && (u + 1U) < num_blocks) {
-      const std::uint32_t v = u + 1U;
-      out_sites[u].push_back(OutSite{
-          .src_idx = u,
-          .dst_idx = v,
-          .branch_instr = nullptr,
-          .is_conditional = false,
-          .is_back_edge = false,
-      });
-      in_preds[v].push_back(u);
+      emit_out_site(u + 1U, nullptr, /*is_conditional=*/false, /*is_back_edge=*/false);
     }
   }
+  out_site_begin[num_blocks] = static_cast<std::uint32_t>(flat_out_sites.size());
 
-  std::vector<bool> reachable(num_blocks, false);
-  std::vector<bool> has_unwind_target(num_blocks, false);
-  bool has_unwind_dispatch = false;
-  for (std::uint32_t u = 0U; u < num_blocks; ++u) {
-    for (const hir::HIRInstr* instr = blocks[u]->instr_head; instr != nullptr;
-         instr = instr->next) {
-      if (instr->opcode == hir::Opcode::kLocalUnwindTarget) {
-        has_unwind_target[u] = true;
-      } else if (instr->opcode == hir::Opcode::kLocalUnwindDispatch) {
-        has_unwind_dispatch = true;
+  // Build flat CSR incoming predecessor lists in O(B + E) (zero per-block heap allocations).
+  std::vector<std::uint32_t> in_pred_begin(num_blocks + 1U, 0U);
+  for (std::uint32_t v = 0U; v < num_blocks; ++v) {
+    in_pred_begin[v + 1U] = in_pred_begin[v] + in_pred_count[v];
+  }
+  std::vector<std::uint32_t> flat_in_preds(in_pred_begin[num_blocks]);
+  {
+    std::vector<std::uint32_t> write_cursor = in_pred_begin;
+    for (std::uint32_t u = 0U; u < num_blocks; ++u) {
+      for (std::uint32_t ei = out_site_begin[u]; ei < out_site_begin[u + 1U]; ++ei) {
+        const std::uint32_t v = flat_out_sites[ei].dst_idx;
+        flat_in_preds[write_cursor[v]++] = u;
       }
     }
   }
+
+  // Build flat CSR back-edge lists grouped by loop header.
+  std::vector<std::uint32_t> back_begin(num_blocks + 1U, 0U);
+  for (std::uint32_t v = 0U; v < num_blocks; ++v) {
+    back_begin[v + 1U] = back_begin[v] + back_edge_count[v];
+  }
+  struct BackSrcEntry {
+    std::uint32_t src_idx = 0U;
+    std::uint8_t vmx_pure_from_vmx = 0U;
+  };
+  std::vector<BackSrcEntry> flat_back_srcs(back_begin[num_blocks]);
+  {
+    std::vector<std::uint32_t> write_cursor = back_begin;
+    for (const BackEdgeRecord& rec : raw_back_edges) {
+      flat_back_srcs[write_cursor[rec.hdr_idx]++] = BackSrcEntry{
+          .src_idx = rec.src_idx,
+          .vmx_pure_from_vmx = rec.vmx_pure_from_vmx,
+      };
+    }
+  }
+
+  // Reachability DFS from entry (plus local unwind roots when kLocalUnwindDispatch is present).
+  std::vector<std::uint8_t> reachable(num_blocks, 0U);
   {
     std::vector<std::uint32_t> stack;
-    reachable[0U] = true;
+    stack.reserve(num_blocks);
+    reachable[0U] = 1U;
     stack.push_back(0U);
     if (has_unwind_dispatch) {
       for (std::uint32_t u = 1U; u < num_blocks; ++u) {
-        if (has_unwind_target[u] && !reachable[u]) {
-          reachable[u] = true;
+        if (has_unwind_target[u] != 0U && reachable[u] == 0U) {
+          reachable[u] = 1U;
           stack.push_back(u);
         }
       }
@@ -1941,29 +2466,67 @@ ModuleFpcrPlan A64LowererBase::ComputeModuleFpcrPlan(const hir::HIRModule& modul
     while (!stack.empty()) {
       const std::uint32_t u = stack.back();
       stack.pop_back();
-      for (const OutSite& s : out_sites[u]) {
-        if (!reachable[s.dst_idx]) {
-          reachable[s.dst_idx] = true;
-          stack.push_back(s.dst_idx);
+      for (std::uint32_t ei = out_site_begin[u]; ei < out_site_begin[u + 1U]; ++ei) {
+        const std::uint32_t v = flat_out_sites[ei].dst_idx;
+        if (reachable[v] == 0U) {
+          reachable[v] = 1U;
+          stack.push_back(v);
         }
       }
     }
   }
 
-  std::vector<bool> promoted_vmx_header(num_blocks, false);
-  std::vector<std::vector<std::uint32_t>> in_loop_members(num_blocks);
+  // Natural-loop detection & pure-VMX128 loop promotion (zero HIRInstr rescans!).
+  std::vector<std::uint8_t> promoted_vmx_header(num_blocks, 0U);
+  struct PromotedLoopSpan {
+    std::uint32_t begin = 0U;
+    std::uint32_t end = 0U;
+  };
+  std::vector<std::uint32_t> promoted_member_pool;
+  std::unordered_map<std::uint32_t, PromotedLoopSpan> promoted_loop_spans;
   std::vector<std::uint32_t> loop_gen(num_blocks, 0U);
   std::vector<std::uint32_t> loop_members;
   std::vector<std::uint32_t> rev_stack;
   std::uint32_t cur_loop_gen = 0U;
 
   const auto block_in_promoted_loop = [&](std::uint32_t hdr, std::uint32_t blk) noexcept -> bool {
-    const auto& members = in_loop_members[hdr];
-    return std::ranges::binary_search(members, blk);
+    const auto it = promoted_loop_spans.find(hdr);
+    if (it == promoted_loop_spans.end()) {
+      return false;
+    }
+    const auto first = promoted_member_pool.begin() + static_cast<std::ptrdiff_t>(it->second.begin);
+    const auto last = promoted_member_pool.begin() + static_cast<std::ptrdiff_t>(it->second.end);
+    return std::binary_search(first, last, blk);
   };
 
   for (std::uint32_t h = 0U; h < num_blocks; ++h) {
-    if (!reachable[h] || back_edge_sources[h].empty()) {
+    const std::uint32_t b_start = back_begin[h];
+    const std::uint32_t b_end = back_begin[h + 1U];
+    if (reachable[h] == 0U || b_start == b_end) {
+      continue;
+    }
+
+    // Fast O(1) sound reject: if any reachable back-edge src -> h already leaves FpcrMode::kVmx,
+    // the cycle cannot be pure-VMX so skip reverse BFS completely.
+    bool any_reachable_back = false;
+    bool back_edge_impure = false;
+    bool hit_entry_outside_header = false;
+    for (std::uint32_t bi = b_start; bi < b_end; ++bi) {
+      const BackSrcEntry& be = flat_back_srcs[bi];
+      if (reachable[be.src_idx] == 0U) {
+        continue;
+      }
+      any_reachable_back = true;
+      if (be.vmx_pure_from_vmx == 0U) {
+        back_edge_impure = true;
+        break;
+      }
+      if (h != 0U && be.src_idx == 0U) {
+        hit_entry_outside_header = true;
+        break;
+      }
+    }
+    if (!any_reachable_back || back_edge_impure || hit_entry_outside_header) {
       continue;
     }
 
@@ -1977,16 +2540,10 @@ ModuleFpcrPlan A64LowererBase::ComputeModuleFpcrPlan(const hir::HIRModule& modul
 
     loop_gen[h] = cur_loop_gen;
     loop_members.push_back(h);
-    bool any_reachable_back = false;
-    bool hit_entry_outside_header = false;
-    for (const std::uint32_t src : back_edge_sources[h]) {
-      if (!reachable[src]) {
+    for (std::uint32_t bi = b_start; bi < b_end; ++bi) {
+      const std::uint32_t src = flat_back_srcs[bi].src_idx;
+      if (reachable[src] == 0U) {
         continue;
-      }
-      any_reachable_back = true;
-      if (h != 0U && src == 0U) {
-        hit_entry_outside_header = true;
-        break;
       }
       if (loop_gen[src] != cur_loop_gen) {
         loop_gen[src] = cur_loop_gen;
@@ -1994,15 +2551,13 @@ ModuleFpcrPlan A64LowererBase::ComputeModuleFpcrPlan(const hir::HIRModule& modul
         rev_stack.push_back(src);
       }
     }
-    if (!any_reachable_back || hit_entry_outside_header) {
-      continue;
-    }
 
     while (!rev_stack.empty() && !hit_entry_outside_header) {
       const std::uint32_t x = rev_stack.back();
       rev_stack.pop_back();
-      for (const std::uint32_t p : in_preds[x]) {
-        if (reachable[p] && loop_gen[p] != cur_loop_gen) {
+      for (std::uint32_t pi = in_pred_begin[x]; pi < in_pred_begin[x + 1U]; ++pi) {
+        const std::uint32_t p = flat_in_preds[pi];
+        if (reachable[p] != 0U && loop_gen[p] != cur_loop_gen) {
           if (h != 0U && p == 0U) {
             hit_entry_outside_header = true;
             break;
@@ -2022,8 +2577,9 @@ ModuleFpcrPlan A64LowererBase::ComputeModuleFpcrPlan(const hir::HIRModule& modul
       if (x == h) {
         continue;
       }
-      for (const std::uint32_t p : in_preds[x]) {
-        if (reachable[p] && loop_gen[p] != cur_loop_gen) {
+      for (std::uint32_t pi = in_pred_begin[x]; pi < in_pred_begin[x + 1U]; ++pi) {
+        const std::uint32_t p = flat_in_preds[pi];
+        if (reachable[p] != 0U && loop_gen[p] != cur_loop_gen) {
           reducible = false;
           break;
         }
@@ -2039,48 +2595,29 @@ ModuleFpcrPlan A64LowererBase::ComputeModuleFpcrPlan(const hir::HIRModule& modul
     bool loop_uses_vmx = false;
     bool pure_vmx_cycles = true;
     for (const std::uint32_t x : loop_members) {
-      if (!pure_vmx_cycles) {
-        break;
+      if (block_uses_vmx[x] != 0U) {
+        loop_uses_vmx = true;
       }
-      FpcrMode cur = FpcrMode::kVmx;
-      std::size_t site_cursor = 0U;
-      bool left_vmx_so_far = false;
-      for (const hir::HIRInstr* instr = blocks[x]->instr_head; instr != nullptr;
-           instr = instr->next) {
-        if (InstrUsesVmxFpcrSync(instr)) {
-          loop_uses_vmx = true;
-        }
-        cur = StepInstrFpcrMode(instr, cur);
-        if (cur != FpcrMode::kVmx) {
-          left_vmx_so_far = true;
-        }
-        while (site_cursor < out_sites[x].size() &&
-               out_sites[x][site_cursor].branch_instr == instr) {
-          const OutSite& s = out_sites[x][site_cursor];
-          if (loop_gen[s.dst_idx] == cur_loop_gen && (cur != FpcrMode::kVmx || left_vmx_so_far)) {
-            pure_vmx_cycles = false;
-            break;
-          }
-          ++site_cursor;
-        }
-        if (!pure_vmx_cycles || is_uncond_stop(instr)) {
-          break;
-        }
-      }
-      while (pure_vmx_cycles && site_cursor < out_sites[x].size()) {
-        const OutSite& s = out_sites[x][site_cursor];
-        if (loop_gen[s.dst_idx] == cur_loop_gen && (cur != FpcrMode::kVmx || left_vmx_so_far)) {
+      for (std::uint32_t ei = out_site_begin[x]; ei < out_site_begin[x + 1U]; ++ei) {
+        const OutSite& s = flat_out_sites[ei];
+        if (loop_gen[s.dst_idx] == cur_loop_gen && s.vmx_pure_from_vmx == 0U) {
           pure_vmx_cycles = false;
           break;
         }
-        ++site_cursor;
+      }
+      if (!pure_vmx_cycles) {
+        break;
       }
     }
 
     if (loop_uses_vmx && pure_vmx_cycles) {
-      promoted_vmx_header[h] = true;
+      promoted_vmx_header[h] = 1U;
       std::ranges::sort(loop_members);
-      in_loop_members[h] = loop_members;
+      const auto span_begin = static_cast<std::uint32_t>(promoted_member_pool.size());
+      promoted_member_pool.insert(promoted_member_pool.end(), loop_members.begin(),
+                                  loop_members.end());
+      const auto span_end = static_cast<std::uint32_t>(promoted_member_pool.size());
+      promoted_loop_spans.emplace(h, PromotedLoopSpan{.begin = span_begin, .end = span_end});
     }
   }
 
@@ -2097,21 +2634,22 @@ ModuleFpcrPlan A64LowererBase::ComputeModuleFpcrPlan(const hir::HIRModule& modul
   };
 
   std::vector<std::uint8_t> entry_state(num_blocks, k_unvisited);
-  std::vector<bool> in_worklist(num_blocks, false);
+  std::vector<std::uint8_t> in_worklist(num_blocks, 0U);
   std::vector<std::uint32_t> worklist;
+  worklist.reserve(num_blocks);
 
   entry_state[0U] =
-      static_cast<std::uint8_t>(promoted_vmx_header[0U] ? FpcrMode::kVmx : FpcrMode::kScalar);
+      static_cast<std::uint8_t>(promoted_vmx_header[0U] != 0U ? FpcrMode::kVmx : FpcrMode::kScalar);
   worklist.push_back(0U);
-  in_worklist[0U] = true;
+  in_worklist[0U] = 1U;
   if (has_unwind_dispatch) {
     // [S7-CPU-01]: Every kLocalUnwindTarget block can be entered directly from
     // kLocalUnwindDispatch, so seed its entry FPCR mode to kUnknown!
     for (std::uint32_t u = 0U; u < num_blocks; ++u) {
-      if (has_unwind_target[u]) {
+      if (has_unwind_target[u] != 0U) {
         entry_state[u] = static_cast<std::uint8_t>(FpcrMode::kUnknown);
-        if (!in_worklist[u]) {
-          in_worklist[u] = true;
+        if (in_worklist[u] == 0U) {
+          in_worklist[u] = 1U;
           worklist.push_back(u);
         }
       }
@@ -2121,95 +2659,80 @@ ModuleFpcrPlan A64LowererBase::ComputeModuleFpcrPlan(const hir::HIRModule& modul
   std::size_t wl_head = 0U;
   while (wl_head < worklist.size()) {
     const std::uint32_t u = worklist[wl_head++];
-    in_worklist[u] = false;
+    in_worklist[u] = 0U;
+    const auto entry_mode = static_cast<FpcrMode>(entry_state[u]);
 
-    auto cur = static_cast<FpcrMode>(entry_state[u]);
-    std::size_t site_cursor = 0U;
-
-    auto propagate_site = [&](const OutSite& s, FpcrMode raw_mode) {
+    for (std::uint32_t ei = out_site_begin[u]; ei < out_site_begin[u + 1U]; ++ei) {
+      const OutSite& s = flat_out_sites[ei];
       const std::uint32_t v = s.dst_idx;
-      const FpcrMode eff_mode =
-          (promoted_vmx_header[v] && !block_in_promoted_loop(v, u)) ? FpcrMode::kVmx : raw_mode;
+      const FpcrMode raw_mode = s.OutModeFor(entry_mode);
+      const FpcrMode eff_mode = (promoted_vmx_header[v] != 0U && !block_in_promoted_loop(v, u))
+                                    ? FpcrMode::kVmx
+                                    : raw_mode;
       const std::uint8_t next_state = meet_mode(entry_state[v], eff_mode);
       if (next_state != entry_state[v]) {
         entry_state[v] = next_state;
-        if (!in_worklist[v]) {
-          in_worklist[v] = true;
+        if (in_worklist[v] == 0U) {
+          in_worklist[v] = 1U;
           worklist.push_back(v);
         }
       }
-    };
-
-    for (const hir::HIRInstr* instr = blocks[u]->instr_head; instr != nullptr;
-         instr = instr->next) {
-      cur = StepInstrFpcrMode(instr, cur);
-      while (site_cursor < out_sites[u].size() && out_sites[u][site_cursor].branch_instr == instr) {
-        propagate_site(out_sites[u][site_cursor], cur);
-        ++site_cursor;
-      }
-      if (is_uncond_stop(instr)) {
-        break;
-      }
-    }
-    while (site_cursor < out_sites[u].size()) {
-      propagate_site(out_sites[u][site_cursor], cur);
-      ++site_cursor;
     }
   }
 
-  plan.block_entry_mode.reserve(num_blocks);
-  for (std::uint32_t u = 0U; u < num_blocks; ++u) {
-    const FpcrMode resolved = (!reachable[u] || entry_state[u] == k_unvisited)
-                                  ? FpcrMode::kUnknown
-                                  : static_cast<FpcrMode>(entry_state[u]);
-    plan.block_entry_mode.emplace(blocks[u], resolved);
-  }
-
-  plan.pre_switch_function_entry_to_vmx = promoted_vmx_header[0U];
-
-  std::vector<bool> stub_needed(num_blocks, false);
-  for (std::uint32_t u = 0U; u < num_blocks; ++u) {
-    if (!reachable[u]) {
-      continue;
+  if (ordinals_dense) {
+    plan.block_entry_modes_dense.resize(num_blocks, FpcrMode::kUnknown);
+    for (std::uint32_t u = 0U; u < num_blocks; ++u) {
+      plan.block_entry_modes_dense[u] = (reachable[u] == 0U || entry_state[u] == k_unvisited)
+                                            ? FpcrMode::kUnknown
+                                            : static_cast<FpcrMode>(entry_state[u]);
     }
-    FpcrMode cur = plan.block_entry_mode[blocks[u]];
-    std::size_t site_cursor = 0U;
-
-    auto record_edge_transition = [&](const OutSite& s, FpcrMode raw_mode) {
-      const std::uint32_t v = s.dst_idx;
-      if (!promoted_vmx_header[v] || block_in_promoted_loop(v, u) || raw_mode == FpcrMode::kVmx) {
-        return;
-      }
-      if (s.branch_instr == nullptr) {
-        plan.pre_switch_fallthrough_blocks_to_vmx.insert(blocks[u]);
-      } else if (!s.is_conditional) {
-        plan.pre_switch_uncond_branches_to_vmx.insert(s.branch_instr);
-      } else {
-        plan.redirect_cond_branches_to_vmx_stub.insert(s.branch_instr);
-        stub_needed[v] = true;
-      }
-    };
-
-    for (const hir::HIRInstr* instr = blocks[u]->instr_head; instr != nullptr;
-         instr = instr->next) {
-      cur = StepInstrFpcrMode(instr, cur);
-      while (site_cursor < out_sites[u].size() && out_sites[u][site_cursor].branch_instr == instr) {
-        record_edge_transition(out_sites[u][site_cursor], cur);
-        ++site_cursor;
-      }
-      if (is_uncond_stop(instr)) {
-        break;
-      }
-    }
-    while (site_cursor < out_sites[u].size()) {
-      record_edge_transition(out_sites[u][site_cursor], cur);
-      ++site_cursor;
+  } else {
+    plan.block_entry_mode.reserve(num_blocks);
+    for (std::uint32_t u = 0U; u < num_blocks; ++u) {
+      const FpcrMode resolved = (reachable[u] == 0U || entry_state[u] == k_unvisited)
+                                    ? FpcrMode::kUnknown
+                                    : static_cast<FpcrMode>(entry_state[u]);
+      plan.block_entry_mode.emplace(blocks[u], resolved);
     }
   }
 
-  for (std::uint32_t v = 0U; v < num_blocks; ++v) {
-    if (stub_needed[v]) {
-      plan.vmx_stub_headers.push_back(blocks[v]);
+  plan.pre_switch_function_entry_to_vmx = (promoted_vmx_header[0U] != 0U);
+
+  if (!promoted_loop_spans.empty()) {
+    std::vector<std::uint8_t> stub_needed(num_blocks, 0U);
+    for (std::uint32_t u = 0U; u < num_blocks; ++u) {
+      if (reachable[u] == 0U) {
+        continue;
+      }
+      const FpcrMode entry_mode = (entry_state[u] == k_unvisited)
+                                      ? FpcrMode::kUnknown
+                                      : static_cast<FpcrMode>(entry_state[u]);
+      for (std::uint32_t ei = out_site_begin[u]; ei < out_site_begin[u + 1U]; ++ei) {
+        const OutSite& s = flat_out_sites[ei];
+        const std::uint32_t v = s.dst_idx;
+        if (promoted_vmx_header[v] == 0U || block_in_promoted_loop(v, u)) {
+          continue;
+        }
+        const FpcrMode raw_mode = s.OutModeFor(entry_mode);
+        if (raw_mode == FpcrMode::kVmx) {
+          continue;
+        }
+        if (s.branch_instr == nullptr) {
+          plan.pre_switch_fallthrough_blocks_to_vmx.insert(blocks[u]);
+        } else if (s.is_conditional == 0U) {
+          plan.pre_switch_uncond_branches_to_vmx.insert(s.branch_instr);
+        } else {
+          plan.redirect_cond_branches_to_vmx_stub.insert(s.branch_instr);
+          stub_needed[v] = 1U;
+        }
+      }
+    }
+
+    for (std::uint32_t v = 0U; v < num_blocks; ++v) {
+      if (stub_needed[v] != 0U) {
+        plan.vmx_stub_headers.push_back(blocks[v]);
+      }
     }
   }
 

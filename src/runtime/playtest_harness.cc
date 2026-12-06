@@ -754,13 +754,14 @@ constexpr double k_black_luma_threshold = 4.0 / 255.0;
   return std::max({dr, dg, db});
 }
 
-// Measures the fraction of non-black interior scanline and diagonal spans in the central active
-// viewport ([0.15..0.85, 0.15..0.85], excluding letterbox/pillarbox bars) covered by long
-// (>= 64px scaled to width) smooth/flat linear ramps (|second_derivative| <= 1 per RGB channel),
-// gated on elevated global non_black_ratio (>= 0.35), non-uniform global palette
+// Measures the fraction of non-canvas (neither pure-black nor pure-white) interior scanline and
+// diagonal spans in the central active viewport ([0.15..0.85, 0.15..0.85], excluding
+// letterbox/pillarbox bars and uniform black/white studio backdrops) covered by long (>= 64px
+// scaled to width) smooth/flat linear ramps (|second_derivative| <= 1 per RGB channel), gated on
+// elevated non-canvas mid-tone coverage (>= 0.35), non-uniform global palette
 // (dominant_color_ratio < 0.90), and straight oblique (non-axis-aligned, non-circular) polygon
-// wedge boundaries so clean gradients, curved shading, text screens, and letterboxed logos have
-// zero false positives.
+// wedge boundaries so clean gradients, cartoon scenes on pure-white canvases, curved shading, text
+// screens, and letterboxed logos have zero false positives.
 [[nodiscard]] double ComputeGeometryExplosionFlatSpanRatio(const RgbaImage& image,
                                                            std::span<const float> luma,
                                                            double non_black_ratio,
@@ -771,6 +772,34 @@ constexpr double k_black_luma_threshold = 4.0 / 255.0;
   const std::uint32_t w = image.width;
   const std::uint32_t h = image.height;
   if (w < 32U || h < 32U || luma.size() != image.pixel_count()) {
+    return 0.0;
+  }
+
+  const auto is_active_midtone_pixel = [&](std::size_t idx) noexcept -> bool {
+    const std::size_t off = idx * 4U;
+    const std::uint8_t r = image.rgba[off + 0U];
+    const std::uint8_t g = image.rgba[off + 1U];
+    const std::uint8_t b = image.rgba[off + 2U];
+    if (luma[idx] <= k_black_luma_threshold || (r <= 4U && g <= 4U && b <= 4U)) {
+      return false;  // Uniform pure-black canvas / letterbox background.
+    }
+    if (r >= 252U && g >= 252U && b >= 252U) {
+      return false;  // Uniform pure-white canvas / cartoon / studio backdrop.
+    }
+    return true;
+  };
+
+  // Require >= 35% active non-canvas (non-black, non-white) pixels globally, matching the black
+  // canvas gate symmetrically so clean stylized scenes on pure-white #FFFFFF backdrops never
+  // false-trigger as screen-filling 3D vertex explosions.
+  const std::size_t total_pixels = image.pixel_count();
+  std::uint64_t active_midtone_pixels = 0U;
+  for (std::size_t idx = 0U; idx < total_pixels; ++idx) {
+    if (is_active_midtone_pixel(idx)) {
+      ++active_midtone_pixels;
+    }
+  }
+  if (static_cast<double>(active_midtone_pixels) / static_cast<double>(total_pixels) < 0.35) {
     return 0.0;
   }
 
@@ -976,7 +1005,7 @@ constexpr double k_black_luma_threshold = 4.0 / 255.0;
     for (std::uint32_t k = 0U; k < len; ++k) {
       const auto gx = static_cast<std::uint32_t>(static_cast<int>(sx) + static_cast<int>(k) * dx);
       const auto gy = static_cast<std::uint32_t>(static_cast<int>(sy) + static_cast<int>(k) * dy);
-      if (luma[static_cast<std::size_t>(gy) * w + gx] > k_black_luma_threshold) {
+      if (is_active_midtone_pixel(static_cast<std::size_t>(gy) * w + gx)) {
         ++total_non_black_visits;
       }
     }
@@ -1014,8 +1043,8 @@ constexpr double k_black_luma_threshold = 4.0 / 255.0;
       const std::size_t i2 = static_cast<std::size_t>(gy2) * w + gx2;
 
       bool smooth = false;
-      if (luma[i0] > k_black_luma_threshold && luma[i1] > k_black_luma_threshold &&
-          luma[i2] > k_black_luma_threshold && MaxRgbAbsDiff(image, i0, i1) <= 16 &&
+      if (is_active_midtone_pixel(i0) && is_active_midtone_pixel(i1) &&
+          is_active_midtone_pixel(i2) && MaxRgbAbsDiff(image, i0, i1) <= 16 &&
           MaxRgbAbsDiff(image, i1, i2) <= 16) {
         const int r0 = image.rgba[i0 * 4U + 0U];
         const int g0 = image.rgba[i0 * 4U + 1U];
@@ -1507,10 +1536,43 @@ void ReleaseAllVirtualControllers(Emulator& emulator) {
 
 struct SwapTelemetryTracker {
   std::mutex mutex;
+  std::uint64_t session_start_ns = xello::base::QueryHostUptimeNs();
+  double configured_warmup_ms = 0.0;
+  bool warmup_explicit = false;
   std::uint64_t last_swap_count = 0U;
   std::uint64_t last_swap_ns = 0U;
   std::vector<double> frame_times_ms;
+  std::vector<double> frame_elapsed_ms;
+  std::vector<RssSample> rss_samples;
   double peak_rss_mib = 0.0;
+
+  [[nodiscard]] double ElapsedMsFromNs(std::uint64_t timestamp_ns) const noexcept {
+    if (timestamp_ns <= session_start_ns) {
+      return 0.0;
+    }
+    return static_cast<double>(timestamp_ns - session_start_ns) / 1'000'000.0;
+  }
+
+  void RecordRssSampleLocked(double elapsed_ms, double rss_mib, bool force = false) {
+    peak_rss_mib = std::max(peak_rss_mib, rss_mib);
+    const double clamped_ms = std::max(0.0, elapsed_ms);
+    if (!force && !rss_samples.empty()) {
+      const double min_interval_ms = (clamped_ms < 5000.0) ? 25.0 : 250.0;
+      if ((clamped_ms - rss_samples.back().elapsed_ms) < min_interval_ms) {
+        return;
+      }
+    }
+    const double mono_ms =
+        rss_samples.empty() ? clamped_ms : std::max(clamped_ms, rss_samples.back().elapsed_ms);
+    rss_samples.push_back(RssSample{.elapsed_ms = mono_ms, .rss_mib = rss_mib});
+  }
+
+  void SampleRss(bool force = false) {
+    const double rss = QueryResidentMemoryMiB();
+    const double elapsed_ms = ElapsedMsFromNs(xello::base::QueryHostUptimeNs());
+    std::scoped_lock lock(mutex);
+    RecordRssSampleLocked(elapsed_ms, rss, force);
+  }
 
   void RecordSwapEvent(std::uint64_t swap_count, std::uint64_t timestamp_ns) {
     std::scoped_lock lock(mutex);
@@ -1527,9 +1589,11 @@ struct SwapTelemetryTracker {
       const std::uint64_t delta_swaps = swap_count - last_swap_count;
       const double total_ms = static_cast<double>(timestamp_ns - last_swap_ns) / 1'000'000.0;
       const double per_swap_ms = total_ms / static_cast<double>(delta_swaps);
+      const double prev_elapsed_ms = ElapsedMsFromNs(last_swap_ns);
       const std::uint64_t capped = std::min<std::uint64_t>(delta_swaps, 64U);
       for (std::uint64_t i = 0U; i < capped; ++i) {
         frame_times_ms.push_back(per_swap_ms);
+        frame_elapsed_ms.push_back(prev_elapsed_ms + (per_swap_ms * static_cast<double>(i + 1U)));
       }
     }
     last_swap_count = swap_count;
@@ -1537,11 +1601,7 @@ struct SwapTelemetryTracker {
   }
 
   void SampleFromEmulator(const Emulator& emulator) {
-    const double rss = QueryResidentMemoryMiB();
-    {
-      std::scoped_lock lock(mutex);
-      peak_rss_mib = std::max(peak_rss_mib, rss);
-    }
+    SampleRss(/*force=*/false);
     const Emulator::ScopedSharedLifecycleLock lifecycle_lock(emulator);
     if (const auto gfx = emulator.graphics_system_shared(); gfx != nullptr) {
       const gpu::SwapEventInfo info = gfx->LastSwapInfo();
@@ -1554,11 +1614,26 @@ struct SwapTelemetryTracker {
     }
   }
 
-  [[nodiscard]] PlaytestPerfSummary SnapshotPerf() {
+  [[nodiscard]] PlaytestPerfSummary SnapshotPerf(double current_elapsed_ms = -1.0) {
     const double final_rss = QueryResidentMemoryMiB();
+    const double now_ms = (current_elapsed_ms >= 0.0)
+                              ? current_elapsed_ms
+                              : ElapsedMsFromNs(xello::base::QueryHostUptimeNs());
     std::scoped_lock lock(mutex);
-    peak_rss_mib = std::max(peak_rss_mib, final_rss);
-    return ComputePerfSummary(frame_times_ms, peak_rss_mib, final_rss);
+    RecordRssSampleLocked(now_ms, final_rss, /*force=*/true);
+    std::optional<double> hitch_warmup_ms;
+    if (warmup_explicit && configured_warmup_ms > 0.0) {
+      hitch_warmup_ms = configured_warmup_ms;
+    } else if (configured_warmup_ms > 0.0) {
+      const double observed_span =
+          std::max(now_ms, frame_elapsed_ms.empty() ? 0.0 : frame_elapsed_ms.back());
+      if (observed_span >= configured_warmup_ms) {
+        hitch_warmup_ms = configured_warmup_ms;
+      }
+    }
+    return ComputePerfSummaryWithSoakTelemetry(frame_times_ms, frame_elapsed_ms, rss_samples,
+                                               now_ms, 0.20, hitch_warmup_ms, peak_rss_mib,
+                                               final_rss);
   }
 };
 
@@ -1632,11 +1707,18 @@ struct PlaytestLaunchTarget {
   report.script_name = script.name;
   report.title_path = target.is_buffer ? target.module_name : target.title_path.string();
   report.output_dir = run_config.output_dir.string();
+  report.steps_total = script.steps.size();
 
   const std::uint32_t max_ms = (run_config.max_ms > 0U)
                                    ? run_config.max_ms
                                    : ((script.default_max_ms > 0U) ? script.default_max_ms : 8000U);
   const std::uint32_t sample_ms = std::clamp(script.sample_interval_ms, 1U, 50U);
+  const bool warmup_explicit = (run_config.cold_boot_warmup_ms > 0U) || (script.warmup_ms > 0U);
+  const double configured_warmup_ms =
+      (run_config.cold_boot_warmup_ms > 0U)
+          ? static_cast<double>(run_config.cold_boot_warmup_ms)
+          : ((script.warmup_ms > 0U) ? static_cast<double>(script.warmup_ms)
+                                     : std::min(static_cast<double>(max_ms) * 0.20, 30000.0));
   // When a long bring-up budget (> 8 s) is explicitly requested on the built-in default_menu_probe
   // (or via extend_until_draw_or_deadline), keep executing until draws/swaps happen or `max_ms`
   // expires instead of stopping after ~1.8 s of short probe sleeps.
@@ -1664,6 +1746,9 @@ struct PlaytestLaunchTarget {
   // Allocate SwapTelemetryTracker BEFORE Emulator and share ownership with the frame-present
   // callback so stack unwinding on any early return or exception can never cause a tracker UAF.
   auto tracker = std::make_shared<SwapTelemetryTracker>();
+  tracker->session_start_ns = xello::base::QueryHostUptimeNs();
+  tracker->configured_warmup_ms = configured_warmup_ms;
+  tracker->warmup_explicit = warmup_explicit;
 
   if (run_config.require_live_metal4 && !emu_config.graphics_factory) {
     const auto caps = gpu::metal4::ProbeMetal4Capabilities();
@@ -1823,6 +1908,9 @@ struct PlaytestLaunchTarget {
   };
 
   FramePresentCallbackGuard frame_callback_guard(&emulator, tracker);
+  // Capture baseline RSS immediately after Emulator initialization so rss_start_mib is always
+  // populated even on rapid-exit or short-budget runs.
+  tracker->SampleRss(/*force=*/true);
 
   // Launch the title on an RAII-guarded worker thread so the playtest harness can synchronously
   // inject virtual controller states, read back rendered frames, and assert live telemetry without
@@ -2017,9 +2105,13 @@ struct PlaytestLaunchTarget {
       [&](std::size_t step_idx, std::string_view raw_label, const std::string& golden_file,
           bool check_frozen_anomaly, std::uint32_t settle_non_black_swaps = 0U,
           std::optional<double> settle_min_non_black_ratio = std::nullopt,
-          std::uint64_t* out_settled_swaps = nullptr) -> PlaytestCapturedFrame {
+          std::uint64_t* out_settled_swaps = nullptr,
+          bool* out_settle_cut_short_by_cap = nullptr) -> PlaytestCapturedFrame {
     if (out_settled_swaps != nullptr) {
       *out_settled_swaps = 0U;
+    }
+    if (out_settle_cut_short_by_cap != nullptr) {
+      *out_settle_cut_short_by_cap = false;
     }
     PlaytestCapturedFrame cf{};
     cf.capture_index = next_capture_index++;
@@ -2031,6 +2123,7 @@ struct PlaytestLaunchTarget {
     RgbaImage captured{};
     bool got_frame = CaptureFrameFromEmulator(emulator, &captured, &cf.source);
     cf.swap_count = std::max(cf.swap_count, observed_swap_count());
+    bool settle_cut_short_by_cap = false;
 
     if (settle_non_black_swaps > 0U) {
       const double min_ratio =
@@ -2075,8 +2168,16 @@ struct PlaytestLaunchTarget {
           cur_ratio = ComputeNonBlackRatio(captured);
         }
       }
+      if (cur_ratio < min_ratio && settled_swaps < settle_non_black_swaps &&
+          !launch_finished.load(std::memory_order_acquire) &&
+          std::chrono::steady_clock::now() >= session_deadline) {
+        settle_cut_short_by_cap = true;
+      }
       if (out_settled_swaps != nullptr) {
         *out_settled_swaps = settled_swaps;
+      }
+      if (out_settle_cut_short_by_cap != nullptr) {
+        *out_settle_cut_short_by_cap = settle_cut_short_by_cap;
       }
     }
 
@@ -2103,17 +2204,23 @@ struct PlaytestLaunchTarget {
 
     std::string effective_golden_file = golden_file;
     bool using_ref_spec_checkpoint = false;
-    if (effective_golden_file.empty() && run_config.reference_spec.has_value()) {
-      if (const ReferenceCheckpoint* cp = run_config.reference_spec->FindCheckpoint(cf.label);
-          cp != nullptr && !cp->local_reference_png.empty()) {
-        std::error_code cp_ec;
-        const fs::path candidate_path = run_config.golden_dir.empty()
-                                            ? fs::path(cp->local_reference_png)
-                                            : (run_config.golden_dir / cp->local_reference_png);
-        if (fs::is_regular_file(candidate_path, cp_ec)) {
-          effective_golden_file = candidate_path.string();
-          using_ref_spec_checkpoint = true;
+    if (effective_golden_file.empty()) {
+      std::uint32_t live_title_id =
+          run_config.reference_spec.has_value() ? run_config.reference_spec->title_id : 0U;
+      if (live_title_id == 0U) {
+        live_title_id = emulator.CaptureTelemetry().title_id;
+      }
+      if (live_title_id == 0U) {
+        const Emulator::ScopedSharedLifecycleLock lock(emulator);
+        if (const auto gfx = emulator.graphics_system_shared(); gfx != nullptr) {
+          live_title_id = gfx->ActiveTitleId();
         }
+      }
+      const fs::path ref_png = PlaytestHarness::ResolveReferenceCheckpointPngPath(
+          cf.label, live_title_id, run_config.reference_spec, run_config.golden_dir);
+      if (!ref_png.empty()) {
+        effective_golden_file = ref_png.string();
+        using_ref_spec_checkpoint = true;
       }
     }
 
@@ -2161,7 +2268,7 @@ struct PlaytestLaunchTarget {
       }
     }
 
-    if (run_config.emit_auto_issues) {
+    if (run_config.emit_auto_issues && !settle_cut_short_by_cap) {
       VisualAnalyzerThresholds cap_thr = effective_thresholds;
       if (using_ref_spec_checkpoint) {
         // Real-console compressed capture keyframes use perceptual structural SSIM + color
@@ -2207,6 +2314,8 @@ struct PlaytestLaunchTarget {
   // Execute declarative script steps sequentially.
   for (std::size_t step_idx = 0U; step_idx < script.steps.size(); ++step_idx) {
     if (std::chrono::steady_clock::now() >= session_deadline) {
+      report.terminated_by_max_ms_cap = true;
+      report.steps_skipped_by_cap = script.steps.size() - step_idx;
       break;
     }
 
@@ -2404,13 +2513,19 @@ struct PlaytestLaunchTarget {
 
       case PlaytestAction::kCapture: {
         std::uint64_t settled_swaps = 0U;
-        const PlaytestCapturedFrame cf = perform_capture(
-            step_idx, step.label, step.golden_file, /*check_frozen_anomaly=*/true,
-            step.settle_non_black_swaps, step.settle_min_non_black_ratio, &settled_swaps);
+        bool settle_cut_short = false;
+        const PlaytestCapturedFrame cf =
+            perform_capture(step_idx, step.label, step.golden_file, /*check_frozen_anomaly=*/true,
+                            step.settle_non_black_swaps, step.settle_min_non_black_ratio,
+                            &settled_swaps, &settle_cut_short);
         rec.detail = "captured via " + cf.source +
                      (cf.screenshot_path.empty() ? "" : (" -> " + cf.screenshot_path));
         if (step.settle_non_black_swaps > 0U) {
-          rec.detail += " (settled_swaps=" + std::to_string(settled_swaps) + ")";
+          rec.detail += " (settled_swaps=" + std::to_string(settled_swaps) +
+                        (settle_cut_short ? ", truncated_by_max_ms_cap" : "") + ")";
+        }
+        if (settle_cut_short) {
+          report.terminated_by_max_ms_cap = true;
         }
         if (step.forbid_geometry_explosion.value_or(false)) {
           const double max_geo = step.max_geometry_explosion_span_ratio.value_or(
@@ -2587,7 +2702,7 @@ struct PlaytestLaunchTarget {
 
       case PlaytestAction::kAssertPerf: {
         tracker->SampleFromEmulator(emulator);
-        const PlaytestPerfSummary perf_now = tracker->SnapshotPerf();
+        const PlaytestPerfSummary perf_now = tracker->SnapshotPerf(elapsed_since_start_ms());
         const TelemetrySnapshot tele_now = emulator.CaptureTelemetry();
 
         const auto fail_perf = [&](double val, double thr, std::string msg, std::string subsys) {
@@ -2609,10 +2724,20 @@ struct PlaytestLaunchTarget {
                     "xello-gpu-metal4 (pipeline compilation / frame stutters)");
         }
         if (step.max_hitches_100ms.has_value() &&
-            perf_now.hitches_gt_100ms > *step.max_hitches_100ms) {
-          fail_perf(static_cast<double>(perf_now.hitches_gt_100ms),
+            perf_now.steady_state_hitches_gt_100ms > *step.max_hitches_100ms) {
+          fail_perf(static_cast<double>(perf_now.steady_state_hitches_gt_100ms),
                     static_cast<double>(*step.max_hitches_100ms),
-                    "assert_perf max_hitches_100ms failed",
+                    "assert_perf max_hitches_100ms failed (steady_state=" +
+                        std::to_string(perf_now.steady_state_hitches_gt_100ms) +
+                        ", cold_boot=" + std::to_string(perf_now.cold_boot_hitches_gt_100ms) + ")",
+                    "xello-cpu-a64 / xello-gpu-metal4 (steady-state hitch elimination)");
+        }
+        if (step.max_total_hitches_100ms.has_value() &&
+            perf_now.hitches_gt_100ms > *step.max_total_hitches_100ms) {
+          fail_perf(static_cast<double>(perf_now.hitches_gt_100ms),
+                    static_cast<double>(*step.max_total_hitches_100ms),
+                    "assert_perf max_total_hitches_100ms failed (total=" +
+                        std::to_string(perf_now.hitches_gt_100ms) + ")",
                     "xello-cpu-a64 / xello-gpu-metal4 (hitch elimination)");
         }
         if (step.max_audio_underruns.has_value() &&
@@ -2625,6 +2750,13 @@ struct PlaytestLaunchTarget {
         if (step.max_rss_mib.has_value() && perf_now.peak_rss_mib > *step.max_rss_mib) {
           fail_perf(perf_now.peak_rss_mib, *step.max_rss_mib, "assert_perf max_rss_mib failed",
                     "xello-memory / xello-gpu-metal4 (memory residency)");
+        }
+        if (step.max_rss_slope_mib_per_min.has_value() && perf_now.rss_steady_sample_count >= 2U &&
+            perf_now.rss_slope_mib_per_min > *step.max_rss_slope_mib_per_min) {
+          fail_perf(perf_now.rss_slope_mib_per_min, *step.max_rss_slope_mib_per_min,
+                    "assert_perf max_rss_slope_mib_per_min failed (sustained post-warmup RSS "
+                    "growth)",
+                    "xello-memory / xello-gpu-metal4 (UMA residency leak)");
         }
         rec.detail =
             rec.passed ? "performance assertions passed" : "performance assertion(s) failed";
@@ -2772,6 +2904,11 @@ struct PlaytestLaunchTarget {
   }
 
   // Cleanly release all virtual inputs and terminate the title so guest threads join promptly.
+  const bool guest_finished_before_stop = launch_finished.load(std::memory_order_acquire);
+  if (!report.terminated_by_max_ms_cap && !guest_finished_before_stop &&
+      std::chrono::steady_clock::now() >= session_deadline) {
+    report.terminated_by_max_ms_cap = true;
+  }
   ReleaseAllVirtualControllers(emulator);
   frame_callback_guard.Reset();
   launch_guard.StopAndJoin();
@@ -2799,10 +2936,14 @@ struct PlaytestLaunchTarget {
 
   // Snapshot correlated final telemetry before Emulator::Shutdown().
   report.boot = std::move(boot_report);
+  if (report.terminated_by_max_ms_cap && !guest_finished_before_stop && !report.boot.crashed &&
+      (report.boot.stop_reason == "title_terminated" || report.boot.stop_reason == "timeout")) {
+    report.boot.stop_reason = "max_ms_cap";
+  }
   report.title_id = report.boot.title_id;
   report.media_id = report.boot.media_id;
   report.telemetry = emulator.CaptureTelemetry();
-  report.perf = tracker->SnapshotPerf();
+  report.perf = tracker->SnapshotPerf(elapsed_since_start_ms());
 
   {
     const Emulator::ScopedSharedLifecycleLock lock(emulator);
@@ -2825,6 +2966,22 @@ struct PlaytestLaunchTarget {
                                        st.pipelines.specialized_psos +
                                        st.pipelines.compiled_rov_psos;
         report.gpu.shader_compiles = st.pipelines.compiled_shaders;
+        report.gpu.texture_cache_resident_bytes = st.textures.resident_bytes;
+        report.gpu.texture_cache_entries = st.textures.cached_texture_count;
+        report.gpu.texture_cache_hits = st.textures.cache_hits;
+        report.gpu.texture_cache_misses = st.textures.cache_misses;
+        report.gpu.texture_cache_lru_evictions = st.textures.lru_evictions;
+        report.gpu.texture_staging_bytes = st.textures.staging_buffer_bytes;
+        report.gpu.texture_staging_trims = st.textures.staging_trims;
+        report.gpu.edram_private_resident_bytes = st.edram.private_resident_bytes;
+        report.gpu.edram_surface_evictions = st.edram.surface_evictions;
+        report.gpu.edram_staging_bytes = st.edram.staging_buffer_bytes;
+        report.gpu.edram_staging_trims = st.edram.staging_trims;
+        report.gpu.shader_archive_loaded = st.pipelines.archive_loaded;
+        report.gpu.shader_archive_binary_hits = st.pipelines.archive_binary_hits;
+        report.gpu.pipeline_hitches_gt_100ms = st.pipelines.hitches_gt_100ms;
+        report.gpu.pipeline_max_get_or_create_ms = st.pipelines.max_get_or_create_ms;
+        report.gpu.async_specializations_completed = st.pipelines.async_specializations_completed;
       }
     }
   }
@@ -2864,13 +3021,25 @@ struct PlaytestLaunchTarget {
     }
     if (report.perf.sample_count >= 5U &&
         (report.perf.p99_ms > effective_thresholds.stutter_p99_ms_threshold ||
-         report.perf.hitches_gt_100ms > 0U)) {
+         report.perf.steady_state_hitches_gt_100ms > 0U)) {
+      report.issues.push_back(MakeIssue(
+          IssueSeverity::kWarning, IssueCategory::kFrameStutter, report.steps.size(),
+          report.frames.empty() ? 0U : report.frames.back().capture_index,
+          "Elevated p99 frametime or steady-state >100 ms hitch observed during playtest "
+          "(steady_state_hitches=" +
+              std::to_string(report.perf.steady_state_hitches_gt_100ms) +
+              ", cold_boot_hitches=" + std::to_string(report.perf.cold_boot_hitches_gt_100ms) + ")",
+          "xello-gpu-metal4 (async PSO specialization / shader cache)", {}, {}, report.perf.p99_ms,
+          effective_thresholds.stutter_p99_ms_threshold));
+    } else if (report.perf.sample_count >= 5U && report.perf.cold_boot_hitches_gt_100ms > 0U) {
       report.issues.push_back(
-          MakeIssue(IssueSeverity::kWarning, IssueCategory::kFrameStutter, report.steps.size(),
+          MakeIssue(IssueSeverity::kInfo, IssueCategory::kFrameStutter, report.steps.size(),
                     report.frames.empty() ? 0U : report.frames.back().capture_index,
-                    "Elevated p99 frametime or >100 ms hitch observed during playtest",
-                    "xello-gpu-metal4 (async PSO specialization / shader cache)", {}, {},
-                    report.perf.p99_ms, effective_thresholds.stutter_p99_ms_threshold));
+                    "Cold-boot >100 ms hitch(es) observed during warmup window (" +
+                        std::to_string(report.perf.cold_boot_hitches_gt_100ms) +
+                        " cold-boot, 0 steady-state)",
+                    "xello-cpu-a64 / xello-gpu-metal4 (cold boot JIT / shader archive warmup)", {},
+                    {}, static_cast<double>(report.perf.cold_boot_hitches_gt_100ms), 0.0));
     }
     if (report.telemetry.audio_underruns > 0U) {
       report.issues.push_back(
@@ -3047,6 +3216,8 @@ PngDecodeResult DecodePngRgba8(std::span<const std::uint8_t> png_bytes) {
   std::uint8_t bit_depth = 0U;
   std::uint8_t color_type = 0U;
   std::vector<std::uint8_t> idat_bytes;
+  std::vector<std::uint8_t> plte_bytes;
+  std::vector<std::uint8_t> trns_bytes;
 
   std::size_t pos = k_png_signature.size();
   while (pos + 12U <= png_bytes.size()) {
@@ -3086,11 +3257,16 @@ PngDecodeResult DecodePngRgba8(std::span<const std::uint8_t> png_bytes) {
         res.error_message = "Unsupported PNG format (requires 8-bit non-interlaced)";
         return res;
       }
-      if (color_type != 0U && color_type != 2U && color_type != 4U && color_type != 6U) {
-        res.error_message = "Unsupported PNG color type (requires Gray/RGB/GrayAlpha/RGBA)";
+      if (color_type != 0U && color_type != 2U && color_type != 3U && color_type != 4U &&
+          color_type != 6U) {
+        res.error_message = "Unsupported PNG color type (requires Gray/RGB/Indexed/GrayAlpha/RGBA)";
         return res;
       }
       saw_ihdr = true;
+    } else if (tag == "PLTE") {
+      plte_bytes.assign(data.begin(), data.end());
+    } else if (tag == "tRNS") {
+      trns_bytes.assign(data.begin(), data.end());
     } else if (tag == "IDAT") {
       idat_bytes.insert(idat_bytes.end(), data.begin(), data.end());
     } else if (tag == "IEND") {
@@ -3107,7 +3283,7 @@ PngDecodeResult DecodePngRgba8(std::span<const std::uint8_t> png_bytes) {
   }
 
   std::size_t bpp = 4U;
-  if (color_type == 0U) {
+  if (color_type == 0U || color_type == 3U) {
     bpp = 1U;
   } else if (color_type == 2U) {
     bpp = 3U;
@@ -3115,6 +3291,10 @@ PngDecodeResult DecodePngRgba8(std::span<const std::uint8_t> png_bytes) {
     bpp = 2U;
   } else {
     bpp = 4U;
+  }
+  if (color_type == 3U && (plte_bytes.empty() || (plte_bytes.size() % 3U) != 0U)) {
+    res.error_message = "Indexed PNG missing valid PLTE chunk";
+    return res;
   }
 
   const std::size_t stride = static_cast<std::size_t>(width) * bpp;
@@ -3183,6 +3363,17 @@ PngDecodeResult DecodePngRgba8(std::span<const std::uint8_t> png_bytes) {
       res.image.rgba[dst + 1U] = recon[src + 1U];
       res.image.rgba[dst + 2U] = recon[src + 2U];
       res.image.rgba[dst + 3U] = 255U;
+    } else if (color_type == 3U) {
+      const std::size_t pal_idx = recon[p];
+      const std::size_t pal_off = pal_idx * 3U;
+      if (pal_off + 2U >= plte_bytes.size()) {
+        res.error_message = "Indexed PNG palette index out of range";
+        return res;
+      }
+      res.image.rgba[dst + 0U] = plte_bytes[pal_off + 0U];
+      res.image.rgba[dst + 1U] = plte_bytes[pal_off + 1U];
+      res.image.rgba[dst + 2U] = plte_bytes[pal_off + 2U];
+      res.image.rgba[dst + 3U] = (pal_idx < trns_bytes.size()) ? trns_bytes[pal_idx] : 255U;
     } else if (color_type == 4U) {
       const std::size_t src = p * 2U;
       res.image.rgba[dst + 0U] = recon[src];
@@ -3457,6 +3648,12 @@ PlaytestScriptLoadResult PlaytestScript::LoadFromString(std::string_view toml_te
       return result;
     }
   }
+  if (const auto* wm = root.get("warmup_ms")) {
+    if (!ReadTomlUint32(wm, &script->warmup_ms)) {
+      result.error_message = "Field 'warmup_ms' must be a non-negative integer";
+      return result;
+    }
+  }
 
   const auto* steps_node = root.get("steps");
   const auto* steps_arr = (steps_node != nullptr) ? steps_node->as_array() : nullptr;
@@ -3717,8 +3914,16 @@ PlaytestScriptLoadResult PlaytestScript::LoadFromString(std::string_view toml_te
         !parse_opt_nonneg_double("min_fps", &step.min_fps) ||
         !parse_opt_nonneg_double("max_p99_frame_ms", &step.max_p99_frame_ms) ||
         !parse_opt_u64("max_hitches_100ms", &step.max_hitches_100ms) ||
+        !parse_opt_u64("max_total_hitches_100ms", &step.max_total_hitches_100ms) ||
         !parse_opt_u64("max_audio_underruns", &step.max_audio_underruns) ||
-        !parse_opt_nonneg_double("max_rss_mib", &step.max_rss_mib)) {
+        !parse_opt_nonneg_double("max_rss_mib", &step.max_rss_mib) ||
+        !parse_opt_nonneg_double("max_rss_slope_mib_per_min", &step.max_rss_slope_mib_per_min)) {
+      return result;
+    }
+    if (step.max_rss_slope_mib_per_min.has_value() &&
+        !std::isfinite(*step.max_rss_slope_mib_per_min)) {
+      result.error_message =
+          "Step #" + std::to_string(idx) + " 'max_rss_slope_mib_per_min' must be a finite number";
       return result;
     }
     if (step.max_geometry_explosion_span_ratio.has_value() &&
@@ -4329,7 +4534,17 @@ double FrameQualityAnalyzer::ComputeColorHistogramDistance(const RgbaImage& a,
     std::array<double, k_rgb_bins * 3U> rgb{};
   };
 
-  const auto build_hist = [](const RgbaImage& img) noexcept -> ColorHist {
+  const auto add_linear_1d = [](double* bins, std::size_t num_bins, double norm_val,
+                                double weight) noexcept {
+    const double pos = std::clamp(norm_val, 0.0, 1.0) * static_cast<double>(num_bins - 1U);
+    const auto lo = static_cast<std::size_t>(std::floor(pos));
+    const std::size_t hi = std::min(lo + 1U, num_bins - 1U);
+    const double frac = pos - static_cast<double>(lo);
+    bins[lo] += weight * (1.0 - frac);
+    bins[hi] += weight * frac;
+  };
+
+  const auto build_hist = [&](const RgbaImage& img) noexcept -> ColorHist {
     ColorHist h{};
     const std::size_t pixels = img.pixel_count();
     if (pixels == 0U) {
@@ -4339,23 +4554,28 @@ double FrameQualityAnalyzer::ComputeColorHistogramDistance(const RgbaImage& a,
     const double inv_3n = inv_n / 3.0;
     for (std::size_t i = 0U; i < pixels; ++i) {
       const std::size_t off = i * 4U;
-      const std::uint8_t r8 = img.rgba[off + 0U];
-      const std::uint8_t g8 = img.rgba[off + 1U];
-      const std::uint8_t b8 = img.rgba[off + 2U];
+      const double r = static_cast<double>(img.rgba[off + 0U]) / 255.0;
+      const double g = static_cast<double>(img.rgba[off + 1U]) / 255.0;
+      const double b = static_cast<double>(img.rgba[off + 2U]) / 255.0;
 
-      h.rgb[static_cast<std::size_t>(r8 >> 4U)] += inv_3n;
-      h.rgb[k_rgb_bins + static_cast<std::size_t>(g8 >> 4U)] += inv_3n;
-      h.rgb[2U * k_rgb_bins + static_cast<std::size_t>(b8 >> 4U)] += inv_3n;
+      // Soft linear bin voting eliminates hard bin-edge cliffs under +/-1..3 LSB video/YCbCr
+      // quantization noise on flat backgrounds while preserving full sensitivity to true shifts.
+      add_linear_1d(&h.rgb[0U], k_rgb_bins, r, inv_3n);
+      add_linear_1d(&h.rgb[k_rgb_bins], k_rgb_bins, g, inv_3n);
+      add_linear_1d(&h.rgb[2U * k_rgb_bins], k_rgb_bins, b, inv_3n);
 
-      const double r = static_cast<double>(r8) / 255.0;
-      const double g = static_cast<double>(g8) / 255.0;
-      const double b = static_cast<double>(b8) / 255.0;
       const double cmax = std::max({r, g, b});
       const double cmin = std::min({r, g, b});
       const double delta = cmax - cmin;
 
-      double hue = 0.0;
-      if (delta > 1e-6) {
+      const double sat = (cmax > 1e-6) ? (delta / cmax) : 0.0;
+      const double val = cmax;
+
+      std::size_t h0 = 0U;
+      std::size_t h1 = 0U;
+      double hf = 0.0;
+      if (sat >= 0.04 && delta > 1e-6) {
+        double hue = 0.0;
         if (cmax == r) {
           hue = std::fmod((g - b) / delta, 6.0);
         } else if (cmax == g) {
@@ -4367,17 +4587,40 @@ double FrameQualityAnalyzer::ComputeColorHistogramDistance(const RgbaImage& a,
         if (hue < 0.0) {
           hue += 1.0;
         }
+        const double h_pos = std::clamp(hue, 0.0, 1.0 - 1e-12) * static_cast<double>(k_h_bins);
+        const double h_floor = std::floor(h_pos);
+        h0 = static_cast<std::size_t>(h_floor) % k_h_bins;
+        h1 = (h0 + 1U) % k_h_bins;
+        hf = h_pos - h_floor;
       }
-      const double sat = (cmax > 1e-6) ? (delta / cmax) : 0.0;
-      const double val = cmax;
 
-      const auto hb =
-          std::min<std::size_t>(k_h_bins - 1U, static_cast<std::size_t>(hue * k_h_bins));
-      const auto sb =
-          std::min<std::size_t>(k_s_bins - 1U, static_cast<std::size_t>(sat * k_s_bins));
-      const auto vb =
-          std::min<std::size_t>(k_v_bins - 1U, static_cast<std::size_t>(val * k_v_bins));
-      h.hsv[(hb * k_s_bins + sb) * k_v_bins + vb] += inv_n;
+      const double s_pos = std::clamp(sat, 0.0, 1.0) * static_cast<double>(k_s_bins - 1U);
+      const auto s0 = static_cast<std::size_t>(std::floor(s_pos));
+      const std::size_t s1 = std::min(s0 + 1U, k_s_bins - 1U);
+      const double sf = s_pos - static_cast<double>(s0);
+
+      const double v_pos = std::clamp(val, 0.0, 1.0) * static_cast<double>(k_v_bins - 1U);
+      const auto v0 = static_cast<std::size_t>(std::floor(v_pos));
+      const std::size_t v1 = std::min(v0 + 1U, k_v_bins - 1U);
+      const double vf = v_pos - static_cast<double>(v0);
+
+      const double wh0 = (1.0 - hf) * inv_n;
+      const double wh1 = hf * inv_n;
+      const double ws0 = 1.0 - sf;
+      const double ws1 = sf;
+      const double wv0 = 1.0 - vf;
+      const double wv1 = vf;
+
+      const auto add_sv = [&](std::size_t hb, double wh) noexcept {
+        const std::size_t base0 = (hb * k_s_bins + s0) * k_v_bins;
+        const std::size_t base1 = (hb * k_s_bins + s1) * k_v_bins;
+        h.hsv[base0 + v0] += wh * ws0 * wv0;
+        h.hsv[base0 + v1] += wh * ws0 * wv1;
+        h.hsv[base1 + v0] += wh * ws1 * wv0;
+        h.hsv[base1 + v1] += wh * ws1 * wv1;
+      };
+      add_sv(h0, wh0);
+      add_sv(h1, wh1);
     }
     return h;
   };
@@ -4407,8 +4650,12 @@ double FrameQualityAnalyzer::ComputeStructuralLumaSsim(const RgbaImage& a, const
   const std::uint32_t factor = std::max<std::uint32_t>(1U, downsample_factor);
   const std::uint32_t min_w = std::min(a.width, b.width);
   const std::uint32_t min_h = std::min(a.height, b.height);
-  const std::uint32_t dst_w = std::clamp(min_w / factor, 8U, std::min<std::uint32_t>(320U, min_w));
-  const std::uint32_t dst_h = std::clamp(min_h / factor, 8U, std::min<std::uint32_t>(180U, min_h));
+  const std::uint32_t hi_w = std::min<std::uint32_t>(320U, min_w);
+  const std::uint32_t hi_h = std::min<std::uint32_t>(180U, min_h);
+  const std::uint32_t lo_w = std::min<std::uint32_t>(8U, hi_w);
+  const std::uint32_t lo_h = std::min<std::uint32_t>(8U, hi_h);
+  const std::uint32_t dst_w = std::clamp(min_w / factor, lo_w, hi_w);
+  const std::uint32_t dst_h = std::clamp(min_h / factor, lo_h, hi_h);
 
   const RgbaImage da = BoxDownsampleRgba(a, dst_w, dst_h);
   const RgbaImage db = BoxDownsampleRgba(b, dst_w, dst_h);
@@ -5039,20 +5286,153 @@ std::vector<PlaytestIssue> FrameQualityAnalyzer::DetectVisualAnomalies(
 // Performance Statistics & Harness Entrypoints
 // ============================================================================
 
-PlaytestPerfSummary ComputePerfSummary(std::span<const double> frame_times_ms, double peak_rss_mib,
-                                       double final_rss_mib) {
+double ComputeSteadyStateRssSlopeMiBPerMin(std::span<const RssSample> rss_samples,
+                                           double warmup_fraction,
+                                           std::uint64_t* out_steady_sample_count,
+                                           double* out_warmup_cutoff_ms) noexcept {
+  if (out_steady_sample_count != nullptr) {
+    *out_steady_sample_count = 0U;
+  }
+  if (out_warmup_cutoff_ms != nullptr) {
+    *out_warmup_cutoff_ms = 0.0;
+  }
+  if (rss_samples.size() < 2U) {
+    return 0.0;
+  }
+
+  double t_min = std::numeric_limits<double>::infinity();
+  double t_max = -std::numeric_limits<double>::infinity();
+  std::uint64_t finite_count = 0U;
+  for (const RssSample& s : rss_samples) {
+    if (!std::isfinite(s.elapsed_ms) || !std::isfinite(s.rss_mib)) {
+      continue;
+    }
+    t_min = std::min(t_min, s.elapsed_ms);
+    t_max = std::max(t_max, s.elapsed_ms);
+    ++finite_count;
+  }
+  if (finite_count < 2U || !(t_max > t_min)) {
+    return 0.0;
+  }
+
+  const double wf = std::clamp(std::isfinite(warmup_fraction) ? warmup_fraction : 0.20, 0.0, 0.95);
+  const double cutoff_ms = t_min + (wf * (t_max - t_min));
+  if (out_warmup_cutoff_ms != nullptr) {
+    *out_warmup_cutoff_ms = cutoff_ms;
+  }
+
+  double sum_t_min = 0.0;
+  double sum_y = 0.0;
+  double steady_t_first = std::numeric_limits<double>::infinity();
+  double steady_t_last = -std::numeric_limits<double>::infinity();
+  std::uint64_t steady_count = 0U;
+
+  for (const RssSample& s : rss_samples) {
+    if (!std::isfinite(s.elapsed_ms) || !std::isfinite(s.rss_mib)) {
+      continue;
+    }
+    if (s.elapsed_ms + 1e-9 < cutoff_ms) {
+      continue;
+    }
+    sum_t_min += s.elapsed_ms / 60000.0;
+    sum_y += s.rss_mib;
+    steady_t_first = std::min(steady_t_first, s.elapsed_ms);
+    steady_t_last = std::max(steady_t_last, s.elapsed_ms);
+    ++steady_count;
+  }
+
+  if (out_steady_sample_count != nullptr) {
+    *out_steady_sample_count = steady_count;
+  }
+  if (steady_count < 2U || (steady_t_last - steady_t_first) < 1.0) {
+    return 0.0;
+  }
+
+  const double inv_n = 1.0 / static_cast<double>(steady_count);
+  const double mean_t = sum_t_min * inv_n;
+  const double mean_y = sum_y * inv_n;
+  double cov_ty = 0.0;
+  double var_t = 0.0;
+
+  for (const RssSample& s : rss_samples) {
+    if (!std::isfinite(s.elapsed_ms) || !std::isfinite(s.rss_mib) ||
+        (s.elapsed_ms + 1e-9 < cutoff_ms)) {
+      continue;
+    }
+    const double dt = (s.elapsed_ms / 60000.0) - mean_t;
+    const double dy = s.rss_mib - mean_y;
+    cov_ty += dt * dy;
+    var_t += dt * dt;
+  }
+  if (var_t <= 1e-12) {
+    return 0.0;
+  }
+  return cov_ty / var_t;
+}
+
+PlaytestPerfSummary ComputePerfSummaryWithSoakTelemetry(
+    std::span<const double> frame_times_ms, std::span<const double> frame_elapsed_ms,
+    std::span<const RssSample> rss_samples, double total_elapsed_ms, double warmup_fraction,
+    std::optional<double> explicit_hitch_warmup_ms, double fallback_peak_rss_mib,
+    double fallback_final_rss_mib) {
   PlaytestPerfSummary summary{};
-  summary.peak_rss_mib = peak_rss_mib;
-  summary.final_rss_mib = final_rss_mib;
+  const double wf = std::clamp(std::isfinite(warmup_fraction) ? warmup_fraction : 0.20, 0.0, 0.95);
+
+  if (!rss_samples.empty()) {
+    summary.rss_sample_count = rss_samples.size();
+    summary.rss_start_mib = rss_samples.front().rss_mib;
+    summary.rss_end_mib = rss_samples.back().rss_mib;
+    summary.final_rss_mib = summary.rss_end_mib;
+    double peak = fallback_peak_rss_mib;
+    for (const RssSample& s : rss_samples) {
+      if (std::isfinite(s.rss_mib)) {
+        peak = std::max(peak, s.rss_mib);
+      }
+    }
+    summary.peak_rss_mib = peak;
+    summary.rss_slope_mib_per_min = ComputeSteadyStateRssSlopeMiBPerMin(
+        rss_samples, wf, &summary.rss_steady_sample_count, &summary.rss_warmup_cutoff_ms);
+  } else {
+    summary.peak_rss_mib = fallback_peak_rss_mib;
+    summary.final_rss_mib = fallback_final_rss_mib;
+    summary.rss_end_mib = fallback_final_rss_mib;
+  }
+
   if (frame_times_ms.empty()) {
+    if (explicit_hitch_warmup_ms.has_value() && std::isfinite(*explicit_hitch_warmup_ms)) {
+      summary.warmup_cutoff_ms = std::max(0.0, *explicit_hitch_warmup_ms);
+    } else if (total_elapsed_ms > 0.0) {
+      summary.warmup_cutoff_ms = wf * total_elapsed_ms;
+    }
     return summary;
   }
 
+  const bool has_timestamps = (frame_elapsed_ms.size() == frame_times_ms.size());
+  double hitch_cutoff_ms = 0.0;
+  if (explicit_hitch_warmup_ms.has_value() && std::isfinite(*explicit_hitch_warmup_ms)) {
+    hitch_cutoff_ms = std::max(0.0, *explicit_hitch_warmup_ms);
+  } else if (has_timestamps) {
+    const double t_first = frame_elapsed_ms.front();
+    const double t_last = std::max(total_elapsed_ms, frame_elapsed_ms.back());
+    if (total_elapsed_ms > 0.0) {
+      hitch_cutoff_ms = wf * t_last;
+    } else {
+      hitch_cutoff_ms = t_first + (wf * std::max(0.0, t_last - t_first));
+    }
+  }
+  summary.warmup_cutoff_ms = has_timestamps ? hitch_cutoff_ms : 0.0;
+
+  const auto warmup_index_cutoff =
+      static_cast<std::size_t>(std::floor(static_cast<double>(frame_times_ms.size()) * wf));
+
   std::vector<double> sorted;
   sorted.reserve(frame_times_ms.size());
+  std::vector<double> steady_sorted;
+  steady_sorted.reserve(frame_times_ms.size());
   double sum_ms = 0.0;
-  for (const double dt : frame_times_ms) {
-    const double clamped = std::max(0.0, dt);
+
+  for (std::size_t i = 0U; i < frame_times_ms.size(); ++i) {
+    const double clamped = std::max(0.0, frame_times_ms[i]);
     sorted.push_back(clamped);
     sum_ms += clamped;
     if (clamped > 16.7) {
@@ -5061,8 +5441,23 @@ PlaytestPerfSummary ComputePerfSummary(std::span<const double> frame_times_ms, d
     if (clamped > 33.3) {
       ++summary.stutters_gt_33_3ms;
     }
-    if (clamped > 100.0) {
+    const bool is_hitch = (clamped > 100.0);
+    if (is_hitch) {
       ++summary.hitches_gt_100ms;
+    }
+    const bool in_warmup =
+        has_timestamps ? (frame_elapsed_ms[i] + 1e-9 < hitch_cutoff_ms) : (i < warmup_index_cutoff);
+    if (in_warmup) {
+      ++summary.warmup_sample_count;
+      if (is_hitch) {
+        ++summary.cold_boot_hitches_gt_100ms;
+      }
+    } else {
+      ++summary.steady_state_sample_count;
+      steady_sorted.push_back(clamped);
+      if (is_hitch) {
+        ++summary.steady_state_hitches_gt_100ms;
+      }
     }
   }
   std::ranges::sort(sorted);
@@ -5074,7 +5469,19 @@ PlaytestPerfSummary ComputePerfSummary(std::span<const double> frame_times_ms, d
   summary.p99_ms = PercentileSorted(sorted, 0.99);
   summary.max_ms = sorted.back();
   summary.avg_fps = (summary.avg_ms > 1e-6) ? (1000.0 / summary.avg_ms) : 0.0;
+
+  if (!steady_sorted.empty()) {
+    std::ranges::sort(steady_sorted);
+    summary.steady_state_p99_ms = PercentileSorted(steady_sorted, 0.99);
+    summary.steady_state_max_ms = steady_sorted.back();
+  }
   return summary;
+}
+
+PlaytestPerfSummary ComputePerfSummary(std::span<const double> frame_times_ms, double peak_rss_mib,
+                                       double final_rss_mib) {
+  return ComputePerfSummaryWithSoakTelemetry(frame_times_ms, {}, {}, 0.0, 0.20, std::nullopt,
+                                             peak_rss_mib, final_rss_mib);
 }
 
 PlaytestReport PlaytestHarness::RunTitle(const std::filesystem::path& title_path,
@@ -5586,6 +5993,89 @@ std::filesystem::path PlaytestHarness::ResolveDiscSwapPath(
   return candidate;
 }
 
+std::filesystem::path PlaytestHarness::ResolveReferenceCheckpointPngPath(
+    std::string_view checkpoint_label, std::uint32_t active_title_id,
+    const std::optional<ReferenceSpec>& reference_spec, const std::filesystem::path& golden_dir) {
+  if (checkpoint_label.empty()) {
+    return {};
+  }
+  const auto try_file = [](const fs::path& cand) -> fs::path {
+    if (cand.empty()) {
+      return {};
+    }
+    std::error_code ec;
+    if (fs::is_regular_file(cand, ec)) {
+      return cand;
+    }
+    return {};
+  };
+
+  const ReferenceCheckpoint* cp =
+      reference_spec.has_value() ? reference_spec->FindCheckpoint(checkpoint_label) : nullptr;
+  if (cp != nullptr && !cp->local_reference_png.empty()) {
+    const fs::path rel(cp->local_reference_png);
+    if (!golden_dir.empty()) {
+      if (fs::path hit = try_file(golden_dir / rel); !hit.empty()) {
+        return hit;
+      }
+      if (!rel.filename().empty()) {
+        if (fs::path hit = try_file(golden_dir / rel.filename()); !hit.empty()) {
+          return hit;
+        }
+      }
+    }
+    if (fs::path hit = try_file(rel); !hit.empty()) {
+      return hit;
+    }
+    if (reference_spec.has_value() && !reference_spec->source_path.empty() && !rel.is_absolute()) {
+      fs::path probe = reference_spec->source_path.parent_path();
+      for (int depth = 0; depth < 6 && !probe.empty(); ++depth) {
+        if (fs::path hit = try_file(probe / rel); !hit.empty()) {
+          return hit;
+        }
+        const fs::path parent = probe.parent_path();
+        if (parent == probe) {
+          break;
+        }
+        probe = parent;
+      }
+    }
+  }
+
+  const std::string png_name = SanitizeFilenameToken(checkpoint_label) + ".png";
+  if (cp != nullptr && !golden_dir.empty()) {
+    if (fs::path hit = try_file(golden_dir / png_name); !hit.empty()) {
+      return hit;
+    }
+  }
+
+  const std::uint32_t eff_tid = (reference_spec.has_value() && reference_spec->title_id != 0U)
+                                    ? reference_spec->title_id
+                                    : active_title_id;
+  if (eff_tid != 0U) {
+    const fs::path canonical_rel = fs::path(".local-baselines") / "playtest" /
+                                   TitleProfile::FormatTitleId(eff_tid) / "reference" / png_name;
+    if (fs::path hit = try_file(canonical_rel); !hit.empty()) {
+      return hit;
+    }
+    if (reference_spec.has_value() && !reference_spec->source_path.empty()) {
+      fs::path probe = reference_spec->source_path.parent_path();
+      for (int depth = 0; depth < 6 && !probe.empty(); ++depth) {
+        if (fs::path hit = try_file(probe / canonical_rel); !hit.empty()) {
+          return hit;
+        }
+        const fs::path parent = probe.parent_path();
+        if (parent == probe) {
+          break;
+        }
+        probe = parent;
+      }
+    }
+  }
+
+  return {};
+}
+
 std::string PlaytestHarness::SerializeReportJson(const PlaytestReport& report) {
   std::ostringstream os;
   os << std::fixed << std::setprecision(4);
@@ -5599,6 +6089,10 @@ std::string PlaytestHarness::SerializeReportJson(const PlaytestReport& report) {
      << R"(  "output_dir": ")" << JsonEscape(report.output_dir) << "\",\n"
      << R"(  "gputrace_path": ")" << JsonEscape(report.gputrace_path) << "\",\n"
      << R"(  "elapsed_ms": )" << std::setprecision(2) << report.elapsed_ms << ",\n"
+     << R"(  "terminated_by_max_ms_cap": )" << (report.terminated_by_max_ms_cap ? "true" : "false")
+     << ",\n"
+     << R"(  "steps_total": )" << report.steps_total << ",\n"
+     << R"(  "steps_skipped_by_cap": )" << report.steps_skipped_by_cap << ",\n"
      << R"(  "error_count": )" << report.error_count << ",\n"
      << R"(  "warning_count": )" << report.warning_count << ",\n"
      << R"(  "info_count": )" << report.info_count << ",\n"
@@ -5628,7 +6122,32 @@ std::string PlaytestHarness::SerializeReportJson(const PlaytestReport& report) {
      << R"(    "tier_escalations": )" << report.gpu.tier_escalations << ",\n"
      << R"(    "memexport_draws": )" << report.gpu.memexport_draws << ",\n"
      << R"(    "pipeline_compiles": )" << report.gpu.pipeline_compiles << ",\n"
-     << R"(    "shader_compiles": )" << report.gpu.shader_compiles << "\n"
+     << R"(    "shader_compiles": )" << report.gpu.shader_compiles << ",\n"
+     << R"(    "texture_cache_resident_bytes": )" << report.gpu.texture_cache_resident_bytes
+     << ",\n"
+     << R"(    "texture_cache_resident_mib": )" << std::setprecision(2)
+     << (static_cast<double>(report.gpu.texture_cache_resident_bytes) / (1024.0 * 1024.0)) << ",\n"
+     << R"(    "texture_cache_entries": )" << report.gpu.texture_cache_entries << ",\n"
+     << R"(    "texture_cache_hits": )" << report.gpu.texture_cache_hits << ",\n"
+     << R"(    "texture_cache_misses": )" << report.gpu.texture_cache_misses << ",\n"
+     << R"(    "texture_cache_lru_evictions": )" << report.gpu.texture_cache_lru_evictions << ",\n"
+     << R"(    "texture_staging_bytes": )" << report.gpu.texture_staging_bytes << ",\n"
+     << R"(    "texture_staging_trims": )" << report.gpu.texture_staging_trims << ",\n"
+     << R"(    "edram_private_resident_bytes": )" << report.gpu.edram_private_resident_bytes
+     << ",\n"
+     << R"(    "edram_private_resident_mib": )"
+     << (static_cast<double>(report.gpu.edram_private_resident_bytes) / (1024.0 * 1024.0)) << ",\n"
+     << R"(    "edram_surface_evictions": )" << report.gpu.edram_surface_evictions << ",\n"
+     << R"(    "edram_staging_bytes": )" << report.gpu.edram_staging_bytes << ",\n"
+     << R"(    "edram_staging_trims": )" << report.gpu.edram_staging_trims << ",\n"
+     << R"(    "shader_archive_loaded": )" << (report.gpu.shader_archive_loaded ? "true" : "false")
+     << ",\n"
+     << R"(    "shader_archive_binary_hits": )" << report.gpu.shader_archive_binary_hits << ",\n"
+     << R"(    "pipeline_hitches_gt_100ms": )" << report.gpu.pipeline_hitches_gt_100ms << ",\n"
+     << R"(    "pipeline_max_get_or_create_ms": )" << std::setprecision(3)
+     << report.gpu.pipeline_max_get_or_create_ms << ",\n"
+     << R"(    "async_specializations_completed": )" << report.gpu.async_specializations_completed
+     << "\n"
      << "  },\n"
      << "  \"audio\": {\n"
      << R"(    "latency_ms": )" << std::setprecision(3) << report.telemetry.audio_latency_ms
@@ -5649,8 +6168,26 @@ std::string PlaytestHarness::SerializeReportJson(const PlaytestReport& report) {
      << R"(    "stutters_gt_16_7ms": )" << report.perf.stutters_gt_16_7ms << ",\n"
      << R"(    "stutters_gt_33_3ms": )" << report.perf.stutters_gt_33_3ms << ",\n"
      << R"(    "hitches_gt_100ms": )" << report.perf.hitches_gt_100ms << ",\n"
+     << R"(    "cold_boot_hitches_gt_100ms": )" << report.perf.cold_boot_hitches_gt_100ms << ",\n"
+     << R"(    "steady_state_hitches_gt_100ms": )" << report.perf.steady_state_hitches_gt_100ms
+     << ",\n"
+     << R"(    "warmup_sample_count": )" << report.perf.warmup_sample_count << ",\n"
+     << R"(    "steady_state_sample_count": )" << report.perf.steady_state_sample_count << ",\n"
+     << R"(    "warmup_cutoff_ms": )" << std::setprecision(2) << report.perf.warmup_cutoff_ms
+     << ",\n"
+     << R"(    "steady_state_p99_ms": )" << std::setprecision(3) << report.perf.steady_state_p99_ms
+     << ",\n"
+     << R"(    "steady_state_max_ms": )" << report.perf.steady_state_max_ms << ",\n"
+     << R"(    "rss_start_mib": )" << std::setprecision(2) << report.perf.rss_start_mib << ",\n"
+     << R"(    "rss_end_mib": )" << report.perf.rss_end_mib << ",\n"
      << R"(    "peak_rss_mib": )" << report.perf.peak_rss_mib << ",\n"
-     << R"(    "final_rss_mib": )" << report.perf.final_rss_mib << "\n"
+     << R"(    "final_rss_mib": )" << report.perf.final_rss_mib << ",\n"
+     << R"(    "rss_slope_mib_per_min": )" << std::setprecision(4)
+     << report.perf.rss_slope_mib_per_min << ",\n"
+     << R"(    "rss_warmup_cutoff_ms": )" << std::setprecision(2)
+     << report.perf.rss_warmup_cutoff_ms << ",\n"
+     << R"(    "rss_sample_count": )" << report.perf.rss_sample_count << ",\n"
+     << R"(    "rss_steady_sample_count": )" << report.perf.rss_steady_sample_count << "\n"
      << "  },\n"
      << "  \"steps\": [\n";
 

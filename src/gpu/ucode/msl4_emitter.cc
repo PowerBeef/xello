@@ -754,18 +754,6 @@ void EmitRovEdramHelpers(std::ostringstream& out) {
   out << "  return tile_idx * 1280u + sy * 80u + final_sx;\n";
   out << "}\n\n";
 
-  out << "inline float2 xenos_rov_msaa_sample_offset(uint msaa_samples, uint sample_idx) {\n";
-  out << "  if (msaa_samples == 1u) {\n";
-  out << "    return (sample_idx == 0u) ? float2(0.25f, -0.25f) : float2(-0.25f, 0.25f);\n";
-  out << "  }\n";
-  out << "  if (msaa_samples >= 2u) {\n";
-  out << "    const float ox = ((sample_idx & 2u) != 0u) ? 0.25f : -0.25f;\n";
-  out << "    const float oy = ((sample_idx & 1u) != 0u) ? 0.25f : -0.25f;\n";
-  out << "    return float2(ox, oy);\n";
-  out << "  }\n";
-  out << "  return float2(0.0f, 0.0f);\n";
-  out << "}\n\n";
-
   out << "inline bool xenos_rov_compare_u32(uint lhs, uint rhs, uint func) {\n";
   out << "  switch (func & 7u) {\n";
   out << "    case 0u: return false;\n";
@@ -831,8 +819,7 @@ void EmitRovEdramHelpers(std::ostringstream& out) {
   out << "  return fmt == 5u || fmt == 7u || fmt == 15u;\n";
   out << "}\n\n";
 
-  out << "inline float4 xenos_rov_read_color(device const uint* edram, uint w, uint fmt) {\n";
-  out << "  uint lo = edram[w];\n";
+  out << "inline float4 xenos_rov_unpack_color(uint lo, uint hi, uint fmt) {\n";
   out << "  switch (fmt & 0xFu) {\n";
   out << "    case 1u: { // k_8_8_8_8_GAMMA (PWL)\n";
   out << "      float4 enc = float4(float(lo & 0xFFu), float((lo >> 8u) & 0xFFu),\n";
@@ -858,7 +845,6 @@ void EmitRovEdramHelpers(std::ostringstream& out) {
   out << "      return float4(float2(s) * (32.0f / 32767.0f), 0.0f, 1.0f);\n";
   out << "    }\n";
   out << "    case 5u: { // k_16_16_16_16 (signed 16_EXPAND 64bpp)\n";
-  out << "      uint hi = edram[w + 1u];\n";
   out << "      int4 s = int4(int(lo << 16u) >> 16, int(lo) >> 16,\n";
   out << "                    int(hi << 16u) >> 16, int(hi) >> 16);\n";
   out << "      return float4(s) * (32.0f / 32767.0f);\n";
@@ -869,14 +855,14 @@ void EmitRovEdramHelpers(std::ostringstream& out) {
   out << "    }\n";
   out << "    case 7u: { // k_16_16_16_16_FLOAT (64bpp)\n";
   out << "      half2 h0 = as_type<half2>(lo);\n";
-  out << "      half2 h1 = as_type<half2>(edram[w + 1u]);\n";
+  out << "      half2 h1 = as_type<half2>(hi);\n";
   out << "      return float4(float(h0.x), float(h0.y), float(h1.x), float(h1.y));\n";
   out << "    }\n";
   out << "    case 14u: { // k_32_FLOAT\n";
   out << "      return float4(as_type<float>(lo), 0.0f, 0.0f, 1.0f);\n";
   out << "    }\n";
   out << "    case 15u: { // k_32_32_FLOAT\n";
-  out << "      return float4(as_type<float>(lo), as_type<float>(edram[w + 1u]), 0.0f, 1.0f);\n";
+  out << "      return float4(as_type<float>(lo), as_type<float>(hi), 0.0f, 1.0f);\n";
   out << "    }\n";
   out << "    default: { // k_8_8_8_8\n";
   out << "      return float4(float(lo & 0xFFu), float((lo >> 8u) & 0xFFu),\n";
@@ -885,22 +871,20 @@ void EmitRovEdramHelpers(std::ostringstream& out) {
   out << "  }\n";
   out << "}\n\n";
 
-  out << "inline void xenos_rov_write_color(device uint* edram, uint w, uint fmt, float4 c) {\n";
+  out << "inline uint2 xenos_rov_pack_color(uint fmt, float4 c) {\n";
   out << "  switch (fmt & 0xFu) {\n";
   out << "    case 1u: { // k_8_8_8_8_GAMMA (PWL)\n";
   out << "      float4 enc = xenos_pwl_encode(c);\n";
   out << "      uint4 u = uint4(rint(saturate(enc) * 255.0f));\n";
-  out << "      edram[w] = (u.r & 0xFFu) | ((u.g & 0xFFu) << 8u) |\n";
-  out << "                 ((u.b & 0xFFu) << 16u) | ((u.a & 0xFFu) << 24u);\n";
-  out << "      break;\n";
+  out << "      return uint2((u.r & 0xFFu) | ((u.g & 0xFFu) << 8u) |\n";
+  out << "                   ((u.b & 0xFFu) << 16u) | ((u.a & 0xFFu) << 24u), 0u);\n";
   out << "    }\n";
   out << "    case 2u:\n";
   out << "    case 10u: { // k_2_10_10_10 / k_2_10_10_10_AS_16_16_16_16 (32bpp in eDRAM)\n";
   out << "      uint3 rgb = uint3(rint(saturate(c.rgb) * 1023.0f));\n";
   out << "      uint a = uint(rint(saturate(c.a) * 3.0f));\n";
-  out << "      edram[w] = (rgb.r & 0x3FFu) | ((rgb.g & 0x3FFu) << 10u) |\n";
-  out << "                 ((rgb.b & 0x3FFu) << 20u) | ((a & 0x3u) << 30u);\n";
-  out << "      break;\n";
+  out << "      return uint2((rgb.r & 0x3FFu) | ((rgb.g & 0x3FFu) << 10u) |\n";
+  out << "                   ((rgb.b & 0x3FFu) << 20u) | ((a & 0x3u) << 30u), 0u);\n";
   out << "    }\n";
   out << "    case 3u:\n";
   out << "    case 12u: { // k_2_10_10_10_FLOAT / k_2_10_10_10_FLOAT_AS_16_16_16_16 (7e3 32bpp)\n";
@@ -908,227 +892,247 @@ void EmitRovEdramHelpers(std::ostringstream& out) {
   out << "      uint g = xenos_float32_to_7e3(c.g);\n";
   out << "      uint b = xenos_float32_to_7e3(c.b);\n";
   out << "      uint a = uint(rint(saturate(c.a) * 3.0f));\n";
-  out << "      edram[w] = (r & 0x3FFu) | ((g & 0x3FFu) << 10u) |\n";
-  out << "                 ((b & 0x3FFu) << 20u) | ((a & 0x3u) << 30u);\n";
-  out << "      break;\n";
+  out << "      return uint2((r & 0x3FFu) | ((g & 0x3FFu) << 10u) |\n";
+  out << "                   ((b & 0x3FFu) << 20u) | ((a & 0x3u) << 30u), 0u);\n";
   out << "    }\n";
   out << "    case 4u: { // k_16_16 (signed 16_EXPAND [-32, 32])\n";
   out << "      float4 q = xenos_clamp_16expand(c);\n";
   out << "      int2 s = int2(clamp(rint(q.xy * (32767.0f / 32.0f)), -32768.0f, 32767.0f));\n";
-  out << "      edram[w] = (uint(s.x) & 0xFFFFu) | ((uint(s.y) & 0xFFFFu) << 16u);\n";
-  out << "      break;\n";
+  out << "      return uint2((uint(s.x) & 0xFFFFu) | ((uint(s.y) & 0xFFFFu) << 16u), 0u);\n";
   out << "    }\n";
   out << "    case 5u: { // k_16_16_16_16 (signed 16_EXPAND 64bpp)\n";
   out << "      float4 q = xenos_clamp_16expand(c);\n";
   out << "      int4 s = int4(clamp(rint(q * (32767.0f / 32.0f)), -32768.0f, 32767.0f));\n";
-  out << "      edram[w] = (uint(s.x) & 0xFFFFu) | ((uint(s.y) & 0xFFFFu) << 16u);\n";
-  out << "      edram[w + 1u] = (uint(s.z) & 0xFFFFu) | ((uint(s.w) & 0xFFFFu) << 16u);\n";
-  out << "      break;\n";
+  out << "      return uint2((uint(s.x) & 0xFFFFu) | ((uint(s.y) & 0xFFFFu) << 16u),\n";
+  out << "                   (uint(s.z) & 0xFFFFu) | ((uint(s.w) & 0xFFFFu) << 16u));\n";
   out << "    }\n";
   out << "    case 6u: { // k_16_16_FLOAT\n";
-  out << "      edram[w] = as_type<uint>(half2(half(c.x), half(c.y)));\n";
-  out << "      break;\n";
+  out << "      return uint2(as_type<uint>(half2(half(c.x), half(c.y))), 0u);\n";
   out << "    }\n";
   out << "    case 7u: { // k_16_16_16_16_FLOAT (64bpp)\n";
-  out << "      edram[w] = as_type<uint>(half2(half(c.x), half(c.y)));\n";
-  out << "      edram[w + 1u] = as_type<uint>(half2(half(c.z), half(c.w)));\n";
-  out << "      break;\n";
+  out << "      return uint2(as_type<uint>(half2(half(c.x), half(c.y))),\n";
+  out << "                   as_type<uint>(half2(half(c.z), half(c.w))));\n";
   out << "    }\n";
   out << "    case 14u: { // k_32_FLOAT\n";
-  out << "      edram[w] = as_type<uint>(c.x);\n";
-  out << "      break;\n";
+  out << "      return uint2(as_type<uint>(c.x), 0u);\n";
   out << "    }\n";
   out << "    case 15u: { // k_32_32_FLOAT\n";
-  out << "      edram[w] = as_type<uint>(c.x);\n";
-  out << "      edram[w + 1u] = as_type<uint>(c.y);\n";
-  out << "      break;\n";
+  out << "      return uint2(as_type<uint>(c.x), as_type<uint>(c.y));\n";
   out << "    }\n";
   out << "    default: { // k_8_8_8_8\n";
   out << "      uint4 u = uint4(rint(saturate(c) * 255.0f));\n";
-  out << "      edram[w] = (u.r & 0xFFu) | ((u.g & 0xFFu) << 8u) |\n";
-  out << "                 ((u.b & 0xFFu) << 16u) | ((u.a & 0xFFu) << 24u);\n";
-  out << "      break;\n";
+  out << "      return uint2((u.r & 0xFFu) | ((u.g & 0xFFu) << 8u) |\n";
+  out << "                   ((u.b & 0xFFu) << 16u) | ((u.a & 0xFFu) << 24u), 0u);\n";
   out << "    }\n";
   out << "  }\n";
-  out << "}\n\n";
-
-  out << "inline uint xenos_rov_edram_om_commit(\n";
-  out << "    device uint* edram_rov_buffer,\n";
-  out << "    device atomic_uint* rov_occlusion_counter,\n";
-  out << "    constant XelloRovOmParams& rov_params,\n";
-  out << "    constant XelloSystemConstants& sys,\n";
-  out << "    uint2 pixel_coord,\n";
-  out << "    uint sample_mask_in,\n";
-  out << "    bool is_front_facing,\n";
-  out << "    float base_frag_z,\n";
-  out << "    float dz_dx,\n";
-  out << "    float dz_dy,\n";
-  out << "    XelloRovPixelOut out,\n";
-  out << "    thread bool& out_wrote_ds_on_fail) {\n";
-  out << "  out_wrote_ds_on_fail = false;\n";
-  out << "  // 1. Alpha Test (RB_COLORCONTROL::alpha_test_enable against sys.alpha_test_ref).\n";
-  out << "  if ((rov_params.flags & (1u << 5u)) != 0u) {\n";
-  out << "    const uint alpha_func = (rov_params.flags >> 6u) & 7u;\n";
-  out << "    if (!xenos_rov_compare_f32(out.color0.a, sys.alpha_test_ref, alpha_func)) {\n";
-  out << "      return 0u;\n";
-  out << "    }\n";
-  out << "  }\n";
-  out << "  const uint pitch_32 = rov_params.edram_pitch_tiles & 0xFFFFu;\n";
-  out << "  const uint pitch_64_raw = rov_params.edram_pitch_tiles >> 16u;\n";
-  out << "  const uint pitch_64 = (pitch_64_raw != 0u) ? pitch_64_raw : (pitch_32 * 2u);\n";
-  out << "  const uint sample_count = (rov_params.msaa_samples >= 2u) ? 4u\n";
-  out << "                          : ((rov_params.msaa_samples == 1u) ? 2u : 1u);\n";
-  out << "  const bool raw_dc = (rov_params.flags & (1u << 1u)) != 0u;\n";
-  out << "  const uint dc = rov_params.depth_control;\n";
-  out << "  const bool stencil_en = raw_dc ? ((dc & 1u) != 0u) : false;\n";
-  out << "  const bool depth_test_en = raw_dc ? (((dc >> 1u) & 1u) != 0u) : ((dc & 1u) != 0u);\n";
-  out << "  const bool depth_write_en = raw_dc ? (((dc >> 2u) & 1u) != 0u) : ((dc & 2u) != 0u);\n";
-  out << "  const uint depth_func = raw_dc ? ((dc >> 4u) & 7u) : ((dc >> 2u) & 7u);\n";
-  out << "  const bool backface_en = raw_dc ? (((dc >> 7u) & 1u) != 0u) : false;\n";
-  out << "  const bool is_d24fs8 = raw_dc ? ((rov_params.flags & (1u << 2u)) != 0u)\n";
-  out << "                                : ((dc & 32u) != 0u);\n";
-  out << "  const bool round_ne = (rov_params.flags & (1u << 3u)) != 0u;\n";
-  out << "  const bool depth_bounds_en = (rov_params.flags & (1u << 4u)) != 0u;\n";
-  out << "  const bool swap_depth_cols = (rov_params.flags & 1u) != 0u;\n";
-  out << "  // Front vs Back face stencil state selection (RB_DEPTHCONTROL & "
-         "RB_STENCILREFMASK*).\n";
-  out << "  const bool use_bf = (!is_front_facing) && backface_en;\n";
-  out << "  const uint st_func = use_bf ? ((dc >> 20u) & 7u) : ((dc >> 8u) & 7u);\n";
-  out << "  const uint st_fail_op = use_bf ? ((dc >> 23u) & 7u) : ((dc >> 11u) & 7u);\n";
-  out << "  const uint st_zpass_op = use_bf ? ((dc >> 26u) & 7u) : ((dc >> 14u) & 7u);\n";
-  out << "  const uint st_zfail_op = use_bf ? ((dc >> 29u) & 7u) : ((dc >> 17u) & 7u);\n";
-  out << "  const uint srm = use_bf ? rov_params.stencil_ref_mask_bf : "
-         "rov_params.stencil_ref_mask;\n";
-  out << "  const uint st_ref = srm & 0xFFu;\n";
-  out << "  const uint st_read_mask = (srm >> 8u) & 0xFFu;\n";
-  out << "  const uint st_write_mask = (srm >> 16u) & 0xFFu;\n";
-  out << "  const uint min_bound_d24 = ((rov_params.stencil_ref_mask >> 24u) << 16u) |\n";
-  out << "                             (rov_params.depth_bounds_lo16 & 0xFFFFu);\n";
-  out << "  const uint max_bound_d24 = ((rov_params.stencil_ref_mask_bf >> 24u) << 16u) |\n";
-  out << "                             (rov_params.depth_bounds_lo16 >> 16u);\n";
-  out << "  // Decal polygon-offset (PA_SU_POLY_OFFSET_*); bypassed when PS exports oDepth.\n";
-  out << "  const float poly_offset =\n";
-  out << "      out.writes_depth ? 0.0f\n";
-  out << "                       : xenos_rov_compute_poly_offset(dz_dx, dz_dy, is_front_facing,\n";
-  out << "                                                       rov_params);\n";
-  out << "  const bool ds_active = depth_test_en || depth_write_en || stencil_en || "
-         "depth_bounds_en;\n";
-  out << "  uint passed_samples = 0u;\n";
-  out << "  bool wrote_ds_on_fail = false;\n";
-  out << "  float4 rt_colors[4] = { out.color0, out.color1, out.color2, out.color3 };\n";
-  out << "  if (sys.rt_color_exp_bias_packed != 0u) {\n";
-  out << "    for (uint rt_eb_i = 0u; rt_eb_i < 4u; ++rt_eb_i) {\n";
-  out << "      const int rt_eb = int((sys.rt_color_exp_bias_packed >> (rt_eb_i * 8u)) << 24u) "
-         ">> 24;\n";
-  out << "      if (rt_eb != 0) { rt_colors[rt_eb_i] = ldexp(rt_colors[rt_eb_i], int4(rt_eb)); }\n";
-  out << "    }\n";
-  out << "  }\n";
-  out << "  for (uint s = 0u; s < sample_count; ++s) {\n";
-  out << "    if ((sample_mask_in & (1u << s)) == 0u) { continue; }\n";
-  out << "    if (ds_active) {\n";
-  out << "      const uint dw = xenos_rov_sample_word_offset(\n";
-  out << "          pixel_coord, s, rov_params.depth_edram_base, pitch_32,\n";
-  out << "          rov_params.msaa_samples, false, swap_depth_cols);\n";
-  out << "      const uint old_ds = edram_rov_buffer[dw];\n";
-  out << "      const uint old_d24 = (old_ds >> 8u) & 0xFFFFFFu;\n";
-  out << "      const uint old_s8 = old_ds & 0xFFu;\n";
-  out << "      // 2. Optional Depth Bounds Test (24-bit monotonic order for 20e4 & D24S8).\n";
-  out << "      if (depth_bounds_en && (old_d24 < min_bound_d24 || old_d24 > max_bound_d24)) {\n";
-  out << "        continue;\n";
-  out << "      }\n";
-  out << "      uint out_d24 = old_d24;\n";
-  out << "      uint out_s8 = old_s8;\n";
-  out << "      // 3. Front/Back Stencil Test.\n";
-  out << "      if (stencil_en) {\n";
-  out << "        const bool st_pass =\n";
-  out << "            xenos_rov_compare_u32(st_ref & st_read_mask, old_s8 & st_read_mask, "
-         "st_func);\n";
-  out << "        if (!st_pass) {\n";
-  out << "          const uint updated = xenos_rov_apply_stencil_op(old_s8, st_ref, st_fail_op);\n";
-  out << "          out_s8 = (old_s8 & ~st_write_mask) | (updated & st_write_mask);\n";
-  out << "          const uint new_ds = (out_d24 << 8u) | out_s8;\n";
-  out << "          if (new_ds != old_ds) { edram_rov_buffer[dw] = new_ds; wrote_ds_on_fail = "
-         "true; }\n";
-  out << "          continue;\n";
-  out << "        }\n";
-  out << "      }\n";
-  out << "      // 4. Exact 24-bit Depth Test (20e4 float bit order is monotonic with uint24).\n";
-  out << "      bool z_pass = true;\n";
-  out << "      uint src_d24 = old_d24;\n";
-  out << "      if (depth_test_en || depth_write_en) {\n";
-  out << "        const float2 off = out.writes_depth\n";
-  out << "                               ? float2(0.0f)\n";
-  out << "                               : xenos_rov_msaa_sample_offset(rov_params.msaa_samples, "
-         "s);\n";
-  out << "        const float sample_z = base_frag_z + dz_dx * off.x + dz_dy * off.y + "
-         "poly_offset;\n";
-  out << "        src_d24 = is_d24fs8 ? xenos_rov_float32_to_20e4(sample_z, round_ne)\n";
-  out << "                            : xenos_rov_pack_unorm24(sample_z);\n";
-  out << "        if (depth_test_en) {\n";
-  out << "          z_pass = xenos_rov_compare_u32(src_d24, old_d24, depth_func);\n";
-  out << "        }\n";
-  out << "      }\n";
-  out << "      if (!z_pass) {\n";
-  out << "        if (stencil_en) {\n";
-  out << "          const uint updated = xenos_rov_apply_stencil_op(old_s8, st_ref, "
-         "st_zfail_op);\n";
-  out << "          out_s8 = (old_s8 & ~st_write_mask) | (updated & st_write_mask);\n";
-  out << "          const uint new_ds = (out_d24 << 8u) | out_s8;\n";
-  out << "          if (new_ds != old_ds) { edram_rov_buffer[dw] = new_ds; wrote_ds_on_fail = "
-         "true; }\n";
-  out << "        }\n";
-  out << "        continue;\n";
-  out << "      }\n";
-  out << "      if (depth_write_en && (depth_test_en || !raw_dc)) {\n";
-  out << "        out_d24 = src_d24;\n";
-  out << "      }\n";
-  out << "      if (stencil_en) {\n";
-  out << "        const uint updated = xenos_rov_apply_stencil_op(old_s8, st_ref, st_zpass_op);\n";
-  out << "        out_s8 = (old_s8 & ~st_write_mask) | (updated & st_write_mask);\n";
-  out << "      }\n";
-  out << "      const uint new_ds = (out_d24 << 8u) | out_s8;\n";
-  out << "      if (new_ds != old_ds) { edram_rov_buffer[dw] = new_ds; }\n";
-  out << "    }\n";
-  out << "    ++passed_samples;\n";
-  out << "    for (uint rt = 0u; rt < 4u; ++rt) {\n";
-  out << "      if ((rov_params.color_rt_mask & (1u << rt)) == 0u) { continue; }\n";
-  out << "      if ((out.color_written_mask & (1u << rt)) == 0u) { continue; }\n";
-  out << "      uint wmask = rov_params.color_write_masks[rt] & 0xFu;\n";
-  out << "      if (wmask == 0u) { continue; }\n";
-  out << "      uint fmt = rov_params.color_formats[rt];\n";
-  out << "      const bool rt_64bpp = xenos_rov_is_64bpp(fmt);\n";
-  out << "      uint cw = xenos_rov_sample_word_offset(pixel_coord, s,\n";
-  out << "                                             rov_params.color_edram_base[rt],\n";
-  out << "                                             rt_64bpp ? pitch_64 : pitch_32,\n";
-  out << "                                             rov_params.msaa_samples,\n";
-  out << "                                             rt_64bpp, false);\n";
-  out << "      const bool need_dst_read =\n";
-  out << "          ((rov_params.blend_controls[rt] & 0x8000u) != 0u) || (wmask != 0xFu);\n";
-  out << "      float4 dst_c = need_dst_read ? xenos_rov_read_color(edram_rov_buffer, cw, fmt)\n";
-  out << "                                   : float4(0.0f);\n";
-  out << "      float4 blended = xenos_programmable_blend(rt_colors[rt], rt_colors[1], dst_c,\n";
-  out << "                                                rov_params.blend_controls[rt],\n";
-  out << "                                                rov_params.blend_constant);\n";
-  out << "      float4 final_c = float4((wmask & 1u) != 0u ? blended.r : dst_c.r,\n";
-  out << "                              (wmask & 2u) != 0u ? blended.g : dst_c.g,\n";
-  out << "                              (wmask & 4u) != 0u ? blended.b : dst_c.b,\n";
-  out << "                              (wmask & 8u) != 0u ? blended.a : dst_c.a);\n";
-  out << "      xenos_rov_write_color(edram_rov_buffer, cw, fmt, final_c);\n";
-  out << "    }\n";
-  out << "  }\n";
-  out << "  out_wrote_ds_on_fail = wrote_ds_on_fail;\n";
-  out << "  if (passed_samples != 0u && ((rov_params.flags & (1u << 12u)) != 0u)) {\n";
-  out << "    atomic_fetch_add_explicit(rov_occlusion_counter, passed_samples,\n";
-  out << "                              memory_order_relaxed);\n";
-  out << "  }\n";
-  out << "  if (passed_samples == 0u && wrote_ds_on_fail) {\n";
-  out << "    atomic_thread_fence(mem_flags::mem_device, memory_order_relaxed, "
-         "thread_scope_device);\n";
-  out << "  }\n";
-  out << "  return passed_samples;\n";
   out << "}\n\n";
 
   out << "#endif  // XELLO_ROV_OM_HELPER_DEFINED\n\n";
+}
+
+// Emits the Tier-B ROV eDRAM output-merger directly inside the fragment void entry function so
+// every load/store operates directly on `edram_rov_buffer [[buffer(5), raster_order_group(0)]]`
+// without passing it through an unattributed pointer parameter (preserving AGX ROV interlocks).
+void EmitRovEdramOmCommitInline(std::ostringstream& out, const std::string& pad) {
+  out << pad << "  uint2 pixel_coord = uint2(stage_in.position.xy);\n";
+  out << pad << "  float base_frag_z = out.writes_depth ? out.depth : stage_in.position.z;\n";
+  out << pad << "  bool rov_wrote_ds_on_fail = false;\n";
+  out << pad << "  uint rov_passed_samples = 0u;\n";
+  out << pad << "  bool rov_alpha_pass = true;\n";
+  out << pad
+      << "  // 1. Alpha Test (RB_COLORCONTROL::alpha_test_enable against sys.alpha_test_ref).\n";
+  out << pad << "  if ((rov_params.flags & (1u << 5u)) != 0u) {\n";
+  out << pad << "    const uint alpha_func = (rov_params.flags >> 6u) & 7u;\n";
+  out << pad
+      << "    rov_alpha_pass = xenos_rov_compare_f32(out.color0.a, sys.alpha_test_ref, "
+         "alpha_func);\n";
+  out << pad << "  }\n";
+  out << pad << "  if (rov_alpha_pass) {\n";
+  out << pad << "    const uint pitch_32 = rov_params.edram_pitch_tiles & 0xFFFFu;\n";
+  out << pad << "    const uint pitch_64_raw = rov_params.edram_pitch_tiles >> 16u;\n";
+  out << pad
+      << "    const uint pitch_64 = (pitch_64_raw != 0u) ? pitch_64_raw : (pitch_32 * 2u);\n";
+  out << pad << "    const uint sample_count = (rov_params.msaa_samples >= 2u) ? 4u\n";
+  out << pad << "                            : ((rov_params.msaa_samples == 1u) ? 2u : 1u);\n";
+  out << pad << "    const bool raw_dc = (rov_params.flags & (1u << 1u)) != 0u;\n";
+  out << pad << "    const uint dc = rov_params.depth_control;\n";
+  out << pad << "    const bool stencil_en = raw_dc ? ((dc & 1u) != 0u) : false;\n";
+  out << pad
+      << "    const bool depth_test_en = raw_dc ? (((dc >> 1u) & 1u) != 0u) : ((dc & 1u) != 0u);\n";
+  out << pad
+      << "    const bool depth_write_en = raw_dc ? (((dc >> 2u) & 1u) != 0u) : ((dc & 2u) != "
+         "0u);\n";
+  out << pad << "    const uint depth_func = raw_dc ? ((dc >> 4u) & 7u) : ((dc >> 2u) & 7u);\n";
+  out << pad << "    const bool backface_en = raw_dc ? (((dc >> 7u) & 1u) != 0u) : false;\n";
+  out << pad << "    const bool is_d24fs8 = raw_dc ? ((rov_params.flags & (1u << 2u)) != 0u)\n";
+  out << pad << "                                  : ((dc & 32u) != 0u);\n";
+  out << pad << "    const bool round_ne = (rov_params.flags & (1u << 3u)) != 0u;\n";
+  out << pad << "    const bool depth_bounds_en = (rov_params.flags & (1u << 4u)) != 0u;\n";
+  out << pad << "    const bool swap_depth_cols = (rov_params.flags & 1u) != 0u;\n";
+  out << pad << "    const bool use_bf = (!is_front_facing) && backface_en;\n";
+  out << pad << "    const uint st_func = use_bf ? ((dc >> 20u) & 7u) : ((dc >> 8u) & 7u);\n";
+  out << pad << "    const uint st_fail_op = use_bf ? ((dc >> 23u) & 7u) : ((dc >> 11u) & 7u);\n";
+  out << pad << "    const uint st_zpass_op = use_bf ? ((dc >> 26u) & 7u) : ((dc >> 14u) & 7u);\n";
+  out << pad << "    const uint st_zfail_op = use_bf ? ((dc >> 29u) & 7u) : ((dc >> 17u) & 7u);\n";
+  out << pad
+      << "    const uint srm = use_bf ? rov_params.stencil_ref_mask_bf : "
+         "rov_params.stencil_ref_mask;\n";
+  out << pad << "    const uint st_ref = srm & 0xFFu;\n";
+  out << pad << "    const uint st_read_mask = (srm >> 8u) & 0xFFu;\n";
+  out << pad << "    const uint st_write_mask = (srm >> 16u) & 0xFFu;\n";
+  out << pad << "    const uint min_bound_d24 = ((rov_params.stencil_ref_mask >> 24u) << 16u) |\n";
+  out << pad << "                               (rov_params.depth_bounds_lo16 & 0xFFFFu);\n";
+  out << pad
+      << "    const uint max_bound_d24 = ((rov_params.stencil_ref_mask_bf >> 24u) << 16u) |\n";
+  out << pad << "                               (rov_params.depth_bounds_lo16 >> 16u);\n";
+  out << pad << "    const float poly_offset =\n";
+  out << pad << "        out.writes_depth ? 0.0f\n";
+  out << pad
+      << "                         : xenos_rov_compute_poly_offset(rov_dz_dx, rov_dz_dy, "
+         "is_front_facing,\n";
+  out << pad << "                                                         rov_params);\n";
+  out << pad
+      << "    const bool ds_active = depth_test_en || depth_write_en || stencil_en || "
+         "depth_bounds_en;\n";
+  out << pad << "    float4 rt_colors[4] = { out.color0, out.color1, out.color2, out.color3 };\n";
+  out << pad << "    if (sys.rt_color_exp_bias_packed != 0u) {\n";
+  out << pad << "      for (uint rt_eb_i = 0u; rt_eb_i < 4u; ++rt_eb_i) {\n";
+  out << pad
+      << "        const int rt_eb = int((sys.rt_color_exp_bias_packed >> (rt_eb_i * 8u)) << 24u) "
+         ">> 24;\n";
+  out << pad
+      << "        if (rt_eb != 0) { rt_colors[rt_eb_i] = ldexp(rt_colors[rt_eb_i], int4(rt_eb)); "
+         "}\n";
+  out << pad << "      }\n";
+  out << pad << "    }\n";
+  // AGX G18G dispatches [[raster_order_group(0)]] fragment functions at sample frequency when
+  // rasterSampleCount > 1 while still passing the full-pixel primitive mask in [[sample_mask]].
+  // Bind [[sample_id]] and execute the output-merger strictly for this invocation's `sample_id`
+  // so interior MSAA pixels never double/quadruple-blend relative to partial-coverage edges.
+  out << pad << "    const uint s = sample_id;\n";
+  out << pad << "    if (s < sample_count && ((sample_mask_in & (1u << s)) != 0u)) {\n";
+  out << pad << "      bool sample_passed = true;\n";
+  out << pad << "      if (ds_active) {\n";
+  out << pad << "        const uint dw = xenos_rov_sample_word_offset(\n";
+  out << pad << "            pixel_coord, s, rov_params.depth_edram_base, pitch_32,\n";
+  out << pad << "            rov_params.msaa_samples, false, swap_depth_cols);\n";
+  out << pad << "        const uint old_ds = edram_rov_buffer[dw];\n";
+  out << pad << "        const uint old_d24 = (old_ds >> 8u) & 0xFFFFFFu;\n";
+  out << pad << "        const uint old_s8 = old_ds & 0xFFu;\n";
+  out << pad
+      << "        if (depth_bounds_en && (old_d24 < min_bound_d24 || old_d24 > max_bound_d24)) {\n";
+  out << pad << "          sample_passed = false;\n";
+  out << pad << "        }\n";
+  out << pad << "        uint out_d24 = old_d24;\n";
+  out << pad << "        uint out_s8 = old_s8;\n";
+  out << pad << "        if (sample_passed && stencil_en) {\n";
+  out << pad << "          const bool st_pass =\n";
+  out << pad
+      << "              xenos_rov_compare_u32(st_ref & st_read_mask, old_s8 & st_read_mask, "
+         "st_func);\n";
+  out << pad << "          if (!st_pass) {\n";
+  out << pad
+      << "            const uint updated = xenos_rov_apply_stencil_op(old_s8, st_ref, "
+         "st_fail_op);\n";
+  out << pad << "            out_s8 = (old_s8 & ~st_write_mask) | (updated & st_write_mask);\n";
+  out << pad << "            const uint new_ds = (out_d24 << 8u) | out_s8;\n";
+  out << pad
+      << "            if (new_ds != old_ds) { edram_rov_buffer[dw] = new_ds; rov_wrote_ds_on_fail "
+         "= true; }\n";
+  out << pad << "            sample_passed = false;\n";
+  out << pad << "          }\n";
+  out << pad << "        }\n";
+  out << pad << "        if (sample_passed) {\n";
+  out << pad << "          bool z_pass = true;\n";
+  out << pad << "          uint src_d24 = old_d24;\n";
+  out << pad << "          if (depth_test_en || depth_write_en) {\n";
+  out << pad
+      << "            // Under [[sample_id]], MSL 4.1 hardware-interpolates stage_in.position.z "
+         "at sample `s`.\n";
+  out << pad << "            const float sample_z = base_frag_z + poly_offset;\n";
+  out << pad << "            src_d24 = is_d24fs8 ? xenos_rov_float32_to_20e4(sample_z, round_ne)\n";
+  out << pad << "                                : xenos_rov_pack_unorm24(sample_z);\n";
+  out << pad << "            if (depth_test_en) {\n";
+  out << pad << "              z_pass = xenos_rov_compare_u32(src_d24, old_d24, depth_func);\n";
+  out << pad << "            }\n";
+  out << pad << "          }\n";
+  out << pad << "          if (!z_pass) {\n";
+  out << pad << "            if (stencil_en) {\n";
+  out << pad
+      << "              const uint updated = xenos_rov_apply_stencil_op(old_s8, st_ref, "
+         "st_zfail_op);\n";
+  out << pad << "              out_s8 = (old_s8 & ~st_write_mask) | (updated & st_write_mask);\n";
+  out << pad << "              const uint new_ds = (out_d24 << 8u) | out_s8;\n";
+  out << pad
+      << "              if (new_ds != old_ds) { edram_rov_buffer[dw] = new_ds; "
+         "rov_wrote_ds_on_fail = true; }\n";
+  out << pad << "            }\n";
+  out << pad << "            sample_passed = false;\n";
+  out << pad << "          } else {\n";
+  out << pad << "            if (depth_write_en && (depth_test_en || !raw_dc)) {\n";
+  out << pad << "              out_d24 = src_d24;\n";
+  out << pad << "            }\n";
+  out << pad << "            if (stencil_en) {\n";
+  out << pad
+      << "              const uint updated = xenos_rov_apply_stencil_op(old_s8, st_ref, "
+         "st_zpass_op);\n";
+  out << pad << "              out_s8 = (old_s8 & ~st_write_mask) | (updated & st_write_mask);\n";
+  out << pad << "            }\n";
+  out << pad << "            const uint new_ds = (out_d24 << 8u) | out_s8;\n";
+  out << pad << "            if (new_ds != old_ds) { edram_rov_buffer[dw] = new_ds; }\n";
+  out << pad << "          }\n";
+  out << pad << "        }\n";
+  out << pad << "      }\n";
+  out << pad << "      if (sample_passed) {\n";
+  out << pad << "        ++rov_passed_samples;\n";
+  out << pad << "        for (uint rt = 0u; rt < 4u; ++rt) {\n";
+  out << pad << "          if ((rov_params.color_rt_mask & (1u << rt)) == 0u) { continue; }\n";
+  out << pad << "          if ((out.color_written_mask & (1u << rt)) == 0u) { continue; }\n";
+  out << pad << "          const uint wmask = rov_params.color_write_masks[rt] & 0xFu;\n";
+  out << pad << "          if (wmask == 0u) { continue; }\n";
+  out << pad << "          const uint fmt = rov_params.color_formats[rt];\n";
+  out << pad << "          const bool rt_64bpp = xenos_rov_is_64bpp(fmt);\n";
+  out << pad << "          const uint cw = xenos_rov_sample_word_offset(\n";
+  out << pad << "              pixel_coord, s, rov_params.color_edram_base[rt],\n";
+  out << pad << "              rt_64bpp ? pitch_64 : pitch_32, rov_params.msaa_samples,\n";
+  out << pad << "              rt_64bpp, false);\n";
+  out << pad << "          const bool need_dst_read =\n";
+  out << pad
+      << "              ((rov_params.blend_controls[rt] & 0x8000u) != 0u) || (wmask != 0xFu);\n";
+  out << pad << "          float4 dst_c = float4(0.0f);\n";
+  out << pad << "          if (need_dst_read) {\n";
+  out << pad << "            const uint dst_lo = edram_rov_buffer[cw];\n";
+  out << pad << "            const uint dst_hi = rt_64bpp ? edram_rov_buffer[cw + 1u] : 0u;\n";
+  out << pad << "            dst_c = xenos_rov_unpack_color(dst_lo, dst_hi, fmt);\n";
+  out << pad << "          }\n";
+  out << pad
+      << "          const float4 blended = xenos_programmable_blend(rt_colors[rt], rt_colors[1], "
+         "dst_c,\n";
+  out << pad
+      << "                                                     rov_params.blend_controls[rt],\n";
+  out << pad
+      << "                                                     rov_params.blend_constant);\n";
+  out << pad << "          const float4 final_c = float4(\n";
+  out << pad << "              (wmask & 1u) != 0u ? blended.r : dst_c.r,\n";
+  out << pad << "              (wmask & 2u) != 0u ? blended.g : dst_c.g,\n";
+  out << pad << "              (wmask & 4u) != 0u ? blended.b : dst_c.b,\n";
+  out << pad << "              (wmask & 8u) != 0u ? blended.a : dst_c.a);\n";
+  out << pad << "          const uint2 packed = xenos_rov_pack_color(fmt, final_c);\n";
+  out << pad << "          edram_rov_buffer[cw] = packed.x;\n";
+  out << pad << "          if (rt_64bpp) { edram_rov_buffer[cw + 1u] = packed.y; }\n";
+  out << pad << "        }\n";
+  out << pad << "      }\n";
+  out << pad << "    }\n";
+  out << pad << "    if (rov_passed_samples != 0u && ((rov_params.flags & (1u << 12u)) != 0u)) {\n";
+  out << pad << "      atomic_fetch_add_explicit(rov_occlusion_counter, rov_passed_samples,\n";
+  out << pad << "                                memory_order_relaxed);\n";
+  out << pad << "    }\n";
+  out << pad << "    if (rov_passed_samples == 0u && rov_wrote_ds_on_fail) {\n";
+  out << pad
+      << "      atomic_thread_fence(mem_flags::mem_device, memory_order_relaxed, "
+         "thread_scope_device);\n";
+  out << pad << "    }\n";
+  out << pad << "  }\n";
 }
 
 void EmitCommonPreamble(std::ostringstream& out, bool needs_vfetch_helpers, bool uses_memexport,
@@ -2608,25 +2612,21 @@ void EmitShaderEpilogue(const EmitterContext& ctx, std::ostringstream& out, std:
     out << pad << "return out;\n";
   } else if (ctx.rov_mode) {
     out << pad << "if (!out.killed) {\n";
-    out << pad << "  uint2 pixel_coord = uint2(stage_in.position.xy);\n";
-    out << pad << "  float base_frag_z = out.writes_depth ? out.depth : stage_in.position.z;\n";
-    out << pad << "  bool rov_wrote_ds_on_fail = false;\n";
-    out << pad << "  uint rov_passed_samples = xenos_rov_edram_om_commit(\n";
-    out << pad << "      edram_rov_buffer, rov_occlusion_counter, rov_params, sys, pixel_coord,\n";
-    out << pad
-        << "      sample_mask_in, is_front_facing, base_frag_z, rov_dz_dx, rov_dz_dy, out,\n";
-    out << pad << "      rov_wrote_ds_on_fail);\n";
+    EmitRovEdramOmCommitInline(out, pad);
     out << pad << "  if (rov_passed_samples != 0u) {\n";
     if (ctx.ps_memexport_guard) {
-      // S6-GPU-04: Commit PS memexport strictly AFTER ROV alpha/depth-bounds/stencil/Z pass.
+      // S6-GPU-04: Commit PS memexport strictly AFTER ROV alpha/depth-bounds/stencil/Z pass,
+      // and at most once per covered pixel on the lowest covered sample under [[sample_id]].
       out << pad << "    if (!memexport_killed) {\n";
+      out << pad << "      if ((sample_mask_in & ((1u << sample_id) - 1u)) == 0u) {\n";
       out << pad
-          << "      xenos_ps_memexport_commit_all(guest_ram, fetch_consts, memexport_ps_q, "
+          << "        xenos_ps_memexport_commit_all(guest_ram, fetch_consts, memexport_ps_q, "
              "memexport_addr,\n";
       out << pad
-          << "                                    memexport_addr_valid, memexport_stream_idx, "
+          << "                                      memexport_addr_valid, memexport_stream_idx, "
              "memexport_data,\n";
-      out << pad << "                                    memexport_written_mask);\n";
+      out << pad << "                                      memexport_written_mask);\n";
+      out << pad << "      }\n";
       out << pad << "    }\n";
     }
     out << pad << "  } else if (!rov_wrote_ds_on_fail) {\n";
@@ -2691,10 +2691,13 @@ void EmitShaderEpilogue(const EmitterContext& ctx, std::ostringstream& out, std:
       const char* src1_expr = (i == 0U && ctx.dual_source_prog) ? "dual_src1" : "float4(0.0f)";
       if (mode == EdramBlendMode::k7e3ClampQuantize) {
         if (read_dst) {
+          // Preserve full-precision shader output (including src.a) entering the Xenos eDRAM
+          // blender; only the existing eDRAM destination and the post-blend result are quantized
+          // to 7e3 RGB + 2-bit alpha (matching Xenos hardware and Tier-B ROV).
           out << pad
               << std::format(
                      "out.color{0} = xenos_quantize_7e3(xenos_programmable_blend("
-                     "xenos_quantize_7e3(out.color{0}), {1}, xenos_quantize_7e3(dst_color{0}), "
+                     "out.color{0}, {1}, xenos_quantize_7e3(dst_color{0}), "
                      "sys.edram_format_flags, sys.blend_constant));\n",
                      i, src1_expr);
         } else {
@@ -4003,6 +4006,7 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
     out << std::format("fragment void {}(\n", entry);
     out << "    StageInOut stage_in [[stage_in]],\n";
     out << "    bool is_front_facing [[front_facing]],\n";
+    out << "    uint sample_id [[sample_id]],\n";
     out << "    uint sample_mask_in [[sample_mask]],\n";
     out << std::format("    constant XelloSystemConstants& sys [[buffer({})]],\n",
                        system_constants_buffer_index);
@@ -4173,8 +4177,8 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
       out << "  // Xenos SQ_PROGRAM_CNTL::param_gen -> VPOS.xy + VFACE sign bit on .x + "
              "point sprite .zw.\n";
       out << "  {\n";
-      out << "    float2 pg_vpos = stage_in.position.xy -\n";
-      out << "        (((sys.d3d9_state_flags & 0x10u) != 0u) ? float2(0.0f) : float2(0.5f)) -\n";
+      out << "    float2 pg_vpos = floor(stage_in.position.xy) +\n";
+      out << "        (((sys.d3d9_state_flags & 0x10u) != 0u) ? float2(0.5f) : float2(0.0f)) -\n";
       out << "        sys.window_offset;\n";
       out << "    float pg_x = is_front_facing\n";
       out << "        ? fabs(pg_vpos.x)\n";

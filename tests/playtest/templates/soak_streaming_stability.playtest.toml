@@ -209,6 +209,7 @@ label = "verify_soak_10min_perf"
 max_rss_mib = 3584.0
 max_hitches_100ms = 0
 max_audio_underruns = 0
+max_rss_slope_mib_per_min = 5.0
 
 # Stage 6: Extended 30-Minute Streaming Soak Wave B (~20 min, pause/autosave flush + resume)
 [[steps]]
@@ -265,6 +266,7 @@ label = "verify_soak_20min_perf"
 max_rss_mib = 3584.0
 max_hitches_100ms = 0
 max_audio_underruns = 0
+max_rss_slope_mib_per_min = 5.0
 
 # Stage 7: Extended 30-Minute Streaming Soak Wave C (~30 min final verification)
 [[steps]]
@@ -298,3 +300,4 @@ label = "verify_soak_30min_final_perf"
 max_rss_mib = 3584.0
 max_hitches_100ms = 0
 max_audio_underruns = 0
+max_rss_slope_mib_per_min = 5.0

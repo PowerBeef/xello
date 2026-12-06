@@ -31,7 +31,7 @@ name = "Halo 4"
 engine = "Blam!"
 genre = "shooter"
 local_anchor = true
-status = "booting"
+status = "menus"
 stressors = ["7e3_hdr", "depth_as_color_rov", "predicated_tiling", "memexport", "6_thread_llsc", "multi_disc"]
 
 [[titles]]
@@ -501,9 +501,9 @@ stressors = ["stfs_license_mask", "60fps_frame_exact", "low_latency_hid", "rapid
 
 [[titles]]
 title_id = "584109C0"
-name = "Shadow Complex"
-engine = "XBLA UE3"
+name = "Fez"
+engine = "XNA / .NET CF CLR"
 genre = "xbla"
-local_anchor = false
-status = "untested"
-stressors = ["stfs_license_mask", "ue3_2_5d_lighting", "7e3_hdr", "xam_save_slots"]
+local_anchor = true
+status = "booting"
+stressors = ["stfs_license_mask", "clr_jit_smc", "stack_64k_align", "xam_save_slots"]

@@ -362,6 +362,7 @@ bool XThread::AllocateGuestResources() {
   mem.ZeroGuest(tls_alloc_base_, total_tls_bytes);
 
   tls_static_addr_ = tls_alloc_base_ + negative_slot_bytes;
+  tls_static_addr_atomic_.store(tls_static_addr_, std::memory_order_release);
   tls_directory_addr_ = tls_static_addr_;
   tls_guest_addr_ = tls_static_addr_;
   tls_static_size_ = static_tls_size;
@@ -391,7 +392,9 @@ bool XThread::AllocateGuestResources() {
     tls_cursor += dll.static_size;
   }
 
-  // 3. Allocate guest stack in 4 KiB VirtualHeap (< 0x40000000 -> kKnownVirtualLow for r1).
+  // 3. Allocate 64 KiB-aligned guest stack in 4 KiB VirtualHeap (< 0x40000000 -> kKnownVirtualLow
+  // for r1). Retail Xbox 360 thread stacks are 64 KiB-aligned (`stack_base & 0xFFFF == 0`), which
+  // runtimes such as XNA `RuntimeHost.xex` rely on when deriving stack bounds (`(sp & ~0xFFFF)`).
   // Honor XEX_HEADER_DEFAULT_STACK_SIZE whenever the caller passes stack_size == 0.
   std::uint32_t default_stack = default_thread_stack_size;
   if (const XexModule* exe = kernel_state_->executable_module();
@@ -400,9 +403,9 @@ bool XThread::AllocateGuestResources() {
   }
   std::uint32_t requested_stack = (params_.stack_size == 0U) ? default_stack : params_.stack_size;
   requested_stack = std::clamp(requested_stack, min_thread_stack_size, max_thread_stack_size);
-  stack_alloc_size_ = base::AlignUp<std::uint32_t>(requested_stack, memory::host_page_size_16k);
+  stack_alloc_size_ = base::AlignUp<std::uint32_t>(requested_stack, memory::guest_page_size_64k);
 
-  stack_limit_ = mem.AllocateVirtual(stack_alloc_size_, memory::host_page_size_16k,
+  stack_limit_ = mem.AllocateVirtual(stack_alloc_size_, memory::guest_page_size_64k,
                                      memory::PageAccess::kReadWrite);
   if (stack_limit_ == 0U) {
     CleanupGuestResources();
@@ -485,6 +488,7 @@ void XThread::CleanupGuestResources() {
   std::uint32_t tls_base = 0U;
   std::vector<std::uint32_t> extra_tls;
   std::uint32_t stack_lim = 0U;
+  std::uint32_t um_trap_frame = 0U;
   {
     std::scoped_lock res_lock(guest_resources_mutex_);
     if (!guest_resources_allocated_) {
@@ -496,11 +500,13 @@ void XThread::CleanupGuestResources() {
     tls_base = std::exchange(tls_alloc_base_, 0U);
     tls_directory_addr_ = 0U;
     tls_static_addr_ = 0U;
+    tls_static_addr_atomic_.store(0U, std::memory_order_release);
     tls_static_size_ = 0U;
     tls_static_initialized_module_ = nullptr;
     tls_guest_addr_ = 0U;
     extra_tls = std::move(extra_tls_allocs_);
     extra_tls_allocs_.clear();
+    um_trap_frame = std::exchange(user_mode_trap_frame_va_, 0U);
     stack_lim = std::exchange(stack_limit_, 0U);
     stack_base_ = 0U;
     stack_alloc_size_ = 0U;
@@ -513,6 +519,9 @@ void XThread::CleanupGuestResources() {
     }
     if (kpcr_addr != 0U) {
       kernel_state_->FreeKernelMemory(kpcr_addr);
+    }
+    if (um_trap_frame != 0U) {
+      kernel_state_->FreeKernelMemory(um_trap_frame);
     }
     if (kernel_state_->memory() != nullptr && kernel_state_->memory()->IsInitialized()) {
       if (tls_base != 0U) {
@@ -570,6 +579,7 @@ bool XThread::Create(bool register_in_kernel) {
   } else {
     suspend_count_ = 0U;
   }
+  suspend_count_atomic_.store(suspend_count_, std::memory_order_release);
 
   {
     std::scoped_lock res_lock(guest_resources_mutex_);
@@ -631,13 +641,16 @@ bool XThread::Create(bool register_in_kernel) {
 
 void XThread::WaitIfSuspended() {
   std::unique_lock lock(lifecycle_mutex_);
-  suspend_cv_.wait(lock, [this]() {
+  const auto can_wake = [this]() noexcept {
     const bool title_stopping =
         (kernel_state_ != nullptr &&
          (kernel_state_->IsTitleTerminationRequested() || kernel_state_->IsShuttingDown()));
     return suspend_count_ == 0U || termination_requested_.load(std::memory_order_acquire) ||
            title_stopping;
-  });
+  };
+  while (!can_wake()) {
+    (void)suspend_cv_.wait_for(lock, std::chrono::milliseconds(50), can_wake);
+  }
 }
 
 void XThread::ThreadMain() {
@@ -913,6 +926,11 @@ std::uint64_t XThread::ExecuteGuestCallback(std::uint32_t guest_routine, std::ui
                    "at routine 0x{:08X}",
                    thread_id_, fault.signal_number, static_cast<std::uint32_t>(fault.kind),
                    fault.guest_addr, fault.host_pc, guest_routine);
+  } else if (!executed && !termination_requested_.load(std::memory_order_acquire) &&
+             !kernel_state_->IsTitleTerminationRequested() && !kernel_state_->IsShuttingDown()) {
+    XELLO_LOG_WARN(base::LogCategory::kKernel,
+                   "XThread {} callback 0x{:08X} failed to compile/execute (no fault)", thread_id_,
+                   guest_routine);
   }
 
   // Restore caller registers (including FPRs/VMX128/FPSCR/VSCR) and enforce host FPCR state.
@@ -963,6 +981,7 @@ std::uint32_t XThread::Resume(std::uint32_t* out_prev_suspend_count) {
     if (suspend_count_ > 0U) {
       --suspend_count_;
     }
+    suspend_count_atomic_.store(suspend_count_, std::memory_order_release);
     {
       std::scoped_lock res_lock(guest_resources_mutex_);
       if (guest_resources_allocated_ && kernel_state_ != nullptr &&
@@ -988,6 +1007,7 @@ std::uint32_t XThread::Suspend(std::uint32_t* out_prev_suspend_count) {
     std::scoped_lock lock(lifecycle_mutex_);
     prev = suspend_count_;
     ++suspend_count_;
+    suspend_count_atomic_.store(suspend_count_, std::memory_order_release);
     {
       std::scoped_lock res_lock(guest_resources_mutex_);
       if (guest_resources_allocated_ && kernel_state_ != nullptr &&
@@ -1011,6 +1031,7 @@ void XThread::Terminate(std::uint32_t exit_code) {
   {
     std::scoped_lock lock(lifecycle_mutex_);
     suspend_count_ = 0U;
+    suspend_count_atomic_.store(0U, std::memory_order_release);
   }
   suspend_cv_.notify_all();
   {
@@ -1130,9 +1151,39 @@ void XThread::set_last_error(std::uint32_t error) noexcept {
   SyncGuestControlBlocks();
 }
 
+void XThread::YieldExecution() noexcept {
+  // On 12-core Apple Silicon (where host cores exceed active Xbox 360 guest threads), raw
+  // `std::this_thread::yield()` returns in ~150 ns, letting `Sleep(0)` / `NtYieldExecution` spin
+  // loops burn >3M HLE calls/sec and starve GPU/worker threads. Keep single yields zero-latency,
+  // and apply a tiny sub-millisecond backoff (50 -> 100 -> 250 us) only during sustained tight
+  // spin streaks (still 4x finer than the Xbox 360's 1 ms clock tick).
+  const std::uint64_t now_ns = base::QueryHostUptimeNs();
+  if (last_zero_yield_ns_ != 0ULL && now_ns >= last_zero_yield_ns_ &&
+      (now_ns - last_zero_yield_ns_) <= 500'000ULL) {
+    if (zero_yield_streak_ < 1024U) {
+      ++zero_yield_streak_;
+    }
+  } else {
+    zero_yield_streak_ = 0U;
+  }
+  last_zero_yield_ns_ = now_ns;
+
+  if (zero_yield_streak_ < 8U) {
+    std::this_thread::yield();
+    return;
+  }
+  const std::uint32_t backoff_us =
+      (zero_yield_streak_ < 32U) ? 50U : ((zero_yield_streak_ < 128U) ? 100U : 250U);
+  std::this_thread::sleep_for(std::chrono::microseconds(backoff_us));
+  last_zero_yield_ns_ = base::QueryHostUptimeNs();
+}
+
 std::uint32_t XThread::DelayExecution(bool alertable, std::int64_t interval_100ns,
                                       std::uint8_t wait_mode) {
-  WaitIfSuspended();
+  if (IsSuspendedFast() && GetCurrentThread() == this && !AreSpecialKernelApcsDisabled())
+      [[unlikely]] {
+    WaitIfSuspended();
+  }
   const bool deliver_user_apcs = alertable && (wait_mode != 0U);
 
   const auto is_stopping = [this]() noexcept {
@@ -1144,7 +1195,38 @@ std::uint32_t XThread::DelayExecution(bool alertable, std::int64_t interval_100n
     return x_status_cancelled;
   }
 
-  // Compute target deadline from NT interval (<0 relative, >0 absolute FILETIME, 0 yield).
+  if (interval_100ns == 0) {
+    const bool maybe_apc_or_alert = (pending_apc_count_.load(std::memory_order_acquire) != 0U) ||
+                                    (alertable && alerted_atomic_.load(std::memory_order_acquire));
+    if (maybe_apc_or_alert) [[unlikely]] {
+      WaitCoordinator& coord = wait_coordinator();
+      std::unique_lock lock(coord.mutex());
+      if (HasDeliverableKernelApcsLocked()) {
+        lock.unlock();
+        (void)DeliverPendingApcs(/*include_user_apcs=*/false);
+        lock.lock();
+      }
+      if (deliver_user_apcs && HasDeliverableUserApcsLocked()) {
+        lock.unlock();
+        (void)DeliverPendingApcs(/*include_user_apcs=*/true);
+        zero_yield_streak_ = 0U;
+        return x_status_user_apc;
+      }
+      if (alertable && ConsumeAlertedLocked()) {
+        zero_yield_streak_ = 0U;
+        return x_status_alerted;
+      }
+    }
+    if (is_stopping()) {
+      return x_status_cancelled;
+    }
+    YieldExecution();
+    return x_status_success;
+  }
+
+  zero_yield_streak_ = 0U;
+
+  // Compute target deadline from NT interval (<0 relative, >0 absolute FILETIME).
   // Use unsigned magnitude arithmetic and clamp to 1 year to avoid INT64_MIN negation UB and
   // std::chrono::steady_clock::time_point overflow.
   constexpr std::uint64_t max_delay_100ns = 315'360'000'000'000ULL;  // 1 year in 100ns ticks
@@ -1164,30 +1246,6 @@ std::uint32_t XThread::DelayExecution(bool alertable, std::int64_t interval_100n
 
   WaitCoordinator& coord = wait_coordinator();
   const auto deadline = std::chrono::steady_clock::now() + delay_ns;
-
-  if (interval_100ns == 0) {
-    {
-      std::unique_lock lock(coord.mutex());
-      if (HasDeliverableKernelApcsLocked()) {
-        lock.unlock();
-        (void)DeliverPendingApcs(/*include_user_apcs=*/false);
-        lock.lock();
-      }
-      if (deliver_user_apcs && HasDeliverableUserApcsLocked()) {
-        lock.unlock();
-        (void)DeliverPendingApcs(/*include_user_apcs=*/true);
-        return x_status_user_apc;
-      }
-      if (alertable && ConsumeAlertedLocked()) {
-        return x_status_alerted;
-      }
-    }
-    if (is_stopping()) {
-      return x_status_cancelled;
-    }
-    std::this_thread::yield();
-    return x_status_success;
-  }
 
   std::unique_lock lock(coord.mutex());
   while (true) {
@@ -1220,24 +1278,66 @@ std::uint32_t XThread::DelayExecution(bool alertable, std::int64_t interval_100n
 }
 
 std::uint32_t XThread::GetTlsValue(std::uint32_t slot) const {
-  std::scoped_lock res_lock(guest_resources_mutex_);
-  const std::uint32_t addr = TlsSlotGuestAddr(slot);
-  if (addr == 0U || !guest_resources_allocated_ || kernel_state_ == nullptr ||
+  if (slot == 0U || slot > tls_slot_count_ || kernel_state_ == nullptr ||
       kernel_state_->memory() == nullptr || !kernel_state_->memory()->IsInitialized()) {
     return 0U;
   }
-  return kernel_state_->memory()->Read<std::uint32_t>(addr);
+  const std::uint32_t byte_off = slot * static_cast<std::uint32_t>(sizeof(std::uint32_t));
+  // Lock-free fast path on the owning thread (eliminates hundreds of thousands of mutex locks/s
+  // in titles like Viva Piñata calling `KeTlsGetValue` inside per-allocation paths).
+  if (GetCurrentThread() == this) {
+    const std::uint32_t tls_base = tls_static_addr_atomic_.load(std::memory_order_acquire);
+    if (tls_base < byte_off) {
+      return 0U;
+    }
+    auto* word = reinterpret_cast<std::uint32_t*>(
+        kernel_state_->memory()->TranslateVirtual(tls_base - byte_off));
+    return base::ByteSwap(std::atomic_ref<std::uint32_t>(*word).load(std::memory_order_relaxed));
+  }
+  std::scoped_lock res_lock(guest_resources_mutex_);
+  const std::uint32_t addr = TlsSlotGuestAddr(slot);
+  if (addr == 0U || !guest_resources_allocated_) {
+    return 0U;
+  }
+  auto* word = reinterpret_cast<std::uint32_t*>(kernel_state_->memory()->TranslateVirtual(addr));
+  return base::ByteSwap(std::atomic_ref<std::uint32_t>(*word).load(std::memory_order_relaxed));
 }
 
 bool XThread::SetTlsValue(std::uint32_t slot, std::uint32_t value) {
-  std::scoped_lock res_lock(guest_resources_mutex_);
-  const std::uint32_t addr = TlsSlotGuestAddr(slot);
-  if (addr == 0U || !guest_resources_allocated_ || kernel_state_ == nullptr ||
+  if (slot == 0U || slot > tls_slot_count_ || kernel_state_ == nullptr ||
       kernel_state_->memory() == nullptr || !kernel_state_->memory()->IsInitialized()) {
     return false;
   }
-  kernel_state_->memory()->Write<std::uint32_t>(addr, value);
+  const std::uint32_t byte_off = slot * static_cast<std::uint32_t>(sizeof(std::uint32_t));
+  if (GetCurrentThread() == this) {
+    const std::uint32_t tls_base = tls_static_addr_atomic_.load(std::memory_order_acquire);
+    if (tls_base < byte_off) {
+      return false;
+    }
+    auto* word = reinterpret_cast<std::uint32_t*>(
+        kernel_state_->memory()->TranslateVirtual(tls_base - byte_off));
+    std::atomic_ref<std::uint32_t>(*word).store(base::ByteSwap(value), std::memory_order_relaxed);
+    return true;
+  }
+  std::scoped_lock res_lock(guest_resources_mutex_);
+  const std::uint32_t addr = TlsSlotGuestAddr(slot);
+  if (addr == 0U || !guest_resources_allocated_) {
+    return false;
+  }
+  auto* word = reinterpret_cast<std::uint32_t*>(kernel_state_->memory()->TranslateVirtual(addr));
+  std::atomic_ref<std::uint32_t>(*word).store(base::ByteSwap(value), std::memory_order_relaxed);
   return true;
+}
+
+std::uint32_t XThread::GetOrAllocateUserModeTrapFrame() {
+  std::scoped_lock res_lock(guest_resources_mutex_);
+  if (!guest_resources_allocated_ || kernel_state_ == nullptr || !kernel_state_->IsInitialized()) {
+    return 0U;
+  }
+  if (user_mode_trap_frame_va_ == 0U) {
+    user_mode_trap_frame_va_ = kernel_state_->AllocateKernelMemory(0x1C0U, 16U);
+  }
+  return user_mode_trap_frame_va_;
 }
 
 void XThread::EnsureModuleTlsSlot(std::uint16_t module_tls_index, const XexModule& module) {
@@ -1309,6 +1409,7 @@ void XThread::EnsureModuleTlsSlot(std::uint16_t module_tls_index, const XexModul
     }
     extra_tls_allocs_.push_back(block_va);
     tls_static_addr_ = new_static_va;
+    tls_static_addr_atomic_.store(new_static_va, std::memory_order_release);
     tls_directory_addr_ = new_static_va;
     tls_guest_addr_ = new_static_va;
     tls_static_size_ = req_size;
@@ -1455,6 +1556,8 @@ void XThread::EnqueueApc(std::uint32_t routine, std::uint32_t arg1, std::uint32_
       .apc_mode = apc_mode,
       .host_callback = {},
   });
+  pending_apc_count_.store(static_cast<std::uint32_t>(apc_queue_.size()),
+                           std::memory_order_release);
   coord.NotifyAllLocked();
 }
 
@@ -1474,6 +1577,8 @@ void XThread::EnqueueHostApc(std::function<void()> callback, std::uint8_t apc_mo
       .apc_mode = apc_mode,
       .host_callback = std::move(callback),
   });
+  pending_apc_count_.store(static_cast<std::uint32_t>(apc_queue_.size()),
+                           std::memory_order_release);
   coord.NotifyAllLocked();
 }
 
@@ -1486,6 +1591,8 @@ bool XThread::RemoveQueuedApc(std::uint32_t guest_apc_ptr) {
   for (auto it = apc_queue_.begin(); it != apc_queue_.end(); ++it) {
     if (it->guest_apc_ptr == guest_apc_ptr) {
       apc_queue_.erase(it);
+      pending_apc_count_.store(static_cast<std::uint32_t>(apc_queue_.size()),
+                               std::memory_order_release);
       if (kernel_state_ != nullptr && kernel_state_->memory() != nullptr &&
           kernel_state_->memory()->IsInitialized()) {
         memory::Memory& mem = *kernel_state_->memory();
@@ -1564,6 +1671,8 @@ std::size_t XThread::DeliverPendingApcs(bool include_user_apcs) {
 
       apc = std::move(*chosen);
       apc_queue_.erase(chosen);
+      pending_apc_count_.store(static_cast<std::uint32_t>(apc_queue_.size()),
+                               std::memory_order_release);
       popped = true;
 
       if (apc.guest_apc_ptr != 0U && kernel_state_ != nullptr &&
@@ -1645,6 +1754,7 @@ void XThread::Alert() {
   WaitCoordinator& coord = wait_coordinator();
   std::scoped_lock lock(coord.mutex());
   alerted_ = true;
+  alerted_atomic_.store(true, std::memory_order_release);
   coord.NotifyAllLocked();
 }
 

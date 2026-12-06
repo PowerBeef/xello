@@ -280,6 +280,7 @@ bool A64CodeCache::Initialize(const A64CodeCacheConfig& config) {
   page_to_guest_entries_.clear();
   entry_page_ranges_.clear();
   fallback_entries_.clear();
+  smc_history_.assign(smc_history_capacity, SmcInvalidationRecord{});
   smc_generation_.store(0U, std::memory_order_relaxed);
   initialized_ = true;
 
@@ -305,6 +306,7 @@ void A64CodeCache::Shutdown() {
     page_to_guest_entries_.clear();
     entry_page_ranges_.clear();
     fallback_entries_.clear();
+    smc_history_.clear();
   }
 
   if (indirection_table_ != nullptr && indirection_table_bytes_ > 0U) {
@@ -494,26 +496,79 @@ void A64CodeCache::RegisterGuestEntry(std::uint32_t guest_addr, std::uint32_t gu
                            shadow_table);
 }
 
+bool A64CodeCache::HasRangeBeenInvalidatedSinceLocked(
+    std::uint32_t range_start, std::uint64_t range_end,
+    std::uint64_t expected_smc_generation) const noexcept {
+  const std::uint64_t cur_gen = smc_generation_.load(std::memory_order_acquire);
+  if (cur_gen == expected_smc_generation) {
+    return false;
+  }
+  if (cur_gen < expected_smc_generation || smc_history_.empty() ||
+      (cur_gen - expected_smc_generation) > smc_history_capacity) {
+    return true;
+  }
+  for (std::uint64_t g = expected_smc_generation + 1ULL; g <= cur_gen; ++g) {
+    const SmcInvalidationRecord& rec =
+        smc_history_[static_cast<std::size_t>(g & (smc_history_capacity - 1U))];
+    if (rec.generation != g) {
+      return true;
+    }
+    if (static_cast<std::uint64_t>(rec.guest_start) < range_end &&
+        static_cast<std::uint64_t>(range_start) < rec.guest_end) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool A64CodeCache::HasRangeBeenInvalidatedSince(
+    std::uint32_t guest_addr, std::uint32_t guest_size,
+    std::uint64_t expected_smc_generation) const noexcept {
+  if (!initialized_) {
+    return true;
+  }
+  const std::uint32_t effective_size = guest_size > 0U ? guest_size : 4U;
+  const std::uint64_t end_addr = std::min<std::uint64_t>(
+      static_cast<std::uint64_t>(guest_addr) + effective_size, 0x1'0000'0000ULL);
+  std::shared_lock lock(page_map_mutex_);
+  return HasRangeBeenInvalidatedSinceLocked(guest_addr, end_addr, expected_smc_generation);
+}
+
 bool A64CodeCache::TryRegisterGuestEntry(std::uint32_t guest_addr, std::uint32_t guest_size,
                                          void* host_code, std::uint64_t expected_smc_generation,
                                          memory::ShadowPageTable* shadow_table) {
+  return TryRegisterGuestEntrySpan(guest_addr, guest_addr, guest_size, host_code,
+                                   expected_smc_generation, shadow_table);
+}
+
+bool A64CodeCache::TryRegisterGuestEntrySpan(std::uint32_t guest_addr, std::uint32_t span_start,
+                                             std::uint32_t span_size, void* host_code,
+                                             std::uint64_t expected_smc_generation,
+                                             memory::ShadowPageTable* shadow_table) {
   if (!initialized_ || host_code == nullptr) {
     return false;
   }
 
-  const std::uint32_t effective_size = guest_size > 0U ? guest_size : 4U;
-  const std::uint32_t first_page = guest_addr >> memory::guest_page_shift_4k;
-  const std::uint64_t end_addr = std::min<std::uint64_t>(
-      static_cast<std::uint64_t>(guest_addr) + effective_size, 0x1'0000'0000ULL);
+  const std::uint32_t effective_start = std::min(guest_addr, span_start);
+  const std::uint64_t raw_end =
+      std::max<std::uint64_t>(static_cast<std::uint64_t>(guest_addr) + 4ULL,
+                              static_cast<std::uint64_t>(span_start) +
+                                  static_cast<std::uint64_t>(span_size > 0U ? span_size : 4U));
+  const std::uint64_t end_addr = std::min<std::uint64_t>(raw_end, 0x1'0000'0000ULL);
+  const auto effective_size = static_cast<std::uint32_t>(end_addr - effective_start);
+  const std::uint32_t first_page = effective_start >> memory::guest_page_shift_4k;
   const auto last_page =
       static_cast<std::uint32_t>((end_addr - 1ULL) >> memory::guest_page_shift_4k);
 
   std::unique_lock lock(page_map_mutex_);
-  if (smc_generation_.load(std::memory_order_acquire) != expected_smc_generation) {
+  if (HasRangeBeenInvalidatedSinceLocked(effective_start, end_addr, expected_smc_generation)) {
     return false;
   }
   RegisterGuestEntryLocked(guest_addr, effective_size, first_page, last_page, host_code,
                            shadow_table);
+  if (shadow_table != nullptr && effective_start != guest_addr) {
+    shadow_table->MarkTranslatedCode(effective_start, effective_size);
+  }
   return true;
 }
 
@@ -558,7 +613,15 @@ std::size_t A64CodeCache::InvalidateGuestRange(std::uint32_t guest_addr, std::ui
   std::vector<std::uint32_t> emptied_sibling_pages;
   {
     std::unique_lock lock(page_map_mutex_);
-    smc_generation_.fetch_add(1U, std::memory_order_acq_rel);
+    const std::uint64_t new_gen = smc_generation_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+    if (!smc_history_.empty()) {
+      smc_history_[static_cast<std::size_t>(new_gen & (smc_history_capacity - 1U))] =
+          SmcInvalidationRecord{
+              .generation = new_gen,
+              .guest_start = guest_addr,
+              .guest_end = end_addr,
+      };
+    }
     for (std::uint32_t page = first_page; page <= last_page; ++page) {
       const auto it = page_to_guest_entries_.find(page);
       if (it == page_to_guest_entries_.end()) {

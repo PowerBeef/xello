@@ -51,9 +51,10 @@ void A64LowererBase::EmitDirtyMarkAfterStore(const Xbyak_aarch64::WReg& /*ea_w*/
   }
 
   const bool multi_page = !single_page_guaranteed && (access_bytes > 1U);
+  const bool need_guard = !hir::HasMemFlag(flags, hir::MemFlags::kKnownPhysicalDirect);
 
-  Label skip_dirty;
-  if (!hir::HasMemFlag(flags, hir::MemFlags::kKnownPhysicalDirect)) {
+  std::size_t skip_br_idx = 0U;
+  if (need_guard) {
     if (multi_page) {
       EmitAddImmSafe(cg.x16, cg.x17, static_cast<std::int64_t>(access_bytes - 1U));
       cg.lsr(cg.x16, cg.x16, 29U);
@@ -61,7 +62,8 @@ void A64LowererBase::EmitDirtyMarkAfterStore(const Xbyak_aarch64::WReg& /*ea_w*/
       cg.lsr(cg.x16, cg.x17, 29U);
     }
     cg.cmp(cg.x16, 5U);
-    cg.b(LO, skip_dirty);
+    skip_br_idx = cg.getSize() / sizeof(std::uint32_t);
+    cg.dd(0U);
   }
 
   // Strict store-before-dirty with release ordering (C-6): STLRB WZR, [x16] guarantees the
@@ -77,8 +79,12 @@ void A64LowererBase::EmitDirtyMarkAfterStore(const Xbyak_aarch64::WReg& /*ea_w*/
     cg.stlrb(cg.wzr, ptr(cg.x16));
   }
 
-  if (!hir::HasMemFlag(flags, hir::MemFlags::kKnownPhysicalDirect)) {
-    cg.L(skip_dirty);
+  if (need_guard) {
+    const std::size_t after_pos = cg.getSize() / sizeof(std::uint32_t);
+    cg.rewrite(skip_br_idx,
+               0x54000000U |
+                   ((static_cast<std::uint32_t>(after_pos - skip_br_idx) & 0x7FFFFU) << 5U) |
+                   static_cast<std::uint32_t>(LO));
   }
 }
 

@@ -191,6 +191,24 @@ inline std::size_t WriteGuestUtf16BeString(memory::Memory& memory, std::uint32_t
   return count;
 }
 
+// Retail Xbox 360 XAM private enumerator header returned by XamGetPrivateEnumStructureFromHandle
+// (ordinal 0x024F). Guest XDK helpers (`XContentAggregateEnumerate`, etc.) inspect `+0x00`
+// (`app_id`), `+0x04` (`open_message`), `+0x0C` (`user_index`), `+0x10` (`items_per_enumerate`),
+// and pass `+0x18` (`extra_data`) to `XMsgInProcessCall`, then release via `ObDereferenceObject`.
+inline constexpr std::uint32_t xam_app_id_xam = 0x000000FEU;
+inline constexpr std::uint32_t xam_msg_content_aggregate_enumerate = 0x0002000EU;
+inline constexpr std::uint32_t xam_msg_content_aggregate_close = 0x0002000FU;
+
+struct GuestXamEnumeratorHeader {
+  base::be<std::uint32_t> app_id{0U};               // +0x00
+  base::be<std::uint32_t> open_message{0U};         // +0x04
+  base::be<std::uint32_t> close_message{0U};        // +0x08
+  base::be<std::uint32_t> user_index{0U};           // +0x0C
+  base::be<std::uint32_t> items_per_enumerate{1U};  // +0x10
+  base::be<std::uint32_t> flags{0U};                // +0x14
+};
+static_assert(sizeof(GuestXamEnumeratorHeader) == 0x18U);
+
 // Base kernel object for XAM handle-based enumerators (stored inside ObjectTable so NtClose and
 // KernelState::Shutdown() manage ownership cleanly with zero leaks).
 class XEnumerator : public XObject {
@@ -213,7 +231,7 @@ class XEnumerator : public XObject {
         item_size_(item_size),
         extra_size_(extra_size) {}
 
-  ~XEnumerator() override { ReleasePrivateBuffer(); }
+  ~XEnumerator() override { ReleasePrivateBuffer(/*unregister_from_table=*/false); }
 
   [[nodiscard]] bool IsWaitable() const noexcept override { return false; }
   [[nodiscard]] Kind kind() const noexcept { return kind_; }
@@ -221,15 +239,65 @@ class XEnumerator : public XObject {
   [[nodiscard]] std::uint32_t item_size() const noexcept { return item_size_; }
   [[nodiscard]] std::uint32_t extra_size() const noexcept { return extra_size_; }
 
-  [[nodiscard]] std::uint32_t EnsurePrivateBuffer() {
+  void SetHeaderMetadata(std::uint32_t app_id, std::uint32_t open_message,
+                         std::uint32_t close_message, std::uint32_t user_index,
+                         std::uint32_t flags) noexcept {
     std::scoped_lock lock(enum_mutex_);
-    if (private_guest_ptr_ != 0U) {
-      return private_guest_ptr_;
+    app_id_ = app_id;
+    open_message_ = open_message;
+    close_message_ = close_message;
+    user_index_ = user_index;
+    flags_ = flags;
+  }
+
+  void SetHandle(std::uint32_t handle) noexcept {
+    std::scoped_lock lock(enum_mutex_);
+    handle_ = handle;
+    if (private_guest_ptr_ != 0U && kernel_state_ != nullptr &&
+        kernel_state_->memory() != nullptr && kernel_state_->memory()->IsInitialized()) {
+      kernel_state_->memory()->Write<std::uint32_t>(
+          private_guest_ptr_ + static_cast<std::uint32_t>(sizeof(GuestXamEnumeratorHeader)),
+          handle_);
     }
-    if (kernel_state_ != nullptr && extra_size_ > 0U) {
-      private_guest_ptr_ = kernel_state_->AllocateKernelMemory(extra_size_, 16U);
+  }
+
+  [[nodiscard]] std::uint32_t EnsurePrivateBuffer() {
+    std::uint32_t newly_allocated = 0U;
+    std::uint32_t result = 0U;
+    {
+      std::scoped_lock lock(enum_mutex_);
+      if (private_guest_ptr_ != 0U) {
+        return private_guest_ptr_;
+      }
+      if (kernel_state_ != nullptr && kernel_state_->memory() != nullptr &&
+          kernel_state_->memory()->IsInitialized()) {
+        const std::uint32_t total_size = std::max<std::uint32_t>(
+            static_cast<std::uint32_t>(sizeof(GuestXamEnumeratorHeader)) + extra_size_, 0x40U);
+        private_guest_ptr_ = kernel_state_->AllocateKernelMemory(total_size, 16U);
+        if (private_guest_ptr_ != 0U) {
+          kernel_state_->memory()->ZeroGuest(private_guest_ptr_, total_size);
+          GuestXamEnumeratorHeader hdr{};
+          hdr.app_id = app_id_;
+          hdr.open_message = open_message_;
+          hdr.close_message = close_message_;
+          hdr.user_index = user_index_;
+          hdr.items_per_enumerate = items_per_enumerate_;
+          hdr.flags = flags_;
+          kernel_state_->memory()->CopyToGuest(private_guest_ptr_, &hdr, sizeof(hdr));
+          if (handle_ != 0U) {
+            kernel_state_->memory()->Write<std::uint32_t>(
+                private_guest_ptr_ + static_cast<std::uint32_t>(sizeof(GuestXamEnumeratorHeader)),
+                handle_);
+          }
+          newly_allocated = private_guest_ptr_;
+        }
+      }
+      result = private_guest_ptr_;
     }
-    return private_guest_ptr_;
+    if (newly_allocated != 0U && kernel_state_ != nullptr) {
+      kernel_state_->object_table().RegisterGuestObject(newly_allocated, this);
+    }
+    return result;
   }
 
   // Writes up to items_per_enumerate_ items into guest RAM at `buffer_ptr`.
@@ -245,14 +313,44 @@ class XEnumerator : public XObject {
     return x_error_no_more_files;
   }
 
- protected:
-  void OnAllHandlesClosed() override { ReleasePrivateBuffer(); }
+  // Writes the next aggregate-enumerate XMsgInProcessCall (`0x0002000E`) entry (`0x200` B buffer).
+  virtual std::uint32_t WriteNextAggregateMessage(memory::Memory& memory, std::uint32_t buffer_ptr,
+                                                  std::uint32_t buffer_size,
+                                                  std::uint32_t* out_count) {
+    (void)memory;
+    (void)buffer_ptr;
+    (void)buffer_size;
+    if (out_count != nullptr) {
+      *out_count = 0U;
+    }
+    return 0x80070012U;  // HRESULT_FROM_WIN32(ERROR_NO_MORE_FILES)
+  }
 
-  void ReleasePrivateBuffer() {
-    std::scoped_lock lock(enum_mutex_);
-    if (private_guest_ptr_ != 0U && kernel_state_ != nullptr) {
-      kernel_state_->FreeKernelMemory(private_guest_ptr_);
-      private_guest_ptr_ = 0U;
+ protected:
+  void OnAllHandlesClosed() override {
+    if (pointer_ref_count() == 0) {
+      ReleasePrivateBuffer(/*unregister_from_table=*/true);
+    }
+  }
+
+  void OnPointerReferencesZero() override {
+    if (handle_ref_count() == 0) {
+      ReleasePrivateBuffer(/*unregister_from_table=*/true);
+    }
+  }
+
+  void ReleasePrivateBuffer(bool unregister_from_table) {
+    std::uint32_t ptr_to_free = 0U;
+    {
+      std::scoped_lock lock(enum_mutex_);
+      ptr_to_free = std::exchange(private_guest_ptr_, 0U);
+    }
+    if (ptr_to_free != 0U && kernel_state_ != nullptr) {
+      kernel_state_->FreeKernelMemory(ptr_to_free);
+      if (unregister_from_table) {
+        // Drop the guest_ptr_table_ reference last (may destroy `this` if final ref).
+        kernel_state_->object_table().UnregisterGuestObject(ptr_to_free, this);
+      }
     }
   }
 
@@ -261,9 +359,19 @@ class XEnumerator : public XObject {
   std::uint32_t items_per_enumerate_ = 1U;
   std::uint32_t item_size_ = 0U;
   std::uint32_t extra_size_ = 0U;
+  std::uint32_t app_id_ = xam_app_id_xam;
+  std::uint32_t open_message_ = 0U;
+  std::uint32_t close_message_ = 0U;
+  std::uint32_t user_index_ = 0U;
+  std::uint32_t flags_ = 0U;
+  std::uint32_t handle_ = 0U;
   std::uint32_t private_guest_ptr_ = 0U;
   std::size_t cursor_ = 0U;
 };
+
+// Handles `XMsgInProcessCall(app=0xFE, msg=0x0002000E, req_ptr)` for `XContentAggregateEnumerate`.
+[[nodiscard]] std::uint32_t HandleContentAggregateEnumerateMessage(KernelState& ks,
+                                                                   std::uint32_t req_ptr);
 
 // Concrete kernel object backing XamTaskSchedule / XamTaskShouldExit / XamTaskCloseHandle.
 class XamTaskObject final : public XObject {

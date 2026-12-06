@@ -922,30 +922,30 @@ TEST_CASE(
   CHECK((occ_word & ~pm4_viz_query_done_bit) == 0U);  // Exact GPU 0, NOT fallback 1!
   CHECK(gpu.Stats().viz_queries_resolved >= 2U);
 
-  // 3C: Live hardware PM4_EVENT_WRITE_ZPD (0xFFFFFEED sentinel cleared + real zpass count).
-  //     Word 0 receives (done_bit | count), and word 4 (+16 B, ZPass_A) receives the sample count.
-  constexpr std::uint32_t k_zpd_begin_phys = 0x00520200U;
-  constexpr std::uint32_t k_zpd_end_phys = 0x00520240U;
+  // 3C: Live hardware PM4_EVENT_WRITE_ZPD (64-byte mixed-endian XDK layout: BE 0xFFFFFEED sentinel
+  //     cleared, dword 0 == 0, and dword 4 (+16 B, ZPass_A) receives LE 32-bit sample count).
+  constexpr std::uint32_t k_zpd_begin_phys = 0x00520220U;
+  constexpr std::uint32_t k_zpd_end_phys = 0x00520200U;
   auto* zpd_begin_words =
       reinterpret_cast<std::uint32_t*>(memory.TranslatePhysical(k_zpd_begin_phys));
   auto* zpd_end_words = reinterpret_cast<std::uint32_t*>(memory.TranslatePhysical(k_zpd_end_phys));
   for (std::uint32_t i = 0U; i < 8U; ++i) {
-    zpd_begin_words[i] = GpuEndianSwap32(pm4_zpd_sentinel, Endian::k8in32);
-    zpd_end_words[i] = GpuEndianSwap32(pm4_zpd_sentinel, Endian::k8in32);
+    zpd_begin_words[i] = 0xDEAD0000U | i;  // START block has no sentinel pre-filled!
+    zpd_end_words[i] = GpuEndianSwap32(pm4_zpd_sentinel, Endian::k8in32);  // BE 0xFFFFFEED
   }
   regs.Write(Register::kRbSampleCountCtl, 1U);
-  gpu.OnEventWriteZpd(0x04U, k_zpd_begin_phys);  // ZPASS_DONE begin
+  gpu.OnEventWriteZpd(0x15U, k_zpd_begin_phys);  // ZPASS_DONE begin
   dc.set_z_func(CompareFunction::kAlways);
   regs.Write(Register::kRbDepthControl, dc.raw);
   gpu.OnDraw(draw_near);
-  gpu.OnEventWriteZpd(0x04U, k_zpd_end_phys);  // ZPASS_DONE end
-  const std::uint32_t zpd_w0 = GpuEndianSwap32(zpd_end_words[0], Endian::k8in32);
-  const std::uint32_t zpd_w4 = GpuEndianSwap32(zpd_end_words[4], Endian::k8in32);
-  const std::uint32_t zpd_begin_w4 = GpuEndianSwap32(zpd_begin_words[4], Endian::k8in32);
-  CHECK((zpd_w0 & pm4_viz_query_done_bit) != 0U);
-  CHECK((zpd_w0 & ~pm4_viz_query_done_bit) >= 900U);
-  CHECK(zpd_w4 != pm4_zpd_sentinel);
-  CHECK(zpd_w4 - zpd_begin_w4 >= 900U);
+  gpu.OnEventWriteZpd(0x15U, k_zpd_end_phys);  // ZPASS_DONE end
+  const std::uint32_t zpd_end_w4_be = GpuEndianSwap32(zpd_end_words[4], Endian::k8in32);
+  const std::uint32_t zpd_end_w4_le = GpuEndianSwap32(zpd_end_words[4], Endian::kNone);
+  const std::uint32_t zpd_begin_w4_le = GpuEndianSwap32(zpd_begin_words[4], Endian::kNone);
+  CHECK(zpd_end_words[0] == 0U);
+  CHECK(zpd_begin_words[0] == 0U);
+  CHECK(zpd_end_w4_be != pm4_zpd_sentinel);
+  CHECK(zpd_end_w4_le - zpd_begin_w4_le >= 900U);
   CHECK(gpu.Stats().zpd_events_resolved >= 2U);
   regs.Write(Register::kRbSampleCountCtl, 0U);
 

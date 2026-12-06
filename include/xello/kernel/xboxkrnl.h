@@ -234,32 +234,34 @@ struct GuestLdrDataTableEntry {
   base::be<std::uint32_t> in_closure_order_blink;  // +0x0C
   base::be<std::uint32_t> in_init_order_flink;     // +0x10
   base::be<std::uint32_t> in_init_order_blink;     // +0x14
-  base::be<std::uint32_t> image_base;              // +0x18 (DllBase / ImageBase)
-  base::be<std::uint32_t> entry_point;             // +0x1C
-  base::be<std::uint32_t> size_of_full_image;      // +0x20
+  base::be<std::uint32_t> nt_headers_base;         // +0x18 (PE IMAGE_NT_HEADERS VA)
+  base::be<std::uint32_t> image_base;              // +0x1C (DllBase / ImageBase)
+  base::be<std::uint32_t> size_of_nt_image;        // +0x20
   GuestUnicodeString full_dll_name;                // +0x24..+0x2B
   GuestUnicodeString base_dll_name;                // +0x2C..+0x33
   base::be<std::uint32_t> flags;                   // +0x34
-  base::be<std::uint32_t> size_of_nt_image;        // +0x38
-  base::be<std::uint16_t> load_count;              // +0x3C
-  base::be<std::uint16_t> tls_index;               // +0x3E
-  base::be<std::uint32_t> checksum;                // +0x40
-  base::be<std::uint32_t> time_date_stamp;         // +0x44
-  base::be<std::uint32_t> loaded_imports;          // +0x48
-  base::be<std::uint32_t> patch_information;       // +0x4C
-  base::be<std::uint32_t> reserved_50;             // +0x50
-  base::be<std::uint32_t> reserved_54;             // +0x54
+  base::be<std::uint32_t> size_of_full_image;      // +0x38
+  base::be<std::uint32_t> entry_point;             // +0x3C
+  base::be<std::uint16_t> load_count;              // +0x40
+  base::be<std::uint16_t> tls_index;               // +0x42 (ModuleIndex / TlsIndex)
+  base::be<std::uint32_t> dll_base_original;       // +0x44
+  base::be<std::uint32_t> checksum;                // +0x48
+  base::be<std::uint32_t> module_load_flags;       // +0x4C
+  base::be<std::uint32_t> time_date_stamp;         // +0x50
+  base::be<std::uint32_t> loaded_imports;          // +0x54
   base::be<std::uint32_t> xex_header_base;         // +0x58
   std::uint8_t reserved_5c[0x64];                  // +0x5C..+0xBF
 };
 static_assert(sizeof(GuestLdrDataTableEntry) == 0xC0U);
 static_assert(std::is_standard_layout_v<GuestLdrDataTableEntry>);
 static_assert(std::is_trivially_copyable_v<GuestLdrDataTableEntry>);
-static_assert(offsetof(GuestLdrDataTableEntry, image_base) == 0x18U);
-static_assert(offsetof(GuestLdrDataTableEntry, entry_point) == 0x1CU);
-static_assert(offsetof(GuestLdrDataTableEntry, size_of_full_image) == 0x20U);
+static_assert(offsetof(GuestLdrDataTableEntry, nt_headers_base) == 0x18U);
+static_assert(offsetof(GuestLdrDataTableEntry, image_base) == 0x1CU);
+static_assert(offsetof(GuestLdrDataTableEntry, size_of_nt_image) == 0x20U);
 static_assert(offsetof(GuestLdrDataTableEntry, full_dll_name) == 0x24U);
 static_assert(offsetof(GuestLdrDataTableEntry, base_dll_name) == 0x2CU);
+static_assert(offsetof(GuestLdrDataTableEntry, size_of_full_image) == 0x38U);
+static_assert(offsetof(GuestLdrDataTableEntry, entry_point) == 0x3CU);
 static_assert(offsetof(GuestLdrDataTableEntry, xex_header_base) == 0x58U);
 
 // Populates (or refreshes) the guest GuestLdrDataTableEntry for `mod` and returns its guest VA.
@@ -479,6 +481,14 @@ void MmMapIoSpace(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void MmUnmapIoSpace(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void MmCreateKernelStack(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void MmDeleteKernelStack(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void KeGetImagePageTableEntry(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void KeContextFromKframes(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void KeCreateUserMode(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void KeDeleteUserMode(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void KeEnterUserMode(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void KeLeaveUserMode(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void KeFlushUserModeCurrentTb(KernelState& ks, cpu::ppc::PPCContext& ctx);
+[[nodiscard]] bool DispatchUserModeSyscall(KernelState& ks, cpu::ppc::PPCContext& ctx);
 
 // Threading & Sync (xboxkrnl_threading.cc)
 void ExCreateThread(KernelState& ks, cpu::ppc::PPCContext& ctx);
@@ -772,5 +782,17 @@ void XeCryptBnQw_SwapDwQwLeBe(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XeKeysGetConsoleID(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XeKeysConsolePrivateKeySign(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XeKeysConsoleSignatureVerification(KernelState& ks, cpu::ppc::PPCContext& ctx);
+
+// Xbox Live Vision Camera (XUsbcam* — disconnected camera stubs)
+void XUsbcamSetCaptureMode(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XUsbcamGetConfig(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XUsbcamSetConfig(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XUsbcamGetState(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XUsbcamReadFrame(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XUsbcamSnapshot(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XUsbcamSetView(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XUsbcamGetView(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XUsbcamCreate(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XUsbcamDestroy(KernelState& ks, cpu::ppc::PPCContext& ctx);
 
 }  // namespace xello::kernel::xboxkrnl

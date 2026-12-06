@@ -1327,7 +1327,7 @@ TEST_CASE("xam.xex notify, UI dialogs, overlapped, alloc, loader, and tasks work
     ctx.r[10] = res_addr;
     h.WriteStackArg32(ctx, 8U, ov_addr);
     CHECK(h.CallByName("xam.xex", "XamShowMessageBoxUI", ctx) == x_error_io_pending);
-    CHECK(ev->IsSignaled());
+    CHECK(ev->QueryState() != 0);
 
     GuestMessageBoxResult mb_res{};
     h.memory.CopyFromGuest(&mb_res, res_addr, sizeof(mb_res));
@@ -2316,7 +2316,7 @@ TEST_CASE("xam.xex extended ordinals, async overlapped paths, UTF-16BE, and erro
     CHECK(h.CallByName("xam.xex", "XGetOverlappedResult", ctx) == x_error_io_incomplete);
 
     CompleteOverlapped(h.ks, ov_addr, x_error_success, x_error_success, 77U);
-    CHECK(ev->IsSignaled());
+    CHECK(ev->QueryState() != 0);
     ctx = h.MakeContext();
     ctx.r[3] = ov_addr;
     ctx.r[4] = res_ptr;
@@ -4990,4 +4990,416 @@ TEST_CASE(
   }
   CHECK(h.memory.Read<std::uint8_t>(ro_va) == 0x5AU);
   REQUIRE(h.memory.Deallocate(ro_va));
+}
+
+TEST_CASE(
+    "XamIsUIActive (0x02EC) and XNet ordinals (0x0024/0x0040/0x0041/0x0043/0x0044/0x004A/"
+    "0x0050)",
+    "[kernel][xam][net]") {
+  XamTestHarness h;
+  h.Init();
+
+  // 1. XamIsUIActive (0x02EC) is false when no system UI dialog is pending, and returns cleanly
+  //    through both ordinal and name dispatch.
+  {
+    auto ctx = h.MakeContext();
+    CHECK(h.CallByOrdinal("xam.xex", 0x02ECU, ctx) == 0U);
+    ctx = h.MakeContext();
+    CHECK(h.CallByName("xam.xex", "XamIsUIActive", ctx) == 0U);
+
+    // Dismissing a dialog via XamShowSigninUI returns XamIsUIActive to false before completion.
+    ctx = h.MakeContext();
+    ctx.r[3] = 1U;
+    ctx.r[4] = 0U;
+    CHECK(h.CallByName("xam.xex", "XamShowSigninUI", ctx) == x_error_success);
+    ctx = h.MakeContext();
+    CHECK(h.CallByOrdinal("xam.xex", 0x02ECU, ctx) == 0U);
+  }
+
+  // 2. NetDll_WSAStartupEx (0x0024) and NetDll_XNetStartupEx (0x0050).
+  {
+    const std::uint32_t wsadata_va = h.scratch_base + 0x0100U;
+    h.memory.ZeroGuest(wsadata_va, 0x200U);
+    auto ctx = h.MakeContext();
+    ctx.r[3] = 1U;       // caller
+    ctx.r[4] = 0x0202U;  // version 2.2
+    ctx.r[5] = wsadata_va;
+    ctx.r[6] = 0U;  // version_req
+    CHECK(h.CallByOrdinal("xam.xex", 0x0024U, ctx) == x_error_success);
+
+    ctx = h.MakeContext();
+    ctx.r[3] = 1U;  // caller
+    ctx.r[4] = 0U;  // params ptr
+    ctx.r[5] = 0U;  // version
+    CHECK(h.CallByOrdinal("xam.xex", 0x0050U, ctx) == x_error_success);
+  }
+
+  // 3. NetDll_XNetGetDebugXnAddr (0x004A) & NetDll_XNetXnAddrToMachineId (0x0040).
+  {
+    const std::uint32_t xna_va = h.scratch_base + 0x0400U;
+    const std::uint32_t mid_va = h.scratch_base + 0x0440U;
+    h.memory.ZeroGuest(xna_va, 64U);
+    h.memory.ZeroGuest(mid_va, 16U);
+
+    auto ctx = h.MakeContext();
+    ctx.r[3] = 1U;
+    ctx.r[4] = xna_va;
+    const std::uint64_t addr_flags = h.CallByOrdinal("xam.xex", 0x004AU, ctx);
+    CHECK(addr_flags != 0U);
+
+    // Write a known 6-byte Ethernet MAC into XNADDR.abEnet (+0x0A..+0x0F).
+    const std::array<std::uint8_t, 6> mac = {0x00U, 0x50U, 0xF2U, 0x11U, 0x22U, 0x33U};
+    h.memory.CopyToGuest(xna_va + 0x0AU, mac.data(), mac.size());
+
+    ctx = h.MakeContext();
+    ctx.r[3] = 1U;
+    ctx.r[4] = xna_va;
+    ctx.r[5] = mid_va;
+    CHECK(h.CallByOrdinal("xam.xex", 0x0040U, ctx) == x_error_success);
+    CHECK(h.memory.Read<std::uint64_t>(mid_va) == 0xFA000050F2112233ULL);
+
+    // Zero MAC falls back to IPv4 or deterministic local console ID (never zero).
+    h.memory.ZeroGuest(xna_va, 36U);
+    h.memory.Write<std::uint32_t>(xna_va, 0xC0A80105U);
+    ctx = h.MakeContext();
+    ctx.r[3] = 1U;
+    ctx.r[4] = xna_va;
+    ctx.r[5] = mid_va;
+    CHECK(h.CallByName("xam.xex", "NetDll_XNetXnAddrToMachineId", ctx) == x_error_success);
+    CHECK(h.memory.Read<std::uint64_t>(mid_va) == 0xFA000000C0A80105ULL);
+
+    // Invalid output pointer returns WSAEFAULT.
+    ctx = h.MakeContext();
+    ctx.r[3] = 1U;
+    ctx.r[4] = xna_va;
+    ctx.r[5] = 0U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x0040U, ctx) ==
+          static_cast<std::uint64_t>(xello::net::wsa_efault));
+  }
+
+  // 4. NetDll_XNetConnect (0x0041).
+  {
+    auto ctx = h.MakeContext();
+    ctx.r[3] = 1U;
+    ctx.r[4] = 0x7F000001U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x0041U, ctx) == x_error_success);
+
+    ctx = h.MakeContext();
+    ctx.r[3] = 1U;
+    ctx.r[4] = 0U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x0041U, ctx) ==
+          static_cast<std::uint64_t>(xello::net::wsa_einval));
+  }
+
+  // 5. NetDll_XNetDnsLookup (0x0043) & NetDll_XNetDnsRelease (0x0044).
+  {
+    auto ev = MakeObject<XEvent>(&h.ks);
+    REQUIRE(ev->Initialize(/*manual_reset=*/true, /*initial_state=*/false));
+    std::uint32_t ev_handle = 0U;
+    REQUIRE(h.ks.object_table().AddHandle(ev, &ev_handle) == x_status_success);
+    REQUIRE(ev_handle != x_invalid_handle_value);
+
+    const std::uint32_t host_va = h.scratch_base + 0x0500U;
+    const std::uint32_t out_dns_va = h.scratch_base + 0x0580U;
+    const std::string ip_literal = "127.0.0.1";
+    h.memory.CopyToGuest(host_va, ip_literal.c_str(), ip_literal.size() + 1U);
+    h.memory.Write<std::uint32_t>(out_dns_va, 0U);
+
+    auto ctx = h.MakeContext();
+    ctx.r[3] = 1U;
+    ctx.r[4] = host_va;
+    ctx.r[5] = ev_handle;
+    ctx.r[6] = out_dns_va;
+    CHECK(h.CallByOrdinal("xam.xex", 0x0043U, ctx) == x_error_success);
+    CHECK(ev->QueryState() != 0);
+
+    const auto dns_va = h.memory.Read<std::uint32_t>(out_dns_va);
+    REQUIRE(dns_va != 0U);
+    CHECK(h.memory.Read<std::int32_t>(dns_va + 0U) == 0);
+    CHECK(h.memory.Read<std::uint32_t>(dns_va + 4U) == 1U);
+    CHECK(h.memory.Read<std::uint32_t>(dns_va + 8U) == 0x7F000001U);
+
+    ctx = h.MakeContext();
+    ctx.r[3] = 1U;
+    ctx.r[4] = dns_va;
+    CHECK(h.CallByOrdinal("xam.xex", 0x0044U, ctx) == x_error_success);
+
+    // Unresolvable offline hostname returns WSAHOST_NOT_FOUND inside XNDNS and releases cleanly.
+    (void)ev->Reset();
+    const std::string host_name = "offline.example.invalid";
+    h.memory.CopyToGuest(host_va, host_name.c_str(), host_name.size() + 1U);
+    ctx = h.MakeContext();
+    ctx.r[3] = 1U;
+    ctx.r[4] = host_va;
+    ctx.r[5] = ev_handle;
+    ctx.r[6] = out_dns_va;
+    CHECK(h.CallByOrdinal("xam.xex", 0x0043U, ctx) == x_error_success);
+    CHECK(ev->QueryState() != 0);
+    const auto dns_va2 = h.memory.Read<std::uint32_t>(out_dns_va);
+    REQUIRE(dns_va2 != 0U);
+    CHECK(h.memory.Read<std::int32_t>(dns_va2 + 0U) == xello::net::wsa_host_not_found);
+    CHECK(h.memory.Read<std::uint32_t>(dns_va2 + 4U) == 0U);
+
+    ctx = h.MakeContext();
+    ctx.r[3] = 1U;
+    ctx.r[4] = dns_va2;
+    CHECK(h.CallByOrdinal("xam.xex", 0x0044U, ctx) == x_error_success);
+
+    REQUIRE(h.ks.object_table().RemoveHandle(ev_handle) == x_status_success);
+  }
+
+  CHECK(h.ks.object_table().ActiveHandleCount() == 0U);
+}
+
+TEST_CASE(
+    "Sprint 9 Wave 3 XAM ordinals: NetDll_XNetLogonGetTitleID, XamUserGetOnlineCountryFromXUID, "
+    "XamContentAggregateCreateEnumerator, and >2048 ordinal seeding",
+    "[kernel][xam][sprint9]") {
+  TempDirGuard temp_dir("s9_w3_xam_ordinals");
+
+  // 1. Verify SeedMetadataFromResolver assigns guest thunks to ordinals > 2048 (0x09C4 = 2500).
+  {
+    xello::memory::Memory raw_mem;
+    REQUIRE(raw_mem.Initialize());
+    KernelState raw_ks;
+    KernelConfig kcfg{};
+    kcfg.memory = &raw_mem;
+    REQUIRE(raw_ks.Initialize(kcfg));
+    const ExportEntry* seeded = raw_ks.export_resolver().FindExport("xam.xex", 0x09C4U);
+    REQUIRE(seeded != nullptr);
+    CHECK(seeded->name == "XamBackgroundDownloadSetMode");
+    CHECK(seeded->guest_address != 0U);
+    raw_ks.Shutdown();
+    raw_mem.Shutdown();
+  }
+
+  XamConfig xam_cfg{};
+  xam_cfg.content_root = temp_dir.path() / "content";
+  xam_cfg.profile_root = temp_dir.path() / "profiles";
+  XamTestHarness h;
+  h.Init(xam_cfg, 0x4D53085FU);
+
+  // 2. NetDll_XNetLogonGetTitleID (0x0136 / 310).
+  {
+    auto ctx = h.MakeContext();
+    ctx.r[3] = 2U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x0136U, ctx) == 0x4D53085FU);
+  }
+
+  // 3. XamUserGetOnlineCountryFromXUID (0x0218 / 536).
+  {
+    const auto prof0 = GetXamState(h.ks).profile_manager().GetProfile(0U);
+    REQUIRE(prof0.has_value());
+
+    auto ctx = h.MakeContext();
+    ctx.r[3] = prof0->xuid;
+    CHECK(h.CallByOrdinal("xam.xex", 0x0218U, ctx) == default_country_us);
+
+    GetXamState(h.ks).set_locale(39U);
+    ctx = h.MakeContext();
+    ctx.r[3] = prof0->xuid;
+    CHECK(h.CallByOrdinal("xam.xex", 0x0218U, ctx) == 39U);
+    GetXamState(h.ks).set_locale(default_country_us);
+
+    // Unknown or zero XUID returns 0 without faulting or dereferencing r4.
+    ctx = h.MakeContext();
+    ctx.r[3] = 0xE000999988887777ULL;
+    ctx.r[4] = 0xDEADBEEFU;
+    CHECK(h.CallByOrdinal("xam.xex", 0x0218U, ctx) == 0U);
+
+    ctx = h.MakeContext();
+    ctx.r[3] = 0ULL;
+    CHECK(h.CallByOrdinal("xam.xex", 0x0218U, ctx) == 0U);
+  }
+
+  // 4. XamBackgroundDownloadSetMode (0x09C4 / 2500).
+  {
+    auto ctx = h.MakeContext();
+    ctx.r[3] = 2U;  // XBACKGROUND_DOWNLOAD_MODE_AUTO
+    CHECK(h.CallByOrdinal("xam.xex", 0x09C4U, ctx) == x_error_success);
+    CHECK(GetXamState(h.ks).background_download_mode() == 2U);
+  }
+
+  // 5. XamContentAggregateCreateEnumerator (0x0279 / 633) & XamContentCreateInternal (0x0271 /
+  // 625).
+  {
+    const std::uint32_t handle_va = h.scratch_base + 0x0100U;
+    const std::uint32_t items_va = h.scratch_base + 0x0104U;
+    const std::uint32_t disp_va = h.scratch_base + 0x0108U;
+    const std::uint32_t lic_va = h.scratch_base + 0x010CU;
+    const std::uint32_t root_va = h.scratch_base + 0x0120U;
+    const std::uint32_t root2_va = h.scratch_base + 0x0140U;
+    const std::uint32_t cdata_va = h.scratch_base + 0x0200U;
+    const std::uint32_t enum_buf_va = h.scratch_base + 0x0400U;
+
+    // 5a. Empty cross-title marketplace query (Halo 4 0xFFFE07DF flow).
+    h.memory.Write<std::uint32_t>(handle_va, 0U);
+    auto ctx = h.MakeContext();
+    ctx.r[3] = 0ULL;
+    ctx.r[4] = storage_device_id_any;
+    ctx.r[5] = content_type_marketplace_content;
+    ctx.r[6] = 0xFFFE07DFU;
+    ctx.r[7] = handle_va;
+    CHECK(h.CallByOrdinal("xam.xex", 0x0279U, ctx) == x_error_success);
+    const std::uint32_t empty_h = h.memory.Read<std::uint32_t>(handle_va);
+    REQUIRE(empty_h != 0U);
+
+    ctx = h.MakeContext();
+    ctx.r[3] = empty_h;
+    ctx.r[4] = 0U;
+    ctx.r[5] = enum_buf_va;
+    ctx.r[6] = 0x200U;
+    ctx.r[7] = items_va;
+    ctx.r[8] = 0U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x0250U, ctx) == x_error_no_more_files);
+    CHECK(h.memory.Read<std::uint32_t>(items_va) == 0U);
+    REQUIRE(h.ks.object_table().RemoveHandle(empty_h) == x_status_success);
+
+    // 5b. Create a package, enumerate via 0x0279, and reopen via 0x0271 (XamContentCreateInternal).
+    (void)WriteGuestString(h.memory, root_va, "agg_save", 16U);
+    (void)WriteGuestString(h.memory, root2_va, "agg_reopen", 16U);
+    GuestXContentData cdata{};
+    cdata.device_id = storage_device_id_hdd;
+    cdata.content_type = content_type_saved_game;
+    const std::string fname = "agg_slot.sav";
+    std::memcpy(cdata.file_name, fname.data(), fname.size());
+    h.memory.CopyToGuest(cdata_va, &cdata, sizeof(cdata));
+
+    ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = root_va;
+    ctx.r[5] = cdata_va;
+    ctx.r[6] = content_flag_create_always;
+    ctx.r[7] = disp_va;
+    ctx.r[8] = lic_va;
+    ctx.r[9] = 0U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x0258U, ctx) == x_error_success);
+
+    ctx = h.MakeContext();
+    ctx.r[3] = root_va;
+    ctx.r[4] = 0U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x025AU, ctx) == x_error_success);
+
+    // Enumerate saved game via XamContentAggregateCreateEnumerator.
+    const auto prof0 = GetXamState(h.ks).profile_manager().GetProfile(0U);
+    REQUIRE(prof0.has_value());
+    h.memory.Write<std::uint32_t>(handle_va, 0U);
+    ctx = h.MakeContext();
+    ctx.r[3] = prof0->xuid;
+    ctx.r[4] = storage_device_id_hdd;
+    ctx.r[5] = content_type_saved_game;
+    ctx.r[6] = 0x4D53085FU;
+    ctx.r[7] = handle_va;
+    CHECK(h.CallByOrdinal("xam.xex", 0x0279U, ctx) == x_error_success);
+    const std::uint32_t agg_h = h.memory.Read<std::uint32_t>(handle_va);
+    REQUIRE(agg_h != 0U);
+
+    h.memory.ZeroGuest(enum_buf_va, 0x200U);
+    ctx = h.MakeContext();
+    ctx.r[3] = agg_h;
+    ctx.r[4] = 0U;
+    ctx.r[5] = enum_buf_va;
+    ctx.r[6] = 0x200U;
+    ctx.r[7] = items_va;
+    ctx.r[8] = 0U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x0250U, ctx) == x_error_success);
+    CHECK(h.memory.Read<std::uint32_t>(items_va) == 1U);
+
+    GuestXContentAggregateData enumerated{};
+    h.memory.CopyFromGuest(&enumerated, enum_buf_va, sizeof(enumerated));
+    CHECK(enumerated.title_id.Value() == 0x4D53085FU);
+    CHECK(std::string_view(enumerated.content_data.file_name) == "agg_slot.sav");
+
+    // Reopen directly from the enumerated GuestXContentAggregateData via XamContentCreateInternal.
+    h.memory.Write<std::uint32_t>(disp_va, 0U);
+    h.memory.Write<std::uint32_t>(lic_va, 0U);
+    ctx = h.MakeContext();
+    ctx.r[3] = root2_va;
+    ctx.r[4] = enum_buf_va;
+    ctx.r[5] = content_flag_open_existing;
+    ctx.r[6] = disp_va;
+    ctx.r[7] = lic_va;
+    ctx.r[8] = 0U;
+    ctx.r[9] = 0ULL;
+    ctx.r[10] = 0U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x0271U, ctx) == x_error_success);
+    CHECK(GetXamState(h.ks).content_manager().IsPackageOpen("agg_reopen"));
+    CHECK(h.memory.Read<std::uint32_t>(disp_va) == content_disposition_existing);
+    CHECK(h.memory.Read<std::uint32_t>(lic_va) == default_offline_license_mask);
+
+    ctx = h.MakeContext();
+    ctx.r[3] = root2_va;
+    ctx.r[4] = 0U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x025AU, ctx) == x_error_success);
+    REQUIRE(h.ks.object_table().RemoveHandle(agg_h) == x_status_success);
+
+    // 5c. Retail XDK XContentAggregateEnumerate path: XamContentAggregateCreateEnumerator ->
+    // XamGetPrivateEnumStructureFromHandle (`+0x00 app_id=0xFE`, `+0x04 open_msg=0x0002000E`,
+    // `+0x18 handle`) -> XMsgInProcessCall(0xFE, 0x0002000E, &req) -> ObDereferenceObject -> Close.
+    h.memory.Write<std::uint32_t>(handle_va, 0U);
+    ctx = h.MakeContext();
+    ctx.r[3] = 0xFFFFFFFFFFFFFFFFULL;  // XUID_ANY (Halo 4 pattern)
+    ctx.r[4] = 0U;                     // Any device
+    ctx.r[5] = content_type_saved_game;
+    ctx.r[6] = 0x4D53085FU;
+    ctx.r[7] = handle_va;
+    REQUIRE(h.CallByOrdinal("xam.xex", 0x0279U, ctx) == x_error_success);
+    const std::uint32_t msg_h = h.memory.Read<std::uint32_t>(handle_va);
+    REQUIRE(msg_h != 0U);
+
+    const std::uint32_t priv_out_va = h.scratch_base + 0x580U;
+    const std::uint32_t msg_req_va = h.scratch_base + 0x5A0U;
+    const std::uint32_t msg_buf_va = h.scratch_base + 0x600U;
+    h.memory.Write<std::uint32_t>(priv_out_va, 0U);
+    ctx = h.MakeContext();
+    ctx.r[3] = msg_h;
+    ctx.r[4] = priv_out_va;
+    REQUIRE(h.CallByOrdinal("xam.xex", 0x024FU, ctx) == x_error_success);
+    const std::uint32_t priv_va = h.memory.Read<std::uint32_t>(priv_out_va);
+    REQUIRE(priv_va != 0U);
+    CHECK(h.memory.Read<std::uint32_t>(priv_va + 0x00U) == 0x000000FEU);
+    CHECK(h.memory.Read<std::uint32_t>(priv_va + 0x04U) == 0x0002000EU);
+    CHECK(h.memory.Read<std::uint32_t>(priv_va + 0x10U) == 1U);
+    CHECK(h.memory.Read<std::uint32_t>(priv_va + 0x18U) == msg_h);
+
+    h.memory.ZeroGuest(msg_req_va, 0x20U);
+    h.memory.ZeroGuest(msg_buf_va, 0x200U);
+    h.memory.Write<std::uint32_t>(msg_req_va + 0x08U, priv_va + 0x18U);
+    h.memory.Write<std::uint32_t>(msg_req_va + 0x0CU, msg_buf_va);
+    h.memory.Write<std::uint32_t>(msg_req_va + 0x10U, 0x200U);
+    h.memory.Write<std::uint32_t>(msg_req_va + 0x14U, 1U);
+    h.memory.Write<std::uint32_t>(msg_req_va + 0x18U, items_va);
+
+    ctx = h.MakeContext();
+    ctx.r[3] = 0x000000FEU;
+    ctx.r[4] = 0x0002000EU;
+    ctx.r[5] = msg_req_va;
+    ctx.r[6] = 0U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x01F4U, ctx) == x_error_success);
+    CHECK(h.memory.Read<std::uint32_t>(items_va) == 1U);
+    CHECK(h.memory.Read<std::uint32_t>(msg_buf_va + 0x140U) == 0x4D53085FU);
+    GuestXContentData msg_content{};
+    h.memory.CopyFromGuest(&msg_content, msg_buf_va, sizeof(msg_content));
+    CHECK(std::string_view(msg_content.file_name) == "agg_slot.sav");
+
+    // Exhausted second call returns sign-extended HRESULT_FROM_WIN32(ERROR_NO_MORE_FILES).
+    ctx = h.MakeContext();
+    ctx.r[3] = 0x000000FEU;
+    ctx.r[4] = 0x0002000EU;
+    ctx.r[5] = msg_req_va;
+    ctx.r[6] = 0U;
+    CHECK(static_cast<std::uint32_t>(h.CallByOrdinal("xam.xex", 0x01F4U, ctx)) == 0x80070012U);
+    CHECK(h.memory.Read<std::uint32_t>(items_va) == 0U);
+
+    // Release pointer reference (mirrors ObDereferenceObject(priv_va)) and close handle cleanly.
+    ObjectRef<XObject> priv_obj = h.ks.object_table().LookupByGuestPtr(priv_va);
+    REQUIRE(priv_obj);
+    CHECK(priv_obj->ReleasePointerReference());
+    priv_obj.Reset();
+    REQUIRE(h.ks.object_table().RemoveHandle(msg_h) == x_status_success);
+    CHECK_FALSE(h.ks.object_table().LookupByGuestPtr(priv_va));
+  }
+
+  CHECK(h.ks.hle_dispatcher().UniqueUnimplementedCount() == 0U);
+  CHECK(h.ks.object_table().ActiveHandleCount() == 0U);
 }

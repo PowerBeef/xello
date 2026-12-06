@@ -238,6 +238,17 @@ class XThread : public XObject {
   // Increments suspend count; thread pauses cleanly at next safepoint or before start.
   [[nodiscard]] std::uint32_t Suspend(std::uint32_t* out_prev_suspend_count = nullptr);
 
+  // Blocks the calling thread until `suspend_count_ == 0` or termination/shutdown is requested.
+  void WaitIfSuspended();
+
+  // Lock-free suspend count query for zero-overhead HLE safepoint checks.
+  [[nodiscard]] std::uint32_t suspend_count() const noexcept {
+    return suspend_count_atomic_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] bool IsSuspendedFast() const noexcept {
+    return suspend_count_atomic_.load(std::memory_order_acquire) != 0U;
+  }
+
   // Requests termination with `exit_code`, wakes any suspend or object wait, and marks signaled.
   void Terminate(std::uint32_t exit_code);
 
@@ -255,6 +266,11 @@ class XThread : public XObject {
   // delivery (x_status_user_apc) or Alert() (x_status_alerted).
   [[nodiscard]] std::uint32_t DelayExecution(bool alertable, std::int64_t interval_100ns,
                                              std::uint8_t wait_mode = 1U);
+
+  // Yields execution cleanly, applying adaptive sub-millisecond backoff during sustained
+  // zero-delay spin-wait streaks (`Sleep(0)` / `NtYieldExecution`) so high-core Apple Silicon
+  // hosts do not saturate HLE dispatch or starve peer guest/GPU threads.
+  void YieldExecution() noexcept;
 
   // Marks this thread as detached (no guest handle retained) so its guest stack, TLS, KPCR, and
   // KTHREAD are reaped automatically upon thread exit (`[S6-KRN-05]`).
@@ -299,6 +315,29 @@ class XThread : public XObject {
   void SaveFiberState(FiberState* out_state) const noexcept;
   void RestoreFiberState(const FiberState& state);
   void SwitchToFiber(const FiberState& target, FiberState* out_previous = nullptr);
+
+  // Per-thread Xbox 360 kernel UserMode execution frame (used by `KeEnterUserMode` /
+  // `KeLeaveUserMode` and UserMode `sc` trap dispatch for XNA `Netcfusermode.dll`).
+  struct UserModeFrame {
+    std::uint32_t trap_handler_va = 0U;
+    std::uint32_t kernel_sp = 0U;
+    std::uint32_t kernel_kpcr = 0U;
+    std::uint32_t trap_frame_va = 0U;
+    std::uint32_t leave_status = 0U;
+    std::uint32_t redirect_pc = 0U;
+    std::uint32_t current_user_pc = 0U;
+    bool in_trap_handler = false;
+    bool leave_requested = false;
+    bool redirect_requested = false;
+  };
+
+  [[nodiscard]] std::vector<UserModeFrame>& user_mode_frames() noexcept {
+    return user_mode_frames_;
+  }
+  [[nodiscard]] UserModeFrame* ActiveUserModeFrame() noexcept {
+    return user_mode_frames_.empty() ? nullptr : &user_mode_frames_.back();
+  }
+  [[nodiscard]] std::uint32_t GetOrAllocateUserModeTrapFrame();
 
   // APC queue & alert management.
   void EnqueueApc(std::uint32_t routine, std::uint32_t arg1 = 0U, std::uint32_t arg2 = 0U,
@@ -424,15 +463,13 @@ class XThread : public XObject {
   [[nodiscard]] bool ConsumeAlertedLocked() noexcept {
     const bool was = alerted_;
     alerted_ = false;
+    alerted_atomic_.store(false, std::memory_order_release);
     return was;
   }
 
  protected:
   // Main thread execution hook. Subclasses (XHostThread) override this.
   virtual std::uint32_t Execute();
-
-  // Honors any pending Suspend() calls cleanly.
-  void WaitIfSuspended();
 
   [[nodiscard]] bool IsSignaledLocked(std::uint32_t waiter_thread_id, bool entered_wait,
                                       std::uint64_t wait_start_pulse_epoch) const noexcept override;
@@ -465,11 +502,14 @@ class XThread : public XObject {
   std::uint32_t tls_alloc_base_ = 0U;
   std::uint32_t tls_directory_addr_ = 0U;
   std::uint32_t tls_static_addr_ = 0U;
+  std::atomic<std::uint32_t> tls_static_addr_atomic_{0U};
   std::uint32_t tls_static_size_ = 0U;
   const XexModule* tls_static_initialized_module_ = nullptr;
   std::uint32_t tls_guest_addr_ = 0U;
   std::uint32_t tls_slot_count_ = max_tls_slots;
   std::vector<std::uint32_t> extra_tls_allocs_;
+  std::uint32_t user_mode_trap_frame_va_ = 0U;
+  std::vector<UserModeFrame> user_mode_frames_;
   std::uint32_t stack_limit_ = 0U;
   std::uint32_t stack_base_ = 0U;
   std::uint32_t stack_alloc_size_ = 0U;
@@ -483,6 +523,7 @@ class XThread : public XObject {
   std::condition_variable suspend_cv_;
   std::condition_variable join_cv_;
   std::uint32_t suspend_count_ = 0U;
+  std::atomic<std::uint32_t> suspend_count_atomic_{0U};
   bool created_ = false;
   bool join_in_progress_ = false;
   bool joined_ = false;
@@ -505,6 +546,13 @@ class XThread : public XObject {
   // Guarded by wait_coordinator().mutex().
   std::deque<ApcEntry> apc_queue_;
   bool alerted_ = false;
+
+  // Lock-free mirrors of `apc_queue_.size()` and `alerted_` for the `DelayExecution(0)` fast path,
+  // plus per-thread adaptive spin-yield tracking (only mutated on this thread's own host thread).
+  std::atomic<std::uint32_t> pending_apc_count_{0U};
+  std::atomic<bool> alerted_atomic_{false};
+  std::uint64_t last_zero_yield_ns_ = 0ULL;
+  std::uint32_t zero_yield_streak_ = 0U;
 };
 
 // ============================================================================

@@ -11,12 +11,11 @@ namespace xello::cpu::a64 {
 
 namespace detail {
 
-inline void MaskSmallInt(Xbyak_aarch64::CodeGenerator& cg, hir::TypeName type,
-                         const Xbyak_aarch64::WReg& reg) {
+inline void MaskSmallInt(A64LowererBase& base, hir::TypeName type, const Xbyak_aarch64::WReg& reg) {
   if (type == hir::TypeName::kInt8) {
-    cg.and_(reg, reg, 0xFFU);
+    base.EmitAndImmSafe(reg, reg, 0xFFU);
   } else if (type == hir::TypeName::kInt16) {
-    cg.and_(reg, reg, 0xFFFFU);
+    base.EmitAndImmSafe(reg, reg, 0xFFFFU);
   }
 }
 
@@ -145,7 +144,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitAluInstr(const hir::HIRInstr* in
         if (src->type == hir::TypeName::kFloat32) {
           const WReg d = DestGpr32(dst, cg.w16);
           cg.fmov(d, SRegFor(s.getIdx()));
-          detail::MaskSmallInt(cg, dst->type, d);
+          detail::MaskSmallInt(*this, dst->type, d);
           CommitGpr32(dst, d);
         } else {
           const XReg d = DestGpr64(dst, cg.x16);
@@ -162,7 +161,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitAluInstr(const hir::HIRInstr* in
           if (d.getIdx() != s.getIdx()) {
             cg.mov(d, s);
           }
-          detail::MaskSmallInt(cg, dst->type, d);
+          detail::MaskSmallInt(*this, dst->type, d);
           CommitGpr32(dst, d);
         }
       } else {
@@ -230,7 +229,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitAluInstr(const hir::HIRInstr* in
         const WReg s = LoadGpr32(src, cg.w16);
         const WReg d = DestGpr32(dst, cg.w16);
         detail::SignExtendSmallIntTo32(cg, src->type, d, s);
-        detail::MaskSmallInt(cg, dst->type, d);
+        detail::MaskSmallInt(*this, dst->type, d);
         CommitGpr32(dst, d);
       }
       return true;
@@ -244,7 +243,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitAluInstr(const hir::HIRInstr* in
       if (d.getIdx() != s.getIdx()) {
         cg.mov(d, s);
       }
-      detail::MaskSmallInt(cg, dst->type, d);
+      detail::MaskSmallInt(*this, dst->type, d);
       CommitGpr32(dst, d);
       return true;
     }
@@ -556,7 +555,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitAluInstr(const hir::HIRInstr* in
         if (dst_i64) {
           CommitGpr(dst, d64);
         } else {
-          detail::MaskSmallInt(cg, dst->type, d32);
+          detail::MaskSmallInt(*this, dst->type, d32);
           CommitGpr32(dst, d32);
         }
 
@@ -722,12 +721,12 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitAluInstr(const hir::HIRInstr* in
           ScopedTempGpr t_carry(*this, RegBit(d), 0U);
           const std::uint32_t shift = hir::TypeBitSize(dst->type);
           cg.lsr(t_carry.W(), d, shift);
-          cg.and_(t_carry.W(), t_carry.W(), 1U);
-          detail::MaskSmallInt(cg, dst->type, d);
+          EmitAndImmSafe(t_carry.W(), t_carry.W(), 1U);
+          detail::MaskSmallInt(*this, dst->type, d);
           CommitGpr32(dst, d);
           StoreFlagSlot(dst, t_carry.W());
         } else {
-          detail::MaskSmallInt(cg, dst->type, d);
+          detail::MaskSmallInt(*this, dst->type, d);
           CommitGpr32(dst, d);
         }
       }
@@ -777,12 +776,12 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitAluInstr(const hir::HIRInstr* in
         cg.add(d, d, tg.W());
         if (track_carry) {
           cg.lsr(tg.W(), d, hir::TypeBitSize(dst->type));
-          cg.and_(tg.W(), tg.W(), 1U);
-          detail::MaskSmallInt(cg, dst->type, d);
+          EmitAndImmSafe(tg.W(), tg.W(), 1U);
+          detail::MaskSmallInt(*this, dst->type, d);
           CommitGpr32(dst, d);
           StoreFlagSlot(dst, tg.W());
         } else {
-          detail::MaskSmallInt(cg, dst->type, d);
+          detail::MaskSmallInt(*this, dst->type, d);
           CommitGpr32(dst, d);
         }
       }
@@ -838,7 +837,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitAluInstr(const hir::HIRInstr* in
         detail::ZeroExtendSmallIntTo32(cg, dst->type, cg.w17, s2);
         const WReg d = DestGpr32(dst, cg.w16);
         cg.subs(d, cg.w16, cg.w17);
-        detail::MaskSmallInt(cg, dst->type, d);
+        detail::MaskSmallInt(*this, dst->type, d);
         CommitGpr32(dst, d);
         if (track_carry) {
           cg.cset(cg.w16, CS);
@@ -861,7 +860,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitAluInstr(const hir::HIRInstr* in
         const WReg s2 = LoadGpr32(instr->src2.value, cg.w17);
         const WReg d = DestGpr32(dst, cg.w16);
         cg.mul(d, s1, s2);
-        detail::MaskSmallInt(cg, dst->type, d);
+        detail::MaskSmallInt(*this, dst->type, d);
         CommitGpr32(dst, d);
       }
       return true;
@@ -905,7 +904,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitAluInstr(const hir::HIRInstr* in
         const WReg d = DestGpr32(dst, cg.w16);
         cg.mul(d, cg.w16, cg.w17);
         cg.lsr(d, d, hir::TypeBitSize(dst->type));
-        detail::MaskSmallInt(cg, dst->type, d);
+        detail::MaskSmallInt(*this, dst->type, d);
         CommitGpr32(dst, d);
       }
       return true;
@@ -945,7 +944,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitAluInstr(const hir::HIRInstr* in
         } else {
           cg.sdiv(d, s1, s2);
         }
-        detail::MaskSmallInt(cg, dst->type, d);
+        detail::MaskSmallInt(*this, dst->type, d);
         CommitGpr32(dst, d);
       }
       return true;
@@ -962,7 +961,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitAluInstr(const hir::HIRInstr* in
         const WReg s = LoadGpr32(instr->src1.value, cg.w16);
         const WReg d = DestGpr32(dst, cg.w16);
         cg.neg(d, s);
-        detail::MaskSmallInt(cg, dst->type, d);
+        detail::MaskSmallInt(*this, dst->type, d);
         CommitGpr32(dst, d);
       }
       return true;
@@ -993,7 +992,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitAluInstr(const hir::HIRInstr* in
           cg.cmp(s, 0U);
           cg.cneg(d, s, LT);
         }
-        detail::MaskSmallInt(cg, dst->type, d);
+        detail::MaskSmallInt(*this, dst->type, d);
         CommitGpr32(dst, d);
       }
       return true;
@@ -1048,7 +1047,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitAluInstr(const hir::HIRInstr* in
             cg.eor(d, s1, s2);
           }
         }
-        detail::MaskSmallInt(cg, dst->type, d);
+        detail::MaskSmallInt(*this, dst->type, d);
         CommitGpr32(dst, d);
       }
       return true;
@@ -1065,7 +1064,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitAluInstr(const hir::HIRInstr* in
         const WReg s = LoadGpr32(instr->src1.value, cg.w16);
         const WReg d = DestGpr32(dst, cg.w16);
         cg.mvn(d, s);
-        detail::MaskSmallInt(cg, dst->type, d);
+        detail::MaskSmallInt(*this, dst->type, d);
         CommitGpr32(dst, d);
       }
       return true;
@@ -1167,7 +1166,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitAluInstr(const hir::HIRInstr* in
             cg.csel(d, cg.wzr, tg.W(), HS);
           }
         }
-        detail::MaskSmallInt(cg, dst->type, d);
+        detail::MaskSmallInt(*this, dst->type, d);
         CommitGpr32(dst, d);
       }
       return true;
@@ -1222,13 +1221,13 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitAluInstr(const hir::HIRInstr* in
         ScopedTempGpr tg(*this, 0U, 0U);
         ScopedTempGpr t_sh(*this, RegBit(tg.W()), 1U);
         const WReg d = DestGpr32(dst, cg.w16);
-        cg.and_(t_sh.W(), s2, bits - 1U);
+        EmitAndImmSafe(t_sh.W(), s2, bits - 1U);
         cg.lslv(tg.W(), cg.w16, t_sh.W());
         cg.mov(cg.w17, bits);
         cg.sub(cg.w17, cg.w17, t_sh.W());
         cg.lsrv(cg.w17, cg.w16, cg.w17);
         cg.orr(d, tg.W(), cg.w17);
-        detail::MaskSmallInt(cg, dst->type, d);
+        detail::MaskSmallInt(*this, dst->type, d);
         CommitGpr32(dst, d);
       }
       return true;
@@ -1250,14 +1249,14 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitAluInstr(const hir::HIRInstr* in
         const WReg s = LoadGpr32(instr->src1.value, cg.w16);
         const WReg d = DestGpr32(dst, cg.w16);
         cg.lsl(cg.w16, s, 16U);
-        cg.orr(cg.w16, cg.w16, 0xFFFFU);
+        EmitOrrImmSafe(cg.w16, cg.w16, 0xFFFFU);
         cg.clz(d, cg.w16);
         CommitGpr32(dst, d);
       } else {
         const WReg s = LoadGpr32(instr->src1.value, cg.w16);
         const WReg d = DestGpr32(dst, cg.w16);
         cg.lsl(cg.w16, s, 24U);
-        cg.orr(cg.w16, cg.w16, 0x00FFFFFFU);
+        EmitOrrImmSafe(cg.w16, cg.w16, 0x00FFFFFFU);
         cg.clz(d, cg.w16);
         CommitGpr32(dst, d);
       }
@@ -1378,7 +1377,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitAluInstr(const hir::HIRInstr* in
               case SelectMinMaxKind::kNone:
                 break;
             }
-            detail::MaskSmallInt(cg, dst->type, d);
+            detail::MaskSmallInt(*this, dst->type, d);
             CommitGpr32(dst, d);
             return true;
           }
@@ -1506,7 +1505,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitAluInstr(const hir::HIRInstr* in
         const XReg s2 = LoadGpr64(idx, cg.x17);
         ScopedTempGpr tg(*this, RegBit(s1) | RegBit(s2) | RegBit(d), 0U);
         cg.lsrv(tg.X(), s1, s2);
-        cg.and_(tg.W(), tg.W(), 1U);
+        EmitAndImmSafe(tg.W(), tg.W(), 1U);
         cg.cmp(s2, src_bits);
         cg.csel(d, cg.wzr, tg.W(), HS);
       } else {
@@ -1514,7 +1513,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitAluInstr(const hir::HIRInstr* in
         const WReg s2 = LoadGpr32(idx, cg.w17);
         ScopedTempGpr tg(*this, RegBit(s1) | RegBit(s2) | RegBit(d), 0U);
         cg.lsrv(tg.W(), s1, s2);
-        cg.and_(tg.W(), tg.W(), 1U);
+        EmitAndImmSafe(tg.W(), tg.W(), 1U);
         cg.cmp(s2, src_bits);
         cg.csel(d, cg.wzr, tg.W(), HS);
       }
@@ -1564,7 +1563,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitAluInstr(const hir::HIRInstr* in
         cg.orr(cg.w17, s1, t_mask.W());
         cg.cmp(breg, 0U);
         cg.csel(d, cg.w17, cg.w16, NE);
-        detail::MaskSmallInt(cg, dst->type, d);
+        detail::MaskSmallInt(*this, dst->type, d);
         CommitGpr32(dst, d);
       }
       return true;

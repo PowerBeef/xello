@@ -129,10 +129,14 @@ struct XboxkrnlState {
 
   ExportedKernelVariables vars{};
 
-  // Memory pool & encrypted memory bookkeeping.
+  // Memory pool, encrypted memory, and UserMode `sc` / page-table state.
   std::mutex memory_mutex;
   std::unordered_map<std::uint32_t, PoolAllocationRecord> pool_allocs;
   std::unordered_map<std::uint32_t, std::uint32_t> encrypted_allocs;  // guest_addr -> size
+  std::unordered_map<std::uint16_t, std::uint32_t> user_mode_sc_return_pcs;
+  std::unordered_set<std::uint32_t> user_mode_scanned_modules;
+  std::uint32_t user_mode_page_dir_va = 0U;
+  std::vector<std::uint32_t> synced_user_mode_ptes;  // 0x8000 entries for 64 KiB pages < 0x80000000
 
   // Threading, critical sections, RW locks, host-thread TLS/IRQL fallback.
   std::mutex sync_mutex;

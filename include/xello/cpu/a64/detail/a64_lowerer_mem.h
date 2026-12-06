@@ -156,15 +156,15 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitMemInstr(const hir::HIRInstr* in
           !hir::HasMemFlag(flags, hir::MemFlags::kKnownPhysicalDirect);
 
       const WReg ea_w = LoadGpr32(ea_val, cg.w17);
-      Label* mmio_slow = nullptr;
-      Label* done_label = nullptr;
+      FastLabelId mmio_slow = k_invalid_fast_label;
+      FastLabelId done_label = k_invalid_fast_label;
 
       if (check_mmio) {
-        mmio_slow = &NewColdLabel();
-        done_label = &NewColdLabel();
+        mmio_slow = AllocFastLabel();
+        done_label = AllocFastLabel();
         cg.lsr(cg.w16, ea_w, 24U);
         cg.cmp(cg.w16, 0x7FU);
-        EmitCondBranch(EQ, *mmio_slow);
+        EmitCondBranch(EQ, mmio_slow);
       }
 
       EmitTranslateEaToX17(ea_w, flags);
@@ -245,12 +245,12 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitMemInstr(const hir::HIRInstr* in
       }
 
       if (check_mmio) {
-        cg.L(*done_label);
+        BindFastLabel(done_label);
         const LiveSaveState live = ComputeLiveAcross(instr, /*is_cpp_helper=*/true);
         const std::uint32_t ea_reg_idx = ea_w.getIdx();
         DeferColdStub([this, dst, mmio_slow, done_label, live, ea_reg_idx, be]() {
           CodeGenerator& cold_cg = Asm();
-          cold_cg.L(*mmio_slow);
+          BindFastLabel(mmio_slow);
           const bool restore_fpcr_on_mmio =
               ModuleHasVmxFp() && CurrentFpcrMode() != FpcrMode::kScalar;
           if (ea_reg_idx != reg_idx_scratch1) {
@@ -280,7 +280,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitMemInstr(const hir::HIRInstr* in
           if (restore_fpcr_on_mmio && CurrentFpcrMode() == FpcrMode::kVmx) {
             EmitSyncVmxFpcr();
           }
-          cold_cg.b(*done_label);
+          EmitFastB(done_label);
         });
       }
       return true;
@@ -297,15 +297,15 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitMemInstr(const hir::HIRInstr* in
           !hir::HasMemFlag(flags, hir::MemFlags::kKnownPhysicalDirect);
 
       const WReg ea_w = LoadGpr32(ea_val, cg.w17);
-      Label* mmio_slow = nullptr;
-      Label* done_label = nullptr;
+      FastLabelId mmio_slow = k_invalid_fast_label;
+      FastLabelId done_label = k_invalid_fast_label;
 
       if (check_mmio) {
-        mmio_slow = &NewColdLabel();
-        done_label = &NewColdLabel();
+        mmio_slow = AllocFastLabel();
+        done_label = AllocFastLabel();
         cg.lsr(cg.w16, ea_w, 24U);
         cg.cmp(cg.w16, 0x7FU);
-        EmitCondBranch(EQ, *mmio_slow);
+        EmitCondBranch(EQ, mmio_slow);
       }
 
       EmitTranslateEaToX17(ea_w, flags);
@@ -392,12 +392,12 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitMemInstr(const hir::HIRInstr* in
                               IsGuaranteedSinglePageAccess(ea_val, access_bytes));
 
       if (check_mmio) {
-        cg.L(*done_label);
+        BindFastLabel(done_label);
         const LiveSaveState live = ComputeLiveAcross(instr, /*is_cpp_helper=*/true);
         const std::uint32_t ea_reg_idx = ea_w.getIdx();
         DeferColdStub([this, val, mmio_slow, done_label, live, ea_reg_idx, be]() {
           CodeGenerator& cold_cg = Asm();
-          cold_cg.L(*mmio_slow);
+          BindFastLabel(mmio_slow);
           if (ea_reg_idx != reg_idx_scratch1) {
             cold_cg.mov(cold_cg.w17, WRegFor(ea_reg_idx));
           }
@@ -429,7 +429,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitMemInstr(const hir::HIRInstr* in
           if (restore_fpcr_on_mmio && CurrentFpcrMode() == FpcrMode::kVmx) {
             EmitSyncVmxFpcr();
           }
-          cold_cg.b(*done_label);
+          EmitFastB(done_label);
         });
       }
       return true;
@@ -894,8 +894,8 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitMemInstr(const hir::HIRInstr* in
     case hir::Opcode::kLoadClock: {
       // CPU-OPT-9 / S6-CPU-06: Lock-free inline Apple Silicon CNTVCT_EL0 -> 49.875 MHz Xenon mftb!
       // Exact identity: 49,875,000 / 24,000,000 == 133 / 64 == (* 133) >> 6.
-      Label& cold_clock = NewColdLabel();
-      Label& join_commit = NewColdLabel();
+      const FastLabelId cold_clock = AllocFastLabel();
+      const FastLabelId join_commit = AllocFastLabel();
 
       std::uint32_t temp_mask = 0U;
       {
@@ -914,7 +914,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitMemInstr(const hir::HIRInstr* in
         policy_.EmitLoadHelperAddr(*this, static_cast<std::uint8_t>(t0.Idx()),
                                    LowererHelperId::kClockFastStatePtr);
         cg.ldar(t1.X(), ptr(t0.X()));  // seq1 (even == uncontended)
-        cg.tst(t1.X(), 1U);
+        EmitTstImmSafe(t1.X(), 1U);
         EmitCondBranch(NE, cold_clock);
 
         cg.ldr(cg.w16, ptr(t0.X(), 8U));  // fast_inline_ok
@@ -946,21 +946,21 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitMemInstr(const hir::HIRInstr* in
         cg.cmp(cg.x16, t1.X());
         cg.csel(cg.x16, cg.x16, t1.X(), HI);
 
-        cg.L(join_commit);
+        BindFastLabel(join_commit);
       }
 
       LiveSaveState live = ComputeLiveAcross(instr, /*is_cpp_helper=*/true);
       live.gpr_mask &= ~temp_mask;
-      DeferColdStub([this, &cold_clock, &join_commit, live]() {
+      DeferColdStub([this, cold_clock, join_commit, live]() {
         CodeGenerator& cold_cg = Asm();
-        cold_cg.L(cold_clock);
+        BindFastLabel(cold_clock);
         // LoadClock helper is 100% integer (__uint128_t), so guest FPCR stays untouched.
         EmitPushLiveRegs(live);
         policy_.EmitLoadHelperAddr(*this, 16U, LowererHelperId::kLoadClockFn);
         cold_cg.blr(cold_cg.x16);
         cold_cg.mov(cold_cg.x16, cold_cg.x0);
         EmitPopLiveRegs(live);
-        cold_cg.b(join_commit);
+        EmitFastB(join_commit);
       });
 
       CommitGpr(instr->dest, cg.x16);

@@ -146,9 +146,11 @@ struct PlaytestStep {
   // Performance assertions.
   std::optional<double> min_fps;
   std::optional<double> max_p99_frame_ms;
-  std::optional<std::uint64_t> max_hitches_100ms;
+  std::optional<std::uint64_t> max_hitches_100ms;  // Post-warmup / steady-state hitches >100ms
+  std::optional<std::uint64_t> max_total_hitches_100ms;  // Total hitches >100ms (incl. cold boot)
   std::optional<std::uint64_t> max_audio_underruns;
   std::optional<double> max_rss_mib;
+  std::optional<double> max_rss_slope_mib_per_min;
 };
 
 struct PlaytestScript;
@@ -164,6 +166,7 @@ struct PlaytestScript {
   std::string description;
   std::uint32_t default_max_ms = 8000U;
   std::uint32_t sample_interval_ms = 4U;
+  std::uint32_t warmup_ms = 0U;  // 0 = auto cold-boot warmup window (20% of budget, capped at 30 s)
   std::filesystem::path source_path;
   std::vector<PlaytestStep> steps;
 
@@ -396,6 +399,11 @@ class FrameQualityAnalyzer {
 // Correlated Performance & Emulation Telemetry Report
 // ============================================================================
 
+struct RssSample {
+  double elapsed_ms = 0.0;
+  double rss_mib = 0.0;
+};
+
 struct PlaytestPerfSummary {
   std::uint64_t sample_count = 0U;
   double avg_ms = 0.0;
@@ -407,13 +415,39 @@ struct PlaytestPerfSummary {
   std::uint64_t stutters_gt_16_7ms = 0U;
   std::uint64_t stutters_gt_33_3ms = 0U;
   std::uint64_t hitches_gt_100ms = 0U;
+  std::uint64_t cold_boot_hitches_gt_100ms = 0U;
+  std::uint64_t steady_state_hitches_gt_100ms = 0U;
+  std::uint64_t warmup_sample_count = 0U;
+  std::uint64_t steady_state_sample_count = 0U;
+  double warmup_cutoff_ms = 0.0;
+  double steady_state_p99_ms = 0.0;
+  double steady_state_max_ms = 0.0;
+  double rss_start_mib = 0.0;
+  double rss_end_mib = 0.0;
   double peak_rss_mib = 0.0;
   double final_rss_mib = 0.0;
+  double rss_slope_mib_per_min = 0.0;
+  double rss_warmup_cutoff_ms = 0.0;
+  std::uint64_t rss_sample_count = 0U;
+  std::uint64_t rss_steady_sample_count = 0U;
 };
+
+// Computes sustained steady-state RSS slope (MiB/min) via ordinary least squares across samples
+// captured after the initial warmup fraction (default: first 20% of observed sample time span).
+[[nodiscard]] double ComputeSteadyStateRssSlopeMiBPerMin(
+    std::span<const RssSample> rss_samples, double warmup_fraction = 0.20,
+    std::uint64_t* out_steady_sample_count = nullptr,
+    double* out_warmup_cutoff_ms = nullptr) noexcept;
 
 [[nodiscard]] PlaytestPerfSummary ComputePerfSummary(std::span<const double> frame_times_ms,
                                                      double peak_rss_mib = 0.0,
                                                      double final_rss_mib = 0.0);
+
+[[nodiscard]] PlaytestPerfSummary ComputePerfSummaryWithSoakTelemetry(
+    std::span<const double> frame_times_ms, std::span<const double> frame_elapsed_ms,
+    std::span<const RssSample> rss_samples, double total_elapsed_ms = 0.0,
+    double warmup_fraction = 0.20, std::optional<double> explicit_hitch_warmup_ms = std::nullopt,
+    double fallback_peak_rss_mib = 0.0, double fallback_final_rss_mib = 0.0);
 
 struct PlaytestGpuSummary {
   std::string backend_name;
@@ -426,6 +460,23 @@ struct PlaytestGpuSummary {
   std::uint64_t memexport_draws = 0U;
   std::uint64_t pipeline_compiles = 0U;
   std::uint64_t shader_compiles = 0U;
+  // Read-only GPU/LRU residency & warm-cache stats harvested from Metal4GraphicsStats.
+  std::uint64_t texture_cache_resident_bytes = 0U;
+  std::uint64_t texture_cache_entries = 0U;
+  std::uint64_t texture_cache_hits = 0U;
+  std::uint64_t texture_cache_misses = 0U;
+  std::uint64_t texture_cache_lru_evictions = 0U;
+  std::uint64_t texture_staging_bytes = 0U;
+  std::uint64_t texture_staging_trims = 0U;
+  std::uint64_t edram_private_resident_bytes = 0U;
+  std::uint64_t edram_surface_evictions = 0U;
+  std::uint64_t edram_staging_bytes = 0U;
+  std::uint64_t edram_staging_trims = 0U;
+  bool shader_archive_loaded = false;
+  std::uint64_t shader_archive_binary_hits = 0U;
+  std::uint64_t pipeline_hitches_gt_100ms = 0U;
+  double pipeline_max_get_or_create_ms = 0.0;
+  std::uint64_t async_specializations_completed = 0U;
 };
 
 struct PlaytestCapturedFrame {
@@ -504,6 +555,7 @@ struct PlaytestRunConfig {
   std::filesystem::path disc2_path;
   std::optional<ReferenceSpec> reference_spec;
   std::uint32_t max_ms = 8000U;
+  std::uint32_t cold_boot_warmup_ms = 0U;  // 0 = auto (script warmup_ms or min(20% max_ms, 30s))
   bool extend_until_draw_or_deadline = false;
   bool capture_gputrace_on_error = false;
   bool require_live_metal4 = false;
@@ -572,6 +624,9 @@ struct PlaytestReport {
   std::string report_json_path;
   std::string gputrace_path;
   double elapsed_ms = 0.0;
+  bool terminated_by_max_ms_cap = false;
+  std::size_t steps_total = 0U;
+  std::size_t steps_skipped_by_cap = 0U;
   BootReport boot{};
   TelemetrySnapshot telemetry{};
   PlaytestGpuSummary gpu{};
@@ -626,6 +681,14 @@ class PlaytestHarness {
   [[nodiscard]] static std::filesystem::path ResolveDiscSwapPath(
       std::string_view step_disc_path, const std::filesystem::path& title_path,
       const std::filesystem::path& disc2_path);
+
+  // Resolves a real-hardware reference PNG path for a capture checkpoint label, checking explicit
+  // ReferenceSpec paths, golden_dir overrides, and the canonical
+  // `.local-baselines/playtest/<TITLE_ID>/reference/<checkpoint_id>.png` location.
+  [[nodiscard]] static std::filesystem::path ResolveReferenceCheckpointPngPath(
+      std::string_view checkpoint_label, std::uint32_t active_title_id,
+      const std::optional<ReferenceSpec>& reference_spec,
+      const std::filesystem::path& golden_dir = {});
 
   [[nodiscard]] static std::string SerializeReportJson(const PlaytestReport& report);
   [[nodiscard]] static bool WriteReportJson(const PlaytestReport& report,

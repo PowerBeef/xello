@@ -1744,7 +1744,9 @@ class AotRelocPolicy {
                     const a64::LowererFusedState& fused) {
     direct_promoted_src_.clear();
     direct_promoted_dst_.clear();
-    block_byte_offsets_[block] = base.Asm().getSize();
+    if (!active_jump_tables_.empty()) {
+      block_byte_offsets_[block] = base.Asm().getSize();
+    }
     if (promotion_.slots.empty() || block == nullptr) {
       return;
     }
@@ -2251,7 +2253,7 @@ class AotRelocPolicy {
       lowerer.EmitLoadImm32(cg.w17, jt.span_words);
       cg.cmp(cg.w16, cg.w17);
     }
-    cg.b(HI, lowerer.LabelForBlock(jt.default_block));
+    lowerer.EmitCondBranch(HI, lowerer.FastLabelForBlock(jt.default_block));
     cg.adr(cg.x17, jump_table_labels_[jt.table_index]);
     cg.ldrsw(cg.x16, ptr(cg.x17, cg.x16, LSL, 2U));
     cg.add(cg.x17, cg.x17, cg.x16);
@@ -2259,8 +2261,7 @@ class AotRelocPolicy {
     return true;
   }
 
-  void EmitPostStubPools(a64::A64LowererBase& base,
-                         const std::unordered_map<const hir::HIRBlock*, Label>& /*block_labels*/) {
+  void EmitPostStubPools(a64::A64LowererBase& base) {
     CodeGenerator& cg = base.Asm();
     for (const auto& jt : active_jump_tables_) {
       const std::size_t tbl_byte_off = cg.getSize();

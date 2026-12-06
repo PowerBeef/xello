@@ -116,6 +116,7 @@ class ICommandBackend {
     (void)event_type;
     (void)guest_addr;
   }
+  [[nodiscard]] virtual bool HandlesEventWriteZpd() const noexcept { return false; }
 };
 
 // Counters exposed by CommandProcessor for diagnostics, profiling, and unit verification.
@@ -302,6 +303,7 @@ class CommandProcessor {
   std::uint32_t active_viz_query_id_ = 0U;
   bool viz_query_active_ = false;
   std::uint32_t event_write_shd_counter_ = 0U;
+  std::uint32_t zpd_fallback_sample_count_ = 0U;
 
   // Reusable scratch buffers (zero per-packet / per-IB heap churn in steady state).
   std::vector<std::uint32_t> packet_scratch_;

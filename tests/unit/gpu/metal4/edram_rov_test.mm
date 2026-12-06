@@ -10,6 +10,7 @@
 #include "xello/gpu/metal4/edram_manager.h"
 #include "xello/gpu/metal4/metal4_barrier_tracker.h"
 #include "xello/gpu/metal4/metal4_context.h"
+#include "xello/gpu/metal4/metal4_graphics_system.h"
 #include "xello/memory/memory.h"
 
 #include "edram/edram_rov_types.h"
@@ -27,8 +28,11 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -1163,6 +1167,798 @@ TEST_CASE("Track 4 hardening: HIGH-05 ROV poly_offset ABI sync & Imageblock wind
   EdramRovDrawRequest req_off_y = req;
   req_off_y.window_offset_y = -8;
   CHECK_FALSE(EdramRovEngine::CanUseImageblockCache(req_off_y));
+}
+
+TEST_CASE("Sprint 9 GPU fixes: raw XDK 16_EXPAND FP16 & 2x/1x 4x-MSAA fast-clear detection",
+          "[gpu][metal4][rov][sprint9]") {
+  // 1. Raw Gears of War 2 UE3 bloom SQ_TEX fetch constant (D3DFMT_A16B16G16R16F_EXPAND = 0x1D):
+  //    Verify authentic XDK bit decoding + EdramManager::BuildColorResolveRequest keeps
+  //    edram_expand_32 == false for ColorFormat::k_16*_EXPAND (0x1B..0x1D = IEEE FP16), while
+  //    MSL shaders route k*16*_Expand to FP16 half and preserve kTexFmt16_*_Edram as [-32, 32].
+  TextureFetchConstant gow2_bloom_tfc{};
+  gow2_bloom_tfc.words = {0x82C04956U, 0x0B9B505DU, 0x0016A141U,
+                          0x00280D11U, 0x00000003U, 0x00000A00U};
+  CHECK(gow2_bloom_tfc.type() == 2U);
+  CHECK(gow2_bloom_tfc.tiled());
+  CHECK(gow2_bloom_tfc.pitch_tiles() == 11U);
+  CHECK(gow2_bloom_tfc.format() == TextureFormat::k_16_16_16_16_EXPAND);
+  CHECK(gow2_bloom_tfc.endian() == Endian::k8in16);
+  CHECK(gow2_bloom_tfc.base_address() == 0x0B9B5000U);
+  CHECK(gow2_bloom_tfc.width_2d() == 322U);
+  CHECK(gow2_bloom_tfc.height_2d() == 182U);
+  CHECK(gow2_bloom_tfc.num_format() == 1U);
+  CHECK(gow2_bloom_tfc.swizzle() == 0x688U);
+
+  for (const ColorFormat fmt :
+       {ColorFormat::k_16_EXPAND, ColorFormat::k_16_16_EXPAND, ColorFormat::k_16_16_16_16_EXPAND}) {
+    ResolveInfo rinfo{};
+    rinfo.copy_dest_base_phys = 0x0B9B5000U;
+    rinfo.copy_dest_pitch.set_copy_dest_pitch(352U);
+    rinfo.copy_dest_pitch.set_copy_dest_height(182U);
+    rinfo.copy_dest_info.set_copy_dest_format(fmt);
+    rinfo.source_color_info.set_color_format(ColorRenderTargetFormat::k_16_16_16_16_FLOAT);
+    const EdramColorResolveRequest creq =
+        EdramManager::BuildColorResolveRequest(rinfo, 1280U, 720U);
+    CHECK(creq.dest_format == fmt);
+    CHECK_FALSE(creq.edram_expand_32);
+  }
+
+  // Verify shader files route k*16*_Expand to FP16 half (and keep 16_*_Edram on expand16).
+  const std::filesystem::path shaders_root = std::filesystem::path(__FILE__)
+                                                 .parent_path()
+                                                 .parent_path()
+                                                 .parent_path()
+                                                 .parent_path()
+                                                 .parent_path() /
+                                             "shaders";
+  const auto read_shader = [&](const char* rel_path) -> std::string {
+    std::ifstream in(shaders_root / rel_path);
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+  };
+  const std::string untile_msl = read_shader("texture/tex_untile.metal");
+  REQUIRE(!untile_msl.empty());
+  CHECK(untile_msl.find("case kTexFmt16_Float:\n    case kTexFmt16_Expand:") != std::string::npos);
+  CHECK(untile_msl.find("case kTexFmt16_16_Float:\n    case kTexFmt16_16_Expand:") !=
+        std::string::npos);
+  CHECK(untile_msl.find("case kTexFmt16_16_16_16_Float:\n    case kTexFmt16_16_16_16_Expand:") !=
+        std::string::npos);
+  CHECK(untile_msl.find("case kTexFmt16_16_16_16_Edram:") != std::string::npos);
+
+  const std::string resolve_msl = read_shader("edram/edram_tile_resolve.metal");
+  REQUIRE(!resolve_msl.empty());
+  CHECK(resolve_msl.find("case kFmt16_Float:\n    case kFmt16_Expand:") != std::string::npos);
+  CHECK(resolve_msl.find("case kFmt16_16_Float:\n    case kFmt16_16_Expand:") != std::string::npos);
+  CHECK(resolve_msl.find("case kFmt16_16_16_16_Float:\n    case kFmt16_16_16_16_Expand:") !=
+        std::string::npos);
+
+  const std::string_view rov_msl = EdramRovMslSource();
+  CHECK(rov_msl.find("case kFmt16_Float:\n    case kFmt16_Expand:") != std::string_view::npos);
+  CHECK(rov_msl.find("case kFmt16_16_Float:\n    case kFmt16_16_Expand:") !=
+        std::string_view::npos);
+  CHECK(rov_msl.find("case kFmt16_16_16_16_Float:\n    case kFmt16_16_16_16_Expand:") !=
+        std::string_view::npos);
+
+  // 2. Raw Diablo III XDK 4x-MSAA fast-clear hex:
+  //    - DRAW #14317: surf=0x08C20230 (4x MSAA, pitch=560), vp=(560,-292,560,292), VF[0] 3-vertex
+  //      rect (-0.5,-0.5)..(559.5,583.5) = (W/2) x H -> FastClearRemapMode::kTo2x!
+  //    - DRAW #14310: surf=0x06020190 (4x MSAA, pitch=400), vp=(384,-384,384,384), VF[0] 3-vertex
+  //      rect (-0.5,-0.5)..(383.5,383.5) = (W/2) x (H/2) -> FastClearRemapMode::kTo1x!
+  //    - Genuine 4x MSAA draw (pitch=1280, vp=(640,-128,640,128)) -> FastClearRemapMode::kNone!
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+  const auto write_be_f32 = [&](std::uint32_t phys, float val) {
+    std::uint32_t bits = 0U;
+    std::memcpy(&bits, &val, sizeof(bits));
+    const std::uint32_t be = GpuEndianSwap32(bits, Endian::k8in32);
+    std::memcpy(mem.TranslatePhysical(phys), &be, sizeof(be));
+  };
+  const auto setup_fast_clear_regs = [&](RegisterFile& r, std::uint32_t surf_raw, float xs,
+                                         float ys, float xo, float yo, std::uint32_t vb_phys,
+                                         std::uint32_t size_dwords) {
+    r.Reset();
+    r.Write(Register::kRbModeControl, 0x00000004U);
+    r.Write(Register::kRbSurfaceInfo, surf_raw);
+    r.Write(Register::kRbColorMask, 0x0000FFFFU);
+    r.Write(Register::kRbColorInfo, 0x00000000U);
+    r.Write(Register::kRbDepthInfo, 0x00000400U);
+    r.Write(Register::kRbDepthControl, 0x00008777U);
+    r.Write(Register::kPaClVteCntl, 0x00000300U);
+    r.WriteFloat(Register::kPaClVportXScale, xs);
+    r.WriteFloat(Register::kPaClVportXOffset, xo);
+    r.WriteFloat(Register::kPaClVportYScale, ys);
+    r.WriteFloat(Register::kPaClVportYOffset, yo);
+    r.Write(Register::kPaScScreenScissorTl, 0x00000000U);
+    r.Write(Register::kPaScScreenScissorBr, (8192U << 16U) | 8192U);
+    r.Write(Register::kPaScWindowScissorTl, 0x00000000U);
+    r.Write(Register::kPaScWindowScissorBr, (8192U << 16U) | 8192U);
+    VertexFetchConstant vfc{};
+    vfc.words[0] = (vb_phys & ~3U) | 3U;  // type = 3 (vertex fetch)
+    vfc.words[1] = (static_cast<std::uint32_t>(Endian::k8in32) << 0U) | (size_dwords << 2U);
+    r.Write(static_cast<Register>(static_cast<std::uint32_t>(Register::kSqFetchConstBase) + 0U),
+            vfc.words[0]);
+    r.Write(static_cast<Register>(static_cast<std::uint32_t>(Register::kSqFetchConstBase) + 1U),
+            vfc.words[1]);
+  };
+
+  DrawCallInfo rect_draw{};
+  rect_draw.primitive_type = PrimitiveType::kRectangleList;
+  rect_draw.index_source = IndexSource::kAutoIndex;
+  rect_draw.index_count = 3U;
+
+  // Diablo III DRAW #14317: 2x MSAA 1120x584 cleared via 4x MSAA 560x584 rect (stride=7 dwords).
+  constexpr std::uint32_t k_vb_2x = 0x00300000U;
+  const std::array<std::array<float, 2U>, 3U> verts_2x = {
+      {{-0.5F, -0.5F}, {559.5F, -0.5F}, {559.5F, 583.5F}}};
+  for (std::uint32_t i = 0U; i < 3U; ++i) {
+    write_be_f32(k_vb_2x + (i * 7U + 0U) * 4U, verts_2x[i][0]);
+    write_be_f32(k_vb_2x + (i * 7U + 1U) * 4U, verts_2x[i][1]);
+  }
+  RegisterFile d3_2x_regs;
+  setup_fast_clear_regs(d3_2x_regs, 0x08C20230U, 560.0F, -292.0F, 560.0F, 292.0F, k_vb_2x, 21U);
+  CHECK(DetectXenos4xMsaaFastClear(rect_draw, d3_2x_regs, 1280U, 720U, &mem, nullptr, 7U, 0U) ==
+        FastClearRemapMode::kTo2x);
+  // Also succeeds via EdramTileTracker k2X residency fallback when memory is unavailable.
+  EdramTileTracker tracker_2x;
+  EdramPassDesc desc_2x{};
+  desc_2x.color_targets[0] = MakeColorSurface(0U, 1120U, 584U, ColorRenderTargetFormat::k_8_8_8_8,
+                                              MsaaSamples::k2X, /*cleared=*/true);
+  tracker_2x.CommitRenderPass(desc_2x, EdramTier::kTierA_NativeTBDR);
+  CHECK(DetectXenos4xMsaaFastClear(rect_draw, d3_2x_regs, 1280U, 720U, nullptr, &tracker_2x) ==
+        FastClearRemapMode::kTo2x);
+
+  // Diablo III DRAW #14310: 1x MSAA 768x768 cleared via 4x MSAA 384x384 rect (pitch=400=800/2).
+  constexpr std::uint32_t k_vb_1x = 0x00301000U;
+  const std::array<std::array<float, 2U>, 3U> verts_1x = {
+      {{-0.5F, -0.5F}, {383.5F, -0.5F}, {383.5F, 383.5F}}};
+  for (std::uint32_t i = 0U; i < 3U; ++i) {
+    write_be_f32(k_vb_1x + (i * 7U + 0U) * 4U, verts_1x[i][0]);
+    write_be_f32(k_vb_1x + (i * 7U + 1U) * 4U, verts_1x[i][1]);
+  }
+  RegisterFile d3_1x_regs;
+  setup_fast_clear_regs(d3_1x_regs, 0x06020190U, 384.0F, -384.0F, 384.0F, 384.0F, k_vb_1x, 21U);
+  CHECK(DetectXenos4xMsaaFastClear(rect_draw, d3_1x_regs, 1280U, 720U, &mem, nullptr, 7U, 0U) ==
+        FastClearRemapMode::kTo1x);
+
+  // Genuine full-pitch 4x MSAA surface (pitch=1280, vp=1280x256) must NOT be remapped.
+  RegisterFile real_4x_regs;
+  setup_fast_clear_regs(real_4x_regs, (2U << 16U) | 1280U, 640.0F, -128.0F, 640.0F, 128.0F, k_vb_1x,
+                        21U);
+  CHECK(DetectXenos4xMsaaFastClear(rect_draw, real_4x_regs, 1280U, 720U, &mem, nullptr, 7U, 0U) ==
+        FastClearRemapMode::kNone);
+}
+
+TEST_CASE("Sprint 9 GPU fixes: Live Tier-B ROV translated 2x MSAA shared-edge additive blend",
+          "[gpu][metal4][rov][sprint9]") {
+  if (!RequireLiveMetal4Device()) {
+    SKIP("Live Metal 4.1 device unavailable in sandboxed ctest.");
+  }
+
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+
+  RegisterEdramModeCVar();
+  auto& cvars = xello::base::CVarRegistry::Instance();
+  struct RestoreEdramModeGuard {
+    xello::base::CVarRegistry& reg;
+    ~RestoreEdramModeGuard() noexcept {
+      try {
+        (void)reg.Set<std::string>("gpu.edram_mode", "auto",
+                                   xello::base::CVarSource::kRuntimeOverride);
+      } catch (...) {
+        std::abort();
+      }
+    }
+  } restore_guard{.reg = cvars};
+  REQUIRE(cvars.Set<std::string>("gpu.edram_mode", "tier_b",
+                                 xello::base::CVarSource::kRuntimeOverride));
+
+  constexpr std::uint32_t k_w = 80U;
+  constexpr std::uint32_t k_h = 32U;
+  Metal4GraphicsConfig cfg{};
+  cfg.default_width = k_w;
+  cfg.default_height = k_h;
+  cfg.enable_vblank_thread = false;
+  cfg.start_command_processor_thread = false;
+  cfg.enable_readback_capture = false;
+  cfg.enable_tier_b_rov = true;
+  Metal4GraphicsSystem gpu(cfg);
+  REQUIRE(gpu.Initialize(&mem));
+
+  // Raw retail XDK passthrough VS (stride=7 dwords: float3 pos@0 + float4 color@3 -> oPos, o0)
+  // and passthrough PS (oC0 = interp0), compiled live through CompileUcodeToMsl4 (rov_edram_mode).
+  constexpr std::array<std::uint32_t, 27U> k_xdk_pos_col_vs = {
+      0x30052003U, 0x00001200U, 0xC4000000U, 0x00001005U, 0x00001200U, 0xC2000000U, 0x00001006U,
+      0x10071200U, 0x22000000U, 0x30081000U, 0x00393A88U, 0x00000007U, 0x00080000U, 0x40263688U,
+      0x00000300U, 0xC80F8000U, 0x00000000U, 0xE2000000U, 0xC80F803EU, 0x00000000U, 0xE2010100U,
+      0xC8000000U, 0x00000000U, 0xE2000000U, 0x00000000U, 0x00000000U, 0x00000000U,
+  };
+  constexpr std::array<std::uint32_t, 9U> k_xdk_passthrough_ps = {
+      0x00000000U, 0x1001C400U, 0x22000000U, 0xC80F8000U, 0x00000000U,
+      0xE2000000U, 0x00000000U, 0x00000000U, 0x00000000U,
+  };
+  gpu.OnShaderLoad(ShaderType::kVertex, 0x51000U, k_xdk_pos_col_vs);
+  gpu.OnShaderLoad(ShaderType::kPixel, 0x52000U, k_xdk_passthrough_ps);
+
+  // Configure 2x MSAA 80x32 Tier-B ROV pass with additive blending (SrcAlpha / One), matching
+  // Diablo III translucent volumetric meshes.
+  RegisterFile& regs = gpu.command_processor()->register_file();
+  regs.Reset();
+  RbSurfaceInfo si{};
+  si.set_surface_pitch(k_w);
+  si.set_msaa_samples(MsaaSamples::k2X);
+  regs.Write(Register::kRbSurfaceInfo, si.raw);
+  regs.Write(Register::kRbModeControl, static_cast<std::uint32_t>(EdramMode::kColorDepth));
+  regs.Write(Register::kRbColorMask, 0x0000000FU);
+  RbColorInfo ci0{};
+  ci0.set_color_base(0U);
+  ci0.set_color_format(ColorRenderTargetFormat::k_8_8_8_8);
+  regs.Write(Register::kRbColorInfo, ci0.raw);
+  RbBlendControl bc0{};
+  bc0.set_color_src_blend(BlendFactor::kSrcAlpha);
+  bc0.set_color_comb_fcn(BlendOp::kAdd);
+  bc0.set_color_dest_blend(BlendFactor::kOne);
+  bc0.set_alpha_src_blend(BlendFactor::kOne);
+  bc0.set_alpha_comb_fcn(BlendOp::kAdd);
+  bc0.set_alpha_dest_blend(BlendFactor::kZero);
+  regs.Write(Register::kRbBlendControl0, bc0.raw);
+  regs.Write(Register::kRbDepthControl, 0U);
+  regs.Write(Register::kPaSuScModeCntl, 0U);  // No culling
+  regs.Write(Register::kPaClVteCntl, 0x0000043FU);
+  regs.Write(Register::kPaClClipCntl, 0x00080000U);
+  regs.WriteFloat(Register::kPaClVportXScale, static_cast<float>(k_w) * 0.5F);
+  regs.WriteFloat(Register::kPaClVportXOffset, static_cast<float>(k_w) * 0.5F);
+  regs.WriteFloat(Register::kPaClVportYScale, -static_cast<float>(k_h) * 0.5F);
+  regs.WriteFloat(Register::kPaClVportYOffset, static_cast<float>(k_h) * 0.5F);
+  regs.WriteFloat(Register::kPaClVportZScale, 1.0F);
+  regs.WriteFloat(Register::kPaClVportZOffset, 0.0F);
+  regs.Write(Register::kPaScScreenScissorTl, 0U);
+  regs.Write(Register::kPaScScreenScissorBr, (k_h << 16U) | k_w);
+  regs.Write(Register::kPaScWindowScissorTl, 0U);
+  regs.Write(Register::kPaScWindowScissorBr, (k_h << 16U) | k_w);
+
+  // Clear 2x MSAA ROV RT0 to black (0,0,0,0).
+  ResolveInfo clr{};
+  clr.copy_control.set_copy_command(CopyCommand::kNull);
+  clr.copy_control.set_color_clear_enable(true);
+  clr.surface_info = regs.rb_surface_info();
+  clr.source_color_info = regs.rb_color_info(0U);
+  clr.window_scissor = ScissorRect{.left = 0U, .top = 0U, .right = k_w, .bottom = k_h};
+  gpu.OnResolve(clr);
+
+  // Build 4 triangles (2 quads meeting at vertical seam x = 40.5 px, splitting 2x MSAA sample 0
+  // (0.75,0.25) and sample 1 (0.25,0.75) on EVERY pixel along x=40, plus internal diagonal seams).
+  struct V7 {
+    float x, y, z, r, g, b, a;
+  };
+  const auto px_to_ndc_x = [&](float px) { return (2.0F * px / static_cast<float>(k_w)) - 1.0F; };
+  const auto px_to_ndc_y = [&](float py) { return 1.0F - (2.0F * py / static_cast<float>(k_h)); };
+  const float xl = px_to_ndc_x(8.0F);
+  const float xm = px_to_ndc_x(40.5F);  // Splits column x=40 right between sample 1 & sample 0!
+  const float xr = px_to_ndc_x(72.0F);
+  const float yt = px_to_ndc_y(4.0F);
+  const float yb = px_to_ndc_y(28.0F);
+  const auto mk_v = [](float x, float y) -> V7 {
+    return V7{.x = x, .y = y, .z = 0.5F, .r = 0.125F, .g = 0.25F, .b = 0.50F, .a = 0.25F};
+  };
+  const std::array<V7, 12U> mesh = {{
+      // Left quad [8, 40.5] x [4, 28]
+      mk_v(xl, yt),
+      mk_v(xm, yt),
+      mk_v(xl, yb),
+      mk_v(xm, yt),
+      mk_v(xm, yb),
+      mk_v(xl, yb),
+      // Right quad [40.5, 72] x [4, 28]
+      mk_v(xm, yt),
+      mk_v(xr, yt),
+      mk_v(xm, yb),
+      mk_v(xr, yt),
+      mk_v(xr, yb),
+      mk_v(xm, yb),
+  }};
+  constexpr std::uint32_t k_vb_phys = 0x00400000U;
+  auto* dst_u32 = reinterpret_cast<std::uint32_t*>(mem.TranslatePhysical(k_vb_phys));
+  const auto* src_u32 = reinterpret_cast<const std::uint32_t*>(mesh.data());
+  for (std::size_t i = 0U; i < mesh.size() * 7U; ++i) {
+    dst_u32[i] = GpuEndianSwap32(src_u32[i], Endian::k8in32);
+  }
+  VertexFetchConstant vfc0{};
+  vfc0.words[0] = k_vb_phys | 3U;
+  vfc0.words[1] = static_cast<std::uint32_t>(Endian::k8in32) |
+                  (static_cast<std::uint32_t>(mesh.size() * 7U) << 2U);
+  regs.Write(Register::kSqFetchConstBase, vfc0.words[0]);
+  regs.Write(static_cast<Register>(static_cast<std::uint32_t>(Register::kSqFetchConstBase) + 1U),
+             vfc0.words[1]);
+
+  // Draw 4 overlapping additive passes (total RGB per sample = 4 * 0.25 * (0.20, 0.40, 0.80) =
+  // (0.20, 0.40, 0.80) -> ~(51, 102, 204) in 8-bit UNORM!).
+  DrawCallInfo dinfo{};
+  dinfo.primitive_type = PrimitiveType::kTriangleList;
+  dinfo.index_source = IndexSource::kAutoIndex;
+  dinfo.index_count = 12U;
+  for (std::uint32_t layer = 0U; layer < 4U; ++layer) {
+    gpu.OnDraw(dinfo);
+  }
+
+  // Resolve 2x MSAA (average samples 0 & 1) to linear guest RAM and verify 0 shared-edge cracks!
+  constexpr std::uint32_t k_res_phys = 0x00420000U;
+  ResolveInfo res{};
+  res.copy_control.set_copy_src_select(0U);
+  res.copy_control.set_copy_sample_select(CopySampleSelect::kAverage2Samples01);
+  res.copy_dest_base_phys = k_res_phys;
+  res.copy_dest_pitch.set_copy_dest_pitch(k_w);
+  res.copy_dest_pitch.set_copy_dest_height(k_h);
+  res.copy_dest_info.set_copy_dest_format(ColorFormat::k_8_8_8_8);
+  res.copy_dest_info.set_copy_dest_endian(Endian::kNone);
+  res.surface_info = regs.rb_surface_info();
+  res.source_color_info = regs.rb_color_info(0U);
+  res.window_scissor = ScissorRect{.left = 0U, .top = 0U, .right = k_w, .bottom = k_h};
+  gpu.OnResolve(res);
+  gpu.FlushAndWaitForIdle();
+
+  // Sample tiled guest RAM along the vertical shared edge (x=40) vs interior (x=32, x=48):
+  // EVERY single pixel across the shared seam must match interior (no 50% sample-drop cracks!).
+  const auto* ram_u32 = reinterpret_cast<const std::uint32_t*>(mem.TranslatePhysical(k_res_phys));
+  const auto read_tiled_r = [&](std::uint32_t x, std::uint32_t y) -> std::uint32_t {
+    const std::uint32_t byte_off = TiledOffset2D(x, y, xello::base::AlignUp(k_w, 32U), 4U);
+    return ram_u32[byte_off >> 2U] & 0xFFU;
+  };
+  // Scan EVERY pixel [12..67] x [8..23] across left diagonal, vertical seam x=40, and right
+  // diagonal: 4 layers * (0.125 * 0.25) = 0.125 -> ~32 (16 if sample lost, 64 if double-hit!).
+  for (std::uint32_t y = 8U; y < 24U; ++y) {
+    for (std::uint32_t x = 12U; x < 68U; ++x) {
+      const std::uint32_t r_val = read_tiled_r(x, y);
+      INFO("tri x=" << x << " y=" << y << " r=" << r_val);
+      CHECK(r_val >= 29U);
+      CHECK(r_val <= 35U);
+    }
+  }
+
+  // Test 2: centroid_perspective enabled (SQ_INTERPOLATOR_CNTL[31:16] = sampling_pattern).
+  regs.Write(Register::kSqInterpolatorCntl, 0xFFFF0000U);
+  gpu.OnResolve(clr);
+  for (std::uint32_t layer = 0U; layer < 4U; ++layer) {
+    gpu.OnDraw(dinfo);
+  }
+  gpu.OnResolve(res);
+  gpu.FlushAndWaitForIdle();
+  for (std::uint32_t y = 8U; y < 24U; ++y) {
+    for (std::uint32_t x = 12U; x < 68U; ++x) {
+      const std::uint32_t r_val = read_tiled_r(x, y);
+      INFO("centroid x=" << x << " y=" << y << " r=" << r_val);
+      CHECK(r_val >= 29U);
+      CHECK(r_val <= 35U);
+    }
+  }
+
+  // Test 3: GuestMeshRovPSO (kQuadList) on 2x MSAA Tier-B ROV across shared quad seam x=40.5!
+  const std::array<V7, 8U> quad_mesh = {{
+      mk_v(xl, yt),
+      mk_v(xm, yt),
+      mk_v(xm, yb),
+      mk_v(xl, yb),
+      mk_v(xm, yt),
+      mk_v(xr, yt),
+      mk_v(xr, yb),
+      mk_v(xm, yb),
+  }};
+  const auto* qsrc_u32 = reinterpret_cast<const std::uint32_t*>(quad_mesh.data());
+  for (std::size_t i = 0U; i < quad_mesh.size() * 7U; ++i) {
+    dst_u32[i] = GpuEndianSwap32(qsrc_u32[i], Endian::k8in32);
+  }
+  gpu.OnResolve(clr);
+  DrawCallInfo qinfo{};
+  qinfo.primitive_type = PrimitiveType::kQuadList;
+  qinfo.index_source = IndexSource::kAutoIndex;
+  qinfo.index_count = 8U;
+  for (std::uint32_t layer = 0U; layer < 4U; ++layer) {
+    gpu.OnDraw(qinfo);
+  }
+  gpu.OnResolve(res);
+  gpu.FlushAndWaitForIdle();
+  for (std::uint32_t y = 8U; y < 24U; ++y) {
+    for (std::uint32_t x = 12U; x < 68U; ++x) {
+      const std::uint32_t r_val = read_tiled_r(x, y);
+      INFO("quad_mesh x=" << x << " y=" << y << " r=" << r_val);
+      CHECK(r_val >= 29U);
+      CHECK(r_val <= 35U);
+    }
+  }
+
+  gpu.Shutdown();
+}
+
+TEST_CASE("Sprint 9 Wave 3: Diablo III 1120x584 2x MSAA zero-escalation Tier-A tracking, "
+          "mid-pass sub-viewport safety, Tier-A<->Tier-B 2x MSAA sync & mixed-endian ZPD",
+          "[gpu][metal4][edram][rov][sprint9]") {
+  if (!RequireLiveMetal4Device()) {
+    SKIP("Live Metal 4.1 device unavailable in sandboxed ctest.");
+  }
+
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+
+  RegisterEdramModeCVar();
+  auto& cvars = xello::base::CVarRegistry::Instance();
+  const auto prev_mode = cvars.Get<std::string>("gpu.edram_mode").value_or("auto");
+  struct ScopedEdramModeRestore {
+    xello::base::CVarRegistry& reg;
+    std::string saved;
+    ~ScopedEdramModeRestore() {
+      if (!reg.Set<std::string>("gpu.edram_mode", saved,
+                                xello::base::CVarSource::kRuntimeOverride)) {
+        std::abort();
+      }
+    }
+  } restore_guard{.reg = cvars, .saved = prev_mode};
+  REQUIRE(
+      cvars.Set<std::string>("gpu.edram_mode", "auto", xello::base::CVarSource::kRuntimeOverride));
+
+  Metal4GraphicsConfig cfg{};
+  cfg.default_width = 1280U;
+  cfg.default_height = 720U;
+  cfg.enable_vblank_thread = false;
+  cfg.start_command_processor_thread = false;
+  cfg.enable_readback_capture = false;
+  cfg.enable_tier_b_rov = true;
+  Metal4GraphicsSystem gpu(cfg);
+  REQUIRE(gpu.Initialize(&mem));
+
+  constexpr std::array<std::uint32_t, 27U> k_xdk_pos_col_vs = {
+      0x30052003U, 0x00001200U, 0xC4000000U, 0x00001005U, 0x00001200U, 0xC2000000U, 0x00001006U,
+      0x10071200U, 0x22000000U, 0x30081000U, 0x00393A88U, 0x00000007U, 0x00080000U, 0x40263688U,
+      0x00000300U, 0xC80F8000U, 0x00000000U, 0xE2000000U, 0xC80F803EU, 0x00000000U, 0xE2010100U,
+      0xC8000000U, 0x00000000U, 0xE2000000U, 0x00000000U, 0x00000000U, 0x00000000U,
+  };
+  constexpr std::array<std::uint32_t, 9U> k_xdk_passthrough_ps = {
+      0x00000000U, 0x1001C400U, 0x22000000U, 0xC80F8000U, 0x00000000U,
+      0xE2000000U, 0x00000000U, 0x00000000U, 0x00000000U,
+  };
+  gpu.OnShaderLoad(ShaderType::kVertex, 0x61000U, k_xdk_pos_col_vs);
+  gpu.OnShaderLoad(ShaderType::kPixel, 0x62000U, k_xdk_passthrough_ps);
+
+  struct V7 {
+    float x, y, z, r, g, b, a;
+  };
+  RegisterFile& regs = gpu.command_processor()->register_file();
+
+  // --- Subtest 1: Exact Diablo III 1120x584 2x MSAA (color_base=0, depth_base=1024,
+  //     vp=(560,-292,560,292), sc=(0,0,8192,8192)) + mid-pass sub-viewport safety ---
+  {
+    regs.Reset();
+    gpu.NotifyEdramFullClear();
+    gpu.edram_manager()->ResetStats();
+
+    // 1A: Diablo III 4x-MSAA -> 2x-MSAA fast-clear kRectangleList draw (`surf=0x08C20230`).
+    constexpr std::uint32_t k_fc_vb = 0x00440000U;
+    const std::array<V7, 3U> fc_verts = {{
+        {0.0F, 0.0F, 1.0F, 0.0F, 0.25F, 0.50F, 1.0F},
+        {560.0F, 0.0F, 1.0F, 0.0F, 0.25F, 0.50F, 1.0F},
+        {0.0F, 584.0F, 1.0F, 0.0F, 0.25F, 0.50F, 1.0F},
+    }};
+    auto* fc_dst = reinterpret_cast<std::uint32_t*>(mem.TranslatePhysical(k_fc_vb));
+    const auto* fc_src = reinterpret_cast<const std::uint32_t*>(fc_verts.data());
+    for (std::size_t i = 0U; i < fc_verts.size() * 7U; ++i) {
+      fc_dst[i] = GpuEndianSwap32(fc_src[i], Endian::k8in32);
+    }
+    regs.Write(Register::kSqFetchConstBase, k_fc_vb | 3U);
+    regs.Write(static_cast<Register>(static_cast<std::uint32_t>(Register::kSqFetchConstBase) + 1U),
+               static_cast<std::uint32_t>(Endian::k8in32) |
+                   (static_cast<std::uint32_t>(fc_verts.size() * 7U) << 2U));
+
+    regs.Write(Register::kRbSurfaceInfo, 0x08C20230U);  // pitch=560, 4x MSAA fast-clear
+    regs.Write(Register::kRbModeControl, static_cast<std::uint32_t>(EdramMode::kColorDepth));
+    regs.Write(Register::kRbColorMask, 0x0000000FU);
+    RbColorInfo ci0{};
+    ci0.set_color_base(0U);
+    ci0.set_color_format(ColorRenderTargetFormat::k_2_10_10_10_FLOAT);
+    regs.Write(Register::kRbColorInfo, ci0.raw);
+    RbDepthInfo di{};
+    di.set_depth_base(1024U);  // 14 * 73 = 1,022 tiles (0..1021) cleanly < 1024!
+    di.set_depth_format(DepthRenderTargetFormat::kD24FS8);
+    regs.Write(Register::kRbDepthInfo, di.raw);
+    RbDepthControl dc{};
+    dc.set_z_enable(true);
+    dc.set_z_write_enable(true);
+    dc.set_z_func(CompareFunction::kAlways);
+    regs.Write(Register::kRbDepthControl, dc.raw);
+    regs.Write(Register::kPaSuScModeCntl, 0U);
+    regs.Write(Register::kPaClVteCntl, 0x00000300U);  // vtx_xy_fmt | vtx_z_fmt (fast-clear)
+    regs.Write(Register::kPaClClipCntl, 0x00080000U);
+    regs.WriteFloat(Register::kPaClVportXScale, 560.0F);
+    regs.WriteFloat(Register::kPaClVportXOffset, 560.0F);
+    regs.WriteFloat(Register::kPaClVportYScale, -292.0F);
+    regs.WriteFloat(Register::kPaClVportYOffset, 292.0F);
+    regs.WriteFloat(Register::kPaClVportZScale, 1.0F);
+    regs.WriteFloat(Register::kPaClVportZOffset, 0.0F);
+    regs.Write(Register::kPaScScreenScissorTl, 0U);
+    regs.Write(Register::kPaScScreenScissorBr, (8192U << 16U) | 8192U);
+    regs.Write(Register::kPaScWindowScissorTl, 0U);
+    regs.Write(Register::kPaScWindowScissorBr, (8192U << 16U) | 8192U);
+
+    DrawCallInfo fc_draw{};
+    fc_draw.primitive_type = PrimitiveType::kRectangleList;
+    fc_draw.index_source = IndexSource::kAutoIndex;
+    fc_draw.index_count = 3U;
+    gpu.OnDraw(fc_draw);
+
+    // 1B: Normal 2x MSAA 3D scene draw (`surf=0x08C10460`, sc=8192x8192, vp=(560,-292,560,292)).
+    constexpr std::uint32_t k_scene_vb = 0x00441000U;
+    const std::array<V7, 3U> scene_tri = {{
+        {-0.5F, 0.5F, 0.5F, 0.75F, 0.50F, 0.25F, 1.0F},
+        {0.5F, 0.5F, 0.5F, 0.75F, 0.50F, 0.25F, 1.0F},
+        {0.0F, -0.5F, 0.5F, 0.75F, 0.50F, 0.25F, 1.0F},
+    }};
+    auto* sc_dst = reinterpret_cast<std::uint32_t*>(mem.TranslatePhysical(k_scene_vb));
+    const auto* sc_src = reinterpret_cast<const std::uint32_t*>(scene_tri.data());
+    for (std::size_t i = 0U; i < scene_tri.size() * 7U; ++i) {
+      sc_dst[i] = GpuEndianSwap32(sc_src[i], Endian::k8in32);
+    }
+    regs.Write(Register::kSqFetchConstBase, k_scene_vb | 3U);
+    regs.Write(static_cast<Register>(static_cast<std::uint32_t>(Register::kSqFetchConstBase) + 1U),
+               static_cast<std::uint32_t>(Endian::k8in32) |
+                   (static_cast<std::uint32_t>(scene_tri.size() * 7U) << 2U));
+
+    regs.Write(Register::kRbSurfaceInfo, 0x08C10460U);  // pitch=1120, 2x MSAA
+    dc.set_z_func(CompareFunction::kLessEqual);
+    regs.Write(Register::kRbDepthControl, dc.raw);
+    regs.Write(Register::kPaClVteCntl, 0x0000043FU);  // Full VTE scale/offset enabled
+
+    DrawCallInfo scene_draw{};
+    scene_draw.primitive_type = PrimitiveType::kTriangleList;
+    scene_draw.index_source = IndexSource::kAutoIndex;
+    scene_draw.index_count = 3U;
+    gpu.OnDraw(scene_draw);
+
+    const auto stats_after_scene = gpu.edram_manager()->Stats();
+    CHECK(stats_after_scene.tier_escalations == 0U);
+    CHECK(stats_after_scene.tier_b_passes == 0U);
+    CHECK(stats_after_scene.tier_a_passes == 1U);
+    CHECK(gpu.edram_manager()->LiveTierASurfaceHeight(0U, false, 1120U, MsaaSamples::k2X) == 584U);
+
+    // 1C: Mid-pass 160x160 top-left portrait sub-viewport must NOT break the active pass or shrink
+    //     the live 1120x584 surface height!
+    regs.WriteFloat(Register::kPaClVportXScale, 80.0F);
+    regs.WriteFloat(Register::kPaClVportXOffset, 80.0F);
+    regs.WriteFloat(Register::kPaClVportYScale, -80.0F);
+    regs.WriteFloat(Register::kPaClVportYOffset, 80.0F);
+    gpu.OnDraw(scene_draw);
+    gpu.FlushAndWaitForIdle();
+
+    const auto stats_after_subvp = gpu.edram_manager()->Stats();
+    CHECK(stats_after_subvp.tier_escalations == 0U);
+    CHECK(stats_after_subvp.tier_b_passes == 0U);
+    CHECK(stats_after_subvp.tier_a_passes == 1U);
+    CHECK(gpu.edram_manager()->LiveTierASurfaceHeight(0U, false, 1120U, MsaaSamples::k2X) == 584U);
+  }
+
+  // --- Subtest 2: Bidirectional Tier-A <-> Tier-B 2x MSAA (7e3 & 8_8_8_8 + D24FS8 + stencil)
+  //     per-sample round-trip integrity ---
+  for (const ColorRenderTargetFormat rt_fmt :
+       {ColorRenderTargetFormat::k_8_8_8_8, ColorRenderTargetFormat::k_2_10_10_10_FLOAT}) {
+    constexpr std::uint32_t k_w = 80U;
+    constexpr std::uint32_t k_h = 64U;
+    regs.Reset();
+    gpu.NotifyEdramFullClear();
+    gpu.edram_manager()->ResetStats();
+    REQUIRE(cvars.Set<std::string>("gpu.edram_mode", "auto",
+                                   xello::base::CVarSource::kRuntimeOverride));
+
+    RbSurfaceInfo si{};
+    si.set_surface_pitch(k_w);
+    si.set_msaa_samples(MsaaSamples::k2X);
+    regs.Write(Register::kRbSurfaceInfo, si.raw);
+    regs.Write(Register::kRbModeControl, static_cast<std::uint32_t>(EdramMode::kColorDepth));
+    regs.Write(Register::kRbColorMask, 0x0000000FU);
+    RbColorInfo ci0{};
+    ci0.set_color_base(0U);
+    ci0.set_color_format(rt_fmt);
+    regs.Write(Register::kRbColorInfo, ci0.raw);
+    regs.Write(Register::kRbBlendControl0, 0U);  // Opaque writes
+    RbDepthInfo di{};
+    di.set_depth_base(64U);
+    di.set_depth_format(DepthRenderTargetFormat::kD24FS8);
+    regs.Write(Register::kRbDepthInfo, di.raw);
+    RbDepthControl dc{};
+    dc.set_stencil_enable(true);
+    dc.set_z_enable(true);
+    dc.set_z_write_enable(true);
+    dc.set_z_func(CompareFunction::kLess);
+    dc.set_stencil_func(CompareFunction::kAlways);
+    dc.set_stencil_fail(StencilOp::kKeep);
+    dc.set_stencil_zpass(StencilOp::kReplace);
+    dc.set_stencil_zfail(StencilOp::kKeep);
+    regs.Write(Register::kRbDepthControl, dc.raw);
+    RbStencilRefMask srm{};
+    srm.set_stencil_ref(0x3CU);
+    srm.set_stencil_mask(0xFFU);
+    srm.set_stencil_write_mask(0xFFU);
+    regs.Write(Register::kRbStencilRefMask, srm.raw);
+    regs.Write(Register::kPaSuScModeCntl, 0U);
+    regs.Write(Register::kPaClVteCntl, 0x0000043FU);
+    regs.Write(Register::kPaClClipCntl, 0x00080000U);
+    regs.WriteFloat(Register::kPaClVportXScale, 40.0F);
+    regs.WriteFloat(Register::kPaClVportXOffset, 40.0F);
+    regs.WriteFloat(Register::kPaClVportYScale, -32.0F);
+    regs.WriteFloat(Register::kPaClVportYOffset, 32.0F);
+    regs.WriteFloat(Register::kPaClVportZScale, 1.0F);
+    regs.WriteFloat(Register::kPaClVportZOffset, 0.0F);
+    regs.Write(Register::kPaScScreenScissorTl, 0U);
+    regs.Write(Register::kPaScScreenScissorBr, (k_h << 16U) | k_w);
+    regs.Write(Register::kPaScWindowScissorTl, 0U);
+    regs.Write(Register::kPaScWindowScissorBr, (k_h << 16U) | k_w);
+
+    ResolveInfo clr{};
+    clr.copy_control.set_copy_command(CopyCommand::kNull);
+    clr.copy_control.set_color_clear_enable(true);
+    clr.copy_control.set_depth_clear_enable(true);
+    clr.clear_color = 0U;
+    clr.depth_clear_value.raw = 0xFFFFFF00U;  // Z=1.0, stencil=0
+    clr.surface_info = si;
+    clr.source_color_info = ci0;
+    clr.source_depth_info = di;
+    clr.window_scissor = ScissorRect{.left = 0U, .top = 0U, .right = k_w, .bottom = k_h};
+    gpu.OnResolve(clr);
+
+    const auto px_x = [](float px) { return (2.0F * px / 80.0F) - 1.0F; };
+    const auto px_y = [](float py) { return 1.0F - (2.0F * py / 64.0F); };
+    // With D3D9 pix_center=0 (+0.5 px offset), D3D9 x=40.0 maps to Metal window x=40.5, splitting
+    // pixel x=40 cleanly between sample 1 (40.25) and sample 0 (40.75)!
+    constexpr std::uint32_t k_sync_vb = 0x00442000U;
+    const std::array<V7, 18U> quads = {{
+        // Quad A [0..5]: D3D9 [8, 40.0] -> Metal [8.5, 40.5], Z=0.50, RED
+        {px_x(8.0F), px_y(4.0F), 0.50F, 1.0F, 0.0F, 0.0F, 1.0F},
+        {px_x(40.0F), px_y(4.0F), 0.50F, 1.0F, 0.0F, 0.0F, 1.0F},
+        {px_x(8.0F), px_y(28.0F), 0.50F, 1.0F, 0.0F, 0.0F, 1.0F},
+        {px_x(40.0F), px_y(4.0F), 0.50F, 1.0F, 0.0F, 0.0F, 1.0F},
+        {px_x(40.0F), px_y(28.0F), 0.50F, 1.0F, 0.0F, 0.0F, 1.0F},
+        {px_x(8.0F), px_y(28.0F), 0.50F, 1.0F, 0.0F, 0.0F, 1.0F},
+        // Quad B [6..11]: D3D9 [40.0, 72] -> Metal [40.5, 72.5], Z=0.25, GREEN
+        {px_x(40.0F), px_y(4.0F), 0.25F, 0.0F, 1.0F, 0.0F, 1.0F},
+        {px_x(72.0F), px_y(4.0F), 0.25F, 0.0F, 1.0F, 0.0F, 1.0F},
+        {px_x(40.0F), px_y(28.0F), 0.25F, 0.0F, 1.0F, 0.0F, 1.0F},
+        {px_x(72.0F), px_y(4.0F), 0.25F, 0.0F, 1.0F, 0.0F, 1.0F},
+        {px_x(72.0F), px_y(28.0F), 0.25F, 0.0F, 1.0F, 0.0F, 1.0F},
+        {px_x(40.0F), px_y(28.0F), 0.25F, 0.0F, 1.0F, 0.0F, 1.0F},
+        // Quad C [12..17]: D3D9 [8, 72] -> Metal [8.5, 72.5], Z=0.40, BLUE (64*24=1536 px *
+        // 2x=3072)
+        {px_x(8.0F), px_y(4.0F), 0.40F, 0.0F, 0.0F, 1.0F, 1.0F},
+        {px_x(72.0F), px_y(4.0F), 0.40F, 0.0F, 0.0F, 1.0F, 1.0F},
+        {px_x(8.0F), px_y(28.0F), 0.40F, 0.0F, 0.0F, 1.0F, 1.0F},
+        {px_x(72.0F), px_y(4.0F), 0.40F, 0.0F, 0.0F, 1.0F, 1.0F},
+        {px_x(72.0F), px_y(28.0F), 0.40F, 0.0F, 0.0F, 1.0F, 1.0F},
+        {px_x(8.0F), px_y(28.0F), 0.40F, 0.0F, 0.0F, 1.0F, 1.0F},
+    }};
+    auto* v_dst = reinterpret_cast<std::uint32_t*>(mem.TranslatePhysical(k_sync_vb));
+    const auto* v_src = reinterpret_cast<const std::uint32_t*>(quads.data());
+    for (std::size_t i = 0U; i < quads.size() * 7U; ++i) {
+      v_dst[i] = GpuEndianSwap32(v_src[i], Endian::k8in32);
+    }
+    regs.Write(Register::kSqFetchConstBase, k_sync_vb | 3U);
+    regs.Write(static_cast<Register>(static_cast<std::uint32_t>(Register::kSqFetchConstBase) + 1U),
+               static_cast<std::uint32_t>(Endian::k8in32) |
+                   (static_cast<std::uint32_t>(quads.size() * 7U) << 2U));
+
+    // Step A: Draw Quad A on Tier-A 2x MSAA!
+    DrawCallInfo d_a{.primitive_type = PrimitiveType::kTriangleList,
+                     .index_source = IndexSource::kAutoIndex,
+                     .index_count = 6U,
+                     .base_vertex = 0};
+    gpu.OnDraw(d_a);
+
+    // Step B: Escalate to Tier-B ROV (`MaterializeTierASurfacesToRov` copies 2x MSAA color+D24FS8+
+    // stencil into 10 MiB raw eDRAM) and draw Quad B!
+    REQUIRE(cvars.Set<std::string>("gpu.edram_mode", "tier_b",
+                                   xello::base::CVarSource::kRuntimeOverride));
+    DrawCallInfo d_b = d_a;
+    d_b.base_vertex = 6;
+    gpu.OnDraw(d_b);
+
+    // Step C: Force back to Tier-A (`UnpackRovToTierASurfaces` unpacks 2x MSAA color+D24FS8+stencil
+    // per-sample via `edram_sync_rov_to_tier_a_*_msaa_fs`!) and draw Quad C with stencil == 0x3C!
+    REQUIRE(cvars.Set<std::string>("gpu.edram_mode", "tier_a",
+                                   xello::base::CVarSource::kRuntimeOverride));
+    dc.set_stencil_func(CompareFunction::kEqual);
+    dc.set_stencil_zpass(StencilOp::kKeep);
+    regs.Write(Register::kRbDepthControl, dc.raw);
+    DrawCallInfo d_c = d_a;
+    d_c.base_vertex = 12;
+    gpu.OnDraw(d_c);
+
+    // Resolve averaged 2x MSAA to guest RAM and verify left=BLUE, right=GREEN, seam(40,16)=50/50!
+    constexpr std::uint32_t k_sync_res = 0x00450000U;
+    std::memset(mem.TranslatePhysical(k_sync_res), 0, 0x8000U);
+    ResolveInfo res{};
+    res.copy_control.set_copy_src_select(0U);
+    res.copy_control.set_copy_sample_select(CopySampleSelect::kAverage2Samples01);
+    res.copy_dest_base_phys = k_sync_res;
+    res.copy_dest_pitch.set_copy_dest_pitch(k_w);
+    res.copy_dest_pitch.set_copy_dest_height(k_h);
+    res.copy_dest_info.set_copy_dest_format(ColorFormat::k_8_8_8_8);
+    res.copy_dest_info.set_copy_dest_endian(Endian::kNone);
+    res.surface_info = si;
+    res.source_color_info = ci0;
+    res.window_scissor = ScissorRect{.left = 0U, .top = 0U, .right = k_w, .bottom = k_h};
+    gpu.OnResolve(res);
+    gpu.FlushAndWaitForIdle();
+
+    const auto ed_stats = gpu.edram_manager()->Stats();
+    CHECK(ed_stats.tier_a_to_b_materializations >= 1U);
+    CHECK(ed_stats.tier_b_to_a_unpacks >= 1U);
+
+    const auto* out_u32 = reinterpret_cast<const std::uint32_t*>(mem.TranslatePhysical(k_sync_res));
+    const auto read_rgba = [&](std::uint32_t x, std::uint32_t y) -> std::uint32_t {
+      const std::uint32_t off = TiledOffset2D(x, y, xello::base::AlignUp(k_w, 32U), 4U);
+      return out_u32[off >> 2U];
+    };
+    const std::uint32_t left_px = read_rgba(20U, 16U);
+    const std::uint32_t right_px = read_rgba(60U, 16U);
+    const std::uint32_t seam_px = read_rgba(40U, 16U);
+    const std::uint32_t outside_px = read_rgba(2U, 16U);  // stencil == 0 -> Quad C rejected!
+    INFO("fmt=" << static_cast<int>(rt_fmt) << " left=0x" << std::hex << left_px << " right=0x"
+                << right_px << " seam=0x" << seam_px << " outside=0x" << outside_px);
+    // Left (20, 16): BLUE (R=0, G=0, B=255)
+    CHECK((left_px & 0xFFU) <= 2U);
+    CHECK(((left_px >> 8U) & 0xFFU) <= 2U);
+    CHECK(((left_px >> 16U) & 0xFFU) >= 250U);
+    // Right (60, 16): GREEN preserved from Tier-B ROV Z=0.25 rejecting Tier-A Z=0.40!
+    CHECK((right_px & 0xFFU) <= 2U);
+    CHECK(((right_px >> 8U) & 0xFFU) >= 250U);
+    CHECK(((right_px >> 16U) & 0xFFU) <= 2U);
+    // Seam (40, 16): 1 sample GREEN + 1 sample BLUE -> (0, ~128, ~128)!
+    CHECK((seam_px & 0xFFU) <= 2U);
+    CHECK(((seam_px >> 8U) & 0xFFU) >= 120U);
+    CHECK(((seam_px >> 8U) & 0xFFU) <= 135U);
+    CHECK(((seam_px >> 16U) & 0xFFU) >= 120U);
+    CHECK(((seam_px >> 16U) & 0xFFU) <= 135U);
+    // Outside (2, 16): stencil was 0x00 != 0x3C -> untouched black!
+    CHECK((outside_px & 0x00FFFFFFU) == 0U);
+  }
+
+  // --- Subtest 3: Live Metal 4.1 64-byte mixed-endian ZPD (Gears of War 2 / Viva Pinata) ---
+  {
+    REQUIRE(cvars.Set<std::string>("gpu.edram_mode", "tier_b",
+                                   xello::base::CVarSource::kRuntimeOverride));
+    constexpr std::uint32_t k_q_va = 0xA0460000U;
+    constexpr std::uint32_t k_q_phys = 0x00460000U;
+    for (std::uint32_t i = 0U; i < 16U; ++i) {
+      mem.Write<std::uint32_t>(k_q_va + (i * 4U), 0xCAFE0000U | i);
+    }
+    mem.Write<std::uint32_t>(k_q_va + 0x10U, pm4_zpd_sentinel);  // BE 0xFFFFFEED
+    mem.Write<std::uint32_t>(k_q_va + 0x14U, pm4_zpd_sentinel);  // BE 0xFFFFFEED
+
+    RbDepthControl dc{};
+    dc.set_z_enable(true);
+    dc.set_z_write_enable(true);
+    dc.set_z_func(CompareFunction::kAlways);
+    regs.Write(Register::kRbDepthControl, dc.raw);
+    regs.Write(Register::kRbSampleCountCtl, 1U);
+
+    gpu.OnEventWriteZpd(0x15U, k_q_phys + 0x20U);  // START block (+0x20..+0x3F)
+    DrawCallInfo q_draw{
+        .primitive_type = PrimitiveType::kTriangleList,
+        .index_source = IndexSource::kAutoIndex,
+        .index_count = 6U,
+        .base_vertex = 12};  // Quad C [8..72] x [4..28] = 64*24 = 1536 px * 2x = 3072
+    gpu.OnDraw(q_draw);
+    gpu.OnEventWriteZpd(0x15U, k_q_phys + 0x00U);  // END block (+0x00..+0x1F)
+    regs.Write(Register::kRbSampleCountCtl, 0U);
+
+    const std::uint32_t r10_be = mem.Read<std::uint32_t>(k_q_va + 0x10U);
+    const std::uint32_t r9_be = mem.Read<std::uint32_t>(k_q_va + 0x14U);
+    CHECK_FALSE((r10_be == pm4_zpd_sentinel && r9_be == pm4_zpd_sentinel));
+    CHECK(mem.Read<std::uint32_t>(k_q_va + 0x00U) == 0U);
+    const std::uint32_t end_a = std::byteswap(r10_be);
+    const std::uint32_t end_b = std::byteswap(r9_be);
+    const std::uint32_t start_a = std::byteswap(mem.Read<std::uint32_t>(k_q_va + 0x30U));
+    const std::uint32_t start_b = std::byteswap(mem.Read<std::uint32_t>(k_q_va + 0x34U));
+    const std::uint32_t passed_samples = (end_a + end_b) - (start_a + start_b);
+    CHECK(passed_samples == 3072U);
+  }
+
+  gpu.Shutdown();
 }
 
 }  // namespace xello::gpu::metal4

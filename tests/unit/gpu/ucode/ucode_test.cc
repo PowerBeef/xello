@@ -3247,7 +3247,8 @@ TEST_CASE("Phase 7: Tessellation domain-evaluation mode & Tier-B ROV fragment mo
         rov.msl_source.find("device uint* edram_rov_buffer [[buffer(5), raster_order_group(0)]]") !=
         std::string::npos);
     CHECK(rov.msl_source.find("XELLO_ROV_OM_HELPER_DEFINED") != std::string::npos);
-    CHECK(rov.msl_source.find("xenos_rov_edram_om_commit(") != std::string::npos);
+    CHECK(rov.msl_source.find("edram_rov_buffer[cw] = packed.x;") != std::string::npos);
+    CHECK(rov.msl_source.find("inline uint xenos_rov_edram_om_commit(") == std::string::npos);
     CHECK(rov.msl_source.find("out.color_written_mask |= 1u;") != std::string::npos);
     CHECK(rov.msl_source.find("out.color_written_mask |= 8u;") != std::string::npos);
     CHECK(rov.msl_source.find("out.writes_depth = true;") != std::string::npos);
@@ -5963,17 +5964,17 @@ TEST_CASE(
     CHECK(pos_alpha < pos_epilogue_flush);
 
     // 2. Tier-B ROV pixel shader with memexport ([S6-GPU-04]): memexport commits AFTER
-    //    xenos_rov_edram_om_commit() and ONLY when rov_passed_samples > 0u (never on depth/stencil
-    //    rejected fragments!).
+    //    inline [[raster_order_group(0)]] eDRAM OM commit and ONLY when rov_passed_samples > 0u
+    //    (never on depth/stencil rejected fragments!).
     EmitOptions rov_opts{};
     rov_opts.rov_edram_mode = true;
     const CompiledShader tier_b = CompileUcodeToMsl4(dwords, ShaderType::kPixel, rov_opts);
     REQUIRE(tier_b.ok);
-    const std::size_t rov_om_call = tier_b.msl_source.find("xenos_rov_edram_om_commit(");
+    const std::size_t rov_om_write = tier_b.msl_source.find("edram_rov_buffer[cw] = packed.x;");
     const std::size_t rov_memexp_call = tier_b.msl_source.rfind("xenos_ps_memexport_commit_all(");
-    REQUIRE(rov_om_call != std::string::npos);
+    REQUIRE(rov_om_write != std::string::npos);
     REQUIRE(rov_memexp_call != std::string::npos);
-    CHECK(rov_om_call < rov_memexp_call);
+    CHECK(rov_om_write < rov_memexp_call);
     CHECK(tier_b.msl_source.find("if (rov_passed_samples != 0u) {") != std::string::npos);
     CHECK(tier_b.msl_source.find("if (!memexport_killed) {") != std::string::npos);
   }
@@ -6411,13 +6412,14 @@ TEST_CASE(
     REQUIRE(commit_pos != std::string::npos);
     const std::string stage_body = ps_rov.msl_source.substr(stage_pos, commit_pos - stage_pos);
     CHECK(stage_body.find("xenos_memexport_flush(") == std::string::npos);
-    // [S6-GPU-04]: ROV OM returns exact passed sample count, updates [[buffer(6)]] atomic
-    // occlusion counter, and preserves zfail_op != KEEP stencil writes without early discard.
-    CHECK(ps_rov.msl_source.find("inline uint xenos_rov_edram_om_commit(") != std::string::npos);
+    // [S6-GPU-04]: Inline ROV OM tracks exact passed sample count directly on the entry point's
+    // [[raster_order_group(0)]] buffer, updates [[buffer(6)]] atomic occlusion counter, and
+    // preserves zfail_op != KEEP stencil writes without early discard.
+    CHECK(ps_rov.msl_source.find("inline uint xenos_rov_edram_om_commit(") == std::string::npos);
     CHECK(ps_rov.msl_source.find("device atomic_uint* rov_occlusion_counter [[buffer(6)]]") !=
           std::string::npos);
-    CHECK(ps_rov.msl_source.find("uint rov_passed_samples = xenos_rov_edram_om_commit(") !=
-          std::string::npos);
+    CHECK(ps_rov.msl_source.find("uint rov_passed_samples = 0u;") != std::string::npos);
+    CHECK(ps_rov.msl_source.find("edram_rov_buffer[cw] = packed.x;") != std::string::npos);
     CHECK(ps_rov.msl_source.find("} else if (!rov_wrote_ds_on_fail) {") != std::string::npos);
   }
 
@@ -6951,6 +6953,65 @@ TEST_CASE(
                              "m.set_index(4u, 3u);\n          m.set_index(5u, 1u);") !=
           std::string::npos);
   }
+}
+
+TEST_CASE("Sprint 9 GPU fixes: 7e3 full-precision src blend & inline ROV interlock provenance",
+          "[gpu][ucode][sprint9]") {
+  // 1. Raw retail Diablo III translucent 2x MSAA lantern halo PS (hash=ccfc522ac4aef66d, 42 words)
+  //    & sky clouds PS (hash=a0310c501e131e1b, 30 words): verify inline ROV compilation keeps EVERY
+  //    edram_rov_buffer load/store directly inside fragment void xenos_ps_rov_main with zero
+  //    unattributed pointer pass-through stripping [[raster_order_group(0)]].
+  constexpr std::array<std::uint32_t, 42U> k_d3_lantern_ps = {
+      0x00504002U, 0x00001200U, 0xC4000000U, 0x00006006U, 0x100C1200U, 0x22000000U, 0xC8060201U,
+      0x00BCB100U, 0x2100FF00U, 0xC8060201U, 0x00BCBCC1U, 0xAB830001U, 0x10183001U, 0x1F1FF688U,
+      0x00004000U, 0x64080021U, 0x1F1FFFF8U, 0x00004000U, 0xC8020200U, 0x04B1C600U, 0x2001FF00U,
+      0xC8010200U, 0x02B16C00U, 0xE0000000U, 0xC8078000U, 0x00C0C000U, 0xE1030300U, 0x4C140202U,
+      0x001B1B6CU, 0xE1030200U, 0xC8020202U, 0x036C6C6CU, 0xAB020101U, 0xAA100202U, 0x00000041U,
+      0xE20202FFU, 0xC8088000U, 0x00C66C00U, 0xE1020200U, 0x4E4A0000U, 0x25211DFCU, 0x75927AC0U,
+  };
+  constexpr std::array<std::uint32_t, 30U> k_d3_clouds_ps = {
+      0x00153002U, 0x00001200U, 0xC4000000U, 0x00004005U, 0x00002200U, 0x00000000U,
+      0x10181021U, 0x1F1FFFFBU, 0x00004000U, 0x10281041U, 0x1F1FF447U, 0x00004000U,
+      0x10080001U, 0x1F1FFFFBU, 0x00004000U, 0xC8010303U, 0x006C1B00U, 0xE1000300U,
+      0xC80E0303U, 0x0201FC00U, 0xA0010000U, 0xC8078000U, 0x00156CC0U, 0xCB030400U,
+      0xC9088000U, 0x006C6C6CU, 0xD10301FFU, 0x4E4A0000U, 0x57493B19U, 0x5ADBF0C0U,
+  };
+
+  for (const auto& shader_span : {std::span<const std::uint32_t>(k_d3_lantern_ps),
+                                  std::span<const std::uint32_t>(k_d3_clouds_ps)}) {
+    EmitOptions rov_opts{};
+    rov_opts.rov_edram_mode = true;
+    const CompiledShader rov = CompileUcodeToMsl4(shader_span, ShaderType::kPixel, rov_opts);
+    REQUIRE(rov.ok);
+    const std::size_t entry_pos = rov.msl_source.find("fragment void xenos_ps_rov_main(");
+    REQUIRE(entry_pos != std::string::npos);
+    const std::string entry_body = rov.msl_source.substr(entry_pos);
+    CHECK(entry_body.find("device uint* edram_rov_buffer [[buffer(5), raster_order_group(0)]]") !=
+          std::string::npos);
+    CHECK(entry_body.find("edram_rov_buffer[dw]") != std::string::npos);
+    CHECK(entry_body.find("edram_rov_buffer[cw]") != std::string::npos);
+    CHECK(entry_body.find("edram_rov_buffer[cw] = packed.x;") != std::string::npos);
+    CHECK(rov.msl_source.find("xenos_rov_edram_om_commit(") == std::string::npos);
+    CHECK(rov.msl_source.find("xenos_rov_read_color(") == std::string::npos);
+    CHECK(rov.msl_source.find("xenos_rov_write_color(") == std::string::npos);
+  }
+
+  // 2. Tier-A 7e3 programmable blending preserves full-precision shader output (including src.a for
+  //    SrcAlpha/OneMinusSrcAlpha particle blending) entering xenos_programmable_blend(); only
+  //    dst_color0 and the post-blend result are quantized to 7e3 + 2-bit alpha!
+  EmitOptions blend_opts{};
+  blend_opts.edram_blend_mode = EdramBlendMode::k7e3ClampQuantize;
+  blend_opts.edram_blend_rt_mask = 0x1U;
+  blend_opts.enable_programmable_blend_read = true;
+  const CompiledShader blend_ps =
+      CompileUcodeToMsl4(k_d3_clouds_ps, ShaderType::kPixel, blend_opts);
+  REQUIRE(blend_ps.ok);
+  CHECK(blend_ps.msl_source.find("out.color0 = xenos_quantize_7e3(xenos_programmable_blend("
+                                 "out.color0, float4(0.0f), xenos_quantize_7e3(dst_color0), "
+                                 "sys.edram_format_flags, sys.blend_constant));") !=
+        std::string::npos);
+  CHECK(blend_ps.msl_source.find("xenos_programmable_blend(xenos_quantize_7e3(out.color0)") ==
+        std::string::npos);
 }
 
 }  // namespace xello::gpu::ucode

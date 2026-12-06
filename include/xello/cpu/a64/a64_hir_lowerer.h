@@ -16,9 +16,9 @@
 #include <array>
 #include <bit>
 #include <cassert>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -87,6 +87,25 @@ struct A64EmitOutput {
   std::span<const std::uint32_t> words{};
 };
 
+// Per-phase wall-clock breakdown captured on every EmitModuleCore invocation (~200 ns overhead).
+struct A64EmitTimings {
+  double analyze_scan_ms = 0.0;
+  double compute_fpcr_plan_ms = 0.0;
+  double reset_and_labels_ms = 0.0;
+  double emit_blocks_ms = 0.0;
+  double compute_live_across_ms = 0.0;
+  double emit_cold_stubs_ms = 0.0;
+  double ready_ms = 0.0;
+  double total_ms = 0.0;
+  std::uint32_t retry_count = 0U;
+  std::uint32_t compute_live_across_calls = 0U;
+  std::size_t block_count = 0U;
+  std::size_t hir_instr_count = 0U;
+  std::size_t value_count = 0U;
+  std::size_t cold_stubs_emitted = 0U;
+  std::size_t emitted_words = 0U;
+};
+
 // Lazy ARM64 host FPCR mode tracked across basic blocks (BUG-05):
 //   - kScalar:  host FPCR matches PPCContext::fpscr (IEEE unless FPSCR.NI=1, DN=1, RMode=fpscr)
 //   - kVmx:     host FPCR matches PPCContext::vscr (RMode=RN, DN=1, FZ [+ AH|FIZ if AFP] if NJ=1)
@@ -102,12 +121,29 @@ enum class FpcrMode : std::uint8_t {
 // loops whose outside entry edges pre-switch to FpcrMode::kVmx once so loop bodies execute zero
 // serializing MRS/MSR FPCR instructions.
 struct ModuleFpcrPlan {
+  // Dense O(1) ordinal-indexed entry modes (populated when block ordinals are dense 0..N-1).
+  std::vector<FpcrMode> block_entry_modes_dense;
+  // Fallback pointer-keyed entry modes (only populated when block ordinals are non-dense).
   std::unordered_map<const hir::HIRBlock*, FpcrMode> block_entry_mode;
   bool pre_switch_function_entry_to_vmx = false;
   std::unordered_set<const hir::HIRInstr*> pre_switch_uncond_branches_to_vmx;
   std::unordered_set<const hir::HIRBlock*> pre_switch_fallthrough_blocks_to_vmx;
   std::unordered_set<const hir::HIRInstr*> redirect_cond_branches_to_vmx_stub;
   std::vector<const hir::HIRBlock*> vmx_stub_headers;
+
+  [[nodiscard]] FpcrMode EntryModeFor(const hir::HIRBlock* block) const noexcept {
+    if (block == nullptr) {
+      return FpcrMode::kUnknown;
+    }
+    if (!block_entry_modes_dense.empty()) {
+      if (block->ordinal < block_entry_modes_dense.size()) {
+        return block_entry_modes_dense[block->ordinal];
+      }
+      return FpcrMode::kUnknown;
+    }
+    const auto it = block_entry_mode.find(block);
+    return (it != block_entry_mode.end()) ? it->second : FpcrMode::kUnknown;
+  }
 };
 
 // Canonical runtime symbol IDs materialized by RelocPolicy::EmitLoadHelperAddr.
@@ -167,12 +203,16 @@ class A64LowererBase {
 
   explicit A64LowererBase(const A64CpuFeatures& features = A64CpuFeatures::DetectHost(),
                           std::size_t initial_buffer_bytes = default_buffer_bytes);
-  ~A64LowererBase() = default;
+  ~A64LowererBase();
 
   A64LowererBase(const A64LowererBase&) = delete;
   A64LowererBase& operator=(const A64LowererBase&) = delete;
 
   [[nodiscard]] const A64CpuFeatures& Features() const noexcept { return features_; }
+  [[nodiscard]] const A64EmitTimings& LastEmitTimings() const noexcept {
+    return last_emit_timings_;
+  }
+  void SetDetailedTimingsEnabled(bool enabled) noexcept { collect_detailed_timings_ = enabled; }
   [[nodiscard]] Xbyak_aarch64::CodeGenerator& Asm() noexcept { return *cg_; }
   [[nodiscard]] const Xbyak_aarch64::CodeGenerator& Asm() const noexcept { return *cg_; }
 
@@ -228,21 +268,21 @@ class A64LowererBase {
 
   [[nodiscard]] static bool OpcodeNeedsHelperSave(hir::Opcode opcode) noexcept;
 
-  // Returns true iff `value` is a valid ARM64 N:immr:imms logical bitmask immediate for
-  // `reg_bits` (32 or 64) so AND/ORR/EOR immediate forms never throw in xbyak_aarch64.
-  [[nodiscard]] static constexpr bool IsArm64BitmaskImm(std::uint64_t value,
-                                                        std::uint32_t reg_bits) noexcept {
+  // Encodes a valid ARM64 N:immr:imms logical bitmask immediate in O(1) with ZERO heap
+  // allocations (bypasses xbyak_aarch64's checkPtn std::vector heap churn in LogicalImm / MvImm).
+  [[nodiscard]] static constexpr std::optional<std::uint32_t> EncodeArm64BitmaskImm(
+      std::uint64_t value, std::uint32_t reg_bits) noexcept {
     if (reg_bits != 32U && reg_bits != 64U) {
-      return false;
+      return std::nullopt;
     }
     if (reg_bits == 32U) {
       value &= 0xFFFFFFFFULL;
       if (value == 0ULL || value == 0xFFFFFFFFULL) {
-        return false;
+        return std::nullopt;
       }
       value |= (value << 32U);
     } else if (value == 0ULL || value == ~0ULL) {
-      return false;
+      return std::nullopt;
     }
     std::uint32_t size = 64U;
     for (const std::uint32_t cand : {2U, 4U, 8U, 16U, 32U}) {
@@ -253,8 +293,23 @@ class A64LowererBase {
     }
     const std::uint64_t elem_mask = (size == 64U) ? ~0ULL : ((1ULL << size) - 1ULL);
     const std::uint64_t elem = value & elem_mask;
-    const std::uint64_t rot = ((elem >> 1U) | ((elem & 1ULL) << (size - 1U))) & elem_mask;
-    return std::popcount(elem ^ rot) == 2;
+    const std::uint64_t rol1 = ((elem << 1U) | (elem >> (size - 1U))) & elem_mask;
+    if (std::popcount(elem ^ rol1) != 2) {
+      return std::nullopt;
+    }
+    const auto start_bit = static_cast<std::uint32_t>(std::countr_zero(elem & ~rol1));
+    const auto ones_count = static_cast<std::uint32_t>(std::popcount(elem));
+    const std::uint32_t immr = (start_bit == 0U) ? 0U : (size - start_bit);
+    const std::uint32_t n = (size == 64U) ? 1U : 0U;
+    const std::uint32_t imms = ((~(size * 2U - 1U)) & 0x3FU) | (ones_count - 1U);
+    return (n << 12U) | (immr << 6U) | imms;
+  }
+
+  // Returns true iff `value` is a valid ARM64 N:immr:imms logical bitmask immediate for
+  // `reg_bits` (32 or 64) so AND/ORR/EOR immediate forms never throw in xbyak_aarch64.
+  [[nodiscard]] static constexpr bool IsArm64BitmaskImm(std::uint64_t value,
+                                                        std::uint32_t reg_bits) noexcept {
+    return EncodeArm64BitmaskImm(value, reg_bits).has_value();
   }
 
   // ---- Immediate-range-guarded ARM64 ALU & load/store helpers (NEVER touch x18!) ----
@@ -279,6 +334,8 @@ class A64LowererBase {
                       std::uint64_t imm);
   void EmitEorImmSafe(const Xbyak_aarch64::WReg& dst, const Xbyak_aarch64::WReg& src,
                       std::uint32_t imm);
+  void EmitTstImmSafe(const Xbyak_aarch64::XReg& src, std::uint64_t imm);
+  void EmitTstImmSafe(const Xbyak_aarch64::WReg& src, std::uint32_t imm);
 
   void EmitLdrOffsetSafe(const Xbyak_aarch64::WReg& dst, const Xbyak_aarch64::XReg& base,
                          std::int64_t offset, std::uint32_t byte_width = 4U);
@@ -395,17 +452,59 @@ class A64LowererBase {
   void EmitPushLiveRegs(const LiveSaveState& state);
   void EmitPopLiveRegs(const LiveSaveState& state);
 
-  [[nodiscard]] Xbyak_aarch64::Label& NewColdLabel();
-  void EmitCondBranch(Xbyak_aarch64::Cond cond, Xbyak_aarch64::Label& target);
-  void EmitCbzBranch(const Xbyak_aarch64::XReg& reg, Xbyak_aarch64::Label& target);
+  // Zero-allocation O(1) label & branch patcher bypassing xbyak_aarch64's LabelManager
+  // (avoids per-branch std::function/unordered_multimap heap allocations AND libc++
+  // std::unordered_multimap O(K^2) duplicate-key chains on high fan-in blocks/epilogues).
+  using FastLabelId = std::uint32_t;
+  static constexpr FastLabelId k_invalid_fast_label = 0xFFFFFFFFU;
+
+  enum class FastBranchKind : std::uint8_t {
+    kB = 0U,      // B #imm26 (±128 MiB)
+    kBCond = 1U,  // B.<cond> #imm19 (±1 MiB)
+    kCbz = 2U,    // CBZ/CBNZ #imm19 (±1 MiB)
+    kTbz = 3U,    // TBZ/TBNZ #imm14 (±32 KiB)
+  };
+
+  struct PendingFastBranch {
+    std::uint32_t branch_word = 0U;
+    std::uint32_t base_encoding = 0U;
+    std::uint32_t next_patch = k_invalid_fast_label;
+    FastBranchKind kind = FastBranchKind::kB;
+  };
+
+  void ResetFastLabels(std::size_t prealloc_labels, std::size_t reserve_labels,
+                       std::size_t reserve_branches);
+  [[nodiscard]] FastLabelId AllocFastLabel();
+  void BindFastLabel(FastLabelId label);
+  [[nodiscard]] bool HasUnboundFastBranches() const noexcept {
+    return unresolved_fast_branch_count_ != 0U;
+  }
+
+  [[nodiscard]] static std::uint32_t EncodeFastBranchWord(std::uint32_t base_encoding,
+                                                          FastBranchKind kind,
+                                                          std::int64_t diff_words);
+
+  void EmitFastB(FastLabelId target);
+  void EmitFastBCond(Xbyak_aarch64::Cond cond, FastLabelId target);
+  void EmitFastCbz(const Xbyak_aarch64::XReg& reg, FastLabelId target);
+  void EmitFastCbnz(const Xbyak_aarch64::XReg& reg, FastLabelId target);
+  void EmitFastCbz(const Xbyak_aarch64::WReg& reg, FastLabelId target);
+  void EmitFastCbnz(const Xbyak_aarch64::WReg& reg, FastLabelId target);
+  void EmitFastTbz(const Xbyak_aarch64::XReg& reg, std::uint32_t bit, FastLabelId target);
+  void EmitFastTbnz(const Xbyak_aarch64::XReg& reg, std::uint32_t bit, FastLabelId target);
+  void EmitFastTbz(const Xbyak_aarch64::WReg& reg, std::uint32_t bit, FastLabelId target);
+  void EmitFastTbnz(const Xbyak_aarch64::WReg& reg, std::uint32_t bit, FastLabelId target);
+
+  void EmitCondBranch(Xbyak_aarch64::Cond cond, FastLabelId target);
+  void EmitCbzBranch(const Xbyak_aarch64::XReg& reg, FastLabelId target);
 
   [[nodiscard]] bool HasFlagConsumer(const hir::HIRValue* val,
                                      hir::Opcode consumer_op) const noexcept;
   void StoreFlagSlot(const hir::HIRValue* producer, const Xbyak_aarch64::WReg& flag_reg);
   void LoadFlagSlot(const hir::HIRValue* producer, const Xbyak_aarch64::WReg& dst_reg);
 
-  [[nodiscard]] Xbyak_aarch64::Label& LabelForBlock(const hir::HIRBlock* block);
-  [[nodiscard]] Xbyak_aarch64::Label& EpilogueLabel() noexcept { return epilogue_label_; }
+  [[nodiscard]] FastLabelId FastLabelForBlock(const hir::HIRBlock* block) const;
+  [[nodiscard]] FastLabelId EpilogueLabel() const noexcept { return epilogue_fast_label_; }
   [[nodiscard]] Xbyak_aarch64::Label& LocalUnwindLabel(std::uint32_t return_pc) {
     return local_unwind_labels_[return_pc];
   }
@@ -465,17 +564,33 @@ class A64LowererBase {
   void EnsureFpcrMode(FpcrMode required);
   void OnContextStoreFpcrCheck(std::int64_t offset) noexcept;
   [[nodiscard]] bool ShouldPreSwitchBranchToVmx(const hir::HIRInstr* branch_instr) const noexcept {
-    return fpcr_plan_.pre_switch_uncond_branches_to_vmx.contains(branch_instr);
+    return !fpcr_plan_.pre_switch_uncond_branches_to_vmx.empty() &&
+           fpcr_plan_.pre_switch_uncond_branches_to_vmx.contains(branch_instr);
   }
-  [[nodiscard]] Xbyak_aarch64::Label& TargetLabelForCondBranch(const hir::HIRInstr* branch_instr,
-                                                               const hir::HIRBlock* dst_block);
+  [[nodiscard]] FastLabelId TargetLabelForCondBranch(const hir::HIRInstr* branch_instr,
+                                                     const hir::HIRBlock* dst_block) const;
 
  protected:
+  // Compact live-interval entry for O(K log N) ComputeLiveAcross queries (caller-saved regs only).
+  struct LiveRangeEntry {
+    std::uint32_t live_start = 0U;
+    std::uint32_t live_end = 0U;
+    const hir::HIRValue* val = nullptr;
+    std::uint8_t reg_index = 0U;
+    std::uint8_t kind = 0U;  // 0 = caller-saved GPR (<16), 1 = scalar FP Vec, 2 = Vec128
+  };
+
+  static constexpr std::size_t k_live_chunk_size = 32U;
+  static constexpr std::size_t k_live_linear_threshold = 64U;
+
   void ResetScratchBuffer(std::size_t min_bytes);
+  void BuildLiveRangeIndex();
+  void EmitFastBranch(std::uint32_t base_encoding, FastBranchKind kind, FastLabelId target);
 
   A64CpuFeatures features_{};
 
-  std::vector<std::uint32_t> code_buffer_;
+  std::unique_ptr<std::uint32_t[]> code_buffer_;
+  std::size_t code_buffer_words_ = 0U;
   std::unique_ptr<Xbyak_aarch64::CodeGenerator> cg_;
 
   // Per-function compilation state (reset on every EmitModuleCore call).
@@ -505,18 +620,32 @@ class A64LowererBase {
   std::int32_t helper_vec_arg_offset_ = 16;
   std::int32_t helper_save_base_offset_ = 16;
 
-  std::vector<const hir::HIRValue*> all_values_;
+  std::size_t total_value_count_ = 0U;
+  std::vector<LiveRangeEntry> live_ranges_;
+  std::vector<std::uint32_t> live_chunk_min_start_;
+  std::vector<std::uint32_t> live_tree_max_end_;
+  std::uint32_t live_tree_base_ = 0U;
+  bool live_index_built_ = false;
+
   std::unordered_map<const hir::HIRValue*, std::int32_t> flag_slots_;
-  std::unordered_map<const hir::HIRBlock*, Xbyak_aarch64::Label> block_labels_;
-  std::unordered_map<const hir::HIRBlock*, Xbyak_aarch64::Label> vmx_entry_stub_labels_;
+  bool block_ordinals_dense_ = false;
+  std::uint32_t module_block_count_ = 0U;
+  std::vector<std::uint32_t> fast_label_word_offsets_;
+  std::vector<std::uint32_t> fast_label_patch_heads_;
+  std::vector<PendingFastBranch> pending_fast_branches_;
+  std::size_t unresolved_fast_branch_count_ = 0U;
+  std::unordered_map<const hir::HIRBlock*, FastLabelId> block_fast_labels_;
+  std::unordered_map<const hir::HIRBlock*, FastLabelId> vmx_entry_stub_fast_labels_;
   std::vector<std::uint32_t> local_unwind_pcs_;
   std::unordered_map<std::uint32_t, Xbyak_aarch64::Label> local_unwind_labels_;
-  std::deque<Xbyak_aarch64::Label> cold_labels_;
   ModuleFpcrPlan fpcr_plan_{};
-  Xbyak_aarch64::Label epilogue_label_{};
+  FastLabelId epilogue_fast_label_ = k_invalid_fast_label;
   const hir::HIRBlock* current_block_ = nullptr;
   bool module_has_vmx_fp_ = false;
+  bool dtor_emit_error_ = false;
   FpcrMode fpcr_mode_ = FpcrMode::kScalar;
+  bool collect_detailed_timings_ = false;
+  A64EmitTimings last_emit_timings_{};
 };
 
 // ============================================================================
@@ -940,44 +1069,108 @@ class A64HirInstructionLowerer : public A64LowererBase {
   // ---- Live-register calculation across calls and C++ helpers (CPU-OPT-8) ----
   [[nodiscard]] LiveSaveState ComputeLiveAcross(const hir::HIRInstr* instr,
                                                 bool is_cpp_helper = true) noexcept {
+    std::chrono::steady_clock::time_point t_live_start{};
+    if (collect_detailed_timings_) {
+      t_live_start = std::chrono::steady_clock::now();
+    }
     LiveSaveState state{};
     if (instr == nullptr) {
       return state;
     }
+    ++last_emit_timings_.compute_live_across_calls;
     if (is_cpp_helper) {
       policy_.OnCppHelperCall();
     }
     const std::uint32_t ord = instr->ordinal;
-    for (const hir::HIRValue* val : all_values_) {
-      if (val == nullptr || val == instr->dest || !val->assigned_reg.IsAllocated()) {
-        continue;
+    const hir::HIRValue* const instr_dest = instr->dest;
+
+    auto accumulate = [&](const LiveRangeEntry& entry) noexcept {
+      if (entry.val == instr_dest) {
+        return;
       }
-      if (val->live_start < ord && val->live_end > ord) {
-        if (val->assigned_reg.reg_class == hir::RegClass::kGpr) {
-          if (val->assigned_reg.reg_index < 16U) {
-            state.gpr_mask |= (1U << val->assigned_reg.reg_index);
+      if (entry.kind == 0U) {
+        state.gpr_mask |= (1U << entry.reg_index);
+      } else if (entry.kind == 1U) {
+        if (is_cpp_helper && entry.reg_index >= 8U && entry.reg_index <= 15U) {
+          policy_.OnD8D15SaveElided();
+          return;
+        }
+        state.vec64_mask |= (1U << entry.reg_index);
+      } else {
+        state.vec128_mask |= (1U << entry.reg_index);
+      }
+    };
+
+    if (!live_index_built_) {
+      for (const LiveRangeEntry& entry : live_ranges_) {
+        if (entry.live_start < ord && entry.live_end > ord) {
+          accumulate(entry);
+        }
+      }
+    } else if (live_tree_base_ > 0U && live_tree_max_end_[1U] > ord) {
+      // Find the rightmost chunk whose minimum live_start is strictly < ord.
+      const auto chunk_it = std::ranges::lower_bound(live_chunk_min_start_, ord);
+      const auto max_chunk_excl =
+          static_cast<std::size_t>(chunk_it - live_chunk_min_start_.begin());
+      if (max_chunk_excl > 0U) {
+        const auto max_chunk = static_cast<std::uint32_t>(max_chunk_excl - 1U);
+        const std::size_t boundary_begin = static_cast<std::size_t>(max_chunk) * k_live_chunk_size;
+        const std::size_t boundary_end =
+            std::min(boundary_begin + k_live_chunk_size, live_ranges_.size());
+        std::size_t hi = boundary_begin;
+        while (hi < boundary_end && live_ranges_[hi].live_start < ord) {
+          ++hi;
+        }
+
+        struct TreeFrame {
+          std::uint32_t node = 0U;
+          std::uint32_t lo = 0U;
+          std::uint32_t hi_chunk = 0U;
+        };
+        std::array<TreeFrame, 64U> stack{};
+        std::size_t sp = 0U;
+        stack[sp++] = TreeFrame{.node = 1U, .lo = 0U, .hi_chunk = live_tree_base_ - 1U};
+
+        while (sp > 0U) {
+          const TreeFrame frame = stack[--sp];
+          if (frame.lo > max_chunk || live_tree_max_end_[frame.node] <= ord) {
+            continue;
           }
-        } else if (val->assigned_reg.reg_class == hir::RegClass::kVec) {
-          const std::uint32_t r = val->assigned_reg.reg_index;
-          const bool is_scalar_fp = hir::IsFloatType(val->type);
-          if (is_scalar_fp) {
-            if (is_cpp_helper && r >= 8U && r <= 15U) {
-              policy_.OnD8D15SaveElided();
-              continue;
+          if (frame.lo == frame.hi_chunk) {
+            const std::size_t begin = static_cast<std::size_t>(frame.lo) * k_live_chunk_size;
+            const std::size_t end = std::min(begin + k_live_chunk_size, hi);
+            for (std::size_t i = begin; i < end; ++i) {
+              if (live_ranges_[i].live_end > ord) {
+                accumulate(live_ranges_[i]);
+              }
             }
-            state.vec64_mask |= (1U << r);
           } else {
-            state.vec128_mask |= (1U << r);
+            const std::uint32_t mid = frame.lo + ((frame.hi_chunk - frame.lo) >> 1U);
+            const std::uint32_t right_node = (frame.node << 1U) | 1U;
+            const std::uint32_t left_node = frame.node << 1U;
+            if (mid + 1U <= max_chunk && live_tree_max_end_[right_node] > ord) {
+              stack[sp++] =
+                  TreeFrame{.node = right_node, .lo = mid + 1U, .hi_chunk = frame.hi_chunk};
+            }
+            if (live_tree_max_end_[left_node] > ord) {
+              stack[sp++] = TreeFrame{.node = left_node, .lo = frame.lo, .hi_chunk = mid};
+            }
           }
         }
       }
     }
+
     if constexpr (RelocPolicy::supports_promoted_context) {
       if (is_cpp_helper) {
         policy_.AddPromotedLiveAcross(state);
       }
     }
     state.vec64_mask &= ~state.vec128_mask;
+    if (collect_detailed_timings_) {
+      const auto t_live_end = std::chrono::steady_clock::now();
+      last_emit_timings_.compute_live_across_ms +=
+          std::chrono::duration<double, std::milli>(t_live_end - t_live_start).count();
+    }
     return state;
   }
 
@@ -1017,12 +1210,18 @@ class A64HirInstructionLowerer : public A64LowererBase {
 
   [[nodiscard]] const hir::HIRInstr* FindFusedExtractBit(
       const hir::HIRInstr* branch_instr) const noexcept {
+    if (fused_.branch_to_extract_bit.empty()) {
+      return nullptr;
+    }
     const auto it = fused_.branch_to_extract_bit.find(branch_instr);
     return (it != fused_.branch_to_extract_bit.end()) ? it->second : nullptr;
   }
 
   [[nodiscard]] const hir::HIRInstr* FindFusedCompare(
       const hir::HIRInstr* branch_instr) const noexcept {
+    if (fused_.branch_to_compare.empty()) {
+      return nullptr;
+    }
     const auto it = fused_.branch_to_compare.find(branch_instr);
     return (it != fused_.branch_to_compare.end()) ? it->second : nullptr;
   }
@@ -1084,6 +1283,7 @@ class A64HirInstructionLowerer : public A64LowererBase {
   }
 
   void AnalyzeFrame(const hir::HIRModule& module) {
+    const auto t_analyze_start = std::chrono::steady_clock::now();
     promoted_avoid_gpr_mask_ = policy_.ExtraUsedGprMask();
     promoted_avoid_vec_mask_ = policy_.ExtraUsedVecMask();
     used_gpr_mask_ = (module.UsedGprMask() | promoted_avoid_gpr_mask_) & 0x1F00FFFFU;
@@ -1091,23 +1291,29 @@ class A64HirInstructionLowerer : public A64LowererBase {
     callee_save_gpr_mask_ = used_gpr_mask_ & 0x1F000000U;  // x24..x28
     spill_slot_count_ = module.SpillSlotCount();
 
-    all_values_.clear();
+    total_value_count_ = 0U;
+    live_ranges_.clear();
+    live_index_built_ = false;
+    live_tree_base_ = 0U;
     flag_slots_.clear();
     fused_.Clear();
-    block_labels_.clear();
-    vmx_entry_stub_labels_.clear();
     local_unwind_pcs_.clear();
-    local_unwind_labels_.clear();
     fpcr_plan_ = ModuleFpcrPlan{};
     needs_helper_save_area_ = false;
     module_has_vmx_fp_ = false;
     fpcr_mode_ = FpcrMode::kScalar;
+    block_ordinals_dense_ = true;
+    module_block_count_ = 0U;
 
     std::uint32_t flag_slot_count = 0U;
     const bool enable_cmp_fusion = policy_.EnableCompareBranchFusion();
+    std::unordered_set<std::uint32_t> seen_unwind_pcs;
 
     for (const hir::HIRBlock* b = module.EntryBlock(); b != nullptr; b = b->next) {
-      block_labels_.try_emplace(b);
+      if (b->ordinal != module_block_count_) {
+        block_ordinals_dense_ = false;
+      }
+      ++module_block_count_;
       for (const hir::HIRInstr* instr = b->instr_head; instr != nullptr; instr = instr->next) {
         if (InstrUsesVmxFpcrSync(instr)) {
           module_has_vmx_fp_ = true;
@@ -1116,11 +1322,34 @@ class A64HirInstructionLowerer : public A64LowererBase {
           needs_helper_save_area_ = true;
         }
         if (instr->dest != nullptr && !instr->dest->IsConstant()) {
-          all_values_.push_back(instr->dest);
+          ++total_value_count_;
+          const hir::HIRValue* val = instr->dest;
+          if (val->assigned_reg.IsAllocated() && val->live_end > val->live_start &&
+              (val->live_end - val->live_start) >= 2U) {
+            if (val->assigned_reg.reg_class == hir::RegClass::kGpr) {
+              if (val->assigned_reg.reg_index < 16U) {
+                live_ranges_.push_back(LiveRangeEntry{
+                    .live_start = val->live_start,
+                    .live_end = val->live_end,
+                    .val = val,
+                    .reg_index = val->assigned_reg.reg_index,
+                    .kind = 0U,
+                });
+              }
+            } else if (val->assigned_reg.reg_class == hir::RegClass::kVec) {
+              live_ranges_.push_back(LiveRangeEntry{
+                  .live_start = val->live_start,
+                  .live_end = val->live_end,
+                  .val = val,
+                  .reg_index = val->assigned_reg.reg_index,
+                  .kind = hir::IsFloatType(val->type) ? std::uint8_t{1U} : std::uint8_t{2U},
+              });
+            }
+          }
         }
         if (instr->opcode == hir::Opcode::kLocalUnwindTarget) {
           const auto ret_pc = static_cast<std::uint32_t>(instr->src1.offset);
-          if (local_unwind_labels_.try_emplace(ret_pc).second) {
+          if (seen_unwind_pcs.insert(ret_pc).second) {
             local_unwind_pcs_.push_back(ret_pc);
           }
         }
@@ -1208,12 +1437,23 @@ class A64HirInstructionLowerer : public A64LowererBase {
     frame_size_ =
         static_cast<std::int32_t>(base::AlignUp(static_cast<std::size_t>(cursor), std::size_t{16}));
 
+    BuildLiveRangeIndex();
+
+    const auto t_fpcr_start = std::chrono::steady_clock::now();
+    last_emit_timings_.analyze_scan_ms =
+        std::chrono::duration<double, std::milli>(t_fpcr_start - t_analyze_start).count();
     if (module_has_vmx_fp_) {
       fpcr_plan_ = ComputeModuleFpcrPlan(module);
     }
+    const auto t_fpcr_end = std::chrono::steady_clock::now();
+    last_emit_timings_.compute_fpcr_plan_ms =
+        std::chrono::duration<double, std::milli>(t_fpcr_end - t_fpcr_start).count();
   }
 
   [[nodiscard]] LowerResult EmitModuleCore(const hir::HIRModule& module) {
+    using Clock = std::chrono::steady_clock;
+    const auto t_total_start = Clock::now();
+    last_emit_timings_ = A64EmitTimings{};
     LowerResult result{};
     if (module.EntryBlock() == nullptr) {
       result.error = "HIRModule has no entry block";
@@ -1225,14 +1465,18 @@ class A64HirInstructionLowerer : public A64LowererBase {
     constexpr std::size_t long_branch_threshold_bytes = 512ULL * 1024ULL;
     constexpr std::size_t long_tbz_branch_threshold_bytes = 24ULL * 1024ULL;
 
-    const std::size_t raw_est_bytes = (module.InstructionCount() + 32U) * 128U;
+    const std::size_t hir_instr_count = module.InstructionCount();
+    const std::size_t raw_est_bytes = (hir_instr_count + 32U) * 128U;
     std::size_t est_bytes = std::min<std::size_t>(
-        max_scratch_bytes, std::max<std::size_t>(min_scratch_bytes, raw_est_bytes));
+        max_scratch_bytes, std::max<std::size_t>(min_scratch_bytes, (hir_instr_count + 32U) * 48U));
     use_long_branches_ = raw_est_bytes >= long_branch_threshold_bytes;
     use_long_tbz_branches_ =
         use_long_branches_ || (raw_est_bytes >= long_tbz_branch_threshold_bytes);
 
     AnalyzeFrame(module);
+    last_emit_timings_.block_count = module_block_count_;
+    last_emit_timings_.hir_instr_count = hir_instr_count;
+    last_emit_timings_.value_count = total_value_count_;
     LowererFusedState base_fused;
     if constexpr (RelocPolicy::supports_jump_tables) {
       base_fused = fused_;
@@ -1240,11 +1484,14 @@ class A64HirInstructionLowerer : public A64LowererBase {
 
     for (;;) {
       try {
+        const auto t_reset_start = Clock::now();
+        // ResetScratchBuffer calls cg_->reset(), detaching any xbyak Labels (e.g. local unwinds)
+        // in O(1) before clearing containers.
         ResetScratchBuffer(est_bytes);
 
-        block_labels_.clear();
-        vmx_entry_stub_labels_.clear();
-        cold_labels_.clear();
+        block_fast_labels_.clear();
+        vmx_entry_stub_fast_labels_.clear();
+        local_unwind_labels_.clear();
         deferred_cold_stubs_.clear();
         ever_touched_vec_mask_ = used_vec_mask_;
 
@@ -1254,19 +1501,45 @@ class A64HirInstructionLowerer : public A64LowererBase {
         }
         policy_.OnResetEmission();
 
-        for (const hir::HIRBlock* b = module.EntryBlock(); b != nullptr; b = b->next) {
-          block_labels_.try_emplace(b);
+        const std::size_t reserve_labels = static_cast<std::size_t>(module_block_count_) +
+                                           fpcr_plan_.vmx_stub_headers.size() + 64U;
+        ResetFastLabels(block_ordinals_dense_ ? module_block_count_ : 0U, reserve_labels,
+                        static_cast<std::size_t>(module_block_count_) * 2U + 64U);
+        if (!block_ordinals_dense_) {
+          block_fast_labels_.reserve(module_block_count_);
+          for (const hir::HIRBlock* b = module.EntryBlock(); b != nullptr; b = b->next) {
+            block_fast_labels_.emplace(b, AllocFastLabel());
+          }
         }
-        for (const hir::HIRBlock* hdr : fpcr_plan_.vmx_stub_headers) {
-          vmx_entry_stub_labels_.try_emplace(hdr);
+        if (!fpcr_plan_.vmx_stub_headers.empty()) {
+          vmx_entry_stub_fast_labels_.reserve(fpcr_plan_.vmx_stub_headers.size());
+          for (const hir::HIRBlock* hdr : fpcr_plan_.vmx_stub_headers) {
+            vmx_entry_stub_fast_labels_.emplace(hdr, AllocFastLabel());
+          }
         }
-        epilogue_label_ = Xbyak_aarch64::Label{};
+        if (!local_unwind_pcs_.empty()) {
+          local_unwind_labels_.reserve(local_unwind_pcs_.size());
+          for (const std::uint32_t ret_pc : local_unwind_pcs_) {
+            local_unwind_labels_.try_emplace(ret_pc);
+          }
+        }
+        epilogue_fast_label_ = AllocFastLabel();
+        dtor_emit_error_ = false;
         fpcr_mode_ = FpcrMode::kScalar;
+
+        const auto t_blocks_start = Clock::now();
+        last_emit_timings_.reset_and_labels_ms +=
+            std::chrono::duration<double, std::milli>(t_blocks_start - t_reset_start).count();
 
         EmitPrologueFrame(RelocPolicy::use_load_stack_probe);
         if constexpr (RelocPolicy::supports_promoted_context) {
           policy_.EmitLoadAllPromoted(*this);
         }
+
+        const bool has_elided = !fused_.elided_instrs.empty();
+        const bool has_fused_cmp = !fused_.fused_compare_instrs.empty();
+        const bool has_fallthrough_vmx =
+            module_has_vmx_fp_ && !fpcr_plan_.pre_switch_fallthrough_blocks_to_vmx.empty();
 
         for (const hir::HIRBlock* block = module.EntryBlock(); block != nullptr;
              block = block->next) {
@@ -1282,21 +1555,19 @@ class A64HirInstructionLowerer : public A64LowererBase {
             if (block == module.EntryBlock() && fpcr_plan_.pre_switch_function_entry_to_vmx) {
               EnsureFpcrMode(FpcrMode::kVmx);
             }
-            const auto mode_it = fpcr_plan_.block_entry_mode.find(block);
-            fpcr_mode_ = (mode_it != fpcr_plan_.block_entry_mode.end()) ? mode_it->second
-                                                                        : FpcrMode::kUnknown;
+            fpcr_mode_ = fpcr_plan_.EntryModeFor(block);
           }
 
           policy_.PrepareBlock(*this, block, fused_);
-          cg_->L(block_labels_[block]);
+          BindFastLabel(FastLabelForBlock(block));
           if (policy_.BlockNeedsBtiJc(block, module)) {
             EmitBtiJc();
           }
 
           for (const hir::HIRInstr* instr = block->instr_head; instr != nullptr;
                instr = instr->next) {
-            if (fused_.elided_instrs.contains(instr) ||
-                fused_.fused_compare_instrs.contains(instr)) {
+            if ((has_elided && fused_.elided_instrs.contains(instr)) ||
+                (has_fused_cmp && fused_.fused_compare_instrs.contains(instr))) {
               continue;
             }
             if (!EmitInstr(instr)) {
@@ -1307,7 +1578,7 @@ class A64HirInstructionLowerer : public A64LowererBase {
               return result;
             }
           }
-          if (module_has_vmx_fp_ &&
+          if (has_fallthrough_vmx &&
               fpcr_plan_.pre_switch_fallthrough_blocks_to_vmx.contains(block)) {
             EnsureFpcrMode(FpcrMode::kVmx);
           }
@@ -1316,7 +1587,11 @@ class A64HirInstructionLowerer : public A64LowererBase {
         current_block_ = nullptr;
         policy_.ClearBlockAliases();
 
-        cg_->L(epilogue_label_);
+        const auto t_stubs_start = Clock::now();
+        last_emit_timings_.emit_blocks_ms +=
+            std::chrono::duration<double, std::milli>(t_stubs_start - t_blocks_start).count();
+
+        BindFastLabel(epilogue_fast_label_);
         if constexpr (RelocPolicy::supports_promoted_context) {
           policy_.EmitFlushModifiedPromoted(*this);
         }
@@ -1324,9 +1599,9 @@ class A64HirInstructionLowerer : public A64LowererBase {
         cg_->ret();
 
         for (const hir::HIRBlock* hdr : fpcr_plan_.vmx_stub_headers) {
-          cg_->L(vmx_entry_stub_labels_[hdr]);
+          BindFastLabel(vmx_entry_stub_fast_labels_.at(hdr));
           EmitSyncVmxFpcr();
-          cg_->b(block_labels_[hdr]);
+          EmitFastB(FastLabelForBlock(hdr));
         }
 
         // CPU-OPT-6: Emit deferred cold slow-path stubs strictly AFTER Epilogue.
@@ -1341,33 +1616,54 @@ class A64HirInstructionLowerer : public A64LowererBase {
         current_instr_avoid_vec_mask_ = 0U;
 
         if constexpr (RelocPolicy::supports_jump_tables) {
-          policy_.EmitPostStubPools(*this, block_labels_);
+          policy_.EmitPostStubPools(*this);
         }
 
+        const auto t_ready_start = Clock::now();
+        last_emit_timings_.emit_cold_stubs_ms +=
+            std::chrono::duration<double, std::milli>(t_ready_start - t_stubs_start).count();
+
+        if (dtor_emit_error_) {
+          throw Xbyak_aarch64::Error(Xbyak_aarch64::ERR_CODE_IS_TOO_BIG);
+        }
+        if (HasUnboundFastBranches()) {
+          throw Xbyak_aarch64::Error(Xbyak_aarch64::ERR_LABEL_IS_NOT_FOUND);
+        }
         cg_->ready();
+
+        const auto t_ready_end = Clock::now();
+        last_emit_timings_.ready_ms +=
+            std::chrono::duration<double, std::milli>(t_ready_end - t_ready_start).count();
+        last_emit_timings_.total_ms =
+            std::chrono::duration<double, std::milli>(t_ready_end - t_total_start).count();
+        last_emit_timings_.cold_stubs_emitted = emitted_cold_stubs;
 
         assert((cg_->getSize() % sizeof(std::uint32_t)) == 0U);
         const auto* words = reinterpret_cast<const std::uint32_t*>(cg_->getCode());
         result.ok = true;
         result.words = std::span{words, cg_->getSize() / sizeof(std::uint32_t)};
         result.cold_stubs_emitted = emitted_cold_stubs;
+        last_emit_timings_.emitted_words = result.words.size();
         return result;
       } catch (const Xbyak_aarch64::Error& err) {
         current_block_ = nullptr;
         policy_.ClearBlockAliases();
         const int code = static_cast<int>(err);
-        const std::size_t current_cap = code_buffer_.size() * sizeof(std::uint32_t);
+        const std::size_t current_cap = code_buffer_words_ * sizeof(std::uint32_t);
         if (code == Xbyak_aarch64::ERR_CODE_IS_TOO_BIG && current_cap < max_scratch_bytes) {
+          ++last_emit_timings_.retry_count;
           est_bytes =
               std::min<std::size_t>(std::max(est_bytes, current_cap) * 2U, max_scratch_bytes);
           continue;
         }
         if (code == Xbyak_aarch64::ERR_LABEL_IS_TOO_FAR) {
           if (!use_long_tbz_branches_) {
+            ++last_emit_timings_.retry_count;
             use_long_tbz_branches_ = true;
             continue;
           }
           if (!use_long_branches_) {
+            ++last_emit_timings_.retry_count;
             use_long_branches_ = true;
             continue;
           }

@@ -717,6 +717,12 @@ void XamShowDirtyDiscErrorUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   ExecuteSystemUiDialog(ks, ctx, req, /*overlapped_ptr=*/0U);
 }
 
+// Ordinal 0x02EC (748): BOOL XamIsUIActive()
+void XamIsUIActive_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const XamState* xam = FindXamState(ks);
+  ReturnBool(ctx, xam != nullptr && xam->IsSystemUiActive());
+}
+
 // ============================================================================
 // Overlapped Result, Memory, ExecutionId, Locale/Language, Loader & Tasks
 // ============================================================================
@@ -797,6 +803,14 @@ void XMsgInProcessCall_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   } else if (app_id == x_app_id_xam) {
     if (message == xam_msg_enable_inactivity_processing) {
       // XEnableScreenSaver / inactivity processing toggle: arg1 -> uint32_t enable_flag.
+      ReturnHResult(ctx, x_error_success);
+      return;
+    }
+    if (message == detail::xam_msg_content_aggregate_enumerate) {
+      ReturnHResult(ctx, detail::HandleContentAggregateEnumerateMessage(ks, arg1));
+      return;
+    }
+    if (message == detail::xam_msg_content_aggregate_close) {
       ReturnHResult(ctx, x_error_success);
       return;
     }
@@ -1720,6 +1734,14 @@ bool XamState::HasPendingUiOverlapped(std::uint32_t overlapped_guest_ptr) const 
                              });
 }
 
+bool XamState::IsSystemUiActive() const noexcept {
+  if (!async_ui_hub_) {
+    return false;
+  }
+  std::scoped_lock lock(async_ui_hub_->mutex);
+  return !async_ui_hub_->shut_down && !async_ui_hub_->pending.empty();
+}
+
 void XamState::NotifyOverlappedCompleted() noexcept {
   if (!async_ui_hub_) {
     return;
@@ -1827,7 +1849,7 @@ void CompleteOverlapped(KernelState& ks, std::uint32_t overlapped_guest_ptr, std
     xam->NotifyOverlappedCompleted();
   }
 
-  const std::uint32_t completion_routine = ov.completion_routine.Value();
+  const std::uint32_t completion_routine = ov.completion_routine.Value() & ~1U;
   const std::uint32_t completion_context = ov.completion_context.Value();
   if (completion_routine != 0U && ks.a64_backend() != nullptr) {
     ObjectRef<XThread> target_thread;
@@ -1969,6 +1991,7 @@ std::size_t RegisterXamMiscExports(KernelState& ks) {
                              &XamShowDirtyDiscErrorUI_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x02DCU, "XamShowMessageBoxUIEx",
                              &XamShowMessageBoxUIEx_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x02ECU, "XamIsUIActive", &XamIsUIActive_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x030CU, "XamVoiceCreate", &XamVoiceCreate_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x030DU, "XamVoiceHeadsetPresent",
                              &XamVoiceHeadsetPresent_Shim);
@@ -1991,7 +2014,12 @@ std::size_t RegisterXamMiscExports(KernelState& ks) {
                              &XamVoiceIsActiveProcess_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x04A9U, "XamGetLocale", &XamGetLocale_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x05D7U, "XGetLocale", &XGetLocale_Shim);
-  return 59U;
+  detail::RegisterHleOrdinal(ks, lib, 0x09C4U, "XamBackgroundDownloadSetMode",
+                             [](KernelState& state, cpu::ppc::PPCContext& ctx) {
+                               GetXamState(state).set_background_download_mode(ArgU32(ctx, 0U));
+                               ReturnU32(ctx, x_error_success);
+                             });
+  return 61U;
 }
 
 std::size_t RegisterXamExports(KernelState& ks, const XamConfig& config) {

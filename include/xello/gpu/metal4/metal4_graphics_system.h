@@ -49,6 +49,20 @@ struct RgbVFetchFormatInfo {
 [[nodiscard]] RgbVFetchFormatInfo InspectRgbVFetchFormat(
     const ucode::RgbVFetchBinding& binding) noexcept;
 
+// Remapping mode for Xbox 360 XDK D3DDevice::Clear 4x-MSAA half-pitch screen-space kRectangleList
+// draws onto their underlying 1x MSAA (80x16 px/tile) or 2x MSAA (80x8 px/tile) render targets.
+enum class FastClearRemapMode : std::uint8_t {
+  kNone = 0U,
+  kTo1x = 1U,  // 4x MSAA (W/2) x (H/2) rect clearing 1x MSAA W x H -> remap to 1x (2x X, 2x Y)
+  kTo2x = 2U,  // 4x MSAA (W/2) x H     rect clearing 2x MSAA W x H -> remap to 2x (2x X, 1x Y)
+};
+
+[[nodiscard]] FastClearRemapMode DetectXenos4xMsaaFastClear(
+    const DrawCallInfo& info, const RegisterFile& regs, std::uint32_t rt_width,
+    std::uint32_t rt_height, const xello::memory::Memory* memory = nullptr,
+    const EdramTileTracker* tile_tracker = nullptr, std::uint32_t vfetch0_stride_dwords = 0U,
+    std::uint32_t vfetch0_offset_dwords = 0U) noexcept;
+
 // P0-6: 3-Mode Zero-Copy Apple Silicon UMA GPU-to-CPU readback policy (`gpu.readback_mode`).
 enum class ReadbackMode : std::uint8_t {
   kAuto = 0U,  // Resolve per-TitleID profile (defaults to kFast zero-stall UMA resolve)
@@ -223,6 +237,7 @@ class Metal4GraphicsSystem final : public xello::gpu::IGraphicsSystem,
   void OnEventWrite(std::uint32_t event_type) override;
   void OnVizQuery(const VizQueryInfo& info) override;
   void OnEventWriteZpd(std::uint32_t event_type, std::uint32_t guest_addr) override;
+  [[nodiscard]] bool HandlesEventWriteZpd() const noexcept override;
   void OnSwap(std::uint32_t frontbuffer_ptr, std::uint32_t width, std::uint32_t height) override;
   void OnSwapSurface(const SwapSurfaceInfo& info) override;
   void OnFlushPendingWork() override;

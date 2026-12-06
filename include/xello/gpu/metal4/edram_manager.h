@@ -286,6 +286,12 @@ class EdramManager {
                                                 MsaaSamples msaa_samples,
                                                 bool force_tier_a = false) const noexcept;
 
+  // Returns the live uncleared height (in pixels) of an existing Tier-A eDRAM surface at
+  // `edram_base` matching `(is_depth, pitch_pixels, msaa_samples)`, or 0 if none is resident.
+  [[nodiscard]] std::uint32_t LiveTierASurfaceHeight(std::uint32_t edram_base, bool is_depth,
+                                                     std::uint32_t pitch_pixels,
+                                                     MsaaSamples msaa_samples) const noexcept;
+
   // Direct ownership tracker & residency footprint accessors.
   [[nodiscard]] EdramTileTracker& tile_tracker() noexcept;
   [[nodiscard]] const EdramTileTracker& tile_tracker() const noexcept;

@@ -762,20 +762,28 @@ max_rss_mib = 2048.0
 
   CHECK(s.steps[1].action == PlaytestAction::kPress);
   CHECK(s.steps[1].user_index == 1U);
-  const std::uint16_t expected_combo =
-      xello::hid::xinput_button_a | xello::hid::xinput_button_b | xello::hid::xinput_button_x |
-      xello::hid::xinput_button_y | xello::hid::xinput_button_start |
-      xello::hid::xinput_button_back | xello::hid::xinput_button_guide;
+  const auto expected_combo =
+      static_cast<std::uint16_t>(static_cast<std::uint32_t>(xello::hid::xinput_button_a) |
+                                 static_cast<std::uint32_t>(xello::hid::xinput_button_b) |
+                                 static_cast<std::uint32_t>(xello::hid::xinput_button_x) |
+                                 static_cast<std::uint32_t>(xello::hid::xinput_button_y) |
+                                 static_cast<std::uint32_t>(xello::hid::xinput_button_start) |
+                                 static_cast<std::uint32_t>(xello::hid::xinput_button_back) |
+                                 static_cast<std::uint32_t>(xello::hid::xinput_button_guide));
   CHECK(s.steps[1].button_mask == expected_combo);
   CHECK(s.steps[1].duration_ms == 120U);
   CHECK(s.steps[1].release_after_ms == 80U);
 
   CHECK(s.steps[2].action == PlaytestAction::kHold);
-  const std::uint16_t expected_dpad_bumpers =
-      xello::hid::xinput_button_dpad_up | xello::hid::xinput_button_dpad_down |
-      xello::hid::xinput_button_dpad_left | xello::hid::xinput_button_dpad_right |
-      xello::hid::xinput_button_left_shoulder | xello::hid::xinput_button_right_shoulder |
-      xello::hid::xinput_button_left_thumb | xello::hid::xinput_button_right_thumb;
+  const auto expected_dpad_bumpers = static_cast<std::uint16_t>(
+      static_cast<std::uint32_t>(xello::hid::xinput_button_dpad_up) |
+      static_cast<std::uint32_t>(xello::hid::xinput_button_dpad_down) |
+      static_cast<std::uint32_t>(xello::hid::xinput_button_dpad_left) |
+      static_cast<std::uint32_t>(xello::hid::xinput_button_dpad_right) |
+      static_cast<std::uint32_t>(xello::hid::xinput_button_left_shoulder) |
+      static_cast<std::uint32_t>(xello::hid::xinput_button_right_shoulder) |
+      static_cast<std::uint32_t>(xello::hid::xinput_button_left_thumb) |
+      static_cast<std::uint32_t>(xello::hid::xinput_button_right_thumb));
   CHECK(s.steps[2].button_mask == expected_dpad_bumpers);
   CHECK(s.steps[2].duration_frames == 2U);
 
@@ -783,10 +791,10 @@ max_rss_mib = 2048.0
   CHECK(s.steps[3].button_mask == 0U);
 
   CHECK(s.steps[4].action == PlaytestAction::kAnalog);
-  CHECK(NormalizedStickToInt16(*s.steps[4].lx) == -32767);
-  CHECK(NormalizedStickToInt16(*s.steps[4].rx) == 32767);
-  CHECK(NormalizedTriggerToUint8(*s.steps[4].lt) == 128U);
-  CHECK(NormalizedTriggerToUint8(*s.steps[4].rt) == 255U);
+  CHECK(NormalizedStickToInt16(s.steps[4].lx.value_or(0.0F)) == -32767);
+  CHECK(NormalizedStickToInt16(s.steps[4].rx.value_or(0.0F)) == 32767);
+  CHECK(NormalizedTriggerToUint8(s.steps[4].lt.value_or(0.0F)) == 128U);
+  CHECK(NormalizedTriggerToUint8(s.steps[4].rt.value_or(0.0F)) == 255U);
   CHECK(s.steps[4].ramp_ms == 60U);
   CHECK(s.steps[4].hold_analog);
 
@@ -859,6 +867,10 @@ TEST_CASE("PlaytestScript rejects malformed scripts and loads built-in templates
       PlaytestScript::LoadFromFile(template_dir / "multi_disc_swap_probe.playtest.toml");
   REQUIRE(t7.ok);
   CHECK(t7.script->steps.size() >= 8U);
+
+  const auto t8 = PlaytestScript::LoadFromFile(template_dir / "deep_gameplay_push.playtest.toml");
+  REQUIRE(t8.ok);
+  CHECK(t8.script->steps.size() >= 30U);
 }
 
 // ============================================================================
@@ -1991,9 +2003,12 @@ TEST_CASE("PlaytestHarness automated A/B Tier-A bisect, Metal 4 guardrail & SoC 
   REQUIRE(ab_rep.boot.ok);
   CHECK(ab_rep.passed);
   REQUIRE(ab_rep.ab_tier_comparison.has_value());
-  CHECK(ab_rep.ab_tier_comparison->enabled);
-  CHECK(ab_rep.ab_tier_comparison->all_frames_match);
-  CHECK(ab_rep.ab_tier_comparison->suspected_locus == "consistent");
+  if (ab_rep.ab_tier_comparison.has_value()) {
+    const auto& ab_cmp = *ab_rep.ab_tier_comparison;
+    CHECK(ab_cmp.enabled);
+    CHECK(ab_cmp.all_frames_match);
+    CHECK(ab_cmp.suspected_locus == "consistent");
+  }
   CHECK(fs::is_regular_file(scratch_root / "e2e_ab" / "auto" / "playtest_report.json"));
   CHECK(fs::is_regular_file(scratch_root / "e2e_ab" / "tier_a" / "playtest_report.json"));
   CHECK(fs::is_regular_file(scratch_root / "e2e_ab" / "playtest_report.json"));
@@ -2222,6 +2237,7 @@ TEST_CASE("HwGoldenVerifier passes all 7 clean-room hardware ROM suites and dete
         const std::string cmd = "\"" + cli_bin.string() +
                                 "\" --headless --verify-golden --fixtures-dir \"" +
                                 fixtures_dir.string() + "\" --json";
+        // NOLINTNEXTLINE(bugprone-command-processor) -- self-invoking xello-cli binary in test
         FILE* pipe = ::popen(cmd.c_str(), "r");
         REQUIRE(pipe != nullptr);
         std::string cli_out;
@@ -3420,14 +3436,53 @@ namespace {
   };
   const std::array<TriWedge, 3U> tris = {{
       // Giant stretched wedge 1 shooting from top-left across bottom-right
-      {0.05, 0.02, 0.96, 0.28, 0.58, 0.96, 225.0, 75.0, 45.0, 180.0, 145.0, 60.0, 95.0, 55.0,
-       190.0},
+      {.x0 = 0.05,
+       .y0 = 0.02,
+       .x1 = 0.96,
+       .y1 = 0.28,
+       .x2 = 0.58,
+       .y2 = 0.96,
+       .r0 = 225.0,
+       .g0 = 75.0,
+       .b0 = 45.0,
+       .r1 = 180.0,
+       .g1 = 145.0,
+       .b1 = 60.0,
+       .r2 = 95.0,
+       .g2 = 55.0,
+       .b2 = 190.0},
       // Giant stretched wedge 2 slicing from bottom-left across upper-middle
-      {0.02, 0.92, 0.48, 0.06, 0.88, 0.78, 40.0, 185.0, 215.0, 85.0, 220.0, 130.0, 35.0, 95.0,
-       185.0},
+      {.x0 = 0.02,
+       .y0 = 0.92,
+       .x1 = 0.48,
+       .y1 = 0.06,
+       .x2 = 0.88,
+       .y2 = 0.78,
+       .r0 = 40.0,
+       .g0 = 185.0,
+       .b0 = 215.0,
+       .r1 = 85.0,
+       .g1 = 220.0,
+       .b1 = 130.0,
+       .r2 = 35.0,
+       .g2 = 95.0,
+       .b2 = 185.0},
       // Overlapping folded wedge 3 across center-right
-      {0.28, 0.18, 0.98, 0.62, 0.34, 0.88, 210.0, 195.0, 65.0, 155.0, 90.0, 50.0, 70.0, 140.0,
-       95.0},
+      {.x0 = 0.28,
+       .y0 = 0.18,
+       .x1 = 0.98,
+       .y1 = 0.62,
+       .x2 = 0.34,
+       .y2 = 0.88,
+       .r0 = 210.0,
+       .g0 = 195.0,
+       .b0 = 65.0,
+       .r1 = 155.0,
+       .g1 = 90.0,
+       .b1 = 50.0,
+       .r2 = 70.0,
+       .g2 = 140.0,
+       .b2 = 95.0},
   }};
 
   for (std::uint32_t y = 0U; y < h; ++y) {
@@ -3582,24 +3637,24 @@ detect_geometry_explosion = true
   const PlaytestStep& c = parsed.script->steps[0];
   CHECK(c.settle_non_black_swaps == 15U);
   REQUIRE(c.settle_min_non_black_ratio.has_value());
-  CHECK(*c.settle_min_non_black_ratio == Catch::Approx(0.02));
+  CHECK(c.settle_min_non_black_ratio.value_or(-1.0) == Catch::Approx(0.02));
   CHECK(c.forbid_geometry_explosion == true);
   REQUIRE(c.max_geometry_explosion_span_ratio.has_value());
-  CHECK(*c.max_geometry_explosion_span_ratio == Catch::Approx(0.55));
+  CHECK(c.max_geometry_explosion_span_ratio.value_or(-1.0) == Catch::Approx(0.55));
   REQUIRE(c.rois.size() == 2U);
   CHECK(c.rois[0].name == "press_start_bar");
   CHECK(c.rois[0].x0 == Catch::Approx(0.25));
   CHECK(c.rois[0].y0 == Catch::Approx(0.75));
   CHECK(c.rois[0].x1 == Catch::Approx(0.75));
   CHECK(c.rois[0].y1 == Catch::Approx(0.88));
-  CHECK(*c.rois[0].min_non_black_ratio == Catch::Approx(0.08));
-  CHECK(*c.rois[0].max_non_black_ratio == Catch::Approx(0.90));
-  CHECK(*c.rois[0].min_edge_energy == Catch::Approx(0.015));
-  CHECK(*c.rois[0].max_edge_energy == Catch::Approx(0.65));
-  CHECK(*c.rois[0].max_dominant_color_ratio == Catch::Approx(0.92));
-  CHECK(*c.rois[0].min_unique_colors_5bit == 4U);
-  CHECK(*c.rois[0].min_mean_luma == Catch::Approx(0.05));
-  CHECK(*c.rois[0].max_mean_luma == Catch::Approx(0.85));
+  CHECK(c.rois[0].min_non_black_ratio.value_or(-1.0) == Catch::Approx(0.08));
+  CHECK(c.rois[0].max_non_black_ratio.value_or(-1.0) == Catch::Approx(0.90));
+  CHECK(c.rois[0].min_edge_energy.value_or(-1.0) == Catch::Approx(0.015));
+  CHECK(c.rois[0].max_edge_energy.value_or(-1.0) == Catch::Approx(0.65));
+  CHECK(c.rois[0].max_dominant_color_ratio.value_or(-1.0) == Catch::Approx(0.92));
+  CHECK(c.rois[0].min_unique_colors_5bit.value_or(0U) == 4U);
+  CHECK(c.rois[0].min_mean_luma.value_or(-1.0) == Catch::Approx(0.05));
+  CHECK(c.rois[0].max_mean_luma.value_or(-1.0) == Catch::Approx(0.85));
   CHECK(c.rois[1].name == "letterbox_top");
 
   const PlaytestStep& av = parsed.script->steps[1];
@@ -3790,31 +3845,30 @@ TEST_CASE(
   CHECK(bar_crop.width == 160U);
   CHECK(bar_crop.height >= 21U);
 
-  const std::vector<PlaytestRoiAssertion> rois = {
-      PlaytestRoiAssertion{
-          .name = "press_start_bar",
-          .x0 = 0.25,
-          .y0 = 0.75,
-          .x1 = 0.75,
-          .y1 = 0.87,
-          .min_non_black_ratio = 0.35,
-          .min_edge_energy = 0.05,
-          .max_edge_energy = 0.45,
-          .max_dominant_color_ratio = 0.85,
-          .min_unique_colors_5bit = 2U,
-          .min_mean_luma = 0.15,
-          .max_mean_luma = 0.85,
-      },
-      PlaytestRoiAssertion{
-          .name = "top_letterbox_margin",
-          .x0 = 0.0,
-          .y0 = 0.0,
-          .x1 = 1.0,
-          .y1 = 0.10,
-          .max_non_black_ratio = 0.005,
-          .max_mean_luma = 0.01,
-      },
-  };
+  PlaytestRoiAssertion bar_roi{};
+  bar_roi.name = "press_start_bar";
+  bar_roi.x0 = 0.25;
+  bar_roi.y0 = 0.75;
+  bar_roi.x1 = 0.75;
+  bar_roi.y1 = 0.87;
+  bar_roi.min_non_black_ratio = 0.35;
+  bar_roi.min_edge_energy = 0.05;
+  bar_roi.max_edge_energy = 0.45;
+  bar_roi.max_dominant_color_ratio = 0.85;
+  bar_roi.min_unique_colors_5bit = 2U;
+  bar_roi.min_mean_luma = 0.15;
+  bar_roi.max_mean_luma = 0.85;
+
+  PlaytestRoiAssertion top_roi{};
+  top_roi.name = "top_letterbox_margin";
+  top_roi.x0 = 0.0;
+  top_roi.y0 = 0.0;
+  top_roi.x1 = 1.0;
+  top_roi.y1 = 0.10;
+  top_roi.max_non_black_ratio = 0.005;
+  top_roi.max_mean_luma = 0.01;
+
+  const std::vector<PlaytestRoiAssertion> rois = {bar_roi, top_roi};
 
   // 2. Clean menu image passes all ROI assertions.
   const auto pass_issues = FrameQualityAnalyzer::EvaluateRoiAssertions(menu_img, rois, 1U, 1U);
@@ -4526,5 +4580,697 @@ TEST_CASE(
     CHECK_FALSE(fs::path(heavy_lighting->local_reference_png).is_absolute());
     CHECK_FALSE(heavy_lighting->visual_expectations.empty());
     CHECK_FALSE(heavy_lighting->known_emulation_glitches_to_watch.empty());
+  }
+}
+
+// ============================================================================
+// 14. Sprint #9 Soak Telemetry, Cold-Boot vs Steady-State Hitches, Reference
+//     Parity, White-Canvas Geometry Guard & deep_gameplay_push Template
+// ============================================================================
+
+TEST_CASE(
+    "Soak telemetry computes post-warmup RSS slope, separates cold-boot vs steady-state hitches, "
+    "and serializes GPU/LRU metrics",
+    "[runtime][playtest][perf][soak][sprint9]") {
+  // 1. Flat steady-state plateau after steep 20% cold-boot ramp -> ~0 MiB/min RSS slope!
+  {
+    std::vector<RssSample> samples;
+    samples.reserve(61U);
+    // Minutes 0..2 (first 20% of 10-min soak): cold-boot allocation ramp 500 -> 1500 MiB.
+    for (int m = 0; m < 12; ++m) {
+      samples.push_back(RssSample{
+          .elapsed_ms = static_cast<double>(m) * 10000.0,
+          .rss_mib = 500.0 + (static_cast<double>(m) / 11.0) * 1000.0,
+      });
+    }
+    // Minutes 2..10 (steady state): stable ~1500 MiB (+/- 1.5 MiB jitter).
+    for (int s = 12; s <= 60; ++s) {
+      const double jitter = ((s % 2) == 0) ? 1.5 : -1.5;
+      samples.push_back(RssSample{
+          .elapsed_ms = static_cast<double>(s) * 10000.0,
+          .rss_mib = 1500.0 + jitter,
+      });
+    }
+    std::uint64_t steady_cnt = 0U;
+    double cutoff_ms = 0.0;
+    const double slope =
+        ComputeSteadyStateRssSlopeMiBPerMin(samples, 0.20, &steady_cnt, &cutoff_ms);
+    CHECK(cutoff_ms == Catch::Approx(120000.0));
+    CHECK(steady_cnt == 49U);
+    CHECK(std::fabs(slope) < 0.25);
+  }
+
+  // 2. Sustained leak of +12.5 MiB/min during steady state (with non-uniform timestamps) is
+  //    measured accurately via OLS after discarding the 20% warmup.
+  {
+    std::vector<RssSample> leaky_samples;
+    // Warmup 0..60s (20% of 300s): noisy jump from 400 -> 1200 MiB.
+    leaky_samples.push_back({.elapsed_ms = 0.0, .rss_mib = 400.0});
+    leaky_samples.push_back({.elapsed_ms = 15000.0, .rss_mib = 950.0});
+    leaky_samples.push_back({.elapsed_ms = 45000.0, .rss_mib = 1200.0});
+    // Steady state 60s..300s (minutes 1..5): exact +12.5 MiB/min leak at irregular intervals.
+    for (const double sec : {60.0, 75.0, 105.0, 150.0, 195.0, 240.0, 300.0}) {
+      const double min_since_steady = (sec - 60.0) / 60.0;
+      leaky_samples.push_back({
+          .elapsed_ms = sec * 1000.0,
+          .rss_mib = 1200.0 + (12.5 * min_since_steady),
+      });
+    }
+    std::uint64_t steady_cnt = 0U;
+    double cutoff_ms = 0.0;
+    const double slope =
+        ComputeSteadyStateRssSlopeMiBPerMin(leaky_samples, 0.20, &steady_cnt, &cutoff_ms);
+    CHECK(cutoff_ms == Catch::Approx(60000.0));
+    CHECK(steady_cnt == 7U);
+    CHECK(slope == Catch::Approx(12.5).margin(1e-3));
+
+    // Edge cases: empty / single sample / simultaneous timestamps -> 0.0 safely.
+    CHECK(ComputeSteadyStateRssSlopeMiBPerMin({}) == Catch::Approx(0.0));
+    const std::array<RssSample, 1U> one = {{{.elapsed_ms = 100.0, .rss_mib = 512.0}}};
+    CHECK(ComputeSteadyStateRssSlopeMiBPerMin(one) == Catch::Approx(0.0));
+    const std::array<RssSample, 2U> same_t = {{
+        {.elapsed_ms = 500.0, .rss_mib = 512.0},
+        {.elapsed_ms = 500.0, .rss_mib = 600.0},
+    }};
+    CHECK(ComputeSteadyStateRssSlopeMiBPerMin(same_t) == Catch::Approx(0.0));
+
+    // 3. Separate cold-boot hitches vs steady-state hitches (> 100 ms).
+    std::vector<double> frame_dt;
+    std::vector<double> frame_ts;
+    for (int i = 0; i < 100; ++i) {
+      const double ts_ms = static_cast<double>(i) * 3000.0;  // 0..297s (300s run)
+      double dt = 16.6;
+      if (i == 1 || i == 3 || i == 8) {
+        dt = 185.0;  // Cold-boot hitches (< 30s explicit warmup)
+      }
+      if (i == 40 || i == 85) {
+        dt = 140.0;  // Steady-state hitches (>= 30s warmup)
+      }
+      frame_dt.push_back(dt);
+      frame_ts.push_back(ts_ms);
+    }
+
+    const PlaytestPerfSummary perf_with_steady = ComputePerfSummaryWithSoakTelemetry(
+        frame_dt, frame_ts, leaky_samples, 300000.0, 0.20, 30000.0);
+    CHECK(perf_with_steady.sample_count == 100U);
+    CHECK(perf_with_steady.hitches_gt_100ms == 5U);
+    CHECK(perf_with_steady.cold_boot_hitches_gt_100ms == 3U);
+    CHECK(perf_with_steady.steady_state_hitches_gt_100ms == 2U);
+    CHECK(perf_with_steady.warmup_sample_count == 10U);
+    CHECK(perf_with_steady.steady_state_sample_count == 90U);
+    CHECK(perf_with_steady.warmup_cutoff_ms == Catch::Approx(30000.0));
+    CHECK(perf_with_steady.steady_state_max_ms == Catch::Approx(140.0));
+    CHECK(perf_with_steady.rss_start_mib == Catch::Approx(400.0));
+    CHECK(perf_with_steady.rss_end_mib == Catch::Approx(1250.0));
+    CHECK(perf_with_steady.final_rss_mib == Catch::Approx(1250.0));
+    CHECK(perf_with_steady.peak_rss_mib == Catch::Approx(1250.0));
+    CHECK(perf_with_steady.rss_slope_mib_per_min == Catch::Approx(12.5).margin(1e-3));
+    CHECK(perf_with_steady.rss_sample_count == leaky_samples.size());
+    CHECK(perf_with_steady.rss_steady_sample_count == 7U);
+
+    // Clear the two steady-state hitches: cold-boot hitches stay isolated from steady-state!
+    frame_dt[40] = 16.6;
+    frame_dt[85] = 16.6;
+    const PlaytestPerfSummary perf_cold_only = ComputePerfSummaryWithSoakTelemetry(
+        frame_dt, frame_ts, leaky_samples, 300000.0, 0.20, 30000.0);
+    CHECK(perf_cold_only.hitches_gt_100ms == 3U);
+    CHECK(perf_cold_only.cold_boot_hitches_gt_100ms == 3U);
+    CHECK(perf_cold_only.steady_state_hitches_gt_100ms == 0U);
+    CHECK(perf_cold_only.steady_state_max_ms == Catch::Approx(16.6));
+    CHECK(perf_cold_only.steady_state_p99_ms == Catch::Approx(16.6));
+
+    // 4. Verify TOML schema parsing for warmup_ms, max_total_hitches_100ms &
+    //    max_rss_slope_mib_per_min.
+    const auto parsed = PlaytestScript::LoadFromString(R"(
+name = "soak_schema_check"
+default_max_ms = 120000
+warmup_ms = 15000
+
+[[steps]]
+action = "assert_perf"
+label = "check_soak_gates"
+max_hitches_100ms = 0
+max_total_hitches_100ms = 4
+max_rss_mib = 3584.0
+max_rss_slope_mib_per_min = 5.0
+max_audio_underruns = 0
+)");
+    REQUIRE(parsed.ok);
+    CHECK(parsed.script->warmup_ms == 15000U);
+    REQUIRE(parsed.script->steps.size() == 1U);
+    CHECK(parsed.script->steps[0].max_hitches_100ms == 0U);
+    CHECK(parsed.script->steps[0].max_total_hitches_100ms == 4U);
+    CHECK(parsed.script->steps[0].max_rss_slope_mib_per_min == Catch::Approx(5.0));
+
+    CHECK_FALSE(PlaytestScript::LoadFromString(
+                    "warmup_ms = -5\n[[steps]]\naction = 'wait'\nduration_ms = 10\n")
+                    .ok);
+    CHECK_FALSE(PlaytestScript::LoadFromString(
+                    "[[steps]]\naction = 'assert_perf'\nmax_rss_slope_mib_per_min = -1.0\n")
+                    .ok);
+
+    // 5. Verify JSON report serializes soak perf + GPU/LRU + max_ms cap fields.
+    PlaytestReport rep{};
+    rep.ok = true;
+    rep.passed = true;
+    rep.terminated_by_max_ms_cap = true;
+    rep.steps_total = 30U;
+    rep.steps_skipped_by_cap = 12U;
+    rep.perf = perf_cold_only;
+    rep.gpu.backend_name = "metal4";
+    rep.gpu.texture_cache_resident_bytes = 256ULL * 1024ULL * 1024ULL;
+    rep.gpu.texture_cache_entries = 412U;
+    rep.gpu.texture_cache_lru_evictions = 27U;
+    rep.gpu.edram_private_resident_bytes = 64ULL * 1024ULL * 1024ULL;
+    rep.gpu.edram_surface_evictions = 5U;
+    rep.gpu.shader_archive_loaded = true;
+    rep.gpu.shader_archive_binary_hits = 190U;
+    rep.gpu.pipeline_hitches_gt_100ms = 0U;
+    rep.gpu.pipeline_max_get_or_create_ms = 3.25;
+    rep.gpu.async_specializations_completed = 64U;
+
+    const std::string json = PlaytestHarness::SerializeReportJson(rep);
+    CHECK(json.find(R"("terminated_by_max_ms_cap": true)") != std::string::npos);
+    CHECK(json.find(R"("steps_total": 30)") != std::string::npos);
+    CHECK(json.find(R"("steps_skipped_by_cap": 12)") != std::string::npos);
+    CHECK(json.find(R"("cold_boot_hitches_gt_100ms": 3)") != std::string::npos);
+    CHECK(json.find(R"("steady_state_hitches_gt_100ms": 0)") != std::string::npos);
+    CHECK(json.find(R"("rss_start_mib": 400.00)") != std::string::npos);
+    CHECK(json.find(R"("rss_end_mib": 1250.00)") != std::string::npos);
+    CHECK(json.find(R"("rss_slope_mib_per_min": 12.5000)") != std::string::npos);
+    CHECK(json.find(R"("texture_cache_resident_mib": 256.00)") != std::string::npos);
+    CHECK(json.find(R"("texture_cache_lru_evictions": 27)") != std::string::npos);
+    CHECK(json.find(R"("edram_private_resident_mib": 64.00)") != std::string::npos);
+    CHECK(json.find(R"("shader_archive_loaded": true)") != std::string::npos);
+    CHECK(json.find(R"("shader_archive_binary_hits": 190)") != std::string::npos);
+  }
+}
+
+TEST_CASE(
+    "PlaytestHarness handles --playtest-max-ms early cap on 30-min soak template cleanly with zero "
+    "false failures",
+    "[runtime][playtest][soak][e2e][sprint9]") {
+  const fs::path scratch_root = fs::temp_directory_path() / "xello_s9_max_ms_cap_e2e";
+  std::error_code ec;
+  fs::remove_all(scratch_root, ec);
+
+  const std::vector<std::byte> guest_xex = BuildInteractivePlaytestGuestXex2();
+  EmulatorConfig emu_cfg{};
+  emu_cfg.gpu_backend = GpuBackendKind::kNull;
+  emu_cfg.audio_backend = AudioBackendKind::kNull;
+  emu_cfg.input_backend = InputBackendKind::kNull;
+  emu_cfg.enable_aot_cache = false;
+  emu_cfg.enable_vblank_thread = true;
+  emu_cfg.enable_audio_pump = false;
+
+  // Multi-stage 30-minute soak script capped at 750 ms: early stages + assert_perf run, then the
+  // 10-minute wait hits session_deadline cleanly -> passed=true, stop_reason="max_ms_cap",
+  // terminated_by_max_ms_cap=true, steps_skipped_by_cap > 0, and populated RSS telemetry.
+  const auto soak_script = PlaytestScript::LoadFromString(R"(
+name = "capped_30min_soak_e2e"
+default_max_ms = 1800000
+sample_interval_ms = 4
+
+[[steps]]
+action = "wait"
+label = "boot_settle"
+duration_ms = 350
+wait_swaps = 2
+
+[[steps]]
+action = "capture"
+label = "title_screen"
+settle_non_black_swaps = 5
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "assert_perf"
+label = "early_perf_gate"
+max_rss_mib = 4096.0
+max_hitches_100ms = 0
+max_audio_underruns = 0
+max_rss_slope_mib_per_min = 500.0
+
+[[steps]]
+action = "wait"
+label = "soak_10min_interval"
+duration_ms = 600000
+wait_swaps = 18000
+
+[[steps]]
+action = "capture"
+label = "soak_checkpoint_10min"
+
+[[steps]]
+action = "assert_perf"
+label = "soak_final_perf_gate"
+max_rss_mib = 3584.0
+max_hitches_100ms = 0
+max_audio_underruns = 0
+max_rss_slope_mib_per_min = 5.0
+)");
+  REQUIRE(soak_script.ok);
+
+  PlaytestRunConfig run_cfg{};
+  run_cfg.output_dir = scratch_root / "cap_run";
+  run_cfg.max_ms = 750U;
+  run_cfg.emit_auto_issues = true;
+
+  const PlaytestReport rep = PlaytestHarness::RunXexBuffer("soak_cap_guest.xex", guest_xex, emu_cfg,
+                                                           *soak_script.script, run_cfg);
+  INFO("summary=" << rep.summary << " stop=" << rep.boot.stop_reason);
+  REQUIRE(rep.boot.ok);
+  CHECK_FALSE(rep.boot.crashed);
+  CHECK(rep.passed);
+  CHECK(rep.error_count == 0U);
+  CHECK(rep.terminated_by_max_ms_cap);
+  CHECK(rep.boot.stop_reason == "max_ms_cap");
+  CHECK(rep.steps_total == 6U);
+  CHECK(rep.steps_skipped_by_cap >= 2U);
+  CHECK(rep.perf.rss_start_mib > 0.0);
+  CHECK(rep.perf.rss_end_mib > 0.0);
+  CHECK(rep.perf.peak_rss_mib >= rep.perf.rss_start_mib);
+  CHECK(rep.perf.rss_sample_count >= 2U);
+
+  REQUIRE(fs::is_regular_file(rep.report_json_path));
+  {
+    std::ifstream in(rep.report_json_path);
+    const std::string json((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK(json.find(R"("passed": true)") != std::string::npos);
+    CHECK(json.find(R"("terminated_by_max_ms_cap": true)") != std::string::npos);
+    CHECK(json.find(R"("stop_reason": "max_ms_cap")") != std::string::npos);
+    CHECK(json.find(R"("rss_slope_mib_per_min": )") != std::string::npos);
+  }
+
+  fs::remove_all(scratch_root, ec);
+}
+
+TEST_CASE(
+    "ReferenceSpec checkpoint resolution, indexed PNG decode, and E2E ref_structural_ssim / "
+    "ref_color_hist_distance parity",
+    "[runtime][playtest][refspec][e2e][sprint9]") {
+  const fs::path scratch_root = fs::temp_directory_path() / "xello_s9_ref_parity_e2e";
+  std::error_code ec;
+  fs::remove_all(scratch_root, ec);
+
+  // 1. Tiny < 8px structural SSIM must never trigger clamp UB.
+  const RgbaImage tiny = MakeSolidImage(4U, 4U, 80U, 140U, 200U);
+  CHECK(FrameQualityAnalyzer::ComputeStructuralLumaSsim(tiny, tiny, 4U) ==
+        Catch::Approx(1.0).margin(1e-4));
+
+  // 2. Indexed/paletted PNG (color_type == 3 with PLTE + tRNS) decodes to exact RGBA8.
+  {
+    // Build a minimal 2x2 color_type=3 indexed PNG with stored DEFLATE.
+    std::vector<std::uint8_t> png = {0x89U, 'P', 'N', 'G', 0x0DU, 0x0AU, 0x1AU, 0x0AU};
+    const auto crc32 = [](std::span<const std::uint8_t> data) noexcept -> std::uint32_t {
+      std::uint32_t c = 0xFFFFFFFFU;
+      for (const std::uint8_t b : data) {
+        c ^= b;
+        for (int k = 0; k < 8; ++k) {
+          c = ((c & 1U) != 0U) ? (0xEDB88320U ^ (c >> 1U)) : (c >> 1U);
+        }
+      }
+      return c ^ 0xFFFFFFFFU;
+    };
+    const auto add_be32 = [&](std::uint32_t v) {
+      png.push_back(static_cast<std::uint8_t>((v >> 24U) & 0xFFU));
+      png.push_back(static_cast<std::uint8_t>((v >> 16U) & 0xFFU));
+      png.push_back(static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+      png.push_back(static_cast<std::uint8_t>(v & 0xFFU));
+    };
+    const auto add_chunk = [&](const char tag[4], std::span<const std::uint8_t> payload) {
+      add_be32(static_cast<std::uint32_t>(payload.size()));
+      const std::size_t start = png.size();
+      png.insert(png.end(), tag, tag + 4);
+      png.insert(png.end(), payload.begin(), payload.end());
+      add_be32(crc32(std::span<const std::uint8_t>(png.data() + start, png.size() - start)));
+    };
+    const std::array<std::uint8_t, 13U> ihdr = {0U, 0U, 0U, 2U, 0U, 0U, 0U, 2U, 8U, 3U, 0U, 0U, 0U};
+    const std::array<std::uint8_t, 6U> plte = {10U, 20U, 30U, 200U, 100U, 50U};
+    const std::array<std::uint8_t, 2U> trns = {255U, 128U};
+    // 2 scanlines of filter=0 + 2 palette indices = 6 raw bytes.
+    const std::array<std::uint8_t, 6U> raw = {0U, 0U, 1U, 0U, 1U, 0U};
+    std::uint32_t s1 = 1U;
+    std::uint32_t s2 = 0U;
+    for (const std::uint8_t b : raw) {
+      s1 = (s1 + b) % 65521U;
+      s2 = (s2 + s1) % 65521U;
+    }
+    const std::uint32_t adler = (s2 << 16U) | s1;
+    const std::array<std::uint8_t, 17U> idat = {
+        0x78U,
+        0x01U,
+        0x01U,
+        0x06U,
+        0x00U,
+        0xF9U,
+        0xFFU,
+        raw[0],
+        raw[1],
+        raw[2],
+        raw[3],
+        raw[4],
+        raw[5],
+        static_cast<std::uint8_t>((adler >> 24U) & 0xFFU),
+        static_cast<std::uint8_t>((adler >> 16U) & 0xFFU),
+        static_cast<std::uint8_t>((adler >> 8U) & 0xFFU),
+        static_cast<std::uint8_t>(adler & 0xFFU),
+    };
+    add_chunk("IHDR", ihdr);
+    add_chunk("PLTE", plte);
+    add_chunk("tRNS", trns);
+    add_chunk("IDAT", idat);
+    add_chunk("IEND", {});
+
+    const PngDecodeResult dec = DecodePngRgba8(png);
+    REQUIRE(dec.ok);
+    REQUIRE(dec.image.width == 2U);
+    REQUIRE(dec.image.height == 2U);
+    CHECK(dec.image.rgba[0] == 10U);
+    CHECK(dec.image.rgba[1] == 20U);
+    CHECK(dec.image.rgba[2] == 30U);
+    CHECK(dec.image.rgba[3] == 255U);
+    CHECK(dec.image.rgba[4] == 200U);
+    CHECK(dec.image.rgba[5] == 100U);
+    CHECK(dec.image.rgba[6] == 50U);
+    CHECK(dec.image.rgba[7] == 128U);
+  }
+
+  // 3. ResolveReferenceCheckpointPngPath handles canonical `.local-baselines/playtest/<TID>/
+  //    reference/<checkpoint_id>.png` relative to ReferenceSpec ancestor root AND golden_dir.
+  const fs::path fake_repo = scratch_root / "fake_repo";
+  const fs::path fake_spec_path =
+      fake_repo / "tests" / "playtest" / "reference_specs" / "584D0009.reference.toml";
+  const fs::path fake_ref_png =
+      fake_repo / ".local-baselines" / "playtest" / "584D0009" / "reference" / "title_screen.png";
+  fs::create_directories(fake_spec_path.parent_path(), ec);
+  REQUIRE(WritePngFile(fake_ref_png, MakeCleanSceneImage(160U, 90U)));
+
+  ReferenceSpec spec{};
+  spec.title_id = k_pt_title_id;  // 0x584D0009
+  spec.title_name = "Synthetic Ref Parity Title";
+  spec.native_width = 1280U;
+  spec.native_height = 720U;
+  spec.native_fps = 30.0;
+  spec.min_structural_ssim = 0.72;
+  spec.max_color_hist_distance = 0.22;
+  spec.source_path = fake_spec_path;
+  ReferenceCheckpoint cp{};
+  cp.id = "title_screen";
+  cp.local_reference_png = ".local-baselines/playtest/584D0009/reference/title_screen.png";
+  spec.checkpoints.push_back(cp);
+
+  const fs::path resolved_via_repo =
+      PlaytestHarness::ResolveReferenceCheckpointPngPath("title_screen", k_pt_title_id, spec, {});
+  CHECK(resolved_via_repo == fake_ref_png);
+
+  const fs::path resolved_missing =
+      PlaytestHarness::ResolveReferenceCheckpointPngPath("early_gameplay", k_pt_title_id, spec, {});
+  CHECK(resolved_missing.empty());
+
+  // 4. End-to-end live PlaytestHarness run computing ref_structural_ssim & ref_color_hist_distance
+  //    against a real-hardware-style reference PNG (both passing match AND regression failure!).
+  const std::vector<std::byte> guest_xex = BuildInteractivePlaytestGuestXex2();
+  EmulatorConfig emu_cfg{};
+  emu_cfg.gpu_backend = GpuBackendKind::kNull;
+  emu_cfg.audio_backend = AudioBackendKind::kNull;
+  emu_cfg.input_backend = InputBackendKind::kNull;
+  emu_cfg.enable_aot_cache = false;
+  emu_cfg.enable_vblank_thread = true;
+  emu_cfg.enable_audio_pump = false;
+
+  const auto cap_script = PlaytestScript::LoadFromString(R"(
+name = "ref_parity_check"
+default_max_ms = 3000
+
+[[steps]]
+action = "wait"
+duration_ms = 600
+wait_swaps = 2
+
+[[steps]]
+action = "capture"
+label = "title_screen"
+)");
+  REQUIRE(cap_script.ok);
+
+  // First capture a clean baseline frame to synthesize a compressed/noisy real-hardware reference.
+  PlaytestRunConfig base_cfg{};
+  base_cfg.output_dir = scratch_root / "baseline_gen";
+  base_cfg.max_ms = 3000U;
+  base_cfg.emit_auto_issues = false;
+  const PlaytestReport base_rep = PlaytestHarness::RunXexBuffer("ref_base.xex", guest_xex, emu_cfg,
+                                                                *cap_script.script, base_cfg);
+  REQUIRE(base_rep.boot.ok);
+  REQUIRE(base_rep.frames.size() == 1U);
+  const PngDecodeResult base_png = ReadPngFile(base_rep.frames[0].screenshot_path);
+  REQUIRE(base_png.ok);
+
+  // Add slight +/- 2 LSB H.264-like noise to simulate real-hardware capture keyframe.
+  RgbaImage noisy_ref = base_png.image;
+  for (std::size_t i = 0U; i < noisy_ref.pixel_count(); ++i) {
+    const int d = ((i % 2U) == 0U) ? 2 : -2;
+    for (std::size_t c = 0U; c < 3U; ++c) {
+      noisy_ref.rgba[i * 4U + c] = static_cast<std::uint8_t>(
+          std::clamp(static_cast<int>(noisy_ref.rgba[i * 4U + c]) + d, 0, 255));
+    }
+  }
+  REQUIRE(WritePngFile(fake_ref_png, noisy_ref));
+
+  // Matching run: resolves fake_ref_png via ReferenceSpec, passes perceptual thresholds cleanly!
+  PlaytestRunConfig match_cfg{};
+  match_cfg.output_dir = scratch_root / "match_run";
+  match_cfg.reference_spec = spec;
+  match_cfg.max_ms = 3000U;
+  match_cfg.emit_auto_issues = true;
+  const PlaytestReport match_rep = PlaytestHarness::RunXexBuffer(
+      "ref_match.xex", guest_xex, emu_cfg, *cap_script.script, match_cfg);
+  REQUIRE(match_rep.boot.ok);
+  CHECK(match_rep.passed);
+  CHECK(match_rep.error_count == 0U);
+  REQUIRE(match_rep.frames.size() == 1U);
+  CHECK(match_rep.frames[0].metrics.has_golden_comparison);
+  CHECK(match_rep.frames[0].metrics.ref_structural_ssim >= 0.95);
+  CHECK(match_rep.frames[0].metrics.ref_color_hist_distance < 0.15);
+  CHECK(fs::is_regular_file(match_rep.frames[0].diff_path));
+
+  // Regression run: press B (magenta bug) -> ref_structural_ssim & ref_color_hist_distance fail!
+  const auto reg_script = PlaytestScript::LoadFromString(R"(
+name = "ref_parity_regression"
+default_max_ms = 3000
+
+[[steps]]
+action = "wait"
+duration_ms = 500
+wait_swaps = 2
+
+[[steps]]
+action = "press"
+button = "B"
+duration_ms = 80
+release_after_ms = 40
+
+[[steps]]
+action = "wait"
+duration_ms = 500
+wait_swaps = 2
+
+[[steps]]
+action = "capture"
+label = "title_screen"
+)");
+  REQUIRE(reg_script.ok);
+  PlaytestRunConfig reg_cfg = match_cfg;
+  reg_cfg.output_dir = scratch_root / "reg_run";
+  const PlaytestReport reg_rep =
+      PlaytestHarness::RunXexBuffer("ref_reg.xex", guest_xex, emu_cfg, *reg_script.script, reg_cfg);
+  REQUIRE(reg_rep.boot.ok);
+  CHECK_FALSE(reg_rep.passed);
+  REQUIRE(reg_rep.frames.size() == 1U);
+  CHECK(reg_rep.frames[0].metrics.has_golden_comparison);
+  // Scene 9 (flat hot-pink magenta) is nearly isoluminant with Scene 0's sky-blue base
+  // (Y ~ 105 vs ~102), so ref_structural_ssim drops moderately (< 0.85) while
+  // ref_color_hist_distance explodes well above 0.50 and fails the checkpoint gate.
+  CHECK(reg_rep.frames[0].metrics.ref_structural_ssim < 0.85);
+  CHECK(reg_rep.frames[0].metrics.ref_color_hist_distance > 0.50);
+  CHECK(HasIssueCategory(reg_rep.issues, IssueCategory::kGoldenSsimRegression));
+
+  // Structural mismatch check: a high-contrast 16x16 checkerboard (4x4 after 4x downsample,
+  // spanning every 8x8 SSIM window) drives ref_structural_ssim sharply below 0.30.
+  RgbaImage struct_ref = base_png.image;
+  for (std::uint32_t y = 0U; y < struct_ref.height; ++y) {
+    for (std::uint32_t x = 0U; x < struct_ref.width; ++x) {
+      const bool bright = (((x / 16U) + (y / 16U)) % 2U) == 0U;
+      const std::uint8_t v = bright ? 240U : 15U;
+      const std::size_t off = (static_cast<std::size_t>(y) * struct_ref.width + x) * 4U;
+      struct_ref.rgba[off + 0U] = v;
+      struct_ref.rgba[off + 1U] = v;
+      struct_ref.rgba[off + 2U] = v;
+      struct_ref.rgba[off + 3U] = 255U;
+    }
+  }
+  CHECK(FrameQualityAnalyzer::ComputeStructuralLumaSsim(base_png.image, struct_ref, 4U) < 0.30);
+
+  fs::remove_all(scratch_root, ec);
+}
+
+TEST_CASE(
+    "Geometry explosion detector ignores pure-white cartoon canvases while catching real diagonal "
+    "wedge explosions",
+    "[runtime][playtest][visual][geometry_explosion][sprint9]") {
+  const VisualAnalyzerThresholds thr{};
+
+  const auto edge_fn = [](double px, double py, double x0, double y0, double x1,
+                          double y1) noexcept {
+    return (px - x0) * (y1 - y0) - (py - y0) * (x1 - x0);
+  };
+
+  // 1. NEGATIVE (Sprint #9 live probe regression): Colorful cartoon characters with sharp oblique
+  //    pointed wings on a pure white #FFFFFF background (mirroring Viva Pinata swap_400).
+  for (const double body_scale : {0.16, 0.28}) {
+    RgbaImage cartoon = MakeSolidImage(640U, 360U, 255U, 255U, 255U, 255U);
+    for (std::uint32_t y = 0U; y < cartoon.height; ++y) {
+      const double py = (static_cast<double>(y) + 0.5) / static_cast<double>(cartoon.height);
+      for (std::uint32_t x = 0U; x < cartoon.width; ++x) {
+        const double px = (static_cast<double>(x) + 0.5) / static_cast<double>(cartoon.width);
+        const std::size_t off = (static_cast<std::size_t>(y) * cartoon.width + x) * 4U;
+
+        // Pointed translucent diagonal feather wings shooting up-left / up-right from body.
+        const auto in_tri = [&](double x0, double y0, double x1, double y1, double x2, double y2) {
+          const double area = edge_fn(x2, y2, x0, y0, x1, y1);
+          const double w0 = edge_fn(px, py, x1, y1, x2, y2) / area;
+          const double w1 = edge_fn(px, py, x2, y2, x0, y0) / area;
+          const double w2 = 1.0 - w0 - w1;
+          return w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0;
+        };
+        if (in_tri(0.45, 0.45, 0.30, 0.18, 0.48, 0.38) ||
+            in_tri(0.47, 0.44, 0.43, 0.10, 0.51, 0.38) ||
+            in_tri(0.50, 0.45, 0.62, 0.22, 0.55, 0.48)) {
+          cartoon.rgba[off + 0U] = 240U;
+          cartoon.rgba[off + 1U] = 246U;
+          cartoon.rgba[off + 2U] = 250U;
+        }
+
+        // Colorful chevron-striped oval cartoon character body.
+        const double dx = (px - 0.50) / body_scale;
+        const double dy = (py - 0.60) / (body_scale * 1.15);
+        if ((dx * dx + dy * dy) <= 1.0) {
+          const bool stripe = (((x / 6U) + (y / 5U)) % 2U) == 0U;
+          cartoon.rgba[off + 0U] = stripe ? 20U : 110U;
+          cartoon.rgba[off + 1U] = stripe ? 130U : 210U;
+          cartoon.rgba[off + 2U] = 240U;
+        }
+        // Second colorful piñata character bottom-right with pink/yellow/cyan stripes.
+        const double dx2 = (px - 0.78) / (body_scale * 1.1);
+        const double dy2 = (py - 0.84) / (body_scale * 0.9);
+        if ((dx2 * dx2 + dy2 * dy2) <= 1.0) {
+          const std::uint32_t band = ((x + y) / 7U) % 3U;
+          cartoon.rgba[off + 0U] = (band == 0U) ? 245U : ((band == 1U) ? 240U : 50U);
+          cartoon.rgba[off + 1U] = (band == 0U) ? 220U : ((band == 1U) ? 70U : 190U);
+          cartoon.rgba[off + 2U] = (band == 0U) ? 35U : ((band == 1U) ? 220U : 240U);
+        }
+      }
+    }
+    const FrameVisualMetrics cm = FrameQualityAnalyzer::Analyze(cartoon);
+    INFO("body_scale=" << body_scale << " span_ratio=" << cm.geometry_explosion_flat_span_ratio);
+    CHECK(cm.geometry_explosion_flat_span_ratio < thr.max_geometry_explosion_span_ratio);
+    CHECK_FALSE(HasIssueCategory(
+        FrameQualityAnalyzer::DetectVisualAnomalies(cm, 0U, 1U, "cartoon_white.png", "", thr),
+        IssueCategory::kGeometryExplosionSuspect));
+  }
+
+  // 2. POSITIVE: Real corrupted diagonal mid-tone polygon wedges rendered over a PURE WHITE
+  //    #FFFFFF background MUST still be strictly caught as kGeometryExplosionSuspect!
+  RgbaImage wedges_on_white = MakeExplodedWedgeImage(640U, 360U, /*gouraud_shaded=*/true);
+  for (std::size_t i = 0U; i < wedges_on_white.pixel_count(); ++i) {
+    const std::size_t off = i * 4U;
+    if (wedges_on_white.rgba[off] == 8U && wedges_on_white.rgba[off + 1U] == 10U &&
+        wedges_on_white.rgba[off + 2U] == 14U) {
+      wedges_on_white.rgba[off + 0U] = 255U;
+      wedges_on_white.rgba[off + 1U] = 255U;
+      wedges_on_white.rgba[off + 2U] = 255U;
+    }
+  }
+  const FrameVisualMetrics ww_m = FrameQualityAnalyzer::Analyze(wedges_on_white);
+  INFO("wedges_on_white span_ratio=" << ww_m.geometry_explosion_flat_span_ratio);
+  CHECK(ww_m.geometry_explosion_flat_span_ratio > thr.max_geometry_explosion_span_ratio);
+  CHECK(HasIssueCategory(
+      FrameQualityAnalyzer::DetectVisualAnomalies(ww_m, 0U, 1U, "wedges_white.png", "", thr),
+      IssueCategory::kGeometryExplosionSuspect));
+}
+
+TEST_CASE(
+    "deep_gameplay_push.playtest.toml and soak_streaming_stability.playtest.toml satisfy Sprint 9 "
+    "title-agnostic gameplay & soak contracts",
+    "[runtime][playtest][toml][sprint9]") {
+  const fs::path template_dir =
+      fs::path(__FILE__).parent_path().parent_path().parent_path() / "playtest" / "templates";
+
+  // 1. Audit deep_gameplay_push.playtest.toml:
+  {
+    const fs::path push_path = template_dir / "deep_gameplay_push.playtest.toml";
+    const auto loaded = PlaytestScript::LoadFromFile(push_path);
+    INFO("err=" << loaded.error_message);
+    REQUIRE(loaded.ok);
+    REQUIRE(loaded.script != nullptr);
+
+    const PlaytestScript& s = *loaded.script;
+    CHECK(s.name == "deep_gameplay_push");
+    CHECK(s.default_max_ms == 120000U);
+
+    std::vector<std::string> capture_labels;
+    std::uint16_t seen_buttons = 0U;
+    std::size_t analog_waves = 0U;
+    std::size_t perf_gates = 0U;
+    bool saw_rss_slope_gate = false;
+    for (const PlaytestStep& st : s.steps) {
+      if (st.action == PlaytestAction::kCapture) {
+        capture_labels.push_back(st.label);
+        CHECK(st.settle_non_black_swaps == 20U);
+        CHECK(st.forbid_geometry_explosion == true);
+      } else if (st.action == PlaytestAction::kAssertVisual) {
+        CHECK(st.forbid_geometry_explosion == true);
+      } else if (st.action == PlaytestAction::kPress) {
+        seen_buttons |= st.button_mask;
+      } else if (st.action == PlaytestAction::kAnalog) {
+        ++analog_waves;
+      } else if (st.action == PlaytestAction::kAssertPerf) {
+        ++perf_gates;
+        CHECK(st.max_rss_mib.value_or(0.0) == Catch::Approx(3584.0));
+        CHECK(st.max_audio_underruns == 0U);
+        if (st.max_rss_slope_mib_per_min.has_value()) {
+          saw_rss_slope_gate = true;
+        }
+      }
+    }
+
+    CHECK(std::ranges::find(capture_labels, "title_screen") != capture_labels.end());
+    CHECK(std::ranges::find(capture_labels, "main_menu") != capture_labels.end());
+    CHECK(std::ranges::find(capture_labels, "opening_scene") != capture_labels.end());
+    CHECK(std::ranges::find(capture_labels, "early_gameplay") != capture_labels.end());
+    CHECK(std::ranges::find(capture_labels, "heavy_lighting_stress") != capture_labels.end());
+    CHECK((seen_buttons & xello::hid::xinput_button_start) != 0U);
+    CHECK((seen_buttons & xello::hid::xinput_button_a) != 0U);
+    CHECK((seen_buttons & xello::hid::xinput_button_dpad_down) != 0U);
+    CHECK((seen_buttons & xello::hid::xinput_button_dpad_up) != 0U);
+    CHECK((seen_buttons & xello::hid::xinput_button_right_shoulder) != 0U);
+    CHECK(analog_waves >= 3U);
+    CHECK(perf_gates >= 3U);
+    CHECK(saw_rss_slope_gate);
+  }
+
+  // 2. Audit soak_streaming_stability.playtest.toml steady-state RSS slope gates:
+  {
+    const auto soak =
+        PlaytestScript::LoadFromFile(template_dir / "soak_streaming_stability.playtest.toml");
+    REQUIRE(soak.ok);
+    std::size_t slope_gates = 0U;
+    for (const PlaytestStep& st : soak.script->steps) {
+      if (st.action == PlaytestAction::kAssertPerf && st.max_rss_slope_mib_per_min.has_value()) {
+        ++slope_gates;
+        CHECK(*st.max_rss_slope_mib_per_min <= 5.0);
+      }
+    }
+    CHECK(slope_gates >= 3U);
   }
 }

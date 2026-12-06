@@ -1903,3 +1903,65 @@ TEST_CASE("XEX2 loader PE32 fallbacks, overlapping page permissions, and LZX/Bas
     }
   }
 }
+
+TEST_CASE("XexLoader parses imagexex directory-relative IMAGE_EXPORT_DIRECTORY names",
+          "[kernel][xex][exports]") {
+  SyntheticXexOptions opts{};
+  opts.base_address = 0x820D0000U;
+  opts.module_flags = Xex2ModuleFlags::kDllModule | Xex2ModuleFlags::kUserMode;
+  opts.original_pe_name = "HostLoader.dll";
+  opts.exports = {
+      {.ordinal = 1U, .name = "HostLoader_CreateInstance", .fn_rva = 0x1040U},
+      {.ordinal = 2U, .name = "RuntimeHost_Start", .fn_rva = 0x1080U},
+  };
+  auto built = BuildSyntheticXex2(opts);
+
+  // Rewrite PE32 IMAGE_EXPORT_DIRECTORY at RVA 0x2600 to match Xbox 360 `imagexex` DLL layout:
+  // AddressOfFunctions, AddressOfNames, AddressOfNameOrdinals, and Names[i] are offsets relative
+  // to the export directory (`pe_exp_rva = 0x2600`), while Functions[i] stay ImageBase-relative.
+  const auto pe_off = xello::base::LoadBigEndian<std::uint32_t>(built.xex_bytes.data() + 0x08U);
+  auto* pe_u8 = reinterpret_cast<std::uint8_t*>(built.xex_bytes.data() + pe_off);
+  constexpr std::uint32_t k_exp_rva = 0x2600U;
+  constexpr std::uint32_t k_funcs_rel = 0x28U;  // immediately after 40-byte IMAGE_EXPORT_DIRECTORY
+  constexpr std::uint32_t k_names_rel = k_funcs_rel + (2U * 4U);
+  constexpr std::uint32_t k_ords_rel = k_names_rel + (2U * 4U);
+  std::uint32_t str_rel = k_ords_rel + (2U * 2U);
+
+  std::memset(pe_u8 + k_exp_rva, 0, 0x200U);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + k_exp_rva + 16U, 1U);           // OrdinalBase
+  StoreLittleEndian<std::uint32_t>(pe_u8 + k_exp_rva + 20U, 2U);           // NumberOfFunctions
+  StoreLittleEndian<std::uint32_t>(pe_u8 + k_exp_rva + 24U, 2U);           // NumberOfNames
+  StoreLittleEndian<std::uint32_t>(pe_u8 + k_exp_rva + 28U, k_funcs_rel);  // dir-relative
+  StoreLittleEndian<std::uint32_t>(pe_u8 + k_exp_rva + 32U, k_names_rel);  // dir-relative
+  StoreLittleEndian<std::uint32_t>(pe_u8 + k_exp_rva + 36U, k_ords_rel);   // dir-relative
+
+  for (std::size_t i = 0U; i < opts.exports.size(); ++i) {
+    const auto& exp = opts.exports[i];
+    StoreLittleEndian<std::uint32_t>(pe_u8 + k_exp_rva + k_funcs_rel + (i * 4U), exp.fn_rva);
+    StoreLittleEndian<std::uint32_t>(pe_u8 + k_exp_rva + k_names_rel + (i * 4U), str_rel);
+    StoreLittleEndian<std::uint16_t>(pe_u8 + k_exp_rva + k_ords_rel + (i * 2U),
+                                     static_cast<std::uint16_t>(i));
+    std::memcpy(pe_u8 + k_exp_rva + str_rel, exp.name.c_str(), exp.name.size() + 1U);
+    str_rel += static_cast<std::uint32_t>(exp.name.size() + 1U);
+  }
+
+  XexModule mod;
+  const XexLoadResult res = mod.LoadFromBuffer("HostLoader.dll", built.xex_bytes, nullptr);
+  REQUIRE(res.ok());
+
+  const XexExportEntry* e1 = mod.FindExportByName("HostLoader_CreateInstance");
+  REQUIRE(e1 != nullptr);
+  CHECK(e1->ordinal == 1U);
+  CHECK(e1->guest_address == opts.base_address + 0x1040U);
+
+  const XexExportEntry* e2 = mod.FindExportByName("RuntimeHost_Start");
+  REQUIRE(e2 != nullptr);
+  CHECK(e2->ordinal == 2U);
+  CHECK(e2->guest_address == opts.base_address + 0x1080U);
+
+  const XexExportEntry* by_ord = mod.FindExportByOrdinal(1U);
+  REQUIRE(by_ord != nullptr);
+  CHECK(by_ord->name == "HostLoader_CreateInstance");
+  CHECK(by_ord->guest_address == opts.base_address + 0x1040U);
+  CHECK(mod.FindExportByName("DoesNotExist") == nullptr);
+}

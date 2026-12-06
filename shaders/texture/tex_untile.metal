@@ -451,19 +451,20 @@ inline float4 xenos_unpack_texel(device const uint* guest_ram, uint byte_off,
       break;
     }
 
-    case kTexFmt16:
-    case kTexFmt16_Expand: {
+    case kTexFmt16: {
       const ushort h = xenos_load_u16(guest_ram, byte_off, params.endian);
-      const float v = (params.xenos_format == kTexFmt16_Expand || is_expand32)
-                          ? xenos_unpack_expand16(h)
-                          : xenos_decode_channel(uint(h), 16u, 1.0f / 65535.0f, 1.0f / 32767.0f, sx,
-                                                 is_integer);
+      const float v = is_expand32 ? xenos_unpack_expand16(h)
+                                  : xenos_decode_channel(uint(h), 16u, 1.0f / 65535.0f,
+                                                         1.0f / 32767.0f, sx, is_integer);
       c = float4(v, 0.0f, 0.0f, 1.0f);
       pwl_already_applied = true;
       break;
     }
 
-    case kTexFmt16_Float: {
+    case kTexFmt16_Float:
+    case kTexFmt16_Expand: {
+      // Xenos TextureFormat::k_16_EXPAND (0x1B = D3DFMT_R16F_EXPAND) stores IEEE FP16 values
+      // (bilinear-filterable half float expanded to FP32 on fetch), not signed [-32, 32] eDRAM.
       const ushort h = xenos_load_u16(guest_ram, byte_off, params.endian);
       c = float4(float(as_type<half>(h)), 0.0f, 0.0f, 1.0f);
       break;
@@ -534,11 +535,9 @@ inline float4 xenos_unpack_texel(device const uint* guest_ram, uint byte_off,
     }
 
     case kTexFmt16_16:
-    case kTexFmt16_16_Expand:
     case kTexFmt16_16_Edram: {
       const uint w = xenos_load_u32(guest_ram, byte_off, params.endian);
-      const bool exp32 = (params.xenos_format == kTexFmt16_16_Expand ||
-                          params.xenos_format == kTexFmt16_16_Edram || is_expand32);
+      const bool exp32 = (params.xenos_format == kTexFmt16_16_Edram || is_expand32);
       const float r = exp32 ? xenos_unpack_expand16(ushort(w & 0xFFFFu))
                             : xenos_decode_channel(w & 0xFFFFu, 16u, 1.0f / 65535.0f,
                                                    1.0f / 32767.0f, sx, is_integer);
@@ -550,7 +549,9 @@ inline float4 xenos_unpack_texel(device const uint* guest_ram, uint byte_off,
       break;
     }
 
-    case kTexFmt16_16_Float: {
+    case kTexFmt16_16_Float:
+    case kTexFmt16_16_Expand: {
+      // Xenos TextureFormat::k_16_16_EXPAND (0x1C = D3DFMT_G16R16F_EXPAND) stores IEEE FP16.
       const uint w = xenos_load_u32(guest_ram, byte_off, params.endian);
       const half2 h = as_type<half2>(w);
       c = float4(float(h.x), float(h.y), 0.0f, 1.0f);
@@ -558,11 +559,9 @@ inline float4 xenos_unpack_texel(device const uint* guest_ram, uint byte_off,
     }
 
     case kTexFmt16_16_16_16:
-    case kTexFmt16_16_16_16_Expand:
     case kTexFmt16_16_16_16_Edram: {
       const uint2 w = xenos_load_u64(guest_ram, byte_off, params.endian);
-      const bool exp32 = (params.xenos_format == kTexFmt16_16_16_16_Expand ||
-                          params.xenos_format == kTexFmt16_16_16_16_Edram || is_expand32);
+      const bool exp32 = (params.xenos_format == kTexFmt16_16_16_16_Edram || is_expand32);
       if (exp32) {
         c = float4(xenos_unpack_expand16(ushort(w.x & 0xFFFFu)),
                    xenos_unpack_expand16(ushort(w.x >> 16u)),
@@ -582,7 +581,10 @@ inline float4 xenos_unpack_texel(device const uint* guest_ram, uint byte_off,
       break;
     }
 
-    case kTexFmt16_16_16_16_Float: {
+    case kTexFmt16_16_16_16_Float:
+    case kTexFmt16_16_16_16_Expand: {
+      // Xenos TextureFormat::k_16_16_16_16_EXPAND (0x1D = D3DFMT_A16B16G16R16F_EXPAND) stores
+      // IEEE FP16 (e.g. UE3 bloom/HDR post-process textures), not signed [-32, 32] eDRAM.
       const uint2 w = xenos_load_u64(guest_ram, byte_off, params.endian);
       const half2 lo = as_type<half2>(w.x);
       const half2 hi = as_type<half2>(w.y);

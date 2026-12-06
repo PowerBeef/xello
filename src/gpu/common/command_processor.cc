@@ -295,6 +295,7 @@ bool CommandProcessor::InitializeRingBuffer(std::uint32_t rb_base, std::uint32_t
     active_viz_query_id_ = 0U;
     viz_query_active_ = false;
     event_write_shd_counter_ = 0U;
+    zpd_fallback_sample_count_ = 0U;
     im_loaded_end_.fill(0U);
     im_has_base_chunk_.fill(false);
     register_file_.Write(Register::kCpRbBase, phys_base);
@@ -478,6 +479,7 @@ void CommandProcessor::Reset() noexcept {
     active_viz_query_id_ = 0U;
     viz_query_active_ = false;
     event_write_shd_counter_ = 0U;
+    zpd_fallback_sample_count_ = 0U;
     im_loaded_end_.fill(0U);
     im_has_base_chunk_.fill(false);
     register_file_.Reset();
@@ -1170,8 +1172,22 @@ void CommandProcessor::ExecuteSetPredication(std::span<const std::uint32_t> payl
     return;
   }
 
-  const bool visible = (query_word != 0U) && (query_word != pm4_viz_query_done_bit) &&
-                       (query_word != pm4_zpd_sentinel);
+  bool visible = (query_word != 0U) && (query_word != pm4_viz_query_done_bit) &&
+                 (query_word != pm4_zpd_sentinel) &&
+                 (std::byteswap(query_word) != pm4_zpd_sentinel);
+  if (!visible && op == Pm4PredicationOp::kZPass && query_word == 0U &&
+      phys_addr <= (static_cast<std::uint32_t>(xello::memory::physical_ram_size) - 24U)) {
+    std::uint32_t zpass_a = 0U;
+    std::uint32_t zpass_b = 0U;
+    if (ReadPhysicalWord(phys_addr + 16U, Endian::kNone, &zpass_a) &&
+        ReadPhysicalWord(phys_addr + 20U, Endian::kNone, &zpass_b)) {
+      const bool still_sentinel = (std::byteswap(zpass_a) == pm4_zpd_sentinel) &&
+                                  (std::byteswap(zpass_b) == pm4_zpd_sentinel);
+      if (!still_sentinel) {
+        visible = (zpass_a != 0U) || (zpass_b != 0U);
+      }
+    }
+  }
   const bool draw_visible = Pm4GetPredicationDrawVisible(control);
   const bool skip = draw_visible ? !visible : visible;
 
@@ -1590,6 +1606,12 @@ void CommandProcessor::ExecuteEventWrite(std::span<const std::uint32_t> payload)
     return;
   }
   const std::uint32_t event_type = payload[0] & 0x3FU;
+  // Xenos VGT_EVENT_INITIATOR::ZPASS_DONE (0x15 = 21): if guest issues PM4_EVENT_WRITE (0x46) with
+  // RB_SAMPLE_COUNT_ADDR configured instead of PM4_EVENT_WRITE_ZPD (0x5B), fulfill ZPD writeback.
+  if (event_type == 0x15U && register_file_.rb_sample_count_addr() != 0U) {
+    ExecuteEventWriteZpd(payload);
+    return;
+  }
   if (ICommandBackend* backend = backend_.load(std::memory_order_acquire); backend != nullptr) {
     backend->OnEventWrite(event_type);
   }
@@ -1667,7 +1689,6 @@ void CommandProcessor::ExecuteEventWriteZpd(std::span<const std::uint32_t> paylo
   const std::uint32_t raw_addr = (payload.size() >= 2U && payload[1] != 0U)
                                      ? payload[1]
                                      : register_file_.rb_sample_count_addr();
-  const Endian endian = ResolveConditionEndian(raw_addr);
   const std::uint32_t guest_addr = raw_addr & ~0x3U;
 
   std::uint32_t phys_addr = 0U;
@@ -1681,11 +1702,12 @@ void CommandProcessor::ExecuteEventWriteZpd(std::span<const std::uint32_t> paylo
   std::uint32_t before_word0 = 0U;
   std::uint32_t before_zpass = 0U;
   const bool have_before_word0 =
-      has_valid_addr && ReadPhysicalWord(phys_addr, endian, &before_word0);
+      has_valid_addr && ReadPhysicalWord(phys_addr, Endian::kNone, &before_word0);
   const bool have_before_zpass =
-      has_full_block && ReadPhysicalWord(phys_addr + 16U, endian, &before_zpass);
+      has_full_block && ReadPhysicalWord(phys_addr + 16U, Endian::kNone, &before_zpass);
 
-  if (ICommandBackend* backend = backend_.load(std::memory_order_acquire); backend != nullptr) {
+  ICommandBackend* backend = backend_.load(std::memory_order_acquire);
+  if (backend != nullptr) {
     backend->OnEventWriteZpd(event_type, guest_addr);
   }
 
@@ -1695,31 +1717,35 @@ void CommandProcessor::ExecuteEventWriteZpd(std::span<const std::uint32_t> paylo
 
   std::uint32_t after_word0 = 0U;
   std::uint32_t after_zpass = 0U;
-  const bool have_after_word0 = ReadPhysicalWord(phys_addr, endian, &after_word0);
+  const bool have_after_word0 = ReadPhysicalWord(phys_addr, Endian::kNone, &after_word0);
   const bool have_after_zpass =
-      has_full_block && ReadPhysicalWord(phys_addr + 16U, endian, &after_zpass);
+      has_full_block && ReadPhysicalWord(phys_addr + 16U, Endian::kNone, &after_zpass);
   const bool backend_wrote =
+      (backend != nullptr && backend->HandlesEventWriteZpd()) ||
       (have_before_word0 && have_after_word0 && after_word0 != before_word0) ||
       (have_before_zpass && have_after_zpass && after_zpass != before_zpass);
 
   if (!backend_wrote) {
-    constexpr std::uint32_t fallback_result = pm4_viz_query_done_bit | 1U;
-    (void)WritePhysicalWord(phys_addr, fallback_result, endian);
-
-    // If guest initialized an 8-dword Xenos depth sample count block with the D3D9 0xFFFFFEED
-    // sentinel at ZPass_A (+16 bytes), replace sentinels so occlusion-query loops never deadlock.
-    if (have_before_zpass &&
-        (before_zpass == pm4_zpd_sentinel || std::byteswap(before_zpass) == pm4_zpd_sentinel)) {
-      const Endian sentinel_endian = (before_zpass == pm4_zpd_sentinel) ? endian : Endian::kNone;
-      for (std::uint32_t dword_idx = 1U; dword_idx < 8U; ++dword_idx) {
-        const std::uint32_t slot_addr = phys_addr + (dword_idx * 4U);
-        std::uint32_t slot_val = 0U;
-        if (ReadPhysicalWord(slot_addr, sentinel_endian, &slot_val) &&
-            slot_val == pm4_zpd_sentinel) {
-          const std::uint32_t replacement = (dword_idx == 4U) ? 1U : 0U;
-          (void)WritePhysicalWord(slot_addr, replacement, sentinel_endian);
-        }
+    std::uint32_t sample_count = 1U;
+    {
+      std::scoped_lock lock(ring_mutex_);
+      ++zpd_fallback_sample_count_;
+      if (zpd_fallback_sample_count_ == 0U) {
+        zpd_fallback_sample_count_ = 1U;
       }
+      sample_count = zpd_fallback_sample_count_;
+    }
+    // Authentic Xenos PM4_EVENT_WRITE_ZPD writes an 8-dword (32-byte) depth sample count structure
+    // in LITTLE-ENDIAN (`Endian::kNone`): ZPass_A at +0x10 (dword 4), ZPass_B at +0x14 (dword 5),
+    // and 0 in non-ZPass slots (never overwriting dword 0 with 0x80000000|count, while clearing
+    // any big-endian 0xFFFFFEED sentinels pre-filled by D3DQuery::Issue).
+    if (has_full_block) {
+      for (std::uint32_t dword_idx = 0U; dword_idx < 8U; ++dword_idx) {
+        const std::uint32_t val = (dword_idx == 4U) ? sample_count : 0U;
+        (void)WritePhysicalWord(phys_addr + (dword_idx * 4U), val, Endian::kNone);
+      }
+    } else {
+      (void)WritePhysicalWord(phys_addr, sample_count, Endian::kNone);
     }
   }
 

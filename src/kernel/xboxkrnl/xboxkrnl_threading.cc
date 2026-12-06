@@ -516,7 +516,8 @@ void ExCreateThread(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   }
 
   XThreadCreateParams params{};
-  params.stack_size = (stack_size == 0U) ? default_thread_stack_size : stack_size;
+  // Preserve stack_size == 0 so XThread::Initialize honors XEX_HEADER_DEFAULT_STACK_SIZE.
+  params.stack_size = stack_size;
   // Hold suspended briefly when populating r4 for xapi_thread_startup(start_address,
   // start_context).
   params.creation_flags = use_xapi_startup ? (creation_flags | x_create_suspended) : creation_flags;
@@ -614,6 +615,10 @@ void NtSuspendThread(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     mem->Write<std::uint32_t>(prev_count_ptr, prev);
   }
   ReturnStatus(ctx, status);
+  if (NtSucceeded(status) && thread.Get() == XThread::GetCurrentThread() &&
+      !thread->AreSpecialKernelApcsDisabled()) {
+    thread->WaitIfSuspended();
+  }
 }
 
 void KeResumeThread(KernelState& ks, cpu::ppc::PPCContext& ctx) {
@@ -638,11 +643,21 @@ void KeSuspendThread(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   std::uint32_t prev = 0U;
   (void)thread->Suspend(&prev);
   ReturnU32(ctx, prev);
+  if (thread.Get() == XThread::GetCurrentThread() && !thread->AreSpecialKernelApcsDisabled()) {
+    thread->WaitIfSuspended();
+  }
 }
 
 void NtYieldExecution(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
   // NtYieldExecution is strictly non-alertable and must never deliver user APCs.
-  std::this_thread::yield();
+  if (XThread* cur = XThread::GetCurrentThread(); cur != nullptr) {
+    if (cur->IsSuspendedFast() && !cur->AreSpecialKernelApcsDisabled()) [[unlikely]] {
+      cur->WaitIfSuspended();
+    }
+    cur->YieldExecution();
+  } else {
+    std::this_thread::yield();
+  }
   ReturnStatus(ctx, x_status_success);
 }
 
@@ -1719,7 +1734,10 @@ void NtQueueApcThread(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     ReturnStatus(ctx, x_status_invalid_handle);
     return;
   }
-  thread->EnqueueApc(apc_routine, arg1, arg2, arg3);
+  const std::uint32_t clean_apc_routine = apc_routine & ~1U;
+  if (clean_apc_routine != 0U) {
+    thread->EnqueueApc(clean_apc_routine, arg1, arg2, arg3);
+  }
   ReturnStatus(ctx, x_status_success);
 }
 

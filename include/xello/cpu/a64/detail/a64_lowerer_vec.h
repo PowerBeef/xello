@@ -375,7 +375,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitVecInstr(const hir::HIRInstr* in
         if (op == hir::Opcode::kVecShiftLeft) {
           cg.lsl(t_a.X(), t_lo.X(), cg.x17);
           cg.lsl(t_b.X(), t_hi.X(), cg.x17);
-          cg.eor(cg.w16, cg.w17, 63U);
+          EmitEorImmSafe(cg.w16, cg.w17, 63U);
           cg.lsr(t_lo.X(), t_lo.X(), 1U);
           cg.lsr(t_lo.X(), t_lo.X(), cg.x16);
           cg.orr(t_b.X(), t_b.X(), t_lo.X());
@@ -388,7 +388,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitVecInstr(const hir::HIRInstr* in
         } else {
           const bool is_arith = (op == hir::Opcode::kVecShiftArithRight);
           cg.lsr(t_a.X(), t_lo.X(), cg.x17);
-          cg.eor(cg.w16, cg.w17, 63U);
+          EmitEorImmSafe(cg.w16, cg.w17, 63U);
           cg.lsl(t_b.X(), t_hi.X(), 1U);
           cg.lsl(t_b.X(), t_b.X(), cg.x16);
           cg.orr(t_a.X(), t_a.X(), t_b.X());
@@ -532,7 +532,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitVecInstr(const hir::HIRInstr* in
 
       if (track_sat) {
         EmitMrsFpsr(cg.x16);
-        cg.and_(cg.x16, cg.x16, ~(1ULL << 27U));
+        EmitAndImmSafe(cg.x16, cg.x16, ~(1ULL << 27U));
         EmitMsrFpsr(cg.x16);
       }
 
@@ -1033,7 +1033,6 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitVecInstr(const hir::HIRInstr* in
         // [CPU-NEW-04]: Non-Java mode (VSCR.NJ == 1, 99.99% of titles) already has FPCR.AH=1 from
         // EmitSyncVmxFpcr -> 1-op 12-bit FRECPE/FRSQRTE with ZERO MRS/MSR FPCR! In Java mode
         // (VSCR.NJ == 0, FPCR.AH == 0), fall through into 1-step FRECPS/FRSQRTS NR refinement!
-        Label done_rpres;
         ScopedTempVec tv0(*this, 0U, 0U);
         const VReg s = LoadVec(instr->src1.value, tv0.V());
         ScopedTempVec tv1(*this, RegBit(s), 1U);
@@ -1048,7 +1047,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitVecInstr(const hir::HIRInstr* in
           cg.frsqrte(d.s4, s.s4);
         }
         cg.ldr(cg.w16, ptr(cg.x19, static_cast<std::uint32_t>(ppc::OffsetOfVscr())));
-        cg.tbnz(cg.w16, 16U, done_rpres);
+        cg.tbnz(cg.w16, 16U, is_recip ? 12 : 16);
         if (is_recip) {
           cg.frecps(nr_v.s4, s.s4, d.s4);
           cg.fmul(d.s4, d.s4, nr_v.s4);
@@ -1057,7 +1056,6 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitVecInstr(const hir::HIRInstr* in
           cg.frsqrts(nr_v.s4, s.s4, nr_v.s4);
           cg.fmul(d.s4, d.s4, nr_v.s4);
         }
-        cg.L(done_rpres);
 
         CommitVec(dst, d);
         return true;
@@ -1154,7 +1152,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitVecInstr(const hir::HIRInstr* in
 
         if (track_sat) {
           EmitMrsFpsr(cg.x16);
-          cg.and_(cg.x16, cg.x16, ~(1ULL << 27U));
+          EmitAndImmSafe(cg.x16, cg.x16, ~(1ULL << 27U));
           EmitMsrFpsr(cg.x16);
         }
 
@@ -1452,7 +1450,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitVecInstr(const hir::HIRInstr* in
           break;
         case hir::PackType::kUint2101010:
           cg.umov(cg.w17, s.s[3]);
-          cg.and_(cg.w16, cg.w17, 0x3FFU);
+          EmitAndImmSafe(cg.w16, cg.w17, 0x3FFU);
           EmitOrrImmSafe(cg.w16, cg.w16, detail::k_xenon_d3d_bias1_bits);
           cg.ins(d.s[0], cg.w16);
           cg.ubfx(cg.w16, cg.w17, 10U, 10U);

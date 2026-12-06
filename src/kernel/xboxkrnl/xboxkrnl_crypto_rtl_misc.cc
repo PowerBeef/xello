@@ -922,12 +922,32 @@ void XexGetModuleHandle(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 void XexGetProcedureAddress(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   memory::Memory* mem = ks.memory();
   const std::uint32_t module_handle = ArgU32(ctx, 0U);
-  const std::uint32_t ordinal = ArgU32(ctx, 1U);
+  const std::uint32_t ordinal_or_name = ArgU32(ctx, 1U);
   const std::uint32_t out_addr_ptr = ArgGuestAddr(ctx, 2U);
 
-  if (mem == nullptr || !mem->IsInitialized() || out_addr_ptr == 0U || ordinal > 0xFFFFU) {
+  if (mem == nullptr || !mem->IsInitialized() || out_addr_ptr == 0U ||
+      !IsGuestRangeWritable(*mem, out_addr_ptr, sizeof(std::uint32_t))) {
     ReturnStatus(ctx, x_status_invalid_parameter);
     return;
+  }
+
+  // Authentic Xbox 360 ABI (mirrors Win32 GetProcAddress): values <= 0xFFFF are 16-bit ordinals;
+  // values > 0xFFFF (`(arg & 0xFFFF0000U) != 0U`) are guest ANSI export name pointers (used by XNA
+  // titles to resolve `HostLoader_CreateInstance` from `game:\HostLoader.dll`).
+  const bool lookup_by_name = (ordinal_or_name & 0xFFFF0000U) != 0U;
+  std::string export_name;
+  if (lookup_by_name) {
+    if (!IsGuestRangeReadable(*mem, ordinal_or_name, 1U)) {
+      mem->Write<std::uint32_t>(out_addr_ptr, 0U);
+      ReturnStatus(ctx, x_status_invalid_parameter);
+      return;
+    }
+    export_name = ReadGuestString(*mem, ordinal_or_name, 256U);
+    if (export_name.empty()) {
+      mem->Write<std::uint32_t>(out_addr_ptr, 0U);
+      ReturnStatus(ctx, x_status_invalid_parameter);
+      return;
+    }
   }
 
   std::string_view builtin_lib;
@@ -940,8 +960,10 @@ void XexGetProcedureAddress(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   }
 
   if (!builtin_lib.empty()) {
-    const ExportEntry* exp =
-        ks.export_resolver().FindExport(builtin_lib, static_cast<std::uint16_t>(ordinal));
+    const ExportEntry* exp = lookup_by_name
+                                 ? ks.export_resolver().FindExportByName(builtin_lib, export_name)
+                                 : ks.export_resolver().FindExport(
+                                       builtin_lib, static_cast<std::uint16_t>(ordinal_or_name));
     if (exp == nullptr || exp->guest_address == 0U) {
       mem->Write<std::uint32_t>(out_addr_ptr, 0U);
       ReturnStatus(ctx, x_status_entrypoint_not_found);
@@ -954,8 +976,10 @@ void XexGetProcedureAddress(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
   XexModule* mod = ResolveModuleByHandle(ks, module_handle);
   if (mod != nullptr) {
-    if (const XexExportEntry* exp = mod->FindExportByOrdinal(static_cast<std::uint16_t>(ordinal));
-        exp != nullptr && exp->guest_address != 0U) {
+    const XexExportEntry* exp =
+        lookup_by_name ? mod->FindExportByName(export_name)
+                       : mod->FindExportByOrdinal(static_cast<std::uint16_t>(ordinal_or_name));
+    if (exp != nullptr && exp->guest_address != 0U) {
       mem->Write<std::uint32_t>(out_addr_ptr, exp->guest_address);
       ReturnStatus(ctx, x_status_success);
       return;
@@ -3671,6 +3695,61 @@ void XeKeysConsolePrivateKeySign(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
 void XeKeysConsoleSignatureVerification(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
   ReturnBool(ctx, true);
+}
+
+// ============================================================================
+// Xbox Live Vision USB Camera (XUsbcam* — Ordinals 0x021A..0x0223)
+// ============================================================================
+
+namespace {
+inline constexpr std::uint32_t k_xusbcam_error_device_not_connected = 0x0000048FU;
+inline constexpr std::uint32_t k_xusbcam_state_not_connected = 0U;
+}  // namespace
+
+void XUsbcamSetCaptureMode(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+  ReturnU32(ctx, k_xusbcam_error_device_not_connected);
+}
+
+void XUsbcamGetConfig(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+  ReturnU32(ctx, k_xusbcam_error_device_not_connected);
+}
+
+void XUsbcamSetConfig(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+  ReturnU32(ctx, k_xusbcam_error_device_not_connected);
+}
+
+void XUsbcamGetState(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+  ReturnU32(ctx, k_xusbcam_state_not_connected);
+}
+
+void XUsbcamReadFrame(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+  ReturnU32(ctx, k_xusbcam_error_device_not_connected);
+}
+
+void XUsbcamSnapshot(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+  ReturnU32(ctx, k_xusbcam_error_device_not_connected);
+}
+
+void XUsbcamSetView(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+  ReturnU32(ctx, k_xusbcam_error_device_not_connected);
+}
+
+void XUsbcamGetView(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+  ReturnU32(ctx, k_xusbcam_error_device_not_connected);
+}
+
+void XUsbcamCreate(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  memory::Memory* mem = ks.memory();
+  const std::uint32_t out_handle_ptr = ArgGuestAddr(ctx, 2U);
+  if (mem != nullptr && mem->IsInitialized() && out_handle_ptr != 0U &&
+      IsGuestRangeWritable(*mem, out_handle_ptr, sizeof(std::uint32_t))) {
+    mem->Write<std::uint32_t>(out_handle_ptr, 0U);
+  }
+  ReturnU32(ctx, k_xusbcam_error_device_not_connected);
+}
+
+void XUsbcamDestroy(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+  ReturnU32(ctx, 0U);
 }
 
 }  // namespace xello::kernel::xboxkrnl

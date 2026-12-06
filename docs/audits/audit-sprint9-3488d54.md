@@ -1,0 +1,54 @@
+# Xello — Sprint #9 Engineering & Live-Hardware Verification Audit (`3488d54` -> Sprint #9 Complete)
+
+**Date:** 2026-12-05  
+**Host Verified:** Apple M6 (`2S+4P+6E`, 16 GiB UMA, 16 KiB pages, 128 B cache lines), macOS `27.2.1` (`26B131`), Xcode `27.2` (`MacOSX27.2.sdk`), Metal `4.1` (`AGX G18G`), Apple Clang `21.0.0`, Swift `6.4.2`  
+**Scope:** Multi-level streaming, 16 GiB UMA residency & autorelease hygiene, persistent saves, multi-disc runtime swapping, Title Update VFS overlays, `AGX G18G` Tier-B ROV per-sample MSAA accuracy, 64-byte mixed-endian ZPD occlusion queries, `.NET` CF CLR JIT SMC coexistence, NT suspension & XAM aggregate enumerators across **all 10 local retail packages (9 distinct titles)**.
+
+---
+
+## 1. Executive Summary & Headline Wins
+
+Sprint #9 graduated Xello's core architecture from initial 3D title/menu rendering into **sustained multi-level 3D gameplay, bounded flat-slope 16 GiB UMA residency, persistent save reload, live multi-disc swapping, and expanded 10-package torture-test coverage** — with **zero hardcoded Title-ID workarounds** in C++/Obj-C++ core code:
+
+1. **16 GiB UMA Residency & `memorydetective` Autorelease Leak Elimination:**
+   - Auto-tiered `gpu.texture_cache_budget_mib = 1536 MiB`, zero-retention `MTLTextureViewPool` slot recycling, 4,096-entry `TextureCache` + Bink `YUY2`/`k_8` ring reuse, `EdramManager` `384 MiB` private LRU, and bounded `ppc_cfg.cc` 64-insn predecessor windows (**-77.5% RSS on *Halo 4***: `4,556.4 -> 1,002.9 MiB`).
+   - Live `memorydetective` `.memgraph` profiling during a 2-minute solo *Diablo III* 3D soak caught **`697,076` undrained `@autoreleasepool` objects (`142.6 MiB`)** (`15,210` `AGXG18GFamilyRenderContext_mtlnext` + `10,925` `AGXG18GFamilyComputeContext_mtlnext`) accumulating on pure C++ GPU threads. Adding `@autoreleasepool` scopes across `Metal4GraphicsSystem` callbacks & `EdramManager` tier-sync paths eliminated **100%** of the backlog (`0` leaks, `0` retain cycles) and flattened the 2-minute *Diablo III* steady-state RSS slope from **`+13.93 MiB/min` to `-0.97 MiB/min`** (`942.7 MiB` peak RSS vs. `3,584 MiB` ceiling, `2,474` swaps, `222,609` draws, `pso_hitches = 0`).
+2. **Live `AGX G18G` Tier-B ROV `[[raster_order_group(0)]]` Per-Sample MSAA Discovery & *Diablo III* Act I Gameplay:**
+   - Empirically proved on Apple M6 that binding `[[raster_order_group(0)]]` on a `defaultRasterSampleCount > 1` attachmentless pipeline dispatches fragments once per covered sample while delivering the whole-pixel `[[sample_mask]]` (`0x3`/`0xF`), causing interior pixels to double-blend (`2x`/`4x`) and shared diagonal edges to drop to `0.50` wireframe cracks.
+   - Bound `uint sample_id [[sample_id]]` in [msl4_emitter.cc](../../src/gpu/ucode/msl4_emitter.cc) & [edram_rov_om.metal](../../shaders/edram/edram_rov_om.metal) (with verified `floor(position.xy)` `VPOS`, no double `dz/dxy` depth offset, and lowest-covered-sample `memexport` guard), bounded `ComputeEffectiveEdramHeight` by viewport bottom across `1x/2x/4x` MSAA with mid-pass sub-viewport safety, and implemented bidirectional `2x/4x MSAA` Tier-B -> Tier-A color+depth+stencil unpack in [edram_manager.mm](../../src/gpu/metal4/edram_manager.mm).
+   - Fixed `SQ_INTERPOLATOR_CNTL` (`0x2182`) `[15:0]`/`[31:16]` swap (`RES-D3-BRIDGE`) and `XamGetPrivateEnumStructureFromHandle` + `XMsgInProcessCall(0xFE, 0x0002000E)` aggregate enumerators -> ***Diablo III* runs live 3D Act I Overlook Road gameplay (`1,054` swaps, `88,973` draws) in `auto` mode with persistent hero reload and zero cracks or seams**, and ***Halo 4* advances past `Press START` into the live 3D Campaign Difficulty menu (`260` swaps, `39,524` draws)**.
+3. **64-Byte Mixed-Endian `PM4_EVENT_WRITE_ZPD` Fix & *Gears of War 2* 3D Title Unblock:**
+   - Retail XEX disassembly of *Gears of War 2* `D3DQuery::GetData` (`0x829783A8`) & *Viva Piñata* (`0x82658B98`) proved Xenos writes 8-dword `PM4_EVENT_WRITE_ZPD` reports strictly in **little-endian (`Endian::kNone`)** (`ZPass_A` at `+0x10`, `ZPass_B` at `+0x14`, `0` elsewhere without `0x80000000|count` in dword 0) even when the guest pre-fills BE `0xFFFFFEED`. Fixing [metal4_graphics_system.mm](../../src/gpu/metal4/metal4_graphics_system.mm) & [command_processor.cc](../../src/gpu/common/command_processor.cc) unblocked *Gears of War 2* past `swap=288` into the **live 3D animated `GEARS OF WAR 2 — PRESS START` title screen (`swap=311`, `58,504` draws, `0` white `76x76` bloom squares)** and unblocked *Viva Piñata: TiP* (`swap=347`, `0` stall).
+4. **NT Self-/Remote-Suspension, `.NET` CF CLR JIT SMC Coexistence, Cold-JIT Speedup & Bink 1.9 CPU Oracle:**
+   - Implemented lock-free atomic `suspend_count_atomic_` self- & `PASSIVE_LEVEL` remote suspension in [xthread.cc](../../src/kernel/xthread.cc), [xboxkrnl_threading.cc](../../src/kernel/xboxkrnl/xboxkrnl_threading.cc), and [hle_abi.cc](../../src/kernel/hle_abi.cc) (cutting *Viva Piñata* null-GPU HLE spin by **97.8% / 46.2x**), raised ordinal seeding `2048 -> 4096`, and implemented clean-room `xboxkrnl` `538..547` (`XUsbcam*`) & `xam` `310`, `536`, `625`, `633`, `2500` (`xboxkrnl.exe` live-corpus coverage `1,709 / 1,753 = 97.49%`).
+   - Added 4,096-entry range-precise SMC history ring + reachable CFG end-PC clamping in [a64_code_cache.cc](../../src/cpu/a64/a64_code_cache.cc), [a64_backend.cc](../../src/cpu/a64/a64_backend.cc), and [ppc_cfg.cc](../../src/cpu/ppc/ppc_cfg.cc) (**`0` stale-compile warnings across `24,000+` *Fez* CLR JIT methods**), eliminated quadratic `EmitModule` overhead on 37k-block functions, and added permanent 39,751-assertion Bink 1.9 CPU oracle [a64_bink_idct_test.cc](../../tests/unit/cpu/a64/a64_bink_idct_test.cc) proving PPC/VMX128/HIR Bink decoding is 100% bit-exact.
+5. **Multi-Disc Runtime Swapping, `0x000B0000` Title Update VFS Overlays & Extended Playtest Harness:**
+   - Landed `OverlayDevice` TU mounts, live `Emulator::SwapDisc` + `XN_SYS_CDROM` + SwiftUI **Swap Disc…** UI (verified live on *Forza Motorsport 4* Disc 1 -> Disc 2 + `--dlc-dir`), and [deep_gameplay_push.playtest.toml](../../tests/playtest/templates/deep_gameplay_push.playtest.toml) + [soak_streaming_stability.playtest.toml](../../tests/playtest/templates/soak_streaming_stability.playtest.toml).
+
+---
+
+## 2. Live Apple M6 10-Package Retail Verification Matrix (Sprint #9 Exit)
+
+All 10 retail packages verified read-only (`games/` untouched, `0` unimplemented ordinals hit across all 10 packages, `0` hardcoded Title-ID core hacks):
+
+| TitleID | Retail Title (Engine) | Sprint #9 Live Apple M6 Status & Verified Telemetry |
+| :--- | :--- | :--- |
+| **`394F07D4`** | *Diablo III: RoS – UEE* (Blizzard) | **`in_game` (`auto` mode crack-free + 2-min soak flat RSS!):** Reaches **live 3D Act I Overlook Road gameplay** (`1,054` swaps, `88,973` draws, persistent hero reload verified). 2-minute solo soak: **`2,474` swaps**, **`222,609` draws**, **`942.7 MiB` peak RSS**, **`-0.97 MiB/min` RSS slope**, **`pso_hitches = 0`**, **`0` leaks** (`memorydetective`). |
+| **`4D530919`** | *Halo 4* (Blam!, Disc 1) | **`menus` (UPGRADED from `booting`!):** Reaches **live 3D Main Menu + Campaign Difficulty selector** (`Start Campaign` / `Easy`..`Legendary`, `260` swaps, `39,524` draws, `1,575.8 MiB` peak RSS, `0` crashes, `0` visual errors). |
+| **`4D53082D`** | *Gears of War 2* (Unreal Engine 3) | **`menus` (3D TITLE SCREEN UNBLOCKED!):** ZPD mixed-endian fix broke past `swap=288` to **live 3D animated `GEARS OF WAR 2 — PRESS START`** with Crimson Omen & embers (`311` swaps, `58,504` draws, `945.1 MiB` RSS, `0` white bloom squares). |
+| **`4D5307F1`** | *Fable II (Rev 2)* (Lionhead) | **`menus` (NEW TORTURE-TEST TITLE!):** Reaches crisp painted storybook **Main Menu** (`New Game` / `Downloadable Content` / `Language` / `Subtitles`, `519` swaps, `48,318` draws, `785.9 MiB` RSS, `0` crashes). |
+| **`4D53085F`** | *Viva Piñata: TiP* (Rare Engine) | **`booting` (NEW TORTURE-TEST TITLE!):** `XUsbcam*` + NT self-suspend + ZPD fixes eliminated stall & `97.8%` null-GPU HLE spin (`347` swaps, `12,189` draws, `799.9 MiB` RSS, `0` crashes, `0` unimplemented ordinals). |
+| **`4D530910`** | *Forza Motorsport 4* (ForzaTech, **2 Discs + DLC**) | **`menus`:** Live Disc 1 + Disc 2 + `--dlc-dir` swap verified (`506` swaps, `2,918` draws, `775.5 MiB` RSS, **`-21.16 MiB/min` RSS slope**, `0` crashes; warm `0` hitches verified on `multi_disc_swap_probe`). |
+| **`434307D4`** | *Resident Evil 5* (MT Framework 1.4) | **`menus` (`[PASS]` `0` errors!):** Crisp Uroboros electron-microscope intro (`216` swaps, `6,385` Tier-A draws, `TierB = 0`, `pso_hitches = 0`, `664.1 MiB` RSS, **`-23.41 MiB/min` RSS slope**). |
+| **`43430840` -> `5841144C`** | *RE: Revelations 2* (MT Framework 2.x) | **`menus`:** Zero-copy PIRS relaunch to sharp green-eye **`RESIDENT EVIL REVELATIONS 2`** title (`739` swaps, `55,479` draws, `811.2 MiB` RSS, `0` crashes; post-Start checks disc-embedded `00000002/` DLC STFS packs). |
+| **`545407F8`** | *Midnight Club: LA* (RAGE) | **`menus`:** Crisp Rockstar `R★` Bink FMV (`370` swaps, **`488,913` Tier-A draws**, `TierB = 0`, `pso_hitches = 0`, `1,225.4 MiB` RSS, **`-30.74 MiB/min` RSS slope**, `0` crashes). |
+| **`584109C0`** | *Fez* (XNA / `.NET` CF CLR, XBLA) | **`booting` (NEW TORTURE-TEST TITLE!):** 64 KiB thread stack alignment + range-precise SMC ring eliminated all stale-compile warnings across `24,000+` CLR JIT methods (`4` Tier-A draws, `0` unimplemented ordinals, `459.4 MiB` RSS, clean `title_terminated` during XNA `GraphicsDevice` init — tracked for Sprint #10/11). |
+
+---
+
+## 3. Handoff Residuals Tracked for Sprint #10–#11
+
+1. **Steady-State `~150 ms` Hitch Pacing & 30/60 FPS Locking (Sprint #10 Core Scope):** Warm *Diablo III* hit `pso_hitches = 0` and `p50 = 29.16 ms` (`21.0 fps`), but still incurs ~5 Tier-B escalations/frame and periodic `~145–150 ms` frame spikes; Sprint #10 `axiom_xcprof_compare` + Metal System Trace profiling will lock steady 30/60 FPS across M3–M6.
+2. **GPU Bink 1.9 `YCbCr -> RGB` Highlight Blocks (*Fable II* / *Viva Piñata*):** CPU Bink IDCT/HIR oracle is proven 100% bit-exact (`39,751/39,751` assertions); remaining small `8x8` highlight flecks during the Microsoft Game Studios Bink splash live in the GPU `PS=40d5408bf2f2a312` / linear `k_8` texture path.
+3. ***Diablo III* Overlook Road Ground-Splat & *RE: Revelations 2* Embedded Disc `00000002/` DLC Auto-Mount:** Inspect terrain splat texture format on Overlook Road and auto-register disc-embedded `content/0000000000000000/<title_id>/00000002/` STFS packages in `ContentManager` for XBLA compilation discs.
+4. ***Fez* XNA `GraphicsDevice` / `Content` Boot & *Viva Piñata* Secondary Live-Metal HLE Spin:** Trace *Fez*'s managed XNA exit at `5.08s` (`draws=4`) and profile *Viva Piñata*'s remaining live-GPU HLE call rate (`112.9M`).

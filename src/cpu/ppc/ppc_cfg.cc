@@ -631,7 +631,7 @@ PpcFunctionCfg ScanFunction(const memory::Memory& memory, std::uint32_t start_ad
     cfg.blocks.push_back(block);
   }
 
-  if (cfg.end_addr == 0U) {
+  if (cfg.end_addr == 0U || max_end_pc < cfg.end_addr) {
     cfg.end_addr = max_end_pc;
   }
 

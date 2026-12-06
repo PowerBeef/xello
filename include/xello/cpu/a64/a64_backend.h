@@ -47,6 +47,7 @@ struct A64BackendConfig {
 
 struct A64CompileResult {
   bool ok = false;
+  bool smc_invalidated = false;
   std::uint32_t guest_addr = 0U;
   void* host_code = nullptr;
   std::size_t host_code_bytes = 0U;
@@ -129,6 +130,10 @@ class A64Backend {
   // Looks up an existing compiled entry for guest_addr, or invokes the registered
   // ResolveCallback to lazily compile it.
   [[nodiscard]] void* LookupOrCompile(std::uint32_t guest_addr);
+
+  // Refreshes the thread-local active SMC generation baseline right before an inner ResolveCallback
+  // retry re-reads guest RAM for `guest_addr`.
+  void RefreshActiveResolveSmcGeneration(std::uint32_t guest_addr) noexcept;
 
   // Executes guest_addr on `ctx` via HostToGuestThunk (populating cached base pointers on `ctx`
   // automatically if unset). Returns false if guest_addr could not be resolved.

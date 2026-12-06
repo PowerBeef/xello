@@ -1,0 +1,335 @@
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Generic Xello Playtest Template: Deep Multi-Bink, Menu Navigation & 3D Gameplay Push
+# Strictly title-agnostic script designed to drive retail Xbox 360 titles past multi-movie Bink
+# intro chains (`settle_non_black_swaps = 20`), legal/trademark notices, storage/profile selectors,
+# multi-layer main menus (`START`, `A`, `DPAD_DOWN`, `DPAD_UP`), and opening cutscenes into active
+# 3D gameplay with sustained multi-axis movement, camera, trigger, and action waves.
+# Captures canonical reference checkpoints (`title_screen`, `main_menu`, `opening_scene`,
+# `early_gameplay`, `heavy_lighting_stress`) with geometry-explosion and UMA/hitch gates.
+# Default cap: 120,000 ms (override via --playtest-max-ms=<ms>; stops cleanly at cap).
+
+name = "deep_gameplay_push"
+description = "Title-agnostic deep progression template riding multi-Bink intros (settle_non_black_swaps = 20) through multi-layer menu navigation (START, A, D-pad) into sustained 3D gameplay input waves (sticks, triggers, bumpers, face buttons) with periodic captures and UMA/hitch assertions."
+default_max_ms = 120000
+sample_interval_ms = 4
+
+# Stage 1: Initial boot splash & first publisher logo / Bink movie (~45 swaps)
+[[steps]]
+action = "wait"
+label = "wait_boot_splash_45"
+duration_ms = 12000
+wait_swaps = 45
+
+[[steps]]
+action = "capture"
+label = "splash_45"
+settle_non_black_swaps = 20
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_splash_45_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "press"
+label = "press_start_skip_intro_1"
+button = "START"
+user_index = 0
+duration_ms = 140
+release_after_ms = 250
+
+# Stage 2: Legal / trademark / multi-Bink intro chain (+75 -> +120 swaps) -> title_screen
+[[steps]]
+action = "wait"
+label = "wait_intro_bink_120"
+duration_ms = 10000
+wait_swaps = 75
+
+[[steps]]
+action = "press"
+label = "press_a_dismiss_legal"
+button = "A"
+user_index = 0
+duration_ms = 140
+release_after_ms = 250
+
+[[steps]]
+action = "wait"
+label = "wait_title_screen_240"
+duration_ms = 10000
+wait_swaps = 120
+
+[[steps]]
+action = "capture"
+label = "title_screen"
+settle_non_black_swaps = 20
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_title_screen_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "press"
+label = "press_start_title_screen"
+button = "START"
+user_index = 0
+duration_ms = 140
+release_after_ms = 300
+
+# Stage 3: Storage / profile / autosave confirmation -> main_menu
+[[steps]]
+action = "wait"
+label = "wait_storage_prompt"
+duration_ms = 9000
+wait_swaps = 90
+
+[[steps]]
+action = "press"
+label = "confirm_storage_profile"
+button = "A"
+user_index = 0
+duration_ms = 140
+release_after_ms = 300
+
+[[steps]]
+action = "wait"
+label = "wait_main_menu_settle"
+duration_ms = 8000
+wait_swaps = 90
+
+[[steps]]
+action = "capture"
+label = "main_menu"
+settle_non_black_swaps = 20
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_main_menu_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "assert_perf"
+label = "verify_menu_entry_perf"
+max_rss_mib = 3584.0
+max_hitches_100ms = 2
+max_audio_underruns = 0
+
+# Stage 4: Multi-layer menu navigation (Campaign / Mode / D-pad probe / Difficulty confirm)
+[[steps]]
+action = "press"
+label = "menu_select_primary"
+button = "A"
+user_index = 0
+duration_ms = 140
+release_after_ms = 320
+
+[[steps]]
+action = "wait"
+label = "wait_submenu_transition"
+duration_ms = 6000
+wait_swaps = 60
+
+[[steps]]
+action = "press"
+label = "menu_dpad_probe_down"
+button = "DPAD_DOWN"
+user_index = 0
+duration_ms = 120
+release_after_ms = 200
+
+[[steps]]
+action = "press"
+label = "menu_dpad_probe_up"
+button = "DPAD_UP"
+user_index = 0
+duration_ms = 120
+release_after_ms = 200
+
+[[steps]]
+action = "press"
+label = "menu_confirm_mode"
+button = "A"
+user_index = 0
+duration_ms = 140
+release_after_ms = 320
+
+[[steps]]
+action = "wait"
+label = "wait_difficulty_or_load"
+duration_ms = 6000
+wait_swaps = 60
+
+[[steps]]
+action = "press"
+label = "menu_confirm_start_session"
+button = "A"
+user_index = 0
+duration_ms = 140
+release_after_ms = 320
+
+[[steps]]
+action = "wait"
+label = "wait_opening_scene"
+duration_ms = 10000
+wait_swaps = 120
+
+[[steps]]
+action = "capture"
+label = "opening_scene"
+settle_non_black_swaps = 20
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_opening_scene_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+
+# Stage 5: Opening cutscene / tutorial prompt advance -> Gameplay Input Wave 1 -> early_gameplay
+[[steps]]
+action = "press"
+label = "advance_opening_start"
+button = "START"
+user_index = 0
+duration_ms = 140
+release_after_ms = 280
+
+[[steps]]
+action = "press"
+label = "advance_opening_confirm_a"
+button = "A"
+user_index = 0
+duration_ms = 140
+release_after_ms = 280
+
+[[steps]]
+action = "wait"
+label = "wait_world_load"
+duration_ms = 10000
+wait_swaps = 140
+
+[[steps]]
+action = "analog"
+label = "gameplay_wave_1_forward_pan_trigger"
+user_index = 0
+lx = 0.0
+ly = 0.90
+rx = 0.50
+ry = 0.0
+rt = 0.90
+ramp_ms = 150
+duration_ms = 1200
+
+[[steps]]
+action = "press"
+label = "gameplay_wave_1_interact"
+button = "A"
+user_index = 0
+duration_ms = 140
+release_after_ms = 250
+
+[[steps]]
+action = "wait"
+label = "settle_after_wave_1"
+duration_ms = 3000
+wait_swaps = 30
+
+[[steps]]
+action = "capture"
+label = "early_gameplay"
+settle_non_black_swaps = 20
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_early_gameplay_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "assert_perf"
+label = "verify_early_gameplay_perf"
+max_rss_mib = 3584.0
+max_hitches_100ms = 0
+max_audio_underruns = 0
+
+# Stage 6: Sustained 3D Gameplay Waves 2 & 3 (strafe, camera orbit, LT+RT triggers, bumpers/face buttons)
+[[steps]]
+action = "analog"
+label = "gameplay_wave_2_strafe_aim_fire"
+user_index = 0
+lx = -0.45
+ly = 0.85
+rx = -0.60
+ry = 0.15
+lt = 0.80
+rt = 1.0
+ramp_ms = 150
+duration_ms = 1400
+
+[[steps]]
+action = "press"
+label = "gameplay_wave_2_action_combo"
+buttons = ["RB", "X"]
+user_index = 0
+duration_ms = 140
+release_after_ms = 250
+
+[[steps]]
+action = "analog"
+label = "gameplay_wave_3_arc_and_look"
+user_index = 0
+lx = 0.45
+ly = 0.90
+rx = 0.65
+ry = -0.10
+rt = 0.85
+ramp_ms = 150
+duration_ms = 1200
+
+[[steps]]
+action = "wait"
+label = "wait_lighting_stress_settle"
+duration_ms = 8000
+wait_swaps = 120
+
+[[steps]]
+action = "release"
+label = "neutralize_gameplay_inputs"
+user_index = 0
+duration_ms = 150
+
+[[steps]]
+action = "capture"
+label = "heavy_lighting_stress"
+settle_non_black_swaps = 20
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_heavy_lighting_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "assert_perf"
+label = "verify_deep_gameplay_final_perf"
+max_rss_mib = 3584.0
+max_hitches_100ms = 0
+max_audio_underruns = 0
+max_rss_slope_mib_per_min = 32.0

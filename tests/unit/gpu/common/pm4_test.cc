@@ -1960,11 +1960,13 @@ TEST_CASE("PM4_VIZ_QUERY, PM4_EVENT_WRITE_ZPD, and PM4_SET_PREDICATION guest RAM
   CHECK(viz_calls[2].query_id == 6U);
   CHECK(viz_calls[2].is_end);
 
-  // Verify EVENT_WRITE_ZPD writebacks, sentinel clearing, and callbacks.
+  // Verify EVENT_WRITE_ZPD writebacks (authentic 8-dword little-endian Xenos sample block:
+  // dword 0 == 0, dword 4 ZPass_A at +16 B == 1 LE, all BE 0xFFFFFEED sentinels cleared).
   CHECK(cp.register_file().vgt_event_initiator() == 0x16U);
-  CHECK(mem.Read<std::uint32_t>(query_mem + 0x20U) == (pm4_viz_query_done_bit | 1U));
-  CHECK(mem.Read<std::uint32_t>(query_mem + 0x20U + 16U) == 1U);  // ZPass_A sentinel replaced!
-  CHECK(mem.Read<std::uint32_t>(query_mem + 0x20U + 4U) == 0U);   // Other sentinels cleared!
+  CHECK(mem.Read<std::uint32_t>(query_mem + 0x20U) == 0U);
+  CHECK(std::byteswap(mem.Read<std::uint32_t>(query_mem + 0x20U + 16U)) == 1U);
+  CHECK(std::byteswap(mem.Read<std::uint32_t>(query_mem + 0x20U + 20U)) == 0U);
+  CHECK(mem.Read<std::uint32_t>(query_mem + 0x20U + 4U) == 0U);
   CHECK(mem.Read<std::uint32_t>(query_mem + 0x60U) == (pm4_viz_query_done_bit | 0x200U));
   const auto zpd_calls = backend.ZpdEvents();
   REQUIRE(zpd_calls.size() == 2U);
@@ -3350,6 +3352,62 @@ TEST_CASE(
     CHECK(resolves[t].screen_scissor.bottom == tile_heights[t]);
     CHECK((resolves[t].copy_dest_pixel_offset >> 16U) == tile_tops[t]);
   }
+}
+
+TEST_CASE(
+    "Sprint 9 Wave 3: PM4_EVENT_WRITE_ZPD 64-byte mixed-endian XDK D3DQuery_Occlusion "
+    "contract (Gears of War 2 / Viva Pinata)",
+    "[gpu][pm4][sprint9]") {
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+  RecordingCommandBackend backend;
+  CommandProcessor cp(&mem, &backend);
+
+  // Allocate a 64-byte (16-dword) XDK occlusion query block at guest 0x80300000 (phys 0x00300000):
+  //   END block:   +0x00..+0x1F (+0x10 = ZPass_A, +0x14 = ZPass_B, pre-filled w/ BE 0xFFFFFEED)
+  //   START block: +0x20..+0x3F (+0x30 = ZPass_A, +0x34 = ZPass_B, NOT pre-filled w/ sentinel!)
+  constexpr std::uint32_t q_va = 0xA0300000U;
+  constexpr std::uint32_t q_phys = 0x00300000U;
+  constexpr std::uint32_t ib_va = 0xA0301000U;
+  for (std::uint32_t i = 0U; i < 16U; ++i) {
+    mem.Write<std::uint32_t>(q_va + (i * 4U), 0xDEAD0000U | i);
+  }
+  // Retail PPC `stw -0x113, 0x10(r11); stw -0x113, 0x14(r11)` (BIG-ENDIAN 0xFFFFFEED):
+  mem.Write<std::uint32_t>(q_va + 0x10U, pm4_zpd_sentinel);
+  mem.Write<std::uint32_t>(q_va + 0x14U, pm4_zpd_sentinel);
+
+  std::vector<std::uint32_t> cmds;
+  auto push = [&](std::initializer_list<std::uint32_t> words) {
+    cmds.insert(cmds.end(), words.begin(), words.end());
+  };
+
+  // D3DQuery::Issue(D3DISSUE_BEGIN) -> RB_SAMPLE_COUNT_ADDR = q_phys + 0x20, PM4_EVENT_WRITE_ZPD
+  push({Pm4MakeType0Header(RegIndex(Register::kRbSampleCountAddr), 1U), q_phys + 0x20U});
+  push({Pm4MakeType3Header(Pm4Opcode::kEventWriteZpd, 1U), 0x15U});
+  // D3DQuery::Issue(D3DISSUE_END) -> RB_SAMPLE_COUNT_ADDR = q_phys + 0x00 (test PM4_EVENT_WRITE
+  // 0x46 with ZPASS_DONE = 0x15 routing as well!)
+  push({Pm4MakeType0Header(RegIndex(Register::kRbSampleCountAddr), 1U), q_phys + 0x00U});
+  push({Pm4MakeType3Header(Pm4Opcode::kEventWrite, 1U), 0x15U});
+
+  WriteBufferWords(mem, ib_va, cmds);
+  REQUIRE(cp.ExecuteIndirectBuffer(ib_va, static_cast<std::uint32_t>(cmds.size())));
+
+  // Simulate retail PPC D3DQuery::GetData (Gears of War 2 0x829783A8 / Viva Pinata 0x82658B98):
+  // 1. Poll +0x10 and +0x14 via big-endian `lwz`: must NOT equal 0xFFFFFEED!
+  const std::uint32_t r10_be = mem.Read<std::uint32_t>(q_va + 0x10U);
+  const std::uint32_t r9_be = mem.Read<std::uint32_t>(q_va + 0x14U);
+  CHECK_FALSE((r10_be == pm4_zpd_sentinel && r9_be == pm4_zpd_sentinel));
+  // 2. Dword 0 (+0x00 & +0x20) must NOT be overwritten with 0x80000000|count!
+  CHECK(mem.Read<std::uint32_t>(q_va + 0x00U) == 0U);
+  CHECK(mem.Read<std::uint32_t>(q_va + 0x20U) == 0U);
+  // 3. Byte-swap END (+0x10/+0x14) from LE and `lwbrx` START (+0x30/+0x34) from LE:
+  const std::uint32_t end_a = std::byteswap(r10_be);
+  const std::uint32_t end_b = std::byteswap(r9_be);
+  const std::uint32_t start_a = std::byteswap(mem.Read<std::uint32_t>(q_va + 0x30U));
+  const std::uint32_t start_b = std::byteswap(mem.Read<std::uint32_t>(q_va + 0x34U));
+  CHECK(end_b == 0U);
+  CHECK(start_b == 0U);
+  CHECK(((end_a + end_b) - (start_a + start_b)) == 1U);
 }
 
 }  // namespace xello::gpu

@@ -510,6 +510,17 @@ void XamUserGetMembershipTierFromXUID_Shim(KernelState& ks, cpu::ppc::PPCContext
   ReturnU32(ctx, static_cast<std::uint32_t>(profile->membership_tier));
 }
 
+// Ordinal 0x0218 (536): XamUserGetOnlineCountryFromXUID(xuid)
+void XamUserGetOnlineCountryFromXUID_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint64_t xuid = ArgU64(ctx, 0U);
+  XamState& xam = GetXamState(ks);
+  if (xuid == 0ULL || !xam.profile_manager().FindUserIndexByXuid(xuid).has_value()) {
+    ReturnU32(ctx, 0U);
+    return;
+  }
+  ReturnU32(ctx, xam.locale() & 0xFFU);
+}
+
 // Ordinal 0x021B (539): XamUserGetMembershipTier(user_index)
 void XamUserGetMembershipTier_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t user_index = ArgU32(ctx, 0U);
@@ -829,6 +840,8 @@ std::size_t RegisterXamUserExports(KernelState& ks) {
                              &XamUserAreUsersFriends_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0217U, "XamUserGetMembershipTierFromXUID",
                              &XamUserGetMembershipTierFromXUID_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0218U, "XamUserGetOnlineCountryFromXUID",
+                             &XamUserGetOnlineCountryFromXUID_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0219U, "XamUserReadProfileSettings",
                              &XamUserReadProfileSettings_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x021AU, "XamUserWriteProfileSettings",
@@ -844,7 +857,7 @@ std::size_t RegisterXamUserExports(KernelState& ks) {
                              &XamUserCreateTitlesPlayedEnumerator_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x02F7U, "XamUserCreateStatsEnumerator",
                              &XamUserCreateStatsEnumerator_Shim);
-  return 16U;
+  return 17U;
 }
 
 }  // namespace xello::kernel::xam

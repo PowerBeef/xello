@@ -361,7 +361,10 @@ class HleThunkDispatcher {
   bool thunk_region_allocated_ = false;
   bool initialized_ = false;
 
+  static constexpr std::size_t fast_dispatch_slots = 4096U;
+
   mutable std::shared_mutex dispatch_mutex_;
+  std::array<std::atomic<HleHandler>, fast_dispatch_slots> fast_handlers_{};
   std::vector<HandlerRecord> records_by_hle_id_;  // 1-indexed by hle_id (slot 0 unused)
   std::unordered_map<std::uint32_t, std::uint32_t> thunk_addr_to_hle_id_;
   std::uint32_t next_thunk_slot_ = 0U;

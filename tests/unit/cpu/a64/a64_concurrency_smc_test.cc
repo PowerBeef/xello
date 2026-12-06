@@ -7,7 +7,9 @@
 #include "xello/cpu/a64/a64_reservation.h"
 #include "xello/cpu/a64/jit_symbol_table.h"
 #include "xello/cpu/hir/hir_builder.h"
+#include "xello/cpu/ppc/ppc_cfg.h"
 #include "xello/cpu/ppc/ppc_context.h"
+#include "xello/kernel/kernel_state.h"
 #include "xello/memory/memory.h"
 
 #include <atomic>
@@ -654,4 +656,124 @@ TEST_CASE("BUG-04: Tier-1 LookupOrCompile discards stale pre-SMC compilation and
   PPCContext ctx{};
   REQUIRE(backend.Execute(&ctx, k_code_addr));
   CHECK(ctx.r[3] == 222ULL);
+}
+
+TEST_CASE("Sprint 9: Concurrent .NET CF SMC writes on neighboring JIT slots never return nullptr",
+          "[cpu][a64][smc][sprint9]") {
+  Memory mem;
+  REQUIRE(mem.Initialize());
+
+  A64Backend backend;
+  A64BackendConfig cfg{};
+  cfg.code_cache_size = 16ULL * 1024ULL * 1024ULL;
+  REQUIRE(backend.Initialize(&mem, cfg));
+
+  xello::kernel::KernelState ks;
+  xello::kernel::KernelConfig kcfg{};
+  kcfg.memory = &mem;
+  kcfg.a64_backend = &backend;
+  REQUIRE(ks.Initialize(kcfg));
+
+  // Simulate Netcfusermode.dll's dynamic JIT heap at 0xA09B0000..0xA09F0000 (256 KiB).
+  constexpr std::uint32_t k_jit_heap_base = 0xA09B0000U;
+  constexpr std::uint32_t k_jit_heap_size = 0x40000U;
+  REQUIRE(mem.AllocateAt(k_jit_heap_base, k_jit_heap_size, PageAccess::kExecuteReadWrite));
+
+  // Verify ScanFunction clamps cfg.end_addr to reachable max_end_pc rather than the 0x10000 scan
+  // ceiling so dynamic JIT methods only watch their own guest pages.
+  constexpr std::uint32_t k_probe_fn = 0xA09BA9ECU;
+  mem.Write<std::uint32_t>(k_probe_fn + 0U, 0x3860002AU);  // li r3, 42
+  mem.Write<std::uint32_t>(k_probe_fn + 4U, 0x4E800020U);  // blr
+  const PpcFunctionCfg scanned_cfg = ScanFunction(mem, k_probe_fn, k_probe_fn + 0x10000U);
+  REQUIRE(scanned_cfg.start_addr == k_probe_fn);
+  CHECK(scanned_cfg.end_addr == k_probe_fn + 8U);
+
+  // Pack 64 small PPC methods across pages 0xA09BA000..0xA09BDFFF (256-byte stride = 16 methods per
+  // 4 KiB page, leaving the upper 128-byte cache line [slot + 0x80, slot + 0x100) free for
+  // concurrent neighboring SMC writes on the SAME 4 KiB page!).
+  constexpr std::uint32_t k_method_count = 64U;
+  constexpr std::uint32_t k_method_base = 0xA09BA000U;
+  constexpr std::uint32_t k_method_stride = 0x100U;
+
+  for (std::uint32_t i = 0U; i < k_method_count; ++i) {
+    const std::uint32_t fn_addr = k_method_base + (i * k_method_stride) + 0x0CU;
+    const auto imm = static_cast<std::uint16_t>(1000U + i);
+    mem.Write<std::uint32_t>(fn_addr + 0U, 0x38600000U | imm);  // li r3, imm
+    mem.Write<std::uint32_t>(fn_addr + 4U, 0x38630001U);        // addi r3, r3, 1
+    mem.Write<std::uint32_t>(fn_addr + 8U, 0x4E800020U);        // blr
+  }
+
+  std::atomic<bool> stop_smc{false};
+  std::atomic<std::uint64_t> smc_storm_count{0U};
+
+  // Two background CLR JIT threads continuously write & icbi-invalidate BOTH neighboring 128-byte
+  // cache lines on the SAME 4 KiB pages ([slot + 0x80, slot + 0x100)) AND adjacent JIT pages
+  // (0xA09C0000..0xA09EA000), exceeding global retry budgets by orders of magnitude.
+  std::vector<std::thread> smc_writers;
+  smc_writers.reserve(2U);
+  for (std::uint32_t w = 0U; w < 2U; ++w) {
+    smc_writers.emplace_back([&, w]() {
+      std::uint32_t step = 0U;
+      while (!stop_smc.load(std::memory_order_relaxed)) {
+        const std::uint32_t slot = (step + (w * 17U)) % k_method_count;
+        const std::uint32_t same_page_neighbor =
+            k_method_base + (slot * k_method_stride) + 0x80U;  // Disjoint 128 B cache line!
+        mem.Write<std::uint32_t>(same_page_neighbor, 0x60000000U);
+        (void)backend.InvalidateGuestRange(same_page_neighbor, 128U);
+
+        const std::uint32_t other_page =
+            0xA09C0000U + (((step + w) % 40U) * 0x1000U) + ((step & 7U) * 128U);
+        mem.Write<std::uint32_t>(other_page, 0x60000000U);
+        (void)backend.InvalidateGuestRange(other_page, 128U);
+
+        smc_storm_count.fetch_add(2U, std::memory_order_relaxed);
+        ++step;
+      }
+    });
+  }
+
+  // Wait until the SMC invalidation storm is actively firing.
+  while (smc_storm_count.load(std::memory_order_relaxed) < 64U) {
+    std::this_thread::yield();
+  }
+
+  std::atomic<std::uint32_t> null_returns{0U};
+  std::atomic<std::uint32_t> wrong_results{0U};
+  std::vector<std::thread> workers;
+  workers.reserve(4U);
+  for (std::uint32_t t = 0U; t < 4U; ++t) {
+    workers.emplace_back([&, t]() {
+      PPCContext ctx{};
+      for (std::uint32_t round = 0U; round < 4U; ++round) {
+        for (std::uint32_t i = 0U; i < k_method_count; ++i) {
+          const std::uint32_t idx = (i + (t * 13U) + (round * 7U)) % k_method_count;
+          const std::uint32_t fn_addr = k_method_base + (idx * k_method_stride) + 0x0CU;
+          void* code = ((round + t) & 1U) != 0U ? backend.LookupOrCompile(fn_addr)
+                                                : ks.ResolveAndCompileGuestFunction(fn_addr);
+          if (code == nullptr) {
+            null_returns.fetch_add(1U, std::memory_order_relaxed);
+            continue;
+          }
+          ctx.r[3] = 0ULL;
+          if (!backend.ExecuteHostCode(&ctx, code) || ctx.r[3] != (1001ULL + idx)) {
+            wrong_results.fetch_add(1U, std::memory_order_relaxed);
+          }
+        }
+      }
+    });
+  }
+
+  for (auto& worker : workers) {
+    worker.join();
+  }
+  stop_smc.store(true, std::memory_order_relaxed);
+  for (auto& writer : smc_writers) {
+    writer.join();
+  }
+
+  CHECK(smc_storm_count.load(std::memory_order_relaxed) >= 64U);
+  CHECK(null_returns.load(std::memory_order_relaxed) == 0U);
+  CHECK(wrong_results.load(std::memory_order_relaxed) == 0U);
+  CHECK(ks.object_table().ActiveHandleCount() == 0U);
+  ks.Shutdown();
 }

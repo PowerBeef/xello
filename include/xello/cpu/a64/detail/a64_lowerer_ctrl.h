@@ -22,8 +22,8 @@ void A64HirInstructionLowerer<RelocPolicy>::EmitDirectTableDispatch(std::uint32_
   const bool in_indir = (code_size > 0U && (target_addr & 3U) == 0U && target_addr >= code_base &&
                          (target_addr - code_base) < code_size);
   if (in_indir) {
-    Label& slow_resolve = NewColdLabel();
-    Label& done_label = NewColdLabel();
+    const FastLabelId slow_resolve = AllocFastLabel();
+    const FastLabelId done_label = is_tail ? k_invalid_fast_label : AllocFastLabel();
     const std::uint64_t slot_byte_offset =
         static_cast<std::uint64_t>(target_addr - code_base) * 2ULL;
     if (slot_byte_offset <= 32760ULL) {
@@ -37,17 +37,17 @@ void A64HirInstructionLowerer<RelocPolicy>::EmitDirectTableDispatch(std::uint32_
       cg.br(cg.x17);
     } else {
       cg.blr(cg.x17);
-      cg.L(done_label);
+      BindFastLabel(done_label);
     }
-    DeferColdStub([this, is_tail, &slow_resolve, &done_label]() {
+    DeferColdStub([this, is_tail, slow_resolve, done_label]() {
       CodeGenerator& cold_cg = Asm();
-      cold_cg.L(slow_resolve);
+      BindFastLabel(slow_resolve);
       policy_.EmitLoadHelperAddr(*this, 17U, LowererHelperId::kResolveFunctionThunk);
       if (is_tail) {
         cold_cg.br(cold_cg.x17);
       } else {
         cold_cg.blr(cold_cg.x17);
-        cold_cg.b(done_label);
+        EmitFastB(done_label);
       }
     });
     return;
@@ -68,9 +68,9 @@ void A64HirInstructionLowerer<RelocPolicy>::EmitIndirectTableDispatch(bool is_ta
   const std::uint32_t code_base = policy_.GuestCodeBase();
   const std::uint32_t code_size = policy_.GuestCodeSize();
   if (code_size > 0U) {
-    Label& slow_resolve = NewColdLabel();
-    Label& done_label = NewColdLabel();
-    cg.tst(cg.w16, 3U);
+    const FastLabelId slow_resolve = AllocFastLabel();
+    const FastLabelId done_label = is_tail ? k_invalid_fast_label : AllocFastLabel();
+    EmitTstImmSafe(cg.w16, 3U);
     EmitCondBranch(NE, slow_resolve);
     EmitLoadImm32(cg.w17, code_base);
     cg.sub(cg.w17, cg.w16, cg.w17);
@@ -84,17 +84,17 @@ void A64HirInstructionLowerer<RelocPolicy>::EmitIndirectTableDispatch(bool is_ta
       cg.br(cg.x17);
     } else {
       cg.blr(cg.x17);
-      cg.L(done_label);
+      BindFastLabel(done_label);
     }
-    DeferColdStub([this, is_tail, &slow_resolve, &done_label]() {
+    DeferColdStub([this, is_tail, slow_resolve, done_label]() {
       CodeGenerator& cold_cg = Asm();
-      cold_cg.L(slow_resolve);
+      BindFastLabel(slow_resolve);
       policy_.EmitLoadHelperAddr(*this, 17U, LowererHelperId::kResolveFunctionThunk);
       if (is_tail) {
         cold_cg.br(cold_cg.x17);
       } else {
         cold_cg.blr(cold_cg.x17);
-        cold_cg.b(done_label);
+        EmitFastB(done_label);
       }
     });
     return;
@@ -126,7 +126,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitCtrlInstr(const hir::HIRInstr* i
       if (CurrentBlock() != nullptr && target->block == CurrentBlock()->next) {
         return true;
       }
-      cg.b(LabelForBlock(target->block));
+      EmitFastB(FastLabelForBlock(target->block));
       return true;
     }
 
@@ -137,7 +137,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitCtrlInstr(const hir::HIRInstr* i
       if (cond == nullptr || target == nullptr || target->block == nullptr) {
         return false;
       }
-      Label& dst_label = TargetLabelForCondBranch(instr, target->block);
+      const FastLabelId dst_label = TargetLabelForCondBranch(instr, target->block);
 
       // CPU-OPT-5: Single-instruction TBNZ / TBZ for fused single-use constant kExtractBit!
       if (const hir::HIRInstr* eb = FindFusedExtractBit(instr); eb != nullptr) {
@@ -146,34 +146,30 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitCtrlInstr(const hir::HIRInstr* i
         if (src->type == hir::TypeName::kInt64) {
           const XReg s = LoadGpr64(src, cg.x16);
           if (use_long_tbz_branches_) {
-            Label skip;
             if (op == hir::Opcode::kBranchTrue) {
-              cg.tbz(s, bit, skip);
+              cg.tbz(s, bit, 8);
             } else {
-              cg.tbnz(s, bit, skip);
+              cg.tbnz(s, bit, 8);
             }
-            cg.b(dst_label);
-            cg.L(skip);
+            EmitFastB(dst_label);
           } else if (op == hir::Opcode::kBranchTrue) {
-            cg.tbnz(s, bit, dst_label);
+            EmitFastTbnz(s, bit, dst_label);
           } else {
-            cg.tbz(s, bit, dst_label);
+            EmitFastTbz(s, bit, dst_label);
           }
         } else {
           const WReg s = LoadGpr32(src, cg.w16);
           if (use_long_tbz_branches_) {
-            Label skip;
             if (op == hir::Opcode::kBranchTrue) {
-              cg.tbz(s, bit, skip);
+              cg.tbz(s, bit, 8);
             } else {
-              cg.tbnz(s, bit, skip);
+              cg.tbnz(s, bit, 8);
             }
-            cg.b(dst_label);
-            cg.L(skip);
+            EmitFastB(dst_label);
           } else if (op == hir::Opcode::kBranchTrue) {
-            cg.tbnz(s, bit, dst_label);
+            EmitFastTbnz(s, bit, dst_label);
           } else {
-            cg.tbz(s, bit, dst_label);
+            EmitFastTbz(s, bit, dst_label);
           }
         }
         return true;
@@ -193,16 +189,16 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitCtrlInstr(const hir::HIRInstr* i
             if (cmp->src1.value->type == hir::TypeName::kInt64) {
               const XReg s = LoadGpr64(cmp->src1.value, cg.x16);
               if (eff_cmp == hir::Opcode::kCompareEq) {
-                cg.cbz(s, dst_label);
+                EmitFastCbz(s, dst_label);
               } else {
-                cg.cbnz(s, dst_label);
+                EmitFastCbnz(s, dst_label);
               }
             } else {
               const WReg s = LoadGpr32(cmp->src1.value, cg.w16);
               if (eff_cmp == hir::Opcode::kCompareEq) {
-                cg.cbz(s, dst_label);
+                EmitFastCbz(s, dst_label);
               } else {
-                cg.cbnz(s, dst_label);
+                EmitFastCbnz(s, dst_label);
               }
             }
             return true;
@@ -217,34 +213,30 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitCtrlInstr(const hir::HIRInstr* i
       if (cond->type == hir::TypeName::kInt64) {
         const XReg c = LoadGpr64(cond, cg.x16);
         if (use_long_branches_) {
-          Label skip;
           if (op == hir::Opcode::kBranchTrue) {
-            cg.cbz(c, skip);
+            cg.cbz(c, 8);
           } else {
-            cg.cbnz(c, skip);
+            cg.cbnz(c, 8);
           }
-          cg.b(dst_label);
-          cg.L(skip);
+          EmitFastB(dst_label);
         } else if (op == hir::Opcode::kBranchTrue) {
-          cg.cbnz(c, dst_label);
+          EmitFastCbnz(c, dst_label);
         } else {
-          cg.cbz(c, dst_label);
+          EmitFastCbz(c, dst_label);
         }
       } else {
         const WReg c = LoadGpr32(cond, cg.w16);
         if (use_long_branches_) {
-          Label skip;
           if (op == hir::Opcode::kBranchTrue) {
-            cg.cbz(c, skip);
+            cg.cbz(c, 8);
           } else {
-            cg.cbnz(c, skip);
+            cg.cbnz(c, 8);
           }
-          cg.b(dst_label);
-          cg.L(skip);
+          EmitFastB(dst_label);
         } else if (op == hir::Opcode::kBranchTrue) {
-          cg.cbnz(c, dst_label);
+          EmitFastCbnz(c, dst_label);
         } else {
-          cg.cbz(c, dst_label);
+          EmitFastCbz(c, dst_label);
         }
       }
       return true;
@@ -387,7 +379,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitCtrlInstr(const hir::HIRInstr* i
       if (CurrentBlock() != nullptr && CurrentBlock()->next == nullptr && instr->next == nullptr) {
         return true;
       }
-      cg.b(EpilogueLabel());
+      EmitFastB(EpilogueLabel());
       return true;
     }
 
@@ -408,7 +400,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitCtrlInstr(const hir::HIRInstr* i
       EnsureFpcrMode(FpcrMode::kScalar);
       const auto& pcs = LocalUnwindPcs();
       if (pcs.empty()) {
-        cg.b(EpilogueLabel());
+        EmitFastB(EpilogueLabel());
         return true;
       }
       std::vector<std::uint32_t> sorted_pcs = pcs;
@@ -420,22 +412,23 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitCtrlInstr(const hir::HIRInstr* i
       if constexpr (RelocPolicy::supports_promoted_context) {
         use_shared_reload = !use_long_branches_ && policy_.HasPromotedSlots();
       }
-      Label shared_reload_and_resume;
+      const FastLabelId shared_reload_and_resume =
+          use_shared_reload ? AllocFastLabel() : k_invalid_fast_label;
 
       auto emit_bsearch = [&](auto& self, std::size_t lo, std::size_t hi) -> void {
         if (lo >= hi) {
-          cg.b(EpilogueLabel());
+          EmitFastB(EpilogueLabel());
           return;
         }
         const std::size_t mid = lo + ((hi - lo) / 2U);
         const std::uint32_t pivot = sorted_pcs[mid];
         EmitLoadImm32(cg.w17, pivot);
         cg.cmp(cg.w16, cg.w17);
-        Label not_match;
-        cg.b(NE, not_match);
+        const FastLabelId not_match = AllocFastLabel();
+        EmitCondBranch(NE, not_match);
         if (use_shared_reload) {
           cg.adr(cg.x17, LocalUnwindLabel(pivot));
-          cg.b(shared_reload_and_resume);
+          EmitFastB(shared_reload_and_resume);
         } else {
           cg.str(cg.wzr, ptr(cg.x19, off));
           if constexpr (RelocPolicy::supports_promoted_context) {
@@ -443,32 +436,32 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitCtrlInstr(const hir::HIRInstr* i
           }
           cg.b(LocalUnwindLabel(pivot));
         }
-        cg.L(not_match);
+        BindFastLabel(not_match);
         if (mid > lo && (mid + 1U) < hi) {
-          Label right_lbl;
+          const FastLabelId right_lbl = AllocFastLabel();
           EmitCondBranch(HI, right_lbl);
           self(self, lo, mid);
-          cg.L(right_lbl);
+          BindFastLabel(right_lbl);
           self(self, mid + 1U, hi);
         } else if (mid > lo) {
-          Label miss;
+          const FastLabelId miss = AllocFastLabel();
           EmitCondBranch(HI, miss);
           self(self, lo, mid);
-          cg.L(miss);
-          cg.b(EpilogueLabel());
+          BindFastLabel(miss);
+          EmitFastB(EpilogueLabel());
         } else if ((mid + 1U) < hi) {
-          Label miss;
+          const FastLabelId miss = AllocFastLabel();
           EmitCondBranch(LO, miss);
           self(self, mid + 1U, hi);
-          cg.L(miss);
-          cg.b(EpilogueLabel());
+          BindFastLabel(miss);
+          EmitFastB(EpilogueLabel());
         } else {
-          cg.b(EpilogueLabel());
+          EmitFastB(EpilogueLabel());
         }
       };
       emit_bsearch(emit_bsearch, 0U, sorted_pcs.size());
       if (use_shared_reload) {
-        cg.L(shared_reload_and_resume);
+        BindFastLabel(shared_reload_and_resume);
         cg.str(cg.wzr, ptr(cg.x19, off));
         if constexpr (RelocPolicy::supports_promoted_context) {
           // EmitLoadAllPromoted uses x16/x19 only (never x17); RET x17 is BTI-safe!
@@ -491,12 +484,12 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitCtrlInstr(const hir::HIRInstr* i
         cg.brk(trap_code & 0xFFFFU);
       } else {
         policy_.OnGuestCall();
-        Label& cold_trap = NewColdLabel();
-        cg.b(cold_trap);
+        const FastLabelId cold_trap = AllocFastLabel();
+        EmitFastB(cold_trap);
         const LiveSaveState live = ComputeLiveAcross(instr, /*is_cpp_helper=*/false);
-        DeferColdStub([this, &cold_trap, live, trap_code]() {
+        DeferColdStub([this, cold_trap, live, trap_code]() {
           CodeGenerator& cold_cg = Asm();
-          cold_cg.L(cold_trap);
+          BindFastLabel(cold_trap);
           if (ModuleHasVmxFp()) {
             EnsureFpcrMode(FpcrMode::kScalar);
           }
@@ -513,7 +506,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitCtrlInstr(const hir::HIRInstr* i
           if constexpr (RelocPolicy::supports_promoted_context) {
             policy_.EmitLoadAllPromoted(*this);
           }
-          cold_cg.b(EpilogueLabel());
+          EmitFastB(EpilogueLabel());
         });
       }
       return true;
@@ -530,17 +523,17 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitCtrlInstr(const hir::HIRInstr* i
         cg.brk(0xF000U);
       } else {
         policy_.OnGuestCall();
-        Label& cold_dbg = NewColdLabel();
-        Label& done_dbg = NewColdLabel();
-        cg.b(cold_dbg);
-        cg.L(done_dbg);
+        const FastLabelId cold_dbg = AllocFastLabel();
+        const FastLabelId done_dbg = AllocFastLabel();
+        EmitFastB(cold_dbg);
+        BindFastLabel(done_dbg);
         if (ModuleHasVmxFp()) {
           SetCurrentFpcrMode(FpcrMode::kScalar);
         }
         const LiveSaveState live = ComputeLiveAcross(instr, /*is_cpp_helper=*/false);
-        DeferColdStub([this, &cold_dbg, &done_dbg, live]() {
+        DeferColdStub([this, cold_dbg, done_dbg, live]() {
           CodeGenerator& cold_cg = Asm();
-          cold_cg.L(cold_dbg);
+          BindFastLabel(cold_dbg);
           if (ModuleHasVmxFp()) {
             EnsureFpcrMode(FpcrMode::kScalar);
           }
@@ -557,7 +550,7 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitCtrlInstr(const hir::HIRInstr* i
           if constexpr (RelocPolicy::supports_promoted_context) {
             policy_.EmitLoadAllPromoted(*this);
           }
-          cold_cg.b(done_dbg);
+          EmitFastB(done_dbg);
         });
       }
       return true;

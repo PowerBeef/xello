@@ -99,6 +99,16 @@ struct GuestXnQosHeader {
 };
 static_assert(sizeof(GuestXnQosHeader) == 8U);
 
+// Xbox 360 XNDNS (40 bytes / 0x28): DNS lookup status + up to 8 resolved IPv4 addresses.
+struct GuestXnDns {
+  base::be<std::int32_t> status;
+  base::be<std::uint32_t> cina;
+  base::be<std::uint32_t> aina[8];
+};
+static_assert(sizeof(GuestXnDns) == 0x28U);
+static_assert(std::is_standard_layout_v<GuestXnDns>);
+static_assert(std::is_trivially_copyable_v<GuestXnDns>);
+
 void SyncLastError(KernelState& ks, std::int32_t err) noexcept {
   if (XThread* cur = XThread::GetCurrentThread(); cur != nullptr) {
     cur->set_wsa_last_error(err);
@@ -1548,6 +1558,11 @@ void NetDll_WSAResetEvent_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 // XNet / System Link Ordinals (0x0033..0x004B)
 // ============================================================================
 
+// Ordinal 0x0024 (36): NetDll_WSAStartupEx(caller, version_req, wsa_data_ptr, version_ex)
+void NetDll_WSAStartupEx_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  NetDll_WSAStartup_Shim(ks, ctx);
+}
+
 // Ordinal 0x0033 (51): NetDll_XNetStartup(caller, params_ptr)
 void NetDll_XNetStartup_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   (void)GetXamState(ks).IncrementXNetRefCount();
@@ -1558,6 +1573,11 @@ void NetDll_XNetStartup_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
   ReturnU32(ctx, x_error_success);
+}
+
+// Ordinal 0x0050 (80): NetDll_XNetStartupEx(caller, params_ptr, version_ex)
+void NetDll_XNetStartupEx_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  NetDll_XNetStartup_Shim(ks, ctx);
 }
 
 // Ordinal 0x0034 (52): NetDll_XNetCleanup(caller)
@@ -1771,6 +1791,53 @@ void NetDll_XNetUnregisterInAddr_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx
   ReturnU32(ctx, x_error_success);
 }
 
+// Ordinal 0x0040 (64): NetDll_XNetXnAddrToMachineId(caller, pxna, pqwMachineId)
+void NetDll_XNetXnAddrToMachineId_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t xna_ptr = ArgGuestAddr(ctx, 1U);
+  const std::uint32_t out_machine_id_ptr = ArgGuestAddr(ctx, 2U);
+
+  if (xna_ptr == 0U || out_machine_id_ptr == 0U || ks.memory() == nullptr ||
+      !ks.memory()->IsInitialized() ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), xna_ptr, sizeof(GuestXnAddr),
+                                      /*require_write=*/false) ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), out_machine_id_ptr, sizeof(std::uint64_t),
+                                      /*require_write=*/true)) {
+    SyncLastError(ks, net::wsa_efault);
+    ReturnU32(ctx, static_cast<std::uint32_t>(net::wsa_efault));
+    return;
+  }
+
+  GuestXnAddr guest_xna{};
+  ks.memory()->CopyFromGuest(&guest_xna, xna_ptr, sizeof(guest_xna));
+
+  // Derive deterministic Xbox 360 System Link / local MachineId: `0xFA00 | mac48` (high byte 0xFA
+  // identifies a local/System Link console ID). Fall back to IPv4 or default local MAC if zero.
+  std::uint64_t mac48 = 0ULL;
+  for (std::uint8_t byte : guest_xna.ab_enet) {
+    mac48 = (mac48 << 8U) | static_cast<std::uint64_t>(byte);
+  }
+  if (mac48 == 0ULL) {
+    const std::uint32_t ipv4 = guest_xna.ina.Value();
+    mac48 = (ipv4 != 0U) ? static_cast<std::uint64_t>(ipv4) : 0x0050F2584D01ULL;
+  }
+  const std::uint64_t machine_id = 0xFA00000000000000ULL | (mac48 & 0x0000FFFFFFFFFFFFULL);
+  ks.memory()->Write<std::uint64_t>(out_machine_id_ptr, machine_id);
+  SyncLastError(ks, 0);
+  ReturnU32(ctx, x_error_success);
+}
+
+// Ordinal 0x0041 (65): NetDll_XNetConnect(caller, in_addr)
+void NetDll_XNetConnect_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t in_addr = ArgU32(ctx, 1U);
+  if (in_addr == 0U) {
+    SyncLastError(ks, net::wsa_einval);
+    ReturnU32(ctx, static_cast<std::uint32_t>(net::wsa_einval));
+    return;
+  }
+  SyncLastError(ks, 0);
+  ReturnU32(ctx, x_error_success);
+}
+
 // Ordinal 0x0042 (66): NetDll_XNetGetConnectStatus(caller, in_addr)
 void NetDll_XNetGetConnectStatus_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t in_addr = ArgU32(ctx, 1U);
@@ -1779,6 +1846,63 @@ void NetDll_XNetGetConnectStatus_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx
     return;
   }
   ReturnU32(ctx, net::xnet_connect_status_lost);
+}
+
+// Ordinal 0x0043 (67): NetDll_XNetDnsLookup(caller, pszHost, hEvent, ppxndns)
+void NetDll_XNetDnsLookup_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t host_ptr = ArgGuestAddr(ctx, 1U);
+  const std::uint32_t event_handle = ArgU32(ctx, 2U);
+  const std::uint32_t out_xndns_ptr = ArgGuestAddr(ctx, 3U);
+
+  if (host_ptr == 0U || out_xndns_ptr == 0U || ks.memory() == nullptr ||
+      !ks.memory()->IsInitialized() ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), host_ptr, 1U, /*require_write=*/false) ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), out_xndns_ptr, sizeof(std::uint32_t),
+                                      /*require_write=*/true)) {
+    SyncLastError(ks, net::wsa_efault);
+    ReturnU32(ctx, static_cast<std::uint32_t>(net::wsa_efault));
+    return;
+  }
+
+  const std::string host = ReadGuestString(*ks.memory(), host_ptr, 256U);
+  const std::uint32_t dns_guest_addr = ks.AllocateKernelMemory(sizeof(GuestXnDns), 16U);
+  if (dns_guest_addr == 0U) {
+    SyncLastError(ks, net::wsa_enobufs);
+    ReturnU32(ctx, static_cast<std::uint32_t>(net::wsa_enobufs));
+    return;
+  }
+
+  GuestXnDns dns{};
+  const std::uint32_t parsed_ip = net::ParseIpv4Address(host);
+  if (parsed_ip != net::inaddr_none) {
+    dns.status = 0;
+    dns.cina = 1U;
+    dns.aina[0] = parsed_ip;
+  } else {
+    dns.status = net::wsa_host_not_found;
+    dns.cina = 0U;
+  }
+  ks.memory()->CopyToGuest(dns_guest_addr, &dns, sizeof(dns));
+  ks.memory()->Write<std::uint32_t>(out_xndns_ptr, dns_guest_addr);
+
+  const std::uint32_t clean_event = event_handle & ~1U;
+  if (clean_event != 0U && event_handle != x_invalid_handle_value) {
+    if (ObjectRef<XEvent> ev = ks.object_table().LookupObject<XEvent>(clean_event); ev) {
+      (void)ev->Set();
+    }
+  }
+  SyncLastError(ks, 0);
+  ReturnU32(ctx, x_error_success);
+}
+
+// Ordinal 0x0044 (68): NetDll_XNetDnsRelease(caller, pxndns)
+void NetDll_XNetDnsRelease_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t dns_ptr = ArgGuestAddr(ctx, 1U);
+  if (dns_ptr != 0U) {
+    ks.FreeKernelMemory(dns_ptr);
+  }
+  SyncLastError(ks, 0);
+  ReturnU32(ctx, x_error_success);
 }
 
 // Ordinal 0x0045 (69): NetDll_XNetQosListen(caller, xnkid, data, data_size, bits_per_sec, flags)
@@ -1957,6 +2081,11 @@ void NetDll_XNetGetTitleXnAddr_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) 
   ReturnU32(ctx, net::xnet_get_xnaddr_static);
 }
 
+// Ordinal 0x004A (74): NetDll_XNetGetDebugXnAddr(caller, out_xnaddr_ptr)
+void NetDll_XNetGetDebugXnAddr_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  NetDll_XNetGetTitleXnAddr_Shim(ks, ctx);
+}
+
 // Ordinal 0x004B (75): NetDll_XNetGetEthernetLinkStatus(caller)
 void NetDll_XNetGetEthernetLinkStatus_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   if (const net::INetworkSystem* net = ks.network_system(); net != nullptr) {
@@ -2014,6 +2143,7 @@ std::size_t RegisterXamNetExports(KernelState& ks) {
   detail::RegisterHleOrdinal(ks, lib, 0x001EU, "NetDll_WSACloseEvent", &NetDll_WSACloseEvent_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x001FU, "NetDll_WSASetEvent", &NetDll_WSASetEvent_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0020U, "NetDll_WSAResetEvent", &NetDll_WSAResetEvent_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0024U, "NetDll_WSAStartupEx", &NetDll_WSAStartupEx_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0033U, "NetDll_XNetStartup", &NetDll_XNetStartup_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0034U, "NetDll_XNetCleanup", &NetDll_XNetCleanup_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0035U, "NetDll_XNetRandom", &NetDll_XNetRandom_Shim);
@@ -2028,19 +2158,31 @@ std::size_t RegisterXamNetExports(KernelState& ks) {
                              &NetDll_XNetInAddrToXnAddr_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x003FU, "NetDll_XNetUnregisterInAddr",
                              &NetDll_XNetUnregisterInAddr_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0040U, "NetDll_XNetXnAddrToMachineId",
+                             &NetDll_XNetXnAddrToMachineId_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0041U, "NetDll_XNetConnect", &NetDll_XNetConnect_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0042U, "NetDll_XNetGetConnectStatus",
                              &NetDll_XNetGetConnectStatus_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0043U, "NetDll_XNetDnsLookup", &NetDll_XNetDnsLookup_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0044U, "NetDll_XNetDnsRelease",
+                             &NetDll_XNetDnsRelease_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0045U, "NetDll_XNetQosListen", &NetDll_XNetQosListen_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0046U, "NetDll_XNetQosLookup", &NetDll_XNetQosLookup_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0048U, "NetDll_XNetQosRelease",
                              &NetDll_XNetQosRelease_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0049U, "NetDll_XNetGetTitleXnAddr",
                              &NetDll_XNetGetTitleXnAddr_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x004AU, "NetDll_XNetGetDebugXnAddr",
+                             &NetDll_XNetGetDebugXnAddr_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x004BU, "NetDll_XNetGetEthernetLinkStatus",
                              &NetDll_XNetGetEthernetLinkStatus_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0050U, "NetDll_XNetStartupEx", &NetDll_XNetStartupEx_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x00C9U, "NetDll_XHttpStartup", &NetDll_XHttpStartup_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x00CAU, "NetDll_XHttpShutdown", &NetDll_XHttpShutdown_Shim);
-  return 46U;
+  detail::RegisterHleOrdinal(
+      ks, lib, 0x0136U, "NetDll_XNetLogonGetTitleID",
+      [](KernelState& state, cpu::ppc::PPCContext& ctx) { ReturnU32(ctx, state.title_id()); });
+  return 54U;
 }
 
 namespace detail {

@@ -14,8 +14,9 @@ This directory hosts reusable, generic `.playtest.toml` scripts and real-hardwar
 | [deep_boot_progression.playtest.toml](templates/deep_boot_progression.playtest.toml) | `26,000 ms` | **Deep retail boot probe (`45 / 95 / 145` swaps):** waits for ~45, ~95 (`+50`), and ~145 (`+50`) `VdSwap`s interspersed with `START` & `A` presses, capturing `swap_45`, `swap_95`, and `swap_145` PNGs (`settle_non_black_swaps = 15` to ride through inter-logo fade-to-black transitions cleanly) and checking non-magenta / tile-seam invariants past initial MPQ/package loads. |
 | [extended_bink_and_menu.playtest.toml](templates/extended_bink_and_menu.playtest.toml) | `45,000 ms` | **Extended Multi-Bink FMV & 3D menu probe (`45 / 120 / 240 / 400` swaps, `RES-MULTI-BINK`):** advances past multi-screen legal/trademark sequences and multi-movie UE3/Blam!/MT-Framework Bink intro chains into 3D title menus with `settle_non_black_swaps = 20` (`240..420` swaps) and `forbid_geometry_explosion = true`. |
 | [menu_to_gameplay.playtest.toml](templates/menu_to_gameplay.playtest.toml) | `60,000 ms` | **Interactive Menu-to-Gameplay probe (`45 / 120 / 240 / 320 / 420 / 560` swaps + live analog probe):** drives retail titles from boot splash (`START`), legal/autosave (`A`), title screen (`START`), storage/profile confirm (`A`), and main menu (`A`) into live 3D gameplay (`swap_560` + stick/trigger probe → `early_gameplay` checkpoint auto-matched against `.reference.toml`). |
+| [deep_gameplay_push.playtest.toml](templates/deep_gameplay_push.playtest.toml) | `120,000 ms` | **Deep Multi-Bink, Multi-Layer Menu & 3D Gameplay Push:** title-agnostic progression riding multi-Bink intros (`settle_non_black_swaps = 20`, `forbid_geometry_explosion = true`), navigating nested menus (`START`, `A`, `DPAD_DOWN`, `DPAD_UP`), and executing 3 sustained gameplay input waves (sticks, triggers, bumpers, face buttons) capturing `title_screen`, `main_menu`, `opening_scene`, `early_gameplay`, and `heavy_lighting_stress` with steady-state hitch & RSS slope gates. |
 | [gameplay_input_sweep.playtest.toml](templates/gameplay_input_sweep.playtest.toml) | `12,000 ms` | Analog stick (`LX/LY`, `RX/RY`), trigger (`LT/RT`), bumper, and face-button sweep with frametime, RSS & AUHAL underrun gates. |
-| [soak_streaming_stability.playtest.toml](templates/soak_streaming_stability.playtest.toml) | `60,000 ms` | **Streaming & UMA residency soak (`--playtest-max-ms=1800000` for 30-min soak):** multi-stage menu + controller/camera streaming sweep with periodic `capture` (`settle_non_black_swaps = 15`, `forbid_geometry_explosion = true`) and `assert_perf` enforcing `max_rss_mib = 3584.0` (`<= 3.5 GiB`), `max_hitches_100ms = 0`, and `max_audio_underruns = 0`. |
+| [soak_streaming_stability.playtest.toml](templates/soak_streaming_stability.playtest.toml) | `60,000 ms` | **Streaming & UMA residency soak (`--playtest-max-ms=1800000` for 30-min soak; stops cleanly at `--playtest-max-ms` cap):** multi-stage menu + controller/camera streaming sweep with periodic `capture` (`settle_non_black_swaps = 15`, `forbid_geometry_explosion = true`) and `assert_perf` enforcing `max_rss_mib = 3584.0` (`<= 3.5 GiB`), `max_hitches_100ms = 0` (steady-state post-warmup), `max_audio_underruns = 0`, and `max_rss_slope_mib_per_min = 5.0` at 10/20/30-min checkpoints. |
 | [multi_disc_swap_probe.playtest.toml](templates/multi_disc_swap_probe.playtest.toml) | `30,000 ms` | **Multi-disc VFS hot-swap probe (`action = "swap_disc"`, `disc_path = "{DISC2}"`):** boots Disc 1, captures initial state, atomically swaps `\Device\Cdrom0` to `--playtest-disc2`, pumps post-swap frames, and asserts clean rendering + `0` underruns/crashes. |
 
 ---
@@ -37,6 +38,14 @@ xello-cli --stage=playtest \
   --playtest-script=tests/playtest/templates/menu_to_gameplay.playtest.toml \
   --playtest-ref-spec=tests/playtest/reference_specs/<TITLE_ID>.reference.toml \
   --playtest-out=.local-baselines/playtest/menu_to_gameplay \
+  --playtest-capture-gputrace-on-error
+
+# 1c. Deep multi-Bink & multi-layer menu-to-3D-gameplay push (all 5 canonical .reference.toml checkpoints)
+xello-cli --stage=playtest \
+  --title="./games/<TITLE_ISO_OR_DIR>" \
+  --playtest-script=tests/playtest/templates/deep_gameplay_push.playtest.toml \
+  --playtest-ref-spec=tests/playtest/reference_specs/<TITLE_ID>.reference.toml \
+  --playtest-out=.local-baselines/playtest/deep_gameplay_push \
   --playtest-capture-gputrace-on-error
 
 # 2. Automated 10s Tier-A vs. Auto eDRAM A/B bisect (isolates ROV/clear vs. upstream CPU/UCODE bugs)
@@ -96,8 +105,9 @@ xello-cli --stage=playtest \
 Top-level metadata:
 - `name` (string): Script identifier recorded in `playtest_report.json`.
 - `description` (string): Human-readable description.
-- `default_max_ms` (uint32): Default playtest wall-clock cap (overridden by `--playtest-max-ms`).
+- `default_max_ms` (uint32): Default playtest wall-clock cap (overridden by `--playtest-max-ms`). When the cap expires mid-script (e.g. a 1-min or 5-min smoke run of a 30-min soak template), the harness stops cleanly with `terminated_by_max_ms_cap = true` and `stop_reason = "max_ms_cap"` rather than reporting a false failure.
 - `sample_interval_ms` (uint32, default `4`): Polling cadence for swaps, frametimes, and analog ramps.
+- `warmup_ms` (uint32, optional, default `0` = auto): Explicit cold-boot warmup window in milliseconds separating `cold_boot_hitches_gt_100ms` from `steady_state_hitches_gt_100ms` (when `0`, defaults to `min(20% of max_ms, 30,000 ms)`, scaling to `20%` of elapsed duration on shorter runs).
 
 Each `[[steps]]` entry supports:
 
@@ -110,7 +120,7 @@ Each `[[steps]]` entry supports:
 | `wait` | `duration_ms`, `wait_swaps` | Waits until `wait_swaps` additional `VdSwap`s occur (bounded by `duration_ms` when both are non-zero) while sampling frametimes & RSS. |
 | `capture` | `label`, optional `golden_file`, `settle_non_black_swaps`, `settle_min_non_black_ratio`, `forbid_geometry_explosion`, `[[steps.roi]]` | Reads back lossless RGBA8 frame (pumping up to `settle_non_black_swaps` additional `VdSwap`s if mid-fade below `settle_min_non_black_ratio`, recording `settled_swaps=N`), writes `frames/frame_NNNNNN_<label>.png`, computes visual/geometry-explosion metrics, evaluates optional `[[steps.roi]]` sub-rect assertions, and writes `_diff.png` if `golden_file` is set. |
 | `assert_visual` | `expect_not_black`, `expect_changed_from_prev`, `min_non_black_ratio`, `max_tile_seam_score`, `max_magenta_ratio`, `min_golden_ssim`, `golden_file`, `forbid_geometry_explosion`, `max_geometry_explosion_span_ratio`, `[[steps.roi]]` | Fails the step with a structured `PlaytestIssue` if any global visual predicate, geometry-explosion check, or `[[steps.roi]]` assertion fails. |
-| `assert_perf` | `min_fps`, `max_p99_frame_ms`, `max_hitches_100ms`, `max_audio_underruns`, `max_rss_mib` | Fails the step if rolling frametime, audio underrun, or resident memory budgets are exceeded. |
+| `assert_perf` | `min_fps`, `max_p99_frame_ms`, `max_hitches_100ms` (post-warmup / steady-state), `max_total_hitches_100ms` (incl. cold boot), `max_audio_underruns`, `max_rss_mib`, `max_rss_slope_mib_per_min` | Fails the step if rolling frametime, post-warmup hitch, audio underrun, peak RSS, or post-warmup steady-state RSS growth slope budgets are exceeded. |
 | `swap_disc` | `disc_path`, optional `duration_ms` / `duration_frames` / `wait_swaps` | Resolves `disc_path` (`"{DISC2}"` → `--playtest-disc2`, or a relative sibling filename resolved against `--title`'s parent directory), mounts a read-only replacement `VfsDevice` via `vfs::DetectPackageFormat` (`DiscImageDevice`, `DiscZArchiveDevice`, `StfsContainerDevice`, `XContentContainerDevice`, or read-only `HostPathDevice`), calls `VirtualFileSystem::SwapDisc` on `\Device\Cdrom0`, optionally pumps post-swap frames, and records `disc_swap_gen=N` in the step `detail` (failing cleanly with `assertion_failed` if missing or invalid). |
 
 Supported Xbox 360 buttons: `A`, `B`, `X`, `Y`, `START`, `BACK`, `GUIDE`, `DPAD_UP`, `DPAD_DOWN`, `DPAD_LEFT`, `DPAD_RIGHT`, `LB`, `RB`, `LS`, `RS`.
@@ -119,7 +129,8 @@ Supported Xbox 360 buttons: `A`, `B`, `X`, `Y`, `START`, `BACK`, `GUIDE`, `DPAD_
 
 - **`settle_non_black_swaps` & `settle_min_non_black_ratio` (`capture`):** When `settle_non_black_swaps > 0` and the initial capture falls below `settle_min_non_black_ratio` (defaults to `black_screen_non_black_ratio = 0.005`), the harness pumps up to `N` extra `VdSwap`s (bounded by `--playtest-max-ms`) until a non-black frame arrives, updating `swap_count` and recording `settled_swaps=N` in the step `detail`. Prevents false-positive `[error/black_screen]` and `[error/flicker_spike]` during retail splash fade-outs.
 - **`[[steps.roi]]` Region-of-Interest Assertions (`capture` & `assert_visual`):** Evaluates normalized sub-rectangles (`0.0 <= x0 < x1 <= 1.0`, `0.0 <= y0 < y1 <= 1.0`) with `name` and optional `min_non_black_ratio`, `max_non_black_ratio`, `min_edge_energy`, `max_edge_energy`, `max_dominant_color_ratio`, `min_unique_colors_5bit`, `min_mean_luma`, and `max_mean_luma` to verify localized HUD bars, menu prompts, or clean letterbox margins.
-- **`forbid_geometry_explosion` (`geometry_explosion_suspect`):** Measures `geometry_explosion_flat_span_ratio` across the central active viewport (`[0.15..0.85, 0.15..0.85]`) to catch screen-filling flat/Gouraud 3D triangle wedges caused by `cpu-a64 (vupkd3d128) / gpu-ucode (vfetch)` regressions (`kWarning` automatically above `max_geometry_explosion_span_ratio`, or hard `kError` when `forbid_geometry_explosion = true`).
+- **`forbid_geometry_explosion` (`geometry_explosion_suspect`):** Measures `geometry_explosion_flat_span_ratio` across non-canvas (excluding uniform pure-black `<= 4` and pure-white `>= 252` backgrounds) central active viewport (`[0.15..0.85, 0.15..0.85]`) spans to catch screen-filling flat/Gouraud 3D triangle wedges caused by `cpu-a64 (vupkd3d128) / gpu-ucode (vfetch)` regressions without false-failing stylized cartoon scenes on pure-white canvases (`kWarning` automatically above `max_geometry_explosion_span_ratio`, or hard `kError` when `forbid_geometry_explosion = true`).
+- **Soak Telemetry (`perf` & `gpu` in `playtest_report.json`):** Every report records `rss_start_mib`, `rss_end_mib`, `peak_rss_mib`, `rss_slope_mib_per_min` (OLS linear slope over steady-state samples after the first 20% warmup), `cold_boot_hitches_gt_100ms` vs. `steady_state_hitches_gt_100ms` (`warmup_cutoff_ms`, `steady_state_p99_ms`, `steady_state_max_ms`), `terminated_by_max_ms_cap` / `steps_skipped_by_cap`, and read-only Metal 4.1 GPU/LRU residency counters (`texture_cache_resident_mib`, `texture_cache_lru_evictions`, `edram_private_resident_mib`, `edram_surface_evictions`, `shader_archive_loaded`, `shader_archive_binary_hits`, `pipeline_hitches_gt_100ms`).
 
 ---
 

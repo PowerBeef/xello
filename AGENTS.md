@@ -12,7 +12,7 @@ Canonical manual for Antigravity & `/swarm` workers building **Xello** (`com.xel
 
 **Specs & Handbooks:** [REFERENCE_HANDBOOK.md](docs/REFERENCE_HANDBOOK.md) · [ARCHITECTURE.md](docs/ARCHITECTURE.md) · [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) · [PRODUCT.md](docs/PRODUCT.md) · [DESIGN.md](docs/DESIGN.md) · [THIRD_PARTY_LICENSES.md](packaging/THIRD_PARTY_LICENSES.md) · [playtest](tests/playtest/README.md) · [reference_specs](tests/playtest/reference_specs/README.md) · [hw_fixtures](tests/hw_fixtures/README.md)
 **8 Research Dossiers ([research/README.md](docs/research/README.md)):** [1:xenia-canary](docs/research/xenia-canary.md) · [2:rexglue-sdk](docs/research/rexglue-sdk.md) · [3:apple-macos27-metal41](docs/research/apple-macos27-metal41.md) · [4:antigravity-apple-tooling](docs/research/antigravity-apple-tooling.md) · [5:xbox360-ecosystem-survey](docs/research/xbox360-ecosystem-survey.md) · [6:xbox360-hardware-and-dev-docs](docs/research/xbox360-hardware-and-dev-docs.md) · [7:ppc-to-arm64-translation](docs/research/ppc-to-arm64-translation.md) · [8:xbox360-d3d9-to-metal41](docs/research/xbox360-d3d9-to-metal41.md)
-**Audits ([audits/README.md](docs/audits/README.md)):** [sprint8-6df75e7](docs/audits/audit-sprint8-6df75e7.md) (latest; all 8 audits indexed)
+**Audits ([audits/README.md](docs/audits/README.md)):** [sprint9-3488d54](docs/audits/audit-sprint9-3488d54.md) (latest; all 9 audits indexed)
 **Local SDK:** `/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/System/Library/Frameworks/` (`Metal/MTL4*.h`, `MetalFX/MTL4FX*.h`, `GameController/`, `AudioToolbox/AudioWorkInterval.h`) & Xcode `AdditionalDocumentation/`.
 
 ## 2. Locked-In ADRs (1–5), Hardware Tiers & Module DAG
@@ -38,31 +38,32 @@ Canonical manual for Antigravity & `/swarm` workers building **Xello** (`com.xel
 | **Corpus & Clean-Room** | Modifying/committing/hardcoding/bundling `games/` or `SystemUpdate/`; reversing `SystemUpdate/`; editing/committing/bundling `.local-baselines/`; leaked XDK/CPU keys/KV/NAND/BIOS; unprompted `git push` | `games/` & `SystemUpdate/` `.gitignore`d **READ-ONLY** (0 firmware needed; public XEX2 keys ok); `.local-baselines/` written only by `xello-cli`. |
 | **Copyleft Firewall** | **NO CODE COPYING** from `GPL-2.0` (`xenon`, `xenra`/`xemu`, `RPCS3`, `Dolphin`, `QEMU`, `SheepShaver`, `PearPC`), `MPL-2.0` (`Cemu`), `AGPL-3.0` (`Xendroid+`), `GPL-3.0` (`Velocity`, `DingusPPC`, `Darling`), or binary-only (`X360 Mobile`, Rosetta 1/2) | 100% clean-room BSD-3-Clause code; conceptual invariants only ([research/README.md §4](docs/research/README.md#4-strict-clean-room--spdx-licensing-governance)). |
 
-## 4. 30 Verified Apple M6 / macOS 27.2.1 / Metal 4.1 (`AGX G18G`) & Xenon/Xenos Pitfalls
+## 4. 32 Verified Apple M6 / macOS 27.2.1 / Metal 4.1 (`AGX G18G`) & Xenon/Xenos Pitfalls
 
 Verified live on M6 ([REFERENCE_HANDBOOK.md §2](docs/REFERENCE_HANDBOOK.md#2-verified-live-apple-m6--macos-2721--metal-41-agx-g18g-engineering-field-notes)):
 
 | # | Verified Pitfall | Mandatory Fix |
 | :-: | :--- | :--- |
-| **1–3** | `MTL4PipelineDataSetSerializer` fails if `CaptureDescriptors` OR'd; `makeArchive` breaks & MetalFX slows ~12× under `MTL_SHADER_VALIDATION=1`. | Use `CaptureBinaries` **only**; guard archive-reload & ms KPI tests against `MTL_SHADER_VALIDATION`/`MTL_DEBUG_LAYER`/`METAL_CAPTURE_ENABLED`. |
-| **4–6** | `AGX G18G` rejects non-void VS on `rasterizationEnabled=NO` `memexport`; Xenos ALU swizzles are additive `(lane_i-i)&3`; single-encode drops DVFS. | Emit `vertex void xenos_vs_memexport_main`; build swizzles via `EncodeAluSwizzle()` (`.xyzw=0x00`, `.xxxx=0x6C`); warmup ≥4×8 & batch ≥4 encodes. |
-| **7–8** | Beta docs cite absent `.scrollExtensionMode` & `glassEffect(_:in:isEnabled:)`; macOS 27 DER entitlements break `codesign --entitlements :-`. | Use verified SDK symbols (`.backgroundExtensionEffect()`, `.scrollEdgeEffectStyle`, `.glassEffect(_:in:)`); inspect via `codesign -d --entitlements -`. |
-| **9–10** | Wall-clock audio pumps drift vs 48 kHz DAC; SwiftPM rejects `.cxx23`; sandboxed `clang++` needs writable module cache. | Crystal-lock 256-sample pump to AUHAL `frames_rendered()` in `os_workgroup_t`; use `.cxx2b` & `CLANG_MODULE_CACHE_PATH=/tmp/clang-module-cache`. |
-| **11–12** | M3–M6 `DCZID_EL0.BS=4` zeroes 64 B/op; M6 `FEAT_RPRES=1` stays 8-bit unless `FPCR.AH=1` (`VSCR.NJ=0` Java mode MUST keep `FPCR.AH=0`). | Emit `128/(4<<BS)` (2×64 B) `DC ZVA`+dirty mark; gate 12b `FRECPE`/`FRSQRTE` on `feat_rpres&&feat_afp` + `FPCR.AH=1` (1-step NR when `NJ=0`). |
-| **13–14** | `SQ_TEX_3` bit 0 is `num_format` (`[11:0]` kills Red!); eDRAM formats `10`/`12` (`AS_16_16_16_16`) as 64-bpp cause 2× ROV corruption. | Decode `swizzle [12:1]`, filters `[27:19]`, `mip [5:2]/[9:6]`; `10` & `12` are **32-bpp** (**only** `5`,`7`,`15` are 64-bpp). |
-| **15–16** | Wrapped `VdSwap` 64-dw slots leave stale packets in `+0x40..+0xFC`; `TBZ`/`TBNZ` (±32 KiB) overflows before 512 KiB `CBZ` (`bad err=3`). | Unconditionally NOP-fill (`0x80000000`) trailing 48 dwords in `VdSwap`; gate `TBZ`/`TBNZ` on dedicated **24 KiB** `use_long_tbz_branches_`. |
-| **17** | Round-trip helpers mask bit shifts; 2-swap probes miss logos/Bink/gamma bugs. | Anchor tests to **raw XDK hex** + CPU-side `CompileUcodeToMsl4`; bisect `--playtest-ab-tier-a`; probe `45/95/145..400` swaps + `read_file` PNGs. |
+| **1–3** | `MTL4PipelineDataSetSerializer` fails w/ `CaptureDescriptors`; `makeArchive` & MetalFX (~12×) break under `MTL_SHADER_VALIDATION=1`. | `CaptureBinaries` **only**; guard archive-reload & ms KPI tests against `MTL_SHADER_VALIDATION`/`MTL_DEBUG_LAYER`/`METAL_CAPTURE_ENABLED`. |
+| **4–6** | `AGX G18G` rejects non-void VS on `rasterizationEnabled=NO` `memexport`; ALU swizzles additive `(lane_i-i)&3`; single-encode drops DVFS. | Emit `vertex void xenos_vs_memexport_main`; use `EncodeAluSwizzle()` (`.xyzw=0x00`, `.xxxx=0x6C`); warmup ≥4×8 & batch ≥4 encodes. |
+| **7–8** | Beta docs cite absent `.scrollExtensionMode` / `glassEffect(_:in:isEnabled:)`; macOS 27 DER entitlements break `codesign --entitlements :-`. | Use verified SDK symbols (`.backgroundExtensionEffect()`, `.scrollEdgeEffectStyle`, `.glassEffect(_:in:)`); inspect via `codesign -d --entitlements -`. |
+| **9–10** | Wall-clock audio drifts vs 48 kHz DAC; SwiftPM rejects `.cxx23`; sandboxed `clang++` needs writable module cache. | Crystal-lock 256-sample pump to AUHAL `frames_rendered()` in `os_workgroup_t`; `.cxx2b` & `CLANG_MODULE_CACHE_PATH=/tmp/clang-module-cache`. |
+| **11–12** | M3–M6 `DCZID_EL0.BS=4` zeroes 64 B/op; M6 `FEAT_RPRES=1` stays 8-bit unless `FPCR.AH=1` (`VSCR.NJ=0` keeps `FPCR.AH=0`). | Emit `128/(4<<BS)` (2×64 B) `DC ZVA`+dirty mark; gate 12b `FRECPE`/`FRSQRTE` on `feat_rpres&&feat_afp` + `FPCR.AH=1` (1-NR when `NJ=0`). |
+| **13–14** | `SQ_TEX_3` bit 0 is `num_format` (`[11:0]` kills Red!); eDRAM `10`/`12` (`AS_16_16_16_16`) as 64-bpp causes 2× ROV corruption. | Decode `swizzle [12:1]`, filters `[27:19]`, `mip [5:2]/[9:6]`; `10` & `12` are **32-bpp** (**only** `5`,`7`,`15` are 64-bpp). |
+| **15–16** | Wrapped `VdSwap` 64-dw slots leave stale `+0x40..+0xFC`; `TBZ`/`TBNZ` (±32 KiB) overflows before 512 KiB `CBZ` (`bad err=3`). | Unconditionally NOP-fill (`0x80000000`) trailing 48 dwords in `VdSwap`; gate `TBZ`/`TBNZ` on dedicated **24 KiB** `use_long_tbz_branches_`. |
+| **17** | Round-trip helpers mask bit shifts; 2-swap probes miss logos/Bink/gamma bugs. | Anchor tests to **raw XDK hex** + CPU `CompileUcodeToMsl4`; bisect `--playtest-ab-tier-a`; probe `45/95/145..400` swaps + `read_file` PNGs. |
 | **18–20** | 64b `CR0` breaks `MSR[SF]=0` `subf.` clamps; inverted CF `w1[11]` crushes *RE5*; full-base `MmQueryAllocationSize` breaks *MCLA*. | 32b signed `CR0`/`XER.OV`/`XER.CA`; CF `w1[11]`=`0:Abs,1:Rel`; `MmQueryAllocationSize`=`(end_page-query_page)<<page_shift`. |
-| **21–22** | `vfetch_full` overwrites `r0.x` before `vfetch_mini`; linear Bink `k_8`/`YUY2` needs 256 B row pitch; `SQ_TEX_2` 3D LUT is `11+11+10`b. | Latch `vfetch_latched_vidx` (keep `dst_write_mask==0` primers); pass `row_pitch_bytes/bpb` for linear textures; dispatch 3D LUT by `dimension()`. |
+| **21–22** | `vfetch_full` overwrites `r0.x` before `vfetch_mini`; linear Bink `k_8`/`YUY2` needs 256 B pitch; `SQ_TEX_2` 3D LUT is `11+11+10`b. | Latch `vfetch_latched_vidx` (keep `dst_write_mask==0`); pass `row_pitch_bytes/bpb` for linear textures; dispatch 3D LUT by `dimension()`. |
 | **23–24** | `0x4908` loop `&0x1F` shifts +8; unmasked `WAIT_REG_MEM` stalls; `0x7F` fastmem/TLS/I/O APC traps (`S6-CPU-04`, `S6-KRN-03`). | Subtract `0x908`; mask `val` & `ref`; `FastmemMmioTrampoline`, `lse_in_flight`, direct `KPCR+0x00` `.tls`, `UserMode` (`1`) `PIO_APC_ROUTINE`. |
-| **25–26** | XMA2 loops straddle `buf0→buf1`; forced `*_AS_16` PWL washes blacks & `<1/255` clips `sRGB 1..12` (`S6-GPU-01..03`). | `AV_CODEC_FLAG2_SKIP_MANUAL`+128-sample trim; PWL strictly on `GAMMA` + preserve `sRGB 1..12` toe + `present_snapshot_tex[3]` + keep Memoryless MSAA open. |
-| **27–28** | ARM64 `ccmp #2` (`C=1`) inverts `fsel` on `+` floats; XAM `AddHandle` leaks handle; `k8in32` 16b IB swaps `(hw^1)`. | Pass `#4` (`Z=1`) to `ccmp` (test 10 IEEE classes); anchor XAM via `RegisterGuestObject`; `FetchGuestIndex16`; `tls_static_addr_-4*slot`. |
+| **25–26** | XMA2 loops straddle `buf0→buf1`; forced `*_AS_16` PWL washes blacks & `<1/255` clips `sRGB 1..12` (`S6-GPU-01..03`). | `AV_CODEC_FLAG2_SKIP_MANUAL`+128-sample trim; PWL strictly on `GAMMA` + preserve `sRGB 1..12` toe + `present_snapshot_tex[3]` + open Memoryless MSAA. |
+| **27–28** | ARM64 `ccmp #2` (`C=1`) inverts `fsel` on `+` floats; XAM `AddHandle` leaks handle; `k8in32` 16b IB swaps `(hw^1)`. | Pass `#4` (`Z=1`) to `ccmp` (10 IEEE classes); anchor XAM via `RegisterGuestObject`; `FetchGuestIndex16`; `tls_static_addr_-4*slot`. |
 | **29–30** | `SQ_INTERPOLATOR_CNTL` `[15:0]` is `param_shade` (swap forces `[[flat]]` on MSAA); `O(N^2)` `ppc_cfg`/`FpcrPlan` stalls 37k-blk fns. | Decode `[15:0]=shade`, `[31:16]=sampling`; 64-insn switch cap & gen loops; `XELLO_SUPPRESS_SYSTEM_SETTINGS_UI=1` in tests. |
+| **31–32** | `AGX G18G` ROV `[[raster_order_group]]` runs per-sample w/ full `[[sample_mask]]`; C++ GPU threads leak `@autoreleasepool`; ZPD is LE & `XamGetPrivateEnumStructureFromHandle` needs 24 B header. | Bind `[[sample_id]]`+`floor(pos.xy)`+lowest-sample `memexport`; `@autoreleasepool` on GPU callbacks; LE `ZPD`; `GuestXamEnumeratorHeader`+`0x0002000E`+NT self-suspend. |
 
 ## 5. Exact Build, Test, Lint, Hygiene, Coverage & Release Commands
 
 ```bash
-# Core Build, CTest & 7/7 Hardware Micro-ROM Goldens (CLANG_MODULE_CACHE_PATH in CMakePresets.json)
+# Core Build, CTest & 7/7 HW Micro-ROM Goldens (CLANG_MODULE_CACHE_PATH in CMakePresets.json)
 cmake --preset macos-arm64-debug && cmake --build --preset macos-arm64-debug
 ctest --preset macos-arm64-debug --output-on-failure
 ./build/macos-arm64-debug/bin/xello-cli --headless --verify-golden  # 7/7 HW ROMs (<15ms Profile)
@@ -72,13 +73,13 @@ ctest --preset macos-arm64-debug --output-on-failure
 XELLO_REQUIRE_GPU=1 ./build/macos-arm64-debug/bin/xello-tests "[gpu][metal4]"
 ./build/macos-arm64-debug/bin/xello-cli --headless --verify-golden --gpu=metal4
 
-# Hygiene, Parallel Lint, Coverage & DoD Orchestrator
-./scripts/check_hygiene.sh                          # <2s (AGENTS<=19.5KiB, SPDX, CVars+readers, links, LGPL)
+# Hygiene, Lint, Coverage & DoD
+./scripts/check_hygiene.sh                          # <2s (AGENTS<=19.5KiB, SPDX, CVars, links, LGPL)
 ./scripts/lint.sh [--changed|--fix|--include-mm|--check-shaders]
-./scripts/coverage.sh "[cpu][a64]" src/cpu/a64      # /tmp build + llvm-cov (auto-cleaned)
-./scripts/bisect_subsystem.sh -s cpu/a64 -r "{CLI} --headless --verify-golden"  # ~15s sandbox bisect
-./scripts/inspect_png.py <frame.png> [--roi name:0.3,0.8,0.7,0.92]              # stdlib sRGB/ROI stats
-./scripts/verify_milestone.sh --quick               # or --full (ASan + 7/7 + full lint) / --host-gpu
+./scripts/coverage.sh "[cpu][a64]" src/cpu/a64      # /tmp build + llvm-cov
+./scripts/bisect_subsystem.sh -s cpu/a64 -r "{CLI} --headless --verify-golden"
+./scripts/inspect_png.py <frame.png> [--roi name:0.3,0.8,0.7,0.92]
+./scripts/verify_milestone.sh --quick               # or --full / --host-gpu
 
 # Xcode Bridge, GUI QA & Release DMG
 xcodegen generate                                   # after project.yml edits
@@ -88,7 +89,7 @@ xcodegen generate                                   # after project.yml edits
 codesign -d --entitlements - <Xello.app>            # assert ONLY allow-jit = true
 ```
 
-- **`mobilebuildmcp`:** `session_show_defaults` standalone first, then `session_set_defaults({projectPath:"<REPO_ROOT>/Xello.xcodeproj", scheme:"XelloApp", configuration:"Debug", arch:"arm64", bundleId:"com.xello.emulator", persist:true})`, then `build_macos` / **solo** `test_macos`.
+- **`mobilebuildmcp`:** `session_show_defaults` first, then `session_set_defaults({projectPath:"<REPO_ROOT>/Xello.xcodeproj", scheme:"XelloApp", configuration:"Debug", arch:"arm64", bundleId:"com.xello.emulator", persist:true})`, then `build_macos` / **solo** `test_macos`.
 
 ## 6. Antigravity MCP Routing & Terminal Sandbox Rules
 
@@ -105,13 +106,13 @@ codesign -d --entitlements - <Xello.app>            # assert ONLY allow-jit = tr
 | **UI Craft & GUI QA** | `impeccable` (`craft-floor.md`) + Axiom Liquid Glass · `cua-driver` (`agent_display`, `run_steps`) | Never use `open -a`, `osascript activate`, `cliclick`. |
 | **Release & XEX2** | `asc` + `xcodebuild -exportArchive` (`developer-id`) · `pyghidra-mcp` | `asc xcode export` lacks `developer-id`; staple `.dmg`. |
 
-**Sandbox Collisions:** `xcrun metal` Cryptex `EPERM` → `mobilebuildmcp` (never re-download MetalToolchain). `xctrace` → `axiom_xcprof_*`/`memorydetective`. Bare `swift` ModuleCache `EPERM` → `mobilebuildmcp`. Keychain/Notary (`asc`/`security`/`codesign`) → run ONLY that single command with `BypassSandbox: true` after user confirmation.
+**Sandbox Collisions:** `xcrun metal` Cryptex `EPERM` → `mobilebuildmcp` (never re-download MetalToolchain). `xctrace` → `axiom_xcprof_*`/`memorydetective`. Bare `swift` ModuleCache `EPERM` → `mobilebuildmcp`. Keychain/Notary (`asc`/`security`/`codesign`) → solo `BypassSandbox: true` after confirmation.
 
 ## 7. Coding Standards, DoD, Playtesting & `/swarm` Protocol
 
 - **C++23 / JIT / Metal 4.1 / Swift 6.4.2:** Apple Clang 21, `-std=c++23`, `-Wall -Wextra -Werror` on `xello-*`; `#pragma once`; `alignas(128)` cross-thread state; `os_log`/`os_signpost`. **JIT & Xenon:** `x19=PPCContext*`, `x20=virtual_membase`, `x21=physicalRAMBackingRW`, `x22=dirty_pages[131072]`, `x23=indirection_table`, `x16`/`x17` scratch, **`x18` FORBIDDEN**, preserve `x29`/`x30`/`sp`, guest `str` **before** `strb wzr,[x22,x16]`; `MSR[SF]=0` 32b `CR0`/`XER.OV`/`XER.CA`; `vpkd3d128`=`3.0f` (`w3`/`w2..3`), `vupkd3d128` (`[20:18]`, `w3`/`w2..3`, BE halfwords)=**`1.0f` unsigned** & `3.0f` signed ONLY; `vpermwi128`=`raw[8:6]+raw[20:16]`. **Metal 4:** 0 warm Obj-C allocs; `Metal4BarrierTracker`; `waitForDrawable`→`commit`→`signalDrawable`→`present(atTime:)`; MSL `4_1`, `SAFE`, `TowardZero`, `preserveInvariance=YES`. **Swift:** `6.0`, `APPROACHABLE_CONCURRENCY`, `MainActor`, `Span`/`~Copyable`/`InlineArray`/`@c`.
 - **Definition of Done:** (1) `check_hygiene.sh`; (2) Debug (+ Profile/ASan for perf/lifetime) 0 warnings; (3) `ctest` + `--verify-golden` (`7/7`) + host `XELLO_REQUIRE_GPU=1` for GPU; (4) `mobilebuildmcp` `build_macos` + solo `test_macos` for `app/`/`shaders/`/`bridge/`/`project.yml`; (5) `lint.sh --include-mm --check-shaders`; (6) read-only `xello-cli --games-dir ./games --smoke` (`--full` at milestones).
-- **Doc-First (Anti-Spin):** Gather concrete data first (logs, A/B bisect, `.gputrace`, XEX disasm), but **STOP after 2–3 failed hypotheses** — consult `REFERENCE_HANDBOOK.md` §1–§2, `docs/research/`, `MacOSX27.2.sdk`/`sosumi`, or retail specs before coding.
-- **Playtest Loop:** Retail specs (`tests/playtest/reference_specs/*.reference.toml`) are Tier-1 ground truth. Run `--stage=playtest` (`settle_non_black_swaps`, `[[steps.roi]]`), **always** inspect PNGs via `read_file` + `inspect_png.py`, bisect `--playtest-ab-tier-a` / `bisect_subsystem.sh`, capture `.gputrace` on error, diff via `diff_playtest.py`.
-- **Git:** Local Conventional Commits (`feat|fix|perf|test|docs|build(<scope>): ...`); **NEVER `git push`** unprompted; verify `git status --ignored --short` & `codesign -d --entitlements -` pre-commit.
-- **`/swarm` Protocol:** (1) Disjoint ownership (`inherit` disjoint, `share` overlap) + RO verifier; cite `docs/research/` & `REFERENCE_HANDBOOK.md`; (2) Never share `build/macos-arm64-*` — use `/tmp/xello_<w>_build` (`CCACHE_DIR="$PWD/build/.ccache"`, `CLANG_MODULE_CACHE_PATH=/tmp/clang-module-cache`) & `rm -rf` pre-`[done]`; (3) Pre-`[done]`: subsystem tests + `./bin/xello-tests "[emulator]"` (`ActiveHandleCount()==0`), `equivalence_classes.h` full IEEE/32b domains, `clang-tidy -p <build> --warnings-as-errors='*'` on `.cc`/`.mm`, ASan on concurrency/lifetime, CPU `CompileUcodeToMsl4` on hex shaders; (4) Consult docs after ≤3 probes or escalate to `@coordinator`; (5) Roster ≤24 chars; solo `test_macos`; host `XELLO_REQUIRE_GPU=1`; tag `@coordinator [done]`.
+- **Doc-First (Anti-Spin):** Gather concrete data first (logs, A/B bisect, `.gputrace`, XEX disasm), **STOP after 2–3 failed hypotheses** — consult `REFERENCE_HANDBOOK.md` §1–§2, `docs/research/`, `MacOSX27.2.sdk`/`sosumi`, or retail specs before coding.
+- **Playtest Loop:** Retail specs (`tests/playtest/reference_specs/*.reference.toml`) are Tier-1 ground truth. Run `--stage=playtest` (`settle_non_black_swaps`, `[[steps.roi]]`), inspect PNGs via `read_file` + `inspect_png.py`, bisect `--playtest-ab-tier-a` / `bisect_subsystem.sh`, capture `.gputrace` on error, diff via `diff_playtest.py`.
+- **Git:** Local Conventional Commits (`feat|fix|perf|test|docs|build(<scope>): ...`); **NEVER `git push`** unprompted; check `git status --ignored --short` & `codesign -d --entitlements -` pre-commit.
+- **`/swarm` Protocol:** (1) Disjoint ownership (`inherit` disjoint, `share` overlap) + RO verifier; cite `docs/research/` & `REFERENCE_HANDBOOK.md`; (2) Never share `build/macos-arm64-*` — use `/tmp/xello_<w>_build` (`CCACHE_DIR="$PWD/build/.ccache"`, `CLANG_MODULE_CACHE_PATH=/tmp/clang-module-cache`) & `rm -rf` pre-`[done]`; (3) Pre-`[done]`: subsystem tests + `./bin/xello-tests "[emulator]"` (`ActiveHandleCount()==0`), `equivalence_classes.h`, `clang-tidy -p <build> --warnings-as-errors='*'` on `.cc`/`.mm`, ASan on concurrency/lifetime, CPU `CompileUcodeToMsl4` on hex shaders; (4) Consult docs after ≤3 probes or escalate to `@coordinator`; (5) Roster ≤24 chars; solo `test_macos`; host `XELLO_REQUIRE_GPU=1`; tag `@coordinator [done]`.

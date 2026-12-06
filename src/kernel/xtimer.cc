@@ -299,7 +299,7 @@ bool XTimer::SetTimerApc(std::int64_t due_time_100ns, std::uint32_t period_ms,
     dpc_arg2_ = 0U;
     dpc_arg3_ = 0U;
     apc_thread_id_ = apc_thread_id;
-    apc_routine_ = apc_routine;
+    apc_routine_ = apc_routine & ~1U;
     apc_context_ = apc_context;
     if (TimerWheel* wheel = ResolveTimerWheel(); wheel != nullptr) {
       prev_wheel_ref = wheel->ScheduleReplacing(this, due_tp, token);

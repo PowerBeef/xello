@@ -15,6 +15,7 @@
 #include "xello/gpu/common/registers.h"
 #include "xello/kernel/hle_abi.h"
 #include "xello/kernel/kernel_state.h"
+#include "xello/kernel/xam.h"
 #include "xello/kernel/xevent.h"
 #include "xello/kernel/xex_headers.h"
 #include "xello/kernel/xex_module.h"
@@ -3261,13 +3262,18 @@ TEST_CASE(
 TEST_CASE("xboxkrnl retail corpus import coverage audit (env-gated)",
           "[kernel][xboxkrnl][live-corpus]") {
   const char* games_dir_env = std::getenv("XELLO_LIVE_GAMES_DIR");
-  if (games_dir_env == nullptr || games_dir_env[0] == '\0') {
-    SKIP("Set XELLO_LIVE_GAMES_DIR to run read-only retail xboxkrnl ordinal audit");
+  const char* corpus_audit_env = std::getenv("XELLO_CORPUS_AUDIT");
+  const bool corpus_audit_enabled =
+      (corpus_audit_env != nullptr && corpus_audit_env[0] != '\0' && corpus_audit_env[0] != '0');
+  if ((games_dir_env == nullptr || games_dir_env[0] == '\0') && !corpus_audit_enabled) {
+    SKIP("Set XELLO_LIVE_GAMES_DIR or XELLO_CORPUS_AUDIT=1 to run read-only retail ordinal audit");
   }
-  const std::filesystem::path games_dir(games_dir_env);
+  const std::filesystem::path games_dir(
+      (games_dir_env != nullptr && games_dir_env[0] != '\0') ? games_dir_env : "./games");
   REQUIRE(std::filesystem::exists(games_dir));
 
   XboxkrnlFixture fx;
+  (void)xello::kernel::xam::RegisterXamExports(fx.ks);
   std::vector<std::filesystem::path> isos;
   for (const auto& entry : std::filesystem::directory_iterator(games_dir)) {
     if (entry.is_regular_file() && entry.path().extension() == ".iso") {
@@ -3279,8 +3285,11 @@ TEST_CASE("xboxkrnl retail corpus import coverage audit (env-gated)",
 
   std::map<std::uint16_t, std::size_t> missing_counts;
   std::map<std::uint16_t, bool> missing_is_var;
+  std::map<std::uint16_t, std::size_t> missing_xam_counts;
   std::size_t total_krnl_imports = 0U;
   std::size_t covered_krnl_imports = 0U;
+  std::size_t total_xam_imports = 0U;
+  std::size_t covered_xam_imports = 0U;
 
   for (const auto& iso_path : isos) {
     xello::vfs::VirtualFileSystem disc_vfs;
@@ -3296,7 +3305,21 @@ TEST_CASE("xboxkrnl retail corpus import coverage audit (env-gated)",
 
     std::size_t title_total = 0U;
     std::size_t title_covered = 0U;
+    std::size_t title_xam_total = 0U;
+    std::size_t title_xam_covered = 0U;
     for (const XexImportEntry& imp : mod.imports()) {
+      if (imp.library_name == "xam.xex") {
+        ++title_xam_total;
+        ++total_xam_imports;
+        const ExportEntry* xam_exp = fx.ks.export_resolver().FindExport("xam.xex", imp.ordinal);
+        if (xam_exp != nullptr && xam_exp->implemented) {
+          ++title_xam_covered;
+          ++covered_xam_imports;
+        } else {
+          ++missing_xam_counts[imp.ordinal];
+        }
+        continue;
+      }
       if (imp.library_name != "xboxkrnl.exe") {
         continue;
       }
@@ -3319,7 +3342,8 @@ TEST_CASE("xboxkrnl retail corpus import coverage audit (env-gated)",
       }
     }
     std::cout << "[xboxkrnl-audit] " << iso_path.filename().string() << ": " << title_covered << "/"
-              << title_total << " xboxkrnl.exe imports covered\n";
+              << title_total << " xboxkrnl.exe, " << title_xam_covered << "/" << title_xam_total
+              << " xam.xex imports covered\n";
   }
 
   std::cout << "[xboxkrnl-audit] TOTAL: " << covered_krnl_imports << "/" << total_krnl_imports
@@ -3327,12 +3351,22 @@ TEST_CASE("xboxkrnl retail corpus import coverage audit (env-gated)",
             << (total_krnl_imports > 0U ? (100.0 * static_cast<double>(covered_krnl_imports) /
                                            static_cast<double>(total_krnl_imports))
                                         : 0.0)
-            << "%), unique missing=" << missing_counts.size() << "\n";
+            << "%), unique missing=" << missing_counts.size() << "; xam.xex=" << covered_xam_imports
+            << "/" << total_xam_imports << " (unique missing=" << missing_xam_counts.size()
+            << ")\n";
   for (const auto& [ord, count] : missing_counts) {
     std::cout << "  MISSING xboxkrnl.exe!@0x" << std::hex << ord << std::dec << " (" << ord
               << ") var=" << missing_is_var[ord] << " titles=" << count << "\n";
   }
   CHECK(covered_krnl_imports > 0U);
+  CHECK_FALSE(missing_counts.contains(0x021DU));
+  CHECK_FALSE(missing_counts.contains(0x0222U));
+  CHECK_FALSE(missing_xam_counts.contains(0x0136U));
+  CHECK_FALSE(missing_xam_counts.contains(0x0218U));
+  CHECK_FALSE(missing_xam_counts.contains(0x0271U));
+  CHECK_FALSE(missing_xam_counts.contains(0x0279U));
+  CHECK_FALSE(missing_xam_counts.contains(0x09C4U));
+  xello::kernel::xam::ShutdownXam(fx.ks);
 }
 
 TEST_CASE("P0-9 KernelState mounts cache:/scratch: and preserves NtReadFile/NtWriteFile ordering",
@@ -6243,4 +6277,738 @@ TEST_CASE(
     CHECK(fx.mem.Read<std::uint32_t>(log_va + 24U) == 0x10U);
     REQUIRE(fx.mem.Deallocate(xex_buf_va));
   }
+}
+
+TEST_CASE(
+    "Sprint 9 XNA UserMode, XexGetProcedureAddress by name, 64K stack, APC bit-0 tag, and "
+    "volume label",
+    "[kernel][xboxkrnl][usermode]") {
+  using xello::base::StoreBigEndian;
+  using xello::base::StoreLittleEndian;
+
+  // 1. XexGetProcedureAddress ANSI name lookup + authentic GuestLdrDataTableEntry offsets
+  //    + ExCreateThread stack_size==0 honoring XEX_HEADER_DEFAULT_STACK_SIZE with 64 KiB alignment
+  //    + KeGetImagePageTableEntry (0x02A4) 64 KiB page union protection bits.
+  {
+    XboxkrnlFixture fx(/*init_backend=*/false);
+    constexpr std::uint32_t title_base = 0x82000000U;
+    auto title_xex = BuildMinimalTestXex2(title_base, 0x584109C0U, /*with_export=*/false);
+    // Patch XEX_HEADER_DEFAULT_STACK_SIZE (key 0x00020200) to 0x40000 (256 KiB).
+    const auto opt_count = xello::base::LoadBigEndian<std::uint32_t>(title_xex.data() + 20U);
+    for (std::uint32_t i = 0U; i < opt_count; ++i) {
+      const std::size_t off = sizeof(Xex2RawHeader) + (i * sizeof(Xex2RawOptHeader));
+      const auto key = xello::base::LoadBigEndian<std::uint32_t>(title_xex.data() + off);
+      if (key == static_cast<std::uint32_t>(Xex2OptHeaderKey::kDefaultStackSize)) {
+        StoreBigEndian<std::uint32_t>(title_xex.data() + off + 4U, 0x40000U);
+      }
+    }
+    XexLoadResult title_res{};
+    XexModule* title_mod = fx.ks.module_manager().LoadModuleFromBuffer("default.xex", title_xex,
+                                                                       XexKeyRing{}, &title_res);
+    REQUIRE(title_mod != nullptr);
+    REQUIRE(title_res.ok());
+    fx.ks.set_executable_module(title_mod);
+    REQUIRE(title_mod->headers().default_stack_size == 0x40000U);
+
+    // Verify authentic retail GuestLdrDataTableEntry offsets (+0x18/+0x1C/+0x38/+0x3C/+0x58).
+    const std::uint32_t ldr_va = title_mod->ldr_entry_guest_addr();
+    REQUIRE(ldr_va != 0U);
+    CHECK(fx.mem.Read<std::uint32_t>(ldr_va + 0x18U) == title_base + 0x80U);
+    CHECK(fx.mem.Read<std::uint32_t>(ldr_va + 0x1CU) == title_base);
+    CHECK(fx.mem.Read<std::uint32_t>(ldr_va + 0x38U) == title_mod->image_size());
+    CHECK(fx.mem.Read<std::uint32_t>(ldr_va + 0x3CU) == title_mod->entry_point());
+    CHECK(fx.mem.Read<std::uint32_t>(ldr_va + 0x58U) == title_mod->xex_header_guest_addr());
+
+    // Load a synthetic DLL XEX with an imagexex-style PE export directory exporting
+    // "HostLoader_CreateInstance" -> dll_base + 0x1040 (without an overriding XEX export table).
+    constexpr std::uint32_t dll_base = 0x82100000U;
+    auto dll_xex = BuildMinimalTestXex2(dll_base, 0x584109C0U, /*with_export=*/false);
+    const auto pe_off = xello::base::LoadBigEndian<std::uint32_t>(dll_xex.data() + 8U);
+    auto* pe_u8 = reinterpret_cast<std::uint8_t*>(dll_xex.data() + pe_off);
+    constexpr std::uint32_t opt_off = 0x80U + 24U;
+    constexpr std::uint32_t exp_rva = 0x2600U;
+    StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 96U + 0U, exp_rva);
+    StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 96U + 4U, 0x100U);
+    StoreLittleEndian<std::uint32_t>(pe_u8 + exp_rva + 16U, 1U);
+    StoreLittleEndian<std::uint32_t>(pe_u8 + exp_rva + 20U, 1U);
+    StoreLittleEndian<std::uint32_t>(pe_u8 + exp_rva + 24U, 1U);
+    StoreLittleEndian<std::uint32_t>(pe_u8 + exp_rva + 28U, 0x28U);
+    StoreLittleEndian<std::uint32_t>(pe_u8 + exp_rva + 32U, 0x2CU);
+    StoreLittleEndian<std::uint32_t>(pe_u8 + exp_rva + 36U, 0x30U);
+    StoreLittleEndian<std::uint32_t>(pe_u8 + exp_rva + 0x28U, 0x1040U);
+    StoreLittleEndian<std::uint32_t>(pe_u8 + exp_rva + 0x2CU, 0x34U);
+    StoreLittleEndian<std::uint16_t>(pe_u8 + exp_rva + 0x30U, 0U);
+    const std::string exp_name = "HostLoader_CreateInstance";
+    std::memcpy(pe_u8 + exp_rva + 0x34U, exp_name.c_str(), exp_name.size() + 1U);
+
+    XexLoadResult dll_res{};
+    XexModule* dll_mod = fx.ks.module_manager().LoadModuleFromBuffer("HostLoader.dll", dll_xex,
+                                                                     XexKeyRing{}, &dll_res);
+    REQUIRE(dll_mod != nullptr);
+    REQUIRE(dll_res.ok());
+
+    const std::uint32_t mod_name_va = fx.scratch + 0x100U;
+    const std::uint32_t mod_handle_va = fx.scratch + 0x140U;
+    const std::uint32_t proc_name_va = fx.scratch + 0x180U;
+    const std::uint32_t proc_out_va = fx.scratch + 0x1C0U;
+    (void)WriteGuestString(fx.mem, mod_name_va, "HostLoader.dll", 32U);
+    auto ctx = fx.MakeCtx({mod_name_va, mod_handle_va});
+    XexGetModuleHandle(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    const auto dll_handle = fx.mem.Read<std::uint32_t>(mod_handle_va);
+    REQUIRE(dll_handle != 0U);
+
+    // Lookup loaded DLL export by ANSI name string pointer.
+    (void)WriteGuestString(fx.mem, proc_name_va, exp_name, 64U);
+    ctx = fx.MakeCtx({dll_handle, proc_name_va, proc_out_va});
+    XexGetProcedureAddress(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    CHECK(fx.mem.Read<std::uint32_t>(proc_out_va) == dll_base + 0x1040U);
+
+    // Missing ANSI name returns STATUS_ENTRYPOINT_NOT_FOUND.
+    (void)WriteGuestString(fx.mem, proc_name_va, "NoSuchExport_XNA", 64U);
+    ctx = fx.MakeCtx({dll_handle, proc_name_va, proc_out_va});
+    XexGetProcedureAddress(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_entrypoint_not_found);
+
+    // Lookup builtin xboxkrnl.exe export by ANSI name string pointer.
+    (void)WriteGuestString(fx.mem, mod_name_va, "xboxkrnl.exe", 32U);
+    ctx = fx.MakeCtx({mod_name_va, mod_handle_va});
+    XexGetModuleHandle(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    const auto krnl_handle = fx.mem.Read<std::uint32_t>(mod_handle_va);
+    (void)WriteGuestString(fx.mem, proc_name_va, "KeQuerySystemTime", 64U);
+    ctx = fx.MakeCtx({krnl_handle, proc_name_va, proc_out_va});
+    XexGetProcedureAddress(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    CHECK(fx.mem.Read<std::uint32_t>(proc_out_va) != 0U);
+
+    // KeGetImagePageTableEntry (0x02A4): RX (0x3) for executable 64 KiB page, RW (0x6) for RW,
+    // RO (0x7) for RO, and 0 for unmapped address.
+    ctx = fx.MakeCtx({title_base + 0x1000U});
+    KeGetImagePageTableEntry(fx.ks, ctx);
+    CHECK((static_cast<std::uint32_t>(ctx.r[3]) & 0x7U) == 0x3U);
+
+    const std::uint32_t rw64 =
+        fx.mem.AllocateVirtual(0x10000U, 0x10000U, xello::memory::PageAccess::kReadWrite);
+    REQUIRE(rw64 != 0U);
+    ctx = fx.MakeCtx({rw64 + 0x1234U});
+    KeGetImagePageTableEntry(fx.ks, ctx);
+    CHECK((static_cast<std::uint32_t>(ctx.r[3]) & 0x7U) == 0x6U);
+
+    const std::uint32_t ro64 =
+        fx.mem.AllocateVirtual(0x10000U, 0x10000U, xello::memory::PageAccess::kReadOnly);
+    REQUIRE(ro64 != 0U);
+    ctx = fx.MakeCtx({ro64});
+    KeGetImagePageTableEntry(fx.ks, ctx);
+    CHECK((static_cast<std::uint32_t>(ctx.r[3]) & 0x7U) == 0x7U);
+
+    ctx = fx.MakeCtx({0x00000000U});
+    KeGetImagePageTableEntry(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == 0U);
+
+    REQUIRE(fx.mem.Deallocate(rw64));
+    REQUIRE(fx.mem.Deallocate(ro64));
+
+    // ExCreateThread with stack_size == 0 honors XEX_HEADER_DEFAULT_STACK_SIZE (256 KiB) and
+    // aligns stack_base to 64 KiB (required by XNA RuntimeHost `(sp & 0xFFFF0000) + 0x4080`).
+    const std::uint32_t th_out_va = fx.scratch + 0x200U;
+    const std::uint32_t tid_out_va = fx.scratch + 0x204U;
+    ctx = fx.MakeCtx({th_out_va, /*stack_size=*/0U, tid_out_va, /*xapi_startup=*/0U,
+                      title_mod->entry_point(), 0U, /*flags=*/0x1U /*CREATE_SUSPENDED*/});
+    ExCreateThread(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    const auto th = fx.mem.Read<std::uint32_t>(th_out_va);
+    REQUIRE(th != 0U);
+    {
+      ObjectRef<XThread> t = fx.ks.object_table().LookupObject<XThread>(th);
+      REQUIRE(t);
+      CHECK((t->stack_base() - t->stack_limit()) >= 0x40000U);
+      CHECK((t->stack_limit() & 0xFFFFU) == 0U);
+      CHECK((t->stack_base() & 0xFFFFU) == 0U);
+      const std::uint32_t sp = static_cast<std::uint32_t>(t->context()->r[1]);
+      const std::uint32_t xna_probe_limit = (sp & 0xFFFF0000U) + 0x4080U;
+      CHECK(sp > 0x4000U);
+      CHECK((sp - 0x4000U) > xna_probe_limit);
+      t->Terminate(0U);
+    }
+    ctx = fx.MakeCtx({th});
+    NtClose(fx.ks, ctx);
+    CHECK(fx.ks.object_table().ActiveHandleCount() == 0U);
+  }
+
+  // 2. Bit-0-tagged XAPILIB APC routine (`apc_routine | 1U`) on NtReadFile +
+  //    NtQueryVolumeInformationFile ANSI volume label offset (+0x11) +
+  //    lock-free DelayExecution(0) / YieldExecution / GetTlsValue / SetTlsValue.
+  {
+    XboxkrnlFixture fx(/*init_backend=*/true);
+    const std::filesystem::path tmp_dir =
+        std::filesystem::temp_directory_path() / "xello_s9_apc_vol_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+    {
+      std::ofstream f(tmp_dir / "payload.bin", std::ios::binary);
+      f << "FableII-APC-Payload";
+    }
+    auto dev = std::make_unique<xello::vfs::HostPathDevice>("\\Device\\S9Vol", tmp_dir);
+    REQUIRE(dev->Mount() == xello::vfs::VfsStatus::kSuccess);
+    fx.vfs.MountDevice(std::move(dev));
+    fx.vfs.RegisterSymbolicLink("s9vol:", "\\Device\\S9Vol");
+
+    const std::uint32_t code_va =
+        fx.mem.AllocateVirtual(0x1000U, 0x1000U, xello::memory::PageAccess::kExecuteReadWrite);
+    REQUIRE(code_va != 0U);
+    const std::uint32_t marker_va = fx.scratch + 0x100U;
+    fx.mem.Write<std::uint32_t>(marker_va, 0U);
+    // APC callback: writes r3 (apc_context) into marker_va and returns.
+    const std::array<std::uint32_t, 4> apc_stub = {
+        PpcAddis(8U, 0U, static_cast<std::int16_t>(marker_va >> 16U)),
+        PpcOri(8U, 8U, static_cast<std::uint16_t>(marker_va & 0xFFFFU)),
+        PpcStw(3U, 8U, 0),
+        ppc_blr,
+    };
+    WriteGuestWords(fx.mem, code_va, apc_stub);
+
+    bool tls_set_ok = false;
+    std::uint32_t tls_val = 0U;
+    std::uint32_t delay0_status = 0xFFFFFFFFU;
+    std::uint32_t create_status = 0xFFFFFFFFU;
+    std::uint32_t vol_status = 0xFFFFFFFFU;
+    std::uint32_t vol_label_len = 0U;
+    std::string vol_label;
+    std::uint32_t read_status = 0xFFFFFFFFU;
+    std::uint32_t apc_wait_status = 0xFFFFFFFFU;
+
+    auto thr = MakeObject<XHostThread>(&fx.ks, "s9-apc-vol-worker", [&](XHostThread& self) {
+      // Lock-free TLS round-trip + YieldExecution / DelayExecution(0) fast path.
+      tls_set_ok = self.SetTlsValue(3U, 0xCAFEBABEU);
+      tls_val = self.GetTlsValue(3U);
+      self.YieldExecution();
+      delay0_status = self.DelayExecution(0, /*alertable=*/false);
+
+      const std::uint32_t path_va = fx.scratch + 0x200U;
+      const std::uint32_t ansi_va = fx.scratch + 0x280U;
+      const std::uint32_t attr_va = fx.scratch + 0x290U;
+      const std::uint32_t fh_va = fx.scratch + 0x2B0U;
+      const std::uint32_t iosb_va = fx.scratch + 0x2C0U;
+      const std::uint32_t read_buf_va = fx.scratch + 0x300U;
+      const std::uint32_t vol_buf_va = fx.scratch + 0x400U;
+      const std::uint32_t off_va = fx.scratch + 0x500U;
+      const std::uint32_t delay_va = fx.scratch + 0x510U;
+
+      (void)WriteGuestString(fx.mem, path_va, R"(s9vol:\payload.bin)", 64U);
+      fx.mem.Write<std::uint16_t>(ansi_va + 0U, 18U);
+      fx.mem.Write<std::uint16_t>(ansi_va + 2U, 19U);
+      fx.mem.Write<std::uint32_t>(ansi_va + 4U, path_va);
+      fx.mem.ZeroGuest(attr_va, sizeof(GuestObjectAttributes));
+      fx.mem.Write<std::uint32_t>(attr_va + 4U, ansi_va);
+
+      // Open async (no synchronous flag) so NtReadFile queues the bit-0-tagged APC.
+      auto ctx = fx.MakeCtx({fh_va, x_generic_read, attr_va, iosb_va, 0U, 0U,
+                             1U /*FILE_SHARE_READ*/, x_file_open, 0U});
+      NtCreateFile(fx.ks, ctx);
+      create_status = static_cast<std::uint32_t>(ctx.r[3]);
+      if (create_status != x_status_success) {
+        return 1U;
+      }
+      const auto fh = fx.mem.Read<std::uint32_t>(fh_va);
+
+      // NtQueryVolumeInformationFile(FileFsVolumeInformation=1): ANSI label at +0x11 (17 bytes).
+      fx.mem.ZeroGuest(vol_buf_va, 64U);
+      ctx = fx.MakeCtx({fh, iosb_va, vol_buf_va, 64U, 1U});
+      NtQueryVolumeInformationFile(fx.ks, ctx);
+      vol_status = static_cast<std::uint32_t>(ctx.r[3]);
+      vol_label_len = fx.mem.Read<std::uint32_t>(vol_buf_va + 0x0CU);
+      vol_label = ReadGuestString(fx.mem, vol_buf_va + 0x11U, 16U);
+
+      // NtReadFile with bit-0-tagged XAPILIB APC routine (`code_va | 1U`).
+      fx.mem.Write<std::uint64_t>(off_va, 0ULL);
+      ctx = fx.MakeCtx({fh, 0U, code_va | 1U, 0x12345678U, iosb_va, read_buf_va, 19U, off_va});
+      NtReadFile(fx.ks, ctx);
+      read_status = static_cast<std::uint32_t>(ctx.r[3]);
+
+      // Enter alertable wait so the queued UserMode APC executes at aligned `code_va`.
+      fx.mem.Write<std::int64_t>(delay_va, -10000LL);
+      ctx = fx.MakeCtx({1U /*UserMode*/, 1U /*Alertable*/, delay_va});
+      KeDelayExecutionThread(fx.ks, ctx);
+      apc_wait_status = static_cast<std::uint32_t>(ctx.r[3]);
+
+      ctx = fx.MakeCtx({fh});
+      NtClose(fx.ks, ctx);
+      return 0U;
+    });
+    REQUIRE(thr->Create(/*register_in_kernel=*/true));
+    thr->Join();
+
+    CHECK(tls_set_ok);
+    CHECK(tls_val == 0xCAFEBABEU);
+    CHECK(delay0_status == x_status_success);
+    REQUIRE(create_status == x_status_success);
+    CHECK(vol_status == x_status_success);
+    CHECK(vol_label_len == 5U);
+    CHECK(vol_label == "XELLO");
+    CHECK(read_status == x_status_pending);
+    CHECK(apc_wait_status == x_status_user_apc);
+    CHECK(fx.mem.Read<std::uint32_t>(marker_va) == 0x12345678U);
+    REQUIRE(fx.mem.Deallocate(code_va));
+    std::filesystem::remove_all(tmp_dir, ec);
+    CHECK(fx.ks.object_table().ActiveHandleCount() == 0U);
+  }
+
+  // 3. Full Xbox 360 Kernel UserMode Subsystem (`KeCreateUserMode`, `KeFlushUserModeCurrentTb`,
+  //    `KeEnterUserMode`, `KeLeaveUserMode`, `KeContextFromKframes`, `KeDeleteUserMode`,
+  //    64 KiB UserMode PTE `mach_vm_remap`, multi-instruction P/Invoke `sc` thunk, and
+  //    SMC-safe `lis r0, -1; sc` exit stub).
+  {
+    XboxkrnlFixture fx(/*init_backend=*/true);
+
+    const ExportEntry* exp_ctx_from_kf =
+        fx.ks.export_resolver().FindExport("xboxkrnl.exe", 0x0056U);
+    const ExportEntry* exp_leave_um = fx.ks.export_resolver().FindExport("xboxkrnl.exe", 0x007EU);
+    REQUIRE(exp_ctx_from_kf != nullptr);
+    REQUIRE(exp_leave_um != nullptr);
+    REQUIRE(exp_ctx_from_kf->guest_address != 0U);
+    REQUIRE(exp_leave_um->guest_address != 0U);
+
+    // Allocate 3 physical pages: 8 KiB page table chunk + 64 KiB code page + 64 KiB data page.
+    const std::uint32_t pt_va =
+        fx.mem.AllocatePhysical(0x2000U, 0x2000U, xello::memory::PageAccess::kReadWrite);
+    const std::uint32_t um_code_phys_va =
+        fx.mem.AllocatePhysical(0x10000U, 0x10000U, xello::memory::PageAccess::kReadWrite);
+    const std::uint32_t um_data_phys_va =
+        fx.mem.AllocatePhysical(0x10000U, 0x10000U, xello::memory::PageAccess::kReadWrite);
+    REQUIRE(pt_va != 0U);
+    REQUIRE(um_code_phys_va != 0U);
+    REQUIRE(um_data_phys_va != 0U);
+
+    const std::uint32_t pt_phys = xello::memory::Memory::PhysicalMirrorToPhysical(pt_va);
+    const std::uint32_t code_phys =
+        xello::memory::Memory::PhysicalMirrorToPhysical(um_code_phys_va);
+    const std::uint32_t data_phys =
+        xello::memory::Memory::PhysicalMirrorToPhysical(um_data_phys_va);
+    fx.mem.ZeroGuest(pt_va, 0x2000U);
+    fx.mem.ZeroGuest(um_code_phys_va, 0x10000U);
+    fx.mem.ZeroGuest(um_data_phys_va, 0x10000U);
+
+    // Build Xbox 360 UserMode 64 KiB page directory mapping:
+    //   0x20000000 (dir=4, idx=0) -> code_phys | 0x3 (RX)
+    //   0x20010000 (dir=4, idx=1) -> data_phys | 0x6 (RW, NX)
+    const std::uint32_t page_dir_va = fx.scratch + 0x1000U;
+    fx.mem.ZeroGuest(page_dir_va, 0x1000U);
+    fx.mem.Write<std::uint16_t>(page_dir_va + 0x800U + (4U * 2U),
+                                static_cast<std::uint16_t>(pt_phys >> 13U));
+    fx.mem.Write<std::uint32_t>(pt_va + 0U, (code_phys & 0x1FFF0000U) | 0x3U);
+    fx.mem.Write<std::uint32_t>(pt_va + 4U, (data_phys & 0x1FFF0000U) | 0x6U);
+
+    // Build UserMode PPC64 program inside `code_phys` (mapped at 0x20000000):
+    //   0x20000000: prologue; bl 0x20000100; lis r8, 0x2001; stw r3, 0(r8); epilogue; blr (->exit)
+    //   0x20000100: 10x nop (40 bytes, testing >20B thunk scan); lis r0, 0x42; sc; addi r3, r3, 7;
+    //               blr
+    //   0x20000300: lis r0, -1; sc (2-word exit stub compiled by ResolveGuestFunction step 1c)
+    constexpr std::uint32_t ppc_mflr_r0 = 0x7C0802A6U;
+    constexpr std::uint32_t ppc_mtlr_r0 = 0x7C0803A6U;
+    constexpr std::uint32_t ppc_mtctr_r12 = 0x7D8903A6U;
+    constexpr std::uint32_t ppc_bctrl = 0x4E800421U;
+    constexpr std::uint32_t ppc_nop = 0x60000000U;
+    constexpr std::uint32_t ppc_stwu_r1_m32 = 0x9421FFE0U;
+    constexpr std::uint32_t ppc_stwu_r1_m64 = 0x9421FFC0U;
+    constexpr std::uint32_t ppc_cmpw_r5_r6 = 0x7C053000U;
+    const auto ppc_bl = [](std::int32_t disp) noexcept {
+      return (18U << 26U) | (static_cast<std::uint32_t>(disp) & 0x03FFFFFCU) | 1U;
+    };
+    const auto ppc_bne = [](std::int16_t disp) noexcept {
+      return (16U << 26U) | (4U << 21U) | (2U << 16U) |
+             (static_cast<std::uint16_t>(disp) & 0xFFFCU);
+    };
+
+    const std::array<std::uint32_t, 10> um_entry = {
+        ppc_mflr_r0,
+        PpcStw(0U, 1U, 8),
+        ppc_stwu_r1_m32,
+        ppc_bl(0xF4),  // 0x2000000C + 0xF4 = 0x20000100
+        PpcAddis(8U, 0U, 0x2001),
+        PpcStw(3U, 8U, 0),
+        PpcAddi(1U, 1U, 0x20),
+        PpcLwz(0U, 1U, 8),
+        ppc_mtlr_r0,
+        ppc_blr,
+    };
+    WriteGuestWords(fx.mem, um_code_phys_va + 0x000U, um_entry);
+
+    std::array<std::uint32_t, 14> um_pinvoke_thunk{};
+    for (std::size_t i = 0U; i < 10U; ++i) {
+      um_pinvoke_thunk[i] = ppc_nop;
+    }
+    um_pinvoke_thunk[10] = PpcAddis(0U, 0U, 0x0042);  // lis r0, 0x42
+    um_pinvoke_thunk[11] = ppc_sc;
+    um_pinvoke_thunk[12] = PpcAddi(3U, 3U, 7);
+    um_pinvoke_thunk[13] = ppc_blr;
+    WriteGuestWords(fx.mem, um_code_phys_va + 0x100U, um_pinvoke_thunk);
+
+    const std::array<std::uint32_t, 2> um_exit_stub = {
+        0x3C00FFFFU,  // lis r0, -1
+        ppc_sc,
+    };
+    WriteGuestWords(fx.mem, um_code_phys_va + 0x300U, um_exit_stub);
+
+    // Build KernelMode TrapHandler (r3=0, r4=KTRAP_FRAME*):
+    //   if ((uint32_t)KTRAP_FRAME.r[0] == 0x00420000):
+    //     KTRAP_FRAME.r[3] += 100; return;
+    //   else:
+    //     KeContextFromKframes(trap_frame, out_ctx_va);
+    //     KeLeaveUserMode(0x1337);
+    const std::uint32_t trap_va =
+        fx.mem.AllocateVirtual(0x1000U, 0x1000U, xello::memory::PageAccess::kExecuteReadWrite);
+    REQUIRE(trap_va != 0U);
+    const std::uint32_t out_ctx_va = fx.scratch + 0x2400U;
+    fx.mem.ZeroGuest(out_ctx_va, 0x200U);
+
+    const std::uint32_t fn_ctx = exp_ctx_from_kf->guest_address;
+    const std::uint32_t fn_leave = exp_leave_um->guest_address;
+    const std::array<std::uint32_t, 32> trap_handler = {
+        ppc_mflr_r0,
+        PpcStw(0U, 1U, 8),
+        ppc_stwu_r1_m64,
+        PpcStw(31U, 1U, 0x38),
+        PpcOri(31U, 4U, 0U),       // r31 = trap_frame_va
+        PpcLwz(5U, 31U, 0x54),     // low32 of KTRAP_FRAME.r[0]
+        PpcAddis(6U, 0U, 0x0042),  // 0x00420000
+        ppc_cmpw_r5_r6,            // idx 7
+        ppc_bne(36),               // idx 8 -> branch +36B to idx 17 (exit path)
+        PpcLwz(7U, 31U, 0x6C),     // idx 9: low32 of KTRAP_FRAME.r[3]
+        PpcAddi(7U, 7U, 100),      // idx 10
+        PpcStw(7U, 31U, 0x6C),     // idx 11
+        PpcLwz(31U, 1U, 0x38),     // idx 12
+        PpcAddi(1U, 1U, 0x40),     // idx 13
+        PpcLwz(0U, 1U, 8),         // idx 14
+        ppc_mtlr_r0,               // idx 15
+        ppc_blr,                   // idx 16
+        // Exit path (idx 17):
+        PpcOri(3U, 31U, 0U),  // r3 = trap_frame_va
+        PpcAddis(4U, 0U, static_cast<std::int16_t>(out_ctx_va >> 16U)),
+        PpcOri(4U, 4U, static_cast<std::uint16_t>(out_ctx_va & 0xFFFFU)),
+        PpcAddis(12U, 0U, static_cast<std::int16_t>(fn_ctx >> 16U)),
+        PpcOri(12U, 12U, static_cast<std::uint16_t>(fn_ctx & 0xFFFFU)),
+        ppc_mtctr_r12,
+        ppc_bctrl,  // KeContextFromKframes(trap_frame, out_ctx_va)
+        PpcAddi(3U, 0U, 0x1337),
+        PpcAddis(12U, 0U, static_cast<std::int16_t>(fn_leave >> 16U)),
+        PpcOri(12U, 12U, static_cast<std::uint16_t>(fn_leave & 0xFFFFU)),
+        ppc_mtctr_r12,
+        ppc_bctrl,  // KeLeaveUserMode(0x1337)
+        PpcLwz(31U, 1U, 0x38),
+        PpcAddi(1U, 1U, 0x40),
+        ppc_blr,
+    };
+    WriteGuestWords(fx.mem, trap_va, trap_handler);
+
+    // Prepare initial UserMode CONTEXT (ContextFlags=0, Iar=0x20000000, Lr=0x20000300,
+    // Sp=0x2001F000, r3=40).
+    const std::uint32_t init_ctx_va = fx.scratch + 0x2000U;
+    fx.mem.ZeroGuest(init_ctx_va, 0x200U);
+    fx.mem.Write<std::uint32_t>(init_ctx_va + 0x008U, 0x20000000U);                // Iar
+    fx.mem.Write<std::uint32_t>(init_ctx_va + 0x00CU, 0x20000300U);                // Lr (exit stub)
+    fx.mem.Write<std::uint64_t>(init_ctx_va + 0x018U + (1U * 8U), 0x2001F000ULL);  // r1 (SP)
+    fx.mem.Write<std::uint64_t>(init_ctx_va + 0x018U + (3U * 8U), 40ULL);          // r3
+
+    std::uint32_t create_um_status = 0xFFFFFFFFU;
+    std::uint32_t delete_um_status = 0xFFFFFFFFU;
+    std::uint32_t alias_word = 0U;
+    std::uint32_t run1_status = 0U;
+    std::uint32_t run2_status = 0U;
+    auto thr = MakeObject<XHostThread>(&fx.ks, "s9-usermode-worker", [&](XHostThread& /*self*/) {
+      auto ctx = fx.MakeCtx({0U, page_dir_va});
+      KeCreateUserMode(fx.ks, ctx);
+      create_um_status = static_cast<std::uint32_t>(ctx.r[3]);
+      if (create_um_status != x_status_success) {
+        return 1U;
+      }
+
+      ctx = fx.MakeCtx({});
+      KeFlushUserModeCurrentTb(fx.ks, ctx);
+
+      // Verify zero-copy alias at 0x20000000 / 0x20010000.
+      alias_word = fx.mem.Read<std::uint32_t>(0x20000300U);
+
+      // First UserMode run.
+      ctx = fx.MakeCtx({init_ctx_va, trap_va, 0U, 0U});
+      KeEnterUserMode(fx.ks, ctx);
+      run1_status = static_cast<std::uint32_t>(ctx.r[3]);
+
+      // Simulate .NET CF JIT `icbi` invalidating the shared page containing the exit stub, then
+      // re-enter UserMode with r3=50 to verify SMC-safe recompilation of `lis r0, -1; sc`.
+      (void)fx.backend.InvalidateGuestRange(0x20000300U, 0x1000U);
+      fx.mem.Write<std::uint64_t>(init_ctx_va + 0x018U + (3U * 8U), 50ULL);
+      ctx = fx.MakeCtx({init_ctx_va, trap_va, 0U, 0U});
+      KeEnterUserMode(fx.ks, ctx);
+      run2_status = static_cast<std::uint32_t>(ctx.r[3]);
+
+      ctx = fx.MakeCtx({0U});
+      KeDeleteUserMode(fx.ks, ctx);
+      delete_um_status = static_cast<std::uint32_t>(ctx.r[3]);
+      return 0U;
+    });
+    REQUIRE(thr->Create(/*register_in_kernel=*/true));
+    thr->Join();
+
+    CHECK(create_um_status == x_status_success);
+    CHECK(delete_um_status == x_status_success);
+    CHECK(alias_word == 0x3C00FFFFU);
+    CHECK(run1_status == 0x1337U);
+    CHECK(run2_status == 0x1337U);
+    // Second run stored (50 + 100 + 7) = 157 into zero-copy data page 0x20010000 (um_data_phys_va).
+    CHECK(fx.mem.Read<std::uint32_t>(um_data_phys_va) == 157U);
+    // KeContextFromKframes copied exit-stub Iar (0x20000308) and r3 (157) into out_ctx_va.
+    CHECK(fx.mem.Read<std::uint32_t>(out_ctx_va + 0x008U) == 0x20000308U);
+    CHECK(fx.mem.Read<std::uint64_t>(out_ctx_va + 0x018U + (3U * 8U)) == 157ULL);
+    // KeDeleteUserMode cleared SPT for 0x20000000.
+    CHECK(!fx.mem.shadow_page_table().LoadAddress(0x20000000U).IsAllocated());
+
+    REQUIRE(fx.mem.Deallocate(trap_va));
+    REQUIRE(fx.mem.Deallocate(pt_va));
+    REQUIRE(fx.mem.Deallocate(um_code_phys_va));
+    REQUIRE(fx.mem.Deallocate(um_data_phys_va));
+    CHECK(fx.ks.object_table().ActiveHandleCount() == 0U);
+  }
+}
+
+TEST_CASE("Sprint 9 Wave 3 NT self-suspend, remote PASSIVE_LEVEL suspend, and XUsbcam ordinals",
+          "[kernel][xboxkrnl][sprint9]") {
+  XboxkrnlFixture fx;
+
+  const auto dispatch_krnl_by_name = [&](std::string_view name, xello::cpu::ppc::PPCContext& ctx) {
+    const ExportEntry* entry = fx.ks.export_resolver().FindExportByName("xboxkrnl.exe", name);
+    if (entry == nullptr || !entry->implemented || entry->hle_id == 0U) {
+      return 0xFFFFFFFFU;
+    }
+    fx.ks.hle_dispatcher().DispatchExternCall(
+        &ctx, HleThunkDispatcher::hle_extern_id_base | static_cast<std::uint64_t>(entry->hle_id));
+    return static_cast<std::uint32_t>(ctx.r[3]);
+  };
+
+  // 1. NtSuspendThread(self) & KeSuspendThread(self) block the calling guest thread until resumed.
+  {
+    const std::uint32_t prev_ptr = fx.scratch + 0x000U;
+    const std::uint32_t res_prev_ptr = fx.scratch + 0x004U;
+    fx.mem.Write<std::uint32_t>(prev_ptr, 0xAAAAAAAAU);
+    fx.mem.Write<std::uint32_t>(res_prev_ptr, 0xBBBBBBBBU);
+
+    std::atomic<std::uint32_t> self_handle{0U};
+    std::atomic<bool> about_to_self_suspend{false};
+    std::atomic<std::uint32_t> resumed_stage{0U};
+    std::uint32_t nt_suspend_ret = 0xFFFFFFFFU;
+    std::uint32_t ke_suspend_ret = 0xFFFFFFFFU;
+
+    auto worker = MakeObject<XHostThread>(&fx.ks, "s9-self-suspend", [&](XHostThread& self) {
+      while (self_handle.load(std::memory_order_acquire) == 0U) {
+        std::this_thread::yield();
+      }
+      about_to_self_suspend.store(true, std::memory_order_release);
+      auto ctx = fx.MakeCtx({self_handle.load(std::memory_order_acquire), prev_ptr});
+      ctx.r[13] = self.kpcr_guest_addr();
+      NtSuspendThread(fx.ks, ctx);
+      nt_suspend_ret = static_cast<std::uint32_t>(ctx.r[3]);
+      resumed_stage.store(1U, std::memory_order_release);
+
+      // Nested self-suspend via KeSuspendThread(kthread_guest_addr) after external Suspend() -> 2.
+      (void)self.Suspend();
+      ctx = fx.MakeCtx({self.kthread_guest_addr()});
+      ctx.r[13] = self.kpcr_guest_addr();
+      KeSuspendThread(fx.ks, ctx);
+      ke_suspend_ret = static_cast<std::uint32_t>(ctx.r[3]);
+      resumed_stage.store(2U, std::memory_order_release);
+      return 0U;
+    });
+    REQUIRE(worker->Create(/*register_in_kernel=*/true));
+
+    std::uint32_t h_worker = 0U;
+    REQUIRE(fx.ks.object_table().AddHandle(worker, &h_worker) == x_status_success);
+    self_handle.store(h_worker, std::memory_order_release);
+
+    const auto wait_until = [](auto&& pred) {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+      while (!pred() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      return pred();
+    };
+    REQUIRE(wait_until([&]() {
+      return about_to_self_suspend.load(std::memory_order_acquire) && worker->IsSuspendedFast();
+    }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(resumed_stage.load(std::memory_order_acquire) == 0U);
+    CHECK(fx.mem.Read<std::uint32_t>(prev_ptr) == 0U);
+
+    // Resume from NtSuspendThread(self).
+    auto main_ctx = fx.MakeCtx({h_worker, res_prev_ptr});
+    NtResumeThread(fx.ks, main_ctx);
+    CHECK(static_cast<std::uint32_t>(main_ctx.r[3]) == x_status_success);
+    CHECK(fx.mem.Read<std::uint32_t>(res_prev_ptr) == 1U);
+
+    REQUIRE(wait_until([&]() {
+      return resumed_stage.load(std::memory_order_acquire) == 1U && worker->suspend_count() == 2U;
+    }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(resumed_stage.load(std::memory_order_acquire) == 1U);
+
+    // First KeResumeThread decrements 2 -> 1; worker must stay suspended.
+    main_ctx = fx.MakeCtx({worker->kthread_guest_addr()});
+    KeResumeThread(fx.ks, main_ctx);
+    CHECK(static_cast<std::uint32_t>(main_ctx.r[3]) == 2U);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(resumed_stage.load(std::memory_order_acquire) == 1U);
+
+    // Second KeResumeThread decrements 1 -> 0; worker wakes and finishes.
+    main_ctx = fx.MakeCtx({worker->kthread_guest_addr()});
+    KeResumeThread(fx.ks, main_ctx);
+    CHECK(static_cast<std::uint32_t>(main_ctx.r[3]) == 1U);
+
+    worker->Join();
+    CHECK(nt_suspend_ret == x_status_success);
+    CHECK(ke_suspend_ret == 1U);
+    CHECK(resumed_stage.load(std::memory_order_acquire) == 2U);
+
+    main_ctx = fx.MakeCtx({h_worker});
+    NtClose(fx.ks, main_ctx);
+    CHECK(static_cast<std::uint32_t>(main_ctx.r[3]) == x_status_success);
+  }
+
+  // 2. Remote NtSuspendThread defers while target is at DISPATCH_LEVEL (IRQL=2) and pauses
+  //    immediately upon KfLowerIrql(0) at the clean PASSIVE_LEVEL HLE boundary.
+  {
+    std::atomic<bool> at_dispatch_level{false};
+    std::atomic<bool> remote_suspend_issued{false};
+    std::atomic<bool> ran_while_irql_high{false};
+    std::atomic<bool> woke_after_lower_irql{false};
+    std::uint32_t old_irql = 0xFFU;
+
+    auto worker = MakeObject<XHostThread>(&fx.ks, "s9-remote-suspend", [&](XHostThread& self) {
+      auto ctx = fx.MakeCtx({});
+      ctx.r[13] = self.kpcr_guest_addr();
+      old_irql = dispatch_krnl_by_name("KeRaiseIrqlToDpcLevel", ctx);
+      at_dispatch_level.store(true, std::memory_order_release);
+
+      while (!remote_suspend_issued.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+
+      // Dispatch an HLE call while IRQL==2: must NOT block while holding DISPATCH_LEVEL!
+      ctx = fx.MakeCtx({});
+      ctx.r[13] = self.kpcr_guest_addr();
+      (void)dispatch_krnl_by_name("KeGetCurrentProcessType", ctx);
+      ran_while_irql_high.store(true, std::memory_order_release);
+
+      // Lower IRQL back to PASSIVE_LEVEL (KfLowerIrql): DispatchExternCall must suspend!
+      ctx = fx.MakeCtx({0U});
+      ctx.r[13] = self.kpcr_guest_addr();
+      (void)dispatch_krnl_by_name("KfLowerIrql", ctx);
+      woke_after_lower_irql.store(true, std::memory_order_release);
+      return 0U;
+    });
+    REQUIRE(worker->Create(/*register_in_kernel=*/true));
+
+    std::uint32_t h_worker = 0U;
+    REQUIRE(fx.ks.object_table().AddHandle(worker, &h_worker) == x_status_success);
+
+    const auto wait_until = [](auto&& pred) {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+      while (!pred() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      return pred();
+    };
+    REQUIRE(wait_until([&]() { return at_dispatch_level.load(std::memory_order_acquire); }));
+    CHECK(old_irql == 0U);
+    CHECK(worker->CurrentIrql() == 2U);
+
+    auto main_ctx = fx.MakeCtx({h_worker, 0U});
+    NtSuspendThread(fx.ks, main_ctx);
+    CHECK(static_cast<std::uint32_t>(main_ctx.r[3]) == x_status_success);
+    remote_suspend_issued.store(true, std::memory_order_release);
+
+    REQUIRE(wait_until([&]() { return ran_while_irql_high.load(std::memory_order_acquire); }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    CHECK_FALSE(woke_after_lower_irql.load(std::memory_order_acquire));
+
+    main_ctx = fx.MakeCtx({h_worker, 0U});
+    NtResumeThread(fx.ks, main_ctx);
+    CHECK(static_cast<std::uint32_t>(main_ctx.r[3]) == x_status_success);
+
+    worker->Join();
+    CHECK(woke_after_lower_irql.load(std::memory_order_acquire));
+
+    main_ctx = fx.MakeCtx({h_worker});
+    NtClose(fx.ks, main_ctx);
+    CHECK(static_cast<std::uint32_t>(main_ctx.r[3]) == x_status_success);
+  }
+
+  // 3. Terminate() cleanly wakes a self-suspended thread with zero handle leaks.
+  {
+    std::atomic<std::uint32_t> self_handle{0U};
+    auto worker = MakeObject<XHostThread>(&fx.ks, "s9-term-suspended", [&](XHostThread& self) {
+      while (self_handle.load(std::memory_order_acquire) == 0U) {
+        std::this_thread::yield();
+      }
+      auto ctx = fx.MakeCtx({self_handle.load(std::memory_order_acquire), 0U});
+      ctx.r[13] = self.kpcr_guest_addr();
+      NtSuspendThread(fx.ks, ctx);
+      return self.exit_code();
+    });
+    REQUIRE(worker->Create(/*register_in_kernel=*/true));
+    std::uint32_t h_worker = 0U;
+    REQUIRE(fx.ks.object_table().AddHandle(worker, &h_worker) == x_status_success);
+    self_handle.store(h_worker, std::memory_order_release);
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!worker->IsSuspendedFast() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(worker->IsSuspendedFast());
+
+    worker->Terminate(0xCAFEU);
+    worker->Join();
+    CHECK(worker->exit_code() == 0xCAFEU);
+
+    auto main_ctx = fx.MakeCtx({h_worker});
+    NtClose(fx.ks, main_ctx);
+    CHECK(static_cast<std::uint32_t>(main_ctx.r[3]) == x_status_success);
+  }
+
+  // 4. Xbox Live Vision camera ordinals 0x021A..0x0223 (XUsbcam*).
+  {
+    const auto dispatch_krnl = [&](std::uint16_t ordinal, xello::cpu::ppc::PPCContext& ctx) {
+      const ExportEntry* entry = fx.ks.export_resolver().FindExport("xboxkrnl.exe", ordinal);
+      REQUIRE(entry != nullptr);
+      REQUIRE(entry->implemented);
+      REQUIRE(entry->hle_id != 0U);
+      fx.ks.hle_dispatcher().DispatchExternCall(
+          &ctx, HleThunkDispatcher::hle_extern_id_base | static_cast<std::uint64_t>(entry->hle_id));
+      return static_cast<std::uint32_t>(ctx.r[3]);
+    };
+    const std::uint32_t cam_handle_ptr = fx.scratch + 0x100U;
+    fx.mem.Write<std::uint32_t>(cam_handle_ptr, 0xDEADBEEFU);
+
+    auto ctx = fx.MakeCtx({});
+    CHECK(dispatch_krnl(0x021DU, ctx) == 0U);  // XUsbcamGetState -> XUSBCAM_STATE_NOT_CONNECTED
+
+    ctx = fx.MakeCtx({fx.scratch + 0x200U, 0x4B000U, cam_handle_ptr});
+    CHECK(dispatch_krnl(0x0222U, ctx) ==
+          0x0000048FU);  // XUsbcamCreate -> ERROR_DEVICE_NOT_CONNECTED
+    CHECK(fx.mem.Read<std::uint32_t>(cam_handle_ptr) == 0U);
+
+    ctx = fx.MakeCtx({0U});
+    CHECK(dispatch_krnl(0x0223U, ctx) == 0U);  // XUsbcamDestroy -> ERROR_SUCCESS
+
+    for (const std::uint16_t ord :
+         {std::uint16_t{0x021AU}, std::uint16_t{0x021BU}, std::uint16_t{0x021CU},
+          std::uint16_t{0x021EU}, std::uint16_t{0x021FU}, std::uint16_t{0x0220U},
+          std::uint16_t{0x0221U}}) {
+      ctx = fx.MakeCtx({});
+      CHECK(dispatch_krnl(ord, ctx) == 0x0000048FU);
+    }
+    CHECK(fx.ks.hle_dispatcher().UniqueUnimplementedCount() == 0U);
+  }
+
+  CHECK(fx.ks.object_table().ActiveHandleCount() == 0U);
 }

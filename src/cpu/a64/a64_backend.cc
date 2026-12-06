@@ -62,6 +62,8 @@ struct ActiveResolveContext {
   A64Backend* backend = nullptr;
   std::uint32_t guest_addr = 0U;
   std::uint64_t smc_generation = 0U;
+  std::uint32_t compiled_span_start = 0U;
+  std::uint32_t compiled_span_size = 0U;
 };
 
 thread_local ActiveResolveContext tls_active_resolve{};
@@ -262,6 +264,20 @@ A64CompileResult A64Backend::CompileHIR(hir::HIRModule& module, std::uint32_t gu
           ? tls_active_resolve.smc_generation
           : code_cache_.smc_generation();
 
+  const std::uint32_t guest_start =
+      (module.GuestStartPc() != 0U && module.GuestStartPc() < guest_addr) ? module.GuestStartPc()
+                                                                          : guest_addr;
+  const std::uint64_t guest_end = std::min<std::uint64_t>(
+      std::max<std::uint64_t>(static_cast<std::uint64_t>(guest_addr) + 4ULL, module.GuestEndPc()),
+      0x1'0000'0000ULL);
+  const auto guest_size = static_cast<std::uint32_t>(guest_end - guest_start);
+
+  if (code_cache_.HasRangeBeenInvalidatedSince(guest_start, guest_size, expected_smc_gen)) {
+    result.smc_invalidated = true;
+    result.error = "Discarded stale compilation due to concurrent SMC invalidation";
+    return result;
+  }
+
   if (config_.run_hir_passes_if_needed && !module.HasRegisterAllocation()) {
     hir::CompilerOptions opts{};
     // Register canonical PPCContext virtual-low base offsets (r1 SP, r13 KPCR/TLS; never r2; C-5).
@@ -272,6 +288,12 @@ A64CompileResult A64Backend::CompileHIR(hir::HIRModule& module, std::uint32_t gu
       result.error = "HIR pass pipeline failed";
       return result;
     }
+  }
+
+  if (code_cache_.HasRangeBeenInvalidatedSince(guest_start, guest_size, expected_smc_gen)) {
+    result.smc_invalidated = true;
+    result.error = "Discarded stale compilation due to concurrent SMC invalidation";
+    return result;
   }
 
   void* host_code = nullptr;
@@ -294,16 +316,18 @@ A64CompileResult A64Backend::CompileHIR(hir::HIRModule& module, std::uint32_t gu
     code_bytes = emitted.words.size() * sizeof(std::uint32_t);
   }
 
-  const std::uint32_t guest_start =
-      module.GuestStartPc() != 0U ? module.GuestStartPc() : guest_addr;
-  const std::uint32_t guest_size =
-      (module.GuestEndPc() > guest_start) ? (module.GuestEndPc() - guest_start) : 4U;
-
-  // Atomically verify smc_generation() has not advanced before publishing (BUG-04).
-  if (!code_cache_.TryRegisterGuestEntry(guest_addr, guest_size, host_code, expected_smc_gen,
-                                         &memory_->shadow_page_table())) {
+  // Atomically verify no SMC invalidation overlapped [guest_start, +guest_size) before publishing
+  // (BUG-04 + range-precise .NET CF multi-threaded JIT coexistence).
+  if (!code_cache_.TryRegisterGuestEntrySpan(guest_addr, guest_start, guest_size, host_code,
+                                             expected_smc_gen, &memory_->shadow_page_table())) {
+    result.smc_invalidated = true;
     result.error = "Discarded stale compilation due to concurrent SMC invalidation";
     return result;
+  }
+
+  if (tls_active_resolve.backend == this && tls_active_resolve.guest_addr == guest_addr) {
+    tls_active_resolve.compiled_span_start = guest_start;
+    tls_active_resolve.compiled_span_size = guest_size;
   }
 
   symbol_table_.Register(JitSymbolEntry{
@@ -328,6 +352,14 @@ A64CompileResult A64Backend::CompileHIR(hir::HIRModule& module, std::uint32_t gu
   result.host_code_bytes = code_bytes;
   result.compile_time_us = static_cast<double>(elapsed_ns) / 1000.0;
   return result;
+}
+
+void A64Backend::RefreshActiveResolveSmcGeneration(std::uint32_t guest_addr) noexcept {
+  if (tls_active_resolve.backend == this && tls_active_resolve.guest_addr == guest_addr) {
+    tls_active_resolve.smc_generation = code_cache_.smc_generation();
+    tls_active_resolve.compiled_span_start = 0U;
+    tls_active_resolve.compiled_span_size = 0U;
+  }
 }
 
 void* A64Backend::LookupOrCompile(std::uint32_t guest_addr) {
@@ -390,26 +422,49 @@ void* A64Backend::LookupOrCompile(std::uint32_t guest_addr) {
     }
   } release_guard{.self = this, .addr = guest_addr, .active = claimed};
 
-  constexpr std::uint32_t k_max_smc_retries = 8U;
+  constexpr std::uint32_t k_max_smc_retries = 32U;
   for (std::uint32_t attempt = 0U; attempt < k_max_smc_retries; ++attempt) {
+    if (void* existing = code_cache_.LookupCompiledEntry(guest_addr); existing != nullptr) {
+      return existing;
+    }
     stat_lazy_resolutions_.fetch_add(1U, std::memory_order_relaxed);
     void* compiled = nullptr;
+    std::uint64_t effective_start_gen = start_smc_gen;
+    std::uint32_t span_start = guest_addr;
+    std::uint32_t span_size = 4U;
     {
       const ScopedActiveResolveContext active_scope(this, guest_addr, start_smc_gen);
       compiled = cb(guest_addr);
+      effective_start_gen = tls_active_resolve.smc_generation;
+      if (tls_active_resolve.compiled_span_size > 0U) {
+        span_start = tls_active_resolve.compiled_span_start;
+        span_size = tls_active_resolve.compiled_span_size;
+      }
     }
     const std::uint64_t current_smc_gen = code_cache_.smc_generation();
-    if (current_smc_gen == start_smc_gen) {
+    if (current_smc_gen == effective_start_gen) {
       return compiled;
     }
-    // An SMC invalidation raced while compiling: discard stale result and retry against fresh RAM.
-    if (void* fresh = code_cache_.LookupCompiledEntry(guest_addr);
-        fresh != nullptr && fresh != compiled) {
+    if (compiled != nullptr) {
+      if (void* live = code_cache_.LookupCompiledEntry(guest_addr); live != nullptr) {
+        return live;
+      }
+      if (!code_cache_.HasRangeBeenInvalidatedSince(span_start, span_size, effective_start_gen)) {
+        // A same-page non-overlapping SMC invalidation reset the 4 KiB page's indirection slots
+        // after publication without touching [span_start, +span_size): re-publish atomically.
+        const std::uint64_t repub_gen = code_cache_.smc_generation();
+        if (!code_cache_.HasRangeBeenInvalidatedSince(span_start, span_size, effective_start_gen) &&
+            code_cache_.TryRegisterGuestEntrySpan(guest_addr, span_start, span_size, compiled,
+                                                  repub_gen, &memory_->shadow_page_table())) {
+          return compiled;
+        }
+      }
+    } else if (void* fresh = code_cache_.LookupCompiledEntry(guest_addr); fresh != nullptr) {
       return fresh;
     }
-    start_smc_gen = current_smc_gen;
+    start_smc_gen = code_cache_.smc_generation();
   }
-  return nullptr;
+  return code_cache_.LookupCompiledEntry(guest_addr);
 }
 
 void A64Backend::PopulateContextRuntimePointers(ppc::PPCContext* ctx) const noexcept {

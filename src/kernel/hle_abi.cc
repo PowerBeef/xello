@@ -9,6 +9,7 @@
 #include "xello/cpu/a64/a64_reservation.h"
 #include "xello/cpu/hir/hir_builder.h"
 #include "xello/kernel/kernel_state.h"
+#include "xello/kernel/xboxkrnl.h"
 #include "xello/kernel/xthread.h"
 
 #include <algorithm>
@@ -16,6 +17,7 @@
 #include <csetjmp>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <utility>
 
 namespace xello::kernel {
@@ -272,6 +274,9 @@ void HleThunkDispatcher::Shutdown() {
 
   {
     std::unique_lock lock(dispatch_mutex_);
+    for (auto& slot : fast_handlers_) {
+      slot.store(nullptr, std::memory_order_release);
+    }
     records_by_hle_id_.clear();
     thunk_addr_to_hle_id_.clear();
     next_thunk_slot_ = 0U;
@@ -292,7 +297,7 @@ void HleThunkDispatcher::SeedMetadataFromResolver() {
     return;
   }
 
-  constexpr std::uint16_t max_builtin_ordinal = 2048U;
+  constexpr std::uint16_t max_builtin_ordinal = 4096U;
   for (const std::string& lib : resolver_->KnownLibraries()) {
     if (!ExportResolver::IsBuiltinHleLibrary(lib)) {
       continue;
@@ -517,6 +522,9 @@ std::uint32_t HleThunkDispatcher::RegisterHandler(std::string_view library, std:
     rec.name = resolved_name;
     rec.thunk_guest_addr = thunk_addr;
     rec.handler = handler;
+    if (hle_id < fast_dispatch_slots) {
+      fast_handlers_[hle_id].store(handler, std::memory_order_release);
+    }
     thunk_addr_to_hle_id_[thunk_addr] = hle_id;
 
     WriteGuestThunkStub(thunk_addr, hle_id);
@@ -676,12 +684,34 @@ void HleThunkDispatcher::DispatchExternCallImpl(cpu::ppc::PPCContext* ctx,
   if ((extern_symbol_id & hle_extern_id_mask) == hle_extern_id_base) {
     hle_id = static_cast<std::uint32_t>(extern_symbol_id & 0xFFFFFFFFULL);
   } else if ((extern_symbol_id & ppc_syscall_extern_mask) == ppc_syscall_extern_base) {
+    if (kernel_state_ != nullptr && xboxkrnl::DispatchUserModeSyscall(*kernel_state_, *ctx)) {
+      return;
+    }
     hle_id = static_cast<std::uint32_t>(ctx->r[0] & 0xFFFFU);
   } else {
     RecordUnimplementedOrdinal("extern", static_cast<std::uint16_t>(extern_symbol_id & 0xFFFFU),
                                "unknown_extern");
     ReturnStatus(*ctx, unimplemented_default_status_.load(std::memory_order_acquire));
     return;
+  }
+
+  // Lock-free fast path for implemented HLE ordinals (eliminates cross-core shared_mutex
+  // contention under high-frequency CriticalSection / TLS / Sleep(0) workloads).
+  if (hle_id > 0U && hle_id < fast_dispatch_slots && kernel_state_ != nullptr) [[likely]] {
+    if (const HleHandler fast_handler = fast_handlers_[hle_id].load(std::memory_order_acquire);
+        fast_handler != nullptr) [[likely]] {
+      const std::uint64_t call_num =
+          total_dispatched_calls_.fetch_add(1U, std::memory_order_relaxed);
+      if ((call_num & 63ULL) == 0ULL) {
+        kernel_state_->RefreshKeTimeStampBundle();
+      }
+      if (IsHleTraceEnabled()) [[unlikely]] {
+        TraceHleCall(hle_id, *ctx);
+        return;
+      }
+      fast_handler(*kernel_state_, *ctx);
+      return;
+    }
   }
 
   HleHandler handler = nullptr;
@@ -706,8 +736,10 @@ void HleThunkDispatcher::DispatchExternCallImpl(cpu::ppc::PPCContext* ctx,
   }
 
   if (found && handler != nullptr && kernel_state_ != nullptr) {
-    total_dispatched_calls_.fetch_add(1U, std::memory_order_relaxed);
-    kernel_state_->RefreshKeTimeStampBundle();
+    const std::uint64_t call_num = total_dispatched_calls_.fetch_add(1U, std::memory_order_relaxed);
+    if ((call_num & 63ULL) == 0ULL) {
+      kernel_state_->RefreshKeTimeStampBundle();
+    }
     if (IsHleTraceEnabled()) [[unlikely]] {
       TraceHleCall(hle_id, *ctx);
       return;
@@ -740,6 +772,22 @@ void HleThunkDispatcher::DispatchExternCall(cpu::ppc::PPCContext* ctx,
 
   const std::uint64_t entry_lr = ctx->lr;
   DispatchExternCallImpl(ctx, extern_symbol_id);
+
+  // Honor remote NtSuspendThread / KeSuspendThread requests at clean PASSIVE_LEVEL HLE boundaries
+  // where no host mutexes or guest spinlocks (DISPATCH_LEVEL / GuardedRegion) are held.
+  if (current_thread != nullptr && current_thread->IsSuspendedFast() &&
+      !current_thread->AreSpecialKernelApcsDisabled()) [[unlikely]] {
+    const bool stopping_before_suspend =
+        current_thread->IsTerminationRequested() ||
+        (guest_state != nullptr &&
+         (guest_state->termination_requested.load(std::memory_order_acquire) ||
+          guest_state->unwinding_for_termination)) ||
+        (kernel_state_ != nullptr &&
+         (kernel_state_->IsTitleTerminationRequested() || kernel_state_->IsShuttingDown()));
+    if (!stopping_before_suspend) {
+      current_thread->WaitIfSuspended();
+    }
+  }
 
   // Never siglongjmp across C++ frames (A64Backend::DispatchExternTrampoline holds an
   // ExternCallHandler std::function + try/catch frame!). Instead, signal cooperative termination

@@ -627,9 +627,30 @@ void MspackMessage(struct mspack_file* file, const char* format, ...) {
     const auto ord_base = xello::base::LoadLittleEndian<std::uint32_t>(dir + 16U);
     const auto num_funcs = xello::base::LoadLittleEndian<std::uint32_t>(dir + 20U);
     const auto num_names = xello::base::LoadLittleEndian<std::uint32_t>(dir + 24U);
-    const auto funcs_rva = xello::base::LoadLittleEndian<std::uint32_t>(dir + 28U);
-    const auto names_rva = xello::base::LoadLittleEndian<std::uint32_t>(dir + 32U);
-    const auto name_ords_rva = xello::base::LoadLittleEndian<std::uint32_t>(dir + 36U);
+    const auto raw_funcs_rva = xello::base::LoadLittleEndian<std::uint32_t>(dir + 28U);
+    const auto raw_names_rva = xello::base::LoadLittleEndian<std::uint32_t>(dir + 32U);
+    const auto raw_name_ords_rva = xello::base::LoadLittleEndian<std::uint32_t>(dir + 36U);
+
+    // Xbox 360 `imagexex` DLLs (e.g. XNA `HostLoader.dll`) emit `IMAGE_EXPORT_DIRECTORY`
+    // sub-table offsets (`AddressOfFunctions`, `AddressOfNames`, `AddressOfNameOrdinals`, and
+    // `Names[i]`) relative to `pe_exp_rva` (starting at `0x28` = 40 bytes) rather than
+    // ImageBase-relative RVAs, whereas `Functions[i]` remains an ImageBase-relative RVA.
+    const bool dir_relative =
+        pe_exp_size > 40U &&
+        ((raw_funcs_rva >= 40U && raw_funcs_rva < pe_exp_rva && raw_funcs_rva < pe_exp_size) ||
+         (raw_names_rva >= 40U && raw_names_rva < pe_exp_rva && raw_names_rva < pe_exp_size));
+    const auto resolve_dir_rva = [&](std::uint32_t raw_rva) noexcept -> std::uint32_t {
+      if (raw_rva == 0U) {
+        return 0U;
+      }
+      if (dir_relative && raw_rva < pe_exp_size) {
+        return pe_exp_rva + raw_rva;
+      }
+      return raw_rva;
+    };
+    const std::uint32_t funcs_rva = resolve_dir_rva(raw_funcs_rva);
+    const std::uint32_t names_rva = resolve_dir_rva(raw_names_rva);
+    const std::uint32_t name_ords_rva = resolve_dir_rva(raw_name_ords_rva);
 
     if (num_funcs <= 65535U && funcs_rva != 0U &&
         static_cast<std::uint64_t>(funcs_rva) + (static_cast<std::uint64_t>(num_funcs) * 4ULL) <=
@@ -660,8 +681,9 @@ void MspackMessage(struct mspack_file* file, const char* format, ...) {
                 (static_cast<std::uint64_t>(num_names) * 2ULL) <=
             pe_image.size()) {
       for (std::uint32_t i = 0U; i < num_names; ++i) {
-        const auto name_rva = xello::base::LoadLittleEndian<std::uint32_t>(
+        const auto raw_name_rva = xello::base::LoadLittleEndian<std::uint32_t>(
             pe_image.data() + names_rva + (static_cast<std::size_t>(i) * 4U));
+        const std::uint32_t name_rva = resolve_dir_rva(raw_name_rva);
         const auto ord_idx = xello::base::LoadLittleEndian<std::uint16_t>(
             pe_image.data() + name_ords_rva + (static_cast<std::size_t>(i) * 2U));
         const auto ordinal = static_cast<std::uint16_t>(ord_base + ord_idx);

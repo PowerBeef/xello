@@ -180,6 +180,16 @@ struct GuestXContentData {
 };
 static_assert(sizeof(GuestXContentData) == 0x134U);
 
+// Xbox 360 XCONTENT_CROSS_TITLE_DATA / XCONTENT_AGGREGATE_DATA (320 bytes / 0x140).
+struct GuestXContentAggregateData {
+  GuestXContentData content_data;
+  base::be<std::uint32_t> title_id;
+  base::be<std::uint64_t> xuid;
+};
+static_assert(sizeof(GuestXContentAggregateData) == 0x140U);
+static_assert(offsetof(GuestXContentAggregateData, title_id) == 0x134U);
+static_assert(offsetof(GuestXContentAggregateData, xuid) == 0x138U);
+
 // Xbox 360 XDEVICE_DATA (80 bytes / 0x50: 27 UTF-16BE chars + 2 bytes tail pad).
 struct GuestXDeviceData {
   base::be<std::uint32_t> device_id;
@@ -374,6 +384,13 @@ class XamState {
     input_autobind_enabled_.store(enabled, std::memory_order_release);
   }
 
+  [[nodiscard]] std::uint32_t background_download_mode() const noexcept {
+    return background_download_mode_.load(std::memory_order_acquire);
+  }
+  void set_background_download_mode(std::uint32_t mode) noexcept {
+    background_download_mode_.store(mode, std::memory_order_release);
+  }
+
   // Offline XNet / Winsock state.
   [[nodiscard]] std::int32_t wsa_last_error() const noexcept {
     return wsa_last_error_.load(std::memory_order_acquire);
@@ -439,6 +456,7 @@ class XamState {
                                     std::function<void(KernelState&)> on_complete);
   bool CancelPendingUiOverlapped(std::uint32_t overlapped_guest_ptr);
   [[nodiscard]] bool HasPendingUiOverlapped(std::uint32_t overlapped_guest_ptr) const;
+  [[nodiscard]] bool IsSystemUiActive() const noexcept;
   void NotifyOverlappedCompleted() noexcept;
   void WaitForPendingOverlapped(std::uint32_t overlapped_guest_ptr, std::uint32_t timeout_ms);
   [[nodiscard]] bool HasCustomUiCallback() const noexcept;
@@ -471,6 +489,7 @@ class XamState {
   std::atomic<std::uint64_t> last_activity_timestamp_ns_{0U};
   std::atomic<std::uint64_t> inactivity_reset_count_{0U};
   std::atomic<bool> input_autobind_enabled_{true};
+  std::atomic<std::uint32_t> background_download_mode_{0U};
   std::atomic<bool> force_async_ui_completion_{false};
 
   std::atomic<std::int32_t> wsa_last_error_{0};

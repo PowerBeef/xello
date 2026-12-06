@@ -250,13 +250,15 @@ void CompleteFileIoOperation(KernelState& ks, XboxkrnlState& krnl_state, XFile& 
     }
   }
 
-  if (apc_routine != 0U && submitting_thread != nullptr) {
-    // Authentic NT / Xbox 360 (`IopCompleteRequest`): user-supplied `PIO_APC_ROUTINE` (e.g.,
-    // `ReadFileEx` / `NtReadFile` completion callback) is queued as a **UserMode APC**
-    // (`apc_mode = 1U`) so it executes ONLY during alertable UserMode waits (`SleepEx(..., TRUE)`
-    // / `NtWaitForSingleObjectEx(..., UserMode, TRUE)`) and wakes the caller with
-    // `STATUS_USER_APC` (`0x000000C0` = `WAIT_IO_COMPLETION`) instead of sleeping forever.
-    submitting_thread->EnqueueApc(apc_routine, apc_context, io_status_ptr, 0U,
+  const std::uint32_t clean_apc_routine = apc_routine & ~1U;
+  if (clean_apc_routine != 0U && submitting_thread != nullptr) {
+    // Authentic NT / Xbox 360 (`IopCompleteRequest` / `XAPILIB`): `ReadFileEx` / `WriteFileEx`
+    // set bit 0 on `PIO_APC_ROUTINE` (`XapiFileIoCompletion | 1U`) to mark an XAPI UserMode
+    // completion routine. Strip bit 0 before invoking the 4-byte-aligned PPC64 entry point and
+    // queue as a **UserMode APC** (`apc_mode = 1U`) so it executes ONLY during alertable UserMode
+    // waits (`SleepEx(..., TRUE)` / `NtWaitForSingleObjectEx(..., UserMode, TRUE)`) and wakes the
+    // caller with `STATUS_USER_APC` (`0x000000C0` = `WAIT_IO_COMPLETION`).
+    submitting_thread->EnqueueApc(clean_apc_routine, apc_context, io_status_ptr, 0U,
                                   /*kernel_routine=*/0U, /*guest_apc_ptr=*/0U, /*apc_mode=*/1U);
   }
 
@@ -1584,8 +1586,10 @@ void NtQueryVolumeInformationFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
   switch (fs_info_class) {
     case x_file_fs_volume_information: {
+      // Authentic Xbox 360 FILE_FS_VOLUME_INFORMATION uses ANSI CHAR VolumeLabel[1] at +0x11
+      // (no 1-byte UTF-16 alignment pad after BOOLEAN SupportsObjects at +0x10).
       constexpr std::string_view label = "XELLO";
-      constexpr std::uint32_t header_size = 18U;
+      constexpr std::uint32_t header_size = 17U;
       if (length < header_size) {
         status = x_status_info_length_mismatch;
         break;
@@ -1594,7 +1598,6 @@ void NtQueryVolumeInformationFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       mem->Write<std::uint32_t>(fs_info_ptr + 8U, 0x12345678U);
       mem->Write<std::uint32_t>(fs_info_ptr + 12U, static_cast<std::uint32_t>(label.size()));
       mem->Write<std::uint8_t>(fs_info_ptr + 16U, 0U);
-      mem->Write<std::uint8_t>(fs_info_ptr + 17U, 0U);
       const std::uint32_t to_copy =
           std::min<std::uint32_t>(length - header_size, static_cast<std::uint32_t>(label.size()));
       if (to_copy > 0U) {

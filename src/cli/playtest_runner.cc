@@ -132,17 +132,56 @@ void PrintPlaytestSummary(std::string_view label, const xello::runtime::Playtest
   std::cout << "  [" << (rep.passed ? "PASS" : "FAIL") << "] " << label << " ("
             << xello::runtime::TitleProfile::FormatTitleId(rep.title_id) << " / "
             << xello::runtime::TitleProfile::FormatTitleId(rep.media_id) << ")\n"
-            << "      Script:  " << rep.script_name << " | Steps=" << rep.steps.size()
-            << " | Frames=" << rep.frames.size() << " | Swaps=" << rep.boot.swaps
+            << "      Script:  " << rep.script_name << " | Steps=" << rep.steps.size();
+  if (rep.steps_total > 0U && rep.steps_skipped_by_cap > 0U) {
+    std::cout << "/" << rep.steps_total << " (cap_skipped=" << rep.steps_skipped_by_cap << ")";
+  }
+  std::cout << " | Frames=" << rep.frames.size() << " | Swaps=" << rep.boot.swaps
             << " | GPU=" << rep.gpu.backend_name << " (draws=" << rep.gpu.draws_executed
             << ", TierA=" << rep.gpu.tier_a_passes << ", TierB=" << rep.gpu.tier_b_passes << ")\n"
             << "      Perf:    avg_fps=" << std::fixed << std::setprecision(1) << rep.perf.avg_fps
             << " | p50=" << std::setprecision(2) << rep.perf.p50_ms << "ms"
             << " p95=" << rep.perf.p95_ms << "ms p99=" << rep.perf.p99_ms << "ms"
-            << " | hitches(>100ms)=" << rep.perf.hitches_gt_100ms
+            << " | hitches(>100ms)=" << rep.perf.steady_state_hitches_gt_100ms << " steady ("
+            << rep.perf.cold_boot_hitches_gt_100ms << " cold)"
             << " | RSS=" << std::setprecision(1) << rep.perf.peak_rss_mib << " MiB"
-            << " | Elapsed=" << rep.elapsed_ms << " ms\n"
-            << "      Issues:  errors=" << rep.error_count << " warnings=" << rep.warning_count
+            << " (start=" << rep.perf.rss_start_mib << ", end=" << rep.perf.rss_end_mib
+            << ", slope=" << std::setprecision(2) << rep.perf.rss_slope_mib_per_min << " MiB/min)"
+            << " | Elapsed=" << std::setprecision(1) << rep.elapsed_ms << " ms\n";
+  if (rep.gpu.texture_cache_resident_bytes > 0U || rep.gpu.texture_cache_lru_evictions > 0U ||
+      rep.gpu.edram_private_resident_bytes > 0U || rep.gpu.edram_surface_evictions > 0U ||
+      rep.gpu.shader_archive_loaded) {
+    const double tex_mib =
+        static_cast<double>(rep.gpu.texture_cache_resident_bytes) / (1024.0 * 1024.0);
+    const double edram_mib =
+        static_cast<double>(rep.gpu.edram_private_resident_bytes) / (1024.0 * 1024.0);
+    std::cout << "      GpuLru:  tex=" << std::fixed << std::setprecision(1) << tex_mib
+              << " MiB (entries=" << rep.gpu.texture_cache_entries
+              << ", evict=" << rep.gpu.texture_cache_lru_evictions << ")"
+              << " | edram=" << edram_mib << " MiB (evict=" << rep.gpu.edram_surface_evictions
+              << ")"
+              << " | archive=" << (rep.gpu.shader_archive_loaded ? "loaded" : "cold")
+              << " (hits=" << rep.gpu.shader_archive_binary_hits
+              << ", pso_hitches=" << rep.gpu.pipeline_hitches_gt_100ms << ")\n";
+  }
+  {
+    std::size_t ref_frames = 0U;
+    double min_struct_ssim = 1.0;
+    double max_hist_dist = 0.0;
+    for (const auto& f : rep.frames) {
+      if (f.metrics.has_golden_comparison) {
+        ++ref_frames;
+        min_struct_ssim = std::min(min_struct_ssim, f.metrics.ref_structural_ssim);
+        max_hist_dist = std::max(max_hist_dist, f.metrics.ref_color_hist_distance);
+      }
+    }
+    if (ref_frames > 0U) {
+      std::cout << "      RefCmp:  frames=" << ref_frames << " | min_struct_ssim=" << std::fixed
+                << std::setprecision(4) << min_struct_ssim << " | max_color_hist=" << max_hist_dist
+                << "\n";
+    }
+  }
+  std::cout << "      Issues:  errors=" << rep.error_count << " warnings=" << rep.warning_count
             << " info=" << rep.info_count << " | Stop=" << rep.boot.stop_reason << "\n"
             << "      Diag:    tier="
             << xello::runtime::ToString(rep.diagnostics.compatibility_tier)
@@ -395,6 +434,8 @@ int RunPlaytestStage(const PlaytestCliOptions& options) {
          << R"(      "title_id": ")" << xello::runtime::TitleProfile::FormatTitleId(r.title_id)
          << "\",\n"
          << R"(      "passed": )" << (r.passed ? "true" : "false") << ",\n"
+         << R"(      "terminated_by_max_ms_cap": )"
+         << (r.terminated_by_max_ms_cap ? "true" : "false") << ",\n"
          << R"(      "compatibility_tier": ")"
          << xello::runtime::ToString(r.diagnostics.compatibility_tier) << "\",\n"
          << R"(      "stalled": )" << (r.diagnostics.stalled ? "true" : "false") << ",\n"
@@ -403,6 +444,15 @@ int RunPlaytestStage(const PlaytestCliOptions& options) {
          << R"(      "warnings": )" << r.warning_count << ",\n"
          << R"(      "swaps": )" << r.boot.swaps << ",\n"
          << R"(      "frames_captured": )" << r.frames.size() << ",\n"
+         << R"(      "rss_start_mib": )" << std::fixed << std::setprecision(2)
+         << r.perf.rss_start_mib << ",\n"
+         << R"(      "rss_end_mib": )" << r.perf.rss_end_mib << ",\n"
+         << R"(      "peak_rss_mib": )" << r.perf.peak_rss_mib << ",\n"
+         << R"(      "rss_slope_mib_per_min": )" << std::setprecision(4)
+         << r.perf.rss_slope_mib_per_min << ",\n"
+         << R"(      "cold_boot_hitches_gt_100ms": )" << r.perf.cold_boot_hitches_gt_100ms << ",\n"
+         << R"(      "steady_state_hitches_gt_100ms": )" << r.perf.steady_state_hitches_gt_100ms
+         << ",\n"
          << R"(      "report_json": ")" << JsonEscape(r.report_json_path) << "\"";
       if (r.ab_tier_comparison.has_value() && r.ab_tier_comparison->enabled) {
         const auto& ab = *r.ab_tier_comparison;
