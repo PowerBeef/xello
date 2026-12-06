@@ -259,6 +259,7 @@ class CommandProcessor {
   void ExecuteCondWrite(std::span<const std::uint32_t> payload);
   void ExecuteWaitRegMem(std::span<const std::uint32_t> payload);
   void ExecuteMemWrite(std::span<const std::uint32_t> payload);
+  void ExecuteRegToMem(std::span<const std::uint32_t> payload);
   void ExecuteEventWrite(std::span<const std::uint32_t> payload);
   void ExecuteEventWriteShd(std::span<const std::uint32_t> payload);
   void ExecuteEventWriteExt(std::span<const std::uint32_t> payload);

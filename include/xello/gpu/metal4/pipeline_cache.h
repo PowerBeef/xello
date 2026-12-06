@@ -227,6 +227,8 @@ struct PipelineCacheStats {
   std::uint64_t compiled_rov_psos = 0U;
   std::uint64_t compiled_compute_memexport_psos = 0U;
   std::uint64_t compiled_guest_mesh_psos = 0U;
+  std::uint64_t compiled_guest_tess_psos = 0U;
+  std::uint64_t compiled_guest_tess_compute_psos = 0U;
   std::uint64_t pending_specializations = 0U;
   std::uint64_t cache_hits = 0U;
   std::uint64_t compile_failures = 0U;
@@ -316,6 +318,19 @@ class PipelineCache {
   // kPointList draws.
   [[nodiscard]] RenderPipelineLookupResult GetOrCreateGuestMeshPipeline(
       const RenderPipelineKey& key);
+
+  // Sprint #11: Builds and caches an MTL4MeshRenderPipelineDescriptor PSO executing the guest's
+  // translated domain vertex shader (`xenos_tess_object_main` + `xenos_tess_{tri,line}_mesh_main`
+  // calling `xenos_domain_eval`) and the guest's translated fragment shader (`key.ps_hash`, all 16
+  // StageInOut interpolators, Tier-A and Tier-B ROV) for kTrianglePatch, kQuadPatch & kLinePatch.
+  [[nodiscard]] RenderPipelineLookupResult GetOrCreateGuestTessPipeline(
+      const RenderPipelineKey& key, bool is_line_patch);
+
+  // Sprint #11: Builds and caches an MTLComputePipelineState executing the guest's translated
+  // domain vertex shader (`xenos_domain_eval`) inside a 2D tessellation+memexport compute kernel
+  // (`xenos_tess_memexport_main`) for EdramMode::kNop hardware tessellation draws.
+  [[nodiscard]] ComputePipelineLookupResult GetOrCreateGuestTessComputePipeline(
+      std::uint64_t vs_hash);
 
   // Blocks until all queued background specialization tasks complete.
   void WaitForPendingSpecializations();

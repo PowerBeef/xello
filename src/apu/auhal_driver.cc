@@ -667,6 +667,19 @@ void AuhalDriver::RenderChunkInternal(float* out_interleaved, std::uint32_t chun
     return;
   }
 
+  // Idle DAC path (RT-safe, 0 allocs, 0 locks): before any audio stream has pushed its first
+  // frame (cold boot / pre-XAudio2 init), or when the XAudioBridge has 0 active clients and both
+  // the ring and reservoir are empty, output pure silence without recording a false underrun.
+  const bool stream_unstarted = (ring_buffer_->pushed_frames() == 0U);
+  const bool idle_when_empty = idle_when_empty_.load(std::memory_order_acquire);
+  if ((stream_unstarted || (idle_when_empty && ring_buffer_->Empty())) &&
+      mixer_.ReservoirAvailableFrames() == 0U) {
+    std::memset(out_interleaved, 0,
+                static_cast<std::size_t>(chunk_frames) * out_channels * sizeof(float));
+    frames_rendered_.fetch_add(chunk_frames, std::memory_order_relaxed);
+    return;
+  }
+
   const std::uint32_t queued = ring_buffer_->QueuedFrames();
   const std::uint32_t max_q = ring_buffer_->max_queued_frames();
   const double ratio = mixer_.UpdateDriftRatio(queued, max_q);
@@ -679,7 +692,11 @@ void AuhalDriver::RenderChunkInternal(float* out_interleaved, std::uint32_t chun
   constexpr std::uint32_t max_refill_iters = (mixer_reservoir_capacity / xaudio_frame_samples) + 2U;
   for (std::uint32_t iter = 0U;
        iter < max_refill_iters && mixer_.ReservoirAvailableFrames() < needed; ++iter) {
-    (void)ring_buffer_->PopOrFadeOut(&rt_pop_frame_);
+    if (idle_when_empty && ring_buffer_->Empty()) {
+      ring_buffer_->FadeOutToSilence(&rt_pop_frame_);
+    } else {
+      (void)ring_buffer_->PopOrFadeOut(&rt_pop_frame_);
+    }
     mixer_.PushReservoirFrame(rt_pop_frame_);
   }
 

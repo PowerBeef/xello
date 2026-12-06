@@ -535,6 +535,8 @@ enum class PpcOpcode : std::uint16_t {
   kVmrglw128,
   kVupkhsb128,
   kVupklsb128,
+  kVupkhsh128,
+  kVupklsh128,
   kVrlw128,
   kVslw128,
   kVsraw128,

@@ -22,9 +22,9 @@ Each manifest captures verified **original retail Xbox 360 hardware** ground tru
 
 ---
 
-## Curated Retail Reference Catalog (7 Active Titles)
+## Curated Retail Reference Catalog (10 Active Titles)
 
-All manifests align 1:1 with `profiles/<TITLE_ID>.toml` and enforce Sprint #9 perceptual parity (`min_structural_ssim >= 0.72`, `max_color_hist_distance <= 0.22`, `max_tile_seam_score <= 1.25`):
+All 10 manifests enforce Sprint #9–#11 perceptual parity (`min_structural_ssim >= 0.72`, `max_color_hist_distance <= 0.22`, `max_tile_seam_score <= 1.25`) and carry engine- and title-agnostic `[[checkpoints.ui_rois]]` assertions covering title framing, HUD layout/chroma/clipping, and flat-occlusion-band integrity:
 
 | TitleID | Title | Engine | Native Res | AA Mode | Target FPS | Primary Xenos / Metal 4.1 Stress | Manifest |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -35,6 +35,9 @@ All manifests align 1:1 with `profiles/<TITLE_ID>.toml` and enforce Sprint #9 pe
 | `43430840` | *Resident Evil: Revelations 2* | MT Framework 2.x | `1280x720` | FXAA | `30` (double-buffered) | PIRS STFS relaunch (`5841144C`), deferred MRT G-buffer, `20e4` reversed-Z depth resolves, volumetric flashlight/fog `kRectangleList` lighting | [43430840.reference.toml](43430840.reference.toml) |
 | `4D53082D` | *Gears of War 2* | Unreal Engine 3 | `1280x720` | `2x` MSAA | `30` (adaptive v-sync) | `2x` MSAA Predicated Tiling, `7e3` sun-shaft/explosion bloom, `20e4` reversed-Z depth, `kRectangleList` deferred passes, `memexport` particles | [4D53082D.reference.toml](4D53082D.reference.toml) |
 | `545407F8` | *Midnight Club: Los Angeles* | RAGE | `1280x720` | `2x` MSAA | `30` (adaptive v-sync) | Open-world streaming, `7e3` neon/sun bloom, depth-as-color Tier-B ROV, dynamic car paint cube-maps, `memexport` decals | [545407F8.reference.toml](545407F8.reference.toml) |
+| `4D5307F1` | *Fable II (Rev 2)* | Lionhead | `1120x720` | `2x` MSAA + motion blur | `30` (v-sync cap) | Sub-HD `1120x720` soft storybook bloom & motion blur, `7e3` HDR, depth-as-color ROV, Bink 1.9 (`PS=40d5408bf2f2a312`), multi-voice XMA2 | [4D5307F1.reference.toml](4D5307F1.reference.toml) |
+| `4D53085F` | *Viva Piñata: Trouble in Paradise* | Rare Engine | `1280x720` | `2x` MSAA | `30` (locked) | ATI Xenos hardware tessellation & displacement terrain/ponds, multi-shell alpha-test paper fur, `7e3` HDR, Bink 1.9, `XUsbcam*` | [4D53085F.reference.toml](4D53085F.reference.toml) |
+| `584109C0` | *Fez* | XNA / `.NET CF CLR` | `1280x720` | None (nearest trixel) | `60` (v-sync) | XBLA STFS managed `.NET CF CLR` JIT SMC (64 KiB thread stacks), orthographic 3D 16x16x16 trixel rotation, `7e3` twilight glow, XMA2 synth | [584109C0.reference.toml](584109C0.reference.toml) |
 
 ---
 

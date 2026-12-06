@@ -11,9 +11,12 @@
 #include "xam_internal.h"
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -24,6 +27,48 @@ namespace {
 constexpr std::uint32_t x_e_no_such_user = 0x80070525U;
 constexpr std::uint32_t x_e_invalid_arg = 0x80070057U;
 constexpr std::uint32_t max_achievement_text_bytes = 256U;
+constexpr std::size_t max_tile_texture_bytes = 16U * 1024U * 1024U;
+
+// Valid clean-room 1x1 opaque RGB PNG (67 bytes) returned by XamReadTile in offline mode.
+constexpr std::array<std::uint8_t, 67> offline_tile_png = {
+    0x89U, 0x50U, 0x4EU, 0x47U, 0x0DU, 0x0AU, 0x1AU, 0x0AU, 0x00U, 0x00U, 0x00U, 0x0DU,
+    0x49U, 0x48U, 0x44U, 0x52U, 0x00U, 0x00U, 0x00U, 0x01U, 0x00U, 0x00U, 0x00U, 0x01U,
+    0x08U, 0x02U, 0x00U, 0x00U, 0x00U, 0x90U, 0x77U, 0x53U, 0xDEU, 0x00U, 0x00U, 0x00U,
+    0x0CU, 0x49U, 0x44U, 0x41U, 0x54U, 0x08U, 0xD7U, 0x63U, 0x60U, 0xC8U, 0xF8U, 0x0FU,
+    0x00U, 0x01U, 0x3EU, 0x01U, 0x18U, 0xD1U, 0x39U, 0x00U, 0x00U, 0x00U, 0x00U, 0x49U,
+    0x45U, 0x4EU, 0x44U, 0xAEU, 0x42U, 0x60U, 0x82U,
+};
+
+[[nodiscard]] constexpr std::uint32_t ToOverlappedExtendedError(std::uint32_t err) noexcept {
+  if (err == x_error_success) {
+    return 0U;
+  }
+  if ((err & 0x80000000U) != 0U) {
+    return err;
+  }
+  return 0x80070000U | (err & 0xFFFFU);
+}
+
+[[nodiscard]] bool TryParseHexSlice(std::string_view hex, std::uint32_t* out_value) noexcept {
+  if (hex.empty() || hex.size() > 8U || out_value == nullptr) {
+    return false;
+  }
+  std::uint32_t acc = 0U;
+  for (const char ch : hex) {
+    acc <<= 4U;
+    if (ch >= '0' && ch <= '9') {
+      acc |= static_cast<std::uint32_t>(ch - '0');
+    } else if (ch >= 'a' && ch <= 'f') {
+      acc |= static_cast<std::uint32_t>(ch - 'a' + 10);
+    } else if (ch >= 'A' && ch <= 'F') {
+      acc |= static_cast<std::uint32_t>(ch - 'A' + 10);
+    } else {
+      return false;
+    }
+  }
+  *out_value = acc;
+  return true;
+}
 
 class XAchievementEnumerator final : public detail::XEnumerator {
  public:
@@ -706,7 +751,15 @@ void XamUserCreateAchievementEnumerator_Shim(KernelState& ks, cpu::ppc::PPCConte
   const std::uint32_t out_buf_size_ptr = ArgGuestAddr(ctx, 6U);
   const std::uint32_t out_handle_ptr = ArgGuestAddr(ctx, 7U);
 
-  if (out_handle_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
+  if (out_handle_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized() ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), out_handle_ptr, sizeof(std::uint32_t),
+                                      /*require_write=*/true)) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+  if (out_buf_size_ptr != 0U &&
+      !detail::IsGuestRangeAccessible(*ks.memory(), out_buf_size_ptr, sizeof(std::uint32_t),
+                                      /*require_write=*/true)) {
     ReturnU32(ctx, x_error_invalid_parameter);
     return;
   }
@@ -731,11 +784,14 @@ void XamUserCreateAchievementEnumerator_Shim(KernelState& ks, cpu::ppc::PPCConte
 
   auto enumerator =
       MakeObject<XAchievementEnumerator>(&ks, std::move(all), max_count, detail_flags);
+  enumerator->SetHeaderMetadata(detail::xam_app_id_xam, detail::xam_msg_achievement_enumerate,
+                                detail::xam_msg_achievement_close, target_user, detail_flags);
   std::uint32_t handle = x_invalid_handle_value;
   if (ks.object_table().AddHandle(enumerator, &handle) != x_status_success) {
     ReturnU32(ctx, x_error_not_enough_memory);
     return;
   }
+  enumerator->SetHandle(handle);
 
   if (out_buf_size_ptr != 0U) {
     const std::uint32_t per_item =
@@ -743,6 +799,203 @@ void XamUserCreateAchievementEnumerator_Shim(KernelState& ks, cpu::ppc::PPCConte
     ks.memory()->Write<std::uint32_t>(out_buf_size_ptr, max_count * per_item);
   }
   ks.memory()->Write<std::uint32_t>(out_handle_ptr, handle);
+  ReturnU32(ctx, x_error_success);
+}
+
+// Ordinal 0x02EF (751):
+//   DWORD XamReadTile(tile_type, title_id, image_id, user_index, out_buf_ptr, inout_size_ptr,
+//                     overlapped_ptr)
+void XamReadTile_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t out_buf_ptr = ArgGuestAddr(ctx, 4U);
+  const std::uint32_t inout_size_ptr = ArgGuestAddr(ctx, 5U);
+  const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 6U);
+
+  if (overlapped_ptr != 0U &&
+      (ks.memory() == nullptr ||
+       !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                       /*require_write=*/true))) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+
+  std::uint32_t err = x_error_invalid_parameter;
+  std::uint32_t bytes_written = 0U;
+  if (inout_size_ptr != 0U && ks.memory() != nullptr && ks.memory()->IsInitialized() &&
+      detail::IsGuestRangeAccessible(*ks.memory(), inout_size_ptr, sizeof(std::uint32_t),
+                                     /*require_write=*/true)) {
+    const auto cap = ks.memory()->Read<std::uint32_t>(inout_size_ptr);
+    const auto needed = static_cast<std::uint32_t>(offline_tile_png.size());
+    ks.memory()->Write<std::uint32_t>(inout_size_ptr, needed);
+    if (out_buf_ptr == 0U || cap < needed) {
+      err = (out_buf_ptr == 0U) ? x_error_success : x_error_insufficient_buffer;
+    } else if (!detail::IsGuestRangeAccessible(*ks.memory(), out_buf_ptr, needed,
+                                               /*require_write=*/true)) {
+      err = x_error_invalid_parameter;
+    } else {
+      ks.memory()->CopyToGuest(out_buf_ptr, offline_tile_png.data(), needed);
+      bytes_written = needed;
+      err = x_error_success;
+    }
+  }
+
+  if (overlapped_ptr != 0U) {
+    CompleteOverlapped(ks, overlapped_ptr, err, ToOverlappedExtendedError(err), bytes_written);
+    ReturnU32(ctx, x_error_io_pending);
+    return;
+  }
+  ReturnU32(ctx, err);
+}
+
+// Ordinal 0x02F5 (757):
+//   DWORD XamReadTileToTexture(tile_type, title_id, image_id, user_index, out_buf_ptr, pitch,
+//                              height, overlapped_ptr)
+void XamReadTileToTexture_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t title_id = ArgU32(ctx, 1U);
+  const std::uint64_t image_id = ArgU64(ctx, 2U);
+  const std::uint32_t user_index = ArgU32(ctx, 3U);
+  const std::uint32_t out_buf_ptr = ArgGuestAddr(ctx, 4U);
+  const std::uint32_t pitch = ArgU32(ctx, 5U);
+  const std::uint32_t height = ArgU32(ctx, 6U);
+  const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 7U);
+
+  if (overlapped_ptr != 0U &&
+      (ks.memory() == nullptr ||
+       !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                       /*require_write=*/true))) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+
+  const std::uint64_t total_bytes_u64 =
+      static_cast<std::uint64_t>(pitch) * static_cast<std::uint64_t>(height);
+  std::uint32_t err = x_error_invalid_parameter;
+  std::uint32_t written = 0U;
+
+  if (out_buf_ptr != 0U && pitch >= 4U && height > 0U && total_bytes_u64 > 0ULL &&
+      total_bytes_u64 <= max_tile_texture_bytes && ks.memory() != nullptr &&
+      ks.memory()->IsInitialized() &&
+      detail::IsGuestRangeAccessible(*ks.memory(), out_buf_ptr,
+                                     static_cast<std::size_t>(total_bytes_u64),
+                                     /*require_write=*/true)) {
+    // Render a deterministic clean-room opaque ARGB8888 gamerpic tile keyed on
+    // (title_id, image_id, user_index) so titles never consume uninitialized texture memory.
+    const std::uint64_t mix = (static_cast<std::uint64_t>(title_id) << 32U) ^ image_id ^
+                              (static_cast<std::uint64_t>(user_index + 1U) * 0x9E3779B97F4A7C15ULL);
+    const auto base_r = static_cast<std::uint8_t>(0x30U + ((mix >> 0U) & 0x7FU));
+    const auto base_g = static_cast<std::uint8_t>(0x40U + ((mix >> 8U) & 0x7FU));
+    const auto base_b = static_cast<std::uint8_t>(0x50U + ((mix >> 16U) & 0x7FU));
+
+    const std::uint32_t width_px = pitch / 4U;
+    std::vector<std::uint8_t> row(pitch, 0U);
+    for (std::uint32_t y = 0U; y < height; ++y) {
+      const bool border_y = (y == 0U || y + 1U == height);
+      for (std::uint32_t x = 0U; x < width_px; ++x) {
+        const bool border = border_y || (x == 0U || x + 1U == width_px);
+        const std::uint8_t r =
+            border ? 0xE0U : static_cast<std::uint8_t>(base_r + ((x * 32U) / width_px));
+        const std::uint8_t g =
+            border ? 0xE8U : static_cast<std::uint8_t>(base_g + ((y * 32U) / height));
+        const std::uint8_t b = border ? 0xF0U : base_b;
+        const std::size_t off = static_cast<std::size_t>(x) * 4U;
+        // Xbox 360 D3DFMT_A8R8G8B8 big-endian byte layout: [A, R, G, B].
+        row[off + 0U] = 0xFFU;
+        row[off + 1U] = r;
+        row[off + 2U] = g;
+        row[off + 3U] = b;
+      }
+      ks.memory()->CopyToGuest(out_buf_ptr + (y * pitch), row.data(), row.size());
+    }
+    written = static_cast<std::uint32_t>(total_bytes_u64);
+    err = x_error_success;
+  }
+
+  if (overlapped_ptr != 0U) {
+    CompleteOverlapped(ks, overlapped_ptr, err, ToOverlappedExtendedError(err), written);
+    ReturnU32(ctx, x_error_io_pending);
+    return;
+  }
+  ReturnU32(ctx, err);
+}
+
+// Ordinal 0x030A (778):
+//   DWORD XamParseGamerTileKey(key_ptr, out1_ptr, out2_ptr, out3_ptr)
+void XamParseGamerTileKey_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t key_ptr = ArgGuestAddr(ctx, 0U);
+  const std::uint32_t out1_ptr = ArgGuestAddr(ctx, 1U);
+  const std::uint32_t out2_ptr = ArgGuestAddr(ctx, 2U);
+  const std::uint32_t out3_ptr = ArgGuestAddr(ctx, 3U);
+
+  if (key_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized() ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), key_ptr, 2U, /*require_write=*/false)) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+  const auto check_out = [&](std::uint32_t ptr) -> bool {
+    return ptr == 0U || detail::IsGuestRangeAccessible(*ks.memory(), ptr, sizeof(std::uint32_t),
+                                                       /*require_write=*/true);
+  };
+  if (!check_out(out1_ptr) || !check_out(out2_ptr) || !check_out(out3_ptr)) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+
+  // Detect UTF-16BE (`0x00 <ascii>`) vs ASCII key strings transparently.
+  std::string key_str;
+  const auto b0 = ks.memory()->Read<std::uint8_t>(key_ptr);
+  const auto b1 = ks.memory()->Read<std::uint8_t>(key_ptr + 1U);
+  if (b0 == 0U && b1 != 0U) {
+    key_str = detail::ReadGuestUtf16BeString(*ks.memory(), key_ptr, 64U);
+  } else {
+    key_str = ReadGuestString(*ks.memory(), key_ptr, 64U);
+  }
+
+  // Strip separators (`-`, `_`, whitespace) and parse Xbox 360 hex gamer-tile keys:
+  //   16 hex chars: TTTTTTTT XXXX YYYY -> out1 = TitleID, out2 = Set/Type, out3 = ImageID
+  //   24 hex chars: TTTTTTTT AAAAAAAA BBBBBBBB -> out1, out2, out3
+  std::string compact;
+  compact.reserve(key_str.size());
+  for (const char ch : key_str) {
+    if (std::isxdigit(static_cast<unsigned char>(ch)) != 0) {
+      compact.push_back(ch);
+    }
+  }
+
+  std::uint32_t part1 = 0U;
+  std::uint32_t part2 = 0U;
+  std::uint32_t part3 = 0U;
+  const bool parsed_hex = (compact.size() >= 24U &&
+                           TryParseHexSlice(std::string_view(compact).substr(0U, 8U), &part1) &&
+                           TryParseHexSlice(std::string_view(compact).substr(8U, 8U), &part2) &&
+                           TryParseHexSlice(std::string_view(compact).substr(16U, 8U), &part3)) ||
+                          (compact.size() >= 16U &&
+                           TryParseHexSlice(std::string_view(compact).substr(0U, 8U), &part1) &&
+                           TryParseHexSlice(std::string_view(compact).substr(8U, 4U), &part2) &&
+                           TryParseHexSlice(std::string_view(compact).substr(12U, 4U), &part3));
+  if (!parsed_hex) {
+    if (key_str.empty()) {
+      ReturnU32(ctx, x_error_invalid_parameter);
+      return;
+    }
+    // Deterministic FNV-1a fallback for non-hex symbolic keys.
+    std::uint32_t h = 2166136261U;
+    for (const unsigned char ch : key_str) {
+      h ^= ch;
+      h *= 16777619U;
+    }
+    part1 = ks.title_id() != 0U ? ks.title_id() : 0xFFFE07D1U;
+    part2 = (h >> 16U) & 0xFFFFU;
+    part3 = h & 0xFFFFU;
+  }
+
+  if (out1_ptr != 0U) {
+    ks.memory()->Write<std::uint32_t>(out1_ptr, part1);
+  }
+  if (out2_ptr != 0U) {
+    ks.memory()->Write<std::uint32_t>(out2_ptr, part2);
+  }
+  if (out3_ptr != 0U) {
+    ks.memory()->Write<std::uint32_t>(out3_ptr, part3);
+  }
   ReturnU32(ctx, x_error_success);
 }
 
@@ -754,17 +1007,27 @@ void XamUserCreateStatsEnumerator_Shim(KernelState& ks, cpu::ppc::PPCContext& ct
   const std::uint32_t out_buf_size_ptr = ArgGuestAddr(ctx, 5U);
   const std::uint32_t out_handle_ptr = ArgGuestAddr(ctx, 6U);
 
-  if (out_handle_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
+  if (out_handle_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized() ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), out_handle_ptr, sizeof(std::uint32_t),
+                                      /*require_write=*/true)) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+  if (out_buf_size_ptr != 0U &&
+      !detail::IsGuestRangeAccessible(*ks.memory(), out_buf_size_ptr, sizeof(std::uint32_t),
+                                      /*require_write=*/true)) {
     ReturnU32(ctx, x_error_invalid_parameter);
     return;
   }
 
   auto enumerator = MakeObject<XEmptyStatsEnumerator>(&ks, max_count);
+  enumerator->SetHeaderMetadata(detail::xam_app_id_xam, 0x000B0005U, 0x000B0006U, 0U, 0U);
   std::uint32_t handle = x_invalid_handle_value;
   if (ks.object_table().AddHandle(enumerator, &handle) != x_status_success) {
     ReturnU32(ctx, x_error_not_enough_memory);
     return;
   }
+  enumerator->SetHandle(handle);
 
   if (out_buf_size_ptr != 0U) {
     ks.memory()->Write<std::uint32_t>(out_buf_size_ptr, max_count * 64U);
@@ -799,21 +1062,32 @@ void XamUserGetDeviceContext_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
 // Ordinal 0x02F3 (755): XamUserCreateTitlesPlayedEnumerator
 void XamUserCreateTitlesPlayedEnumerator_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t user_index = ArgU32(ctx, 0U);
   const std::uint32_t max_count = std::max(1U, ArgU32(ctx, 4U));
   const std::uint32_t out_buf_size_ptr = ArgGuestAddr(ctx, 5U);
   const std::uint32_t out_handle_ptr = ArgGuestAddr(ctx, 6U);
 
-  if (out_handle_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
+  if (out_handle_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized() ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), out_handle_ptr, sizeof(std::uint32_t),
+                                      /*require_write=*/true)) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+  if (out_buf_size_ptr != 0U &&
+      !detail::IsGuestRangeAccessible(*ks.memory(), out_buf_size_ptr, sizeof(std::uint32_t),
+                                      /*require_write=*/true)) {
     ReturnU32(ctx, x_error_invalid_parameter);
     return;
   }
 
   auto enumerator = MakeObject<XEmptyStatsEnumerator>(&ks, max_count);
+  enumerator->SetHeaderMetadata(detail::xam_app_id_xam, 0x000B0003U, 0x000B0004U, user_index, 0U);
   std::uint32_t handle = x_invalid_handle_value;
   if (ks.object_table().AddHandle(enumerator, &handle) != x_status_success) {
     ReturnU32(ctx, x_error_not_enough_memory);
     return;
   }
+  enumerator->SetHandle(handle);
 
   if (out_buf_size_ptr != 0U) {
     ks.memory()->Write<std::uint32_t>(out_buf_size_ptr, max_count * 64U);
@@ -853,11 +1127,14 @@ std::size_t RegisterXamUserExports(KernelState& ks) {
                              &XamUserReadProfileSettingsEx_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x02EEU, "XamUserCreateAchievementEnumerator",
                              &XamUserCreateAchievementEnumerator_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x02EFU, "XamReadTile", &XamReadTile_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x02F3U, "XamUserCreateTitlesPlayedEnumerator",
                              &XamUserCreateTitlesPlayedEnumerator_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x02F5U, "XamReadTileToTexture", &XamReadTileToTexture_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x02F7U, "XamUserCreateStatsEnumerator",
                              &XamUserCreateStatsEnumerator_Shim);
-  return 17U;
+  detail::RegisterHleOrdinal(ks, lib, 0x030AU, "XamParseGamerTileKey", &XamParseGamerTileKey_Shim);
+  return 20U;
 }
 
 }  // namespace xello::kernel::xam

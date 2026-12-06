@@ -34,6 +34,8 @@ constant uint kTexSignUnsignedBiased = 2u;
 constant uint kTexSignGamma = 3u;
 
 // Xenos TextureFormat 6-bit codes (matching xello::gpu::TextureFormat).
+constant uint kTexFmt1_Reverse = 0x00u;
+constant uint kTexFmt1 = 0x01u;
 constant uint kTexFmt8 = 0x02u;
 constant uint kTexFmt1_5_5_5 = 0x03u;
 constant uint kTexFmt5_6_5 = 0x04u;
@@ -174,7 +176,7 @@ inline uint xenos_compute_guest_byte_offset(uint x, uint y, uint z,
   if (tiled) {
     const uint aligned_w = (params.guest_pitch_blocks + 31u) & ~31u;
     if (is_3d) {
-      const uint aligned_h = (params.guest_height_blocks + 15u) & ~15u;
+      const uint aligned_h = (params.guest_height_blocks + 31u) & ~31u;
       const uint blk = xenos_tiled_offset_3d(gx, gy, gz, aligned_w, aligned_h, log2_bpb);
       return params.guest_base_bytes + (blk << log2_bpb);
     }
@@ -372,6 +374,35 @@ inline float xenos_decode_channel(uint raw, uint bits, float inv_umax, float inv
   return xenos_decode_norm_channel(raw, bits, inv_umax, inv_smax, sign_mode);
 }
 
+inline float xenos_decode_1bit(uint bit, uint sign_mode, bool is_integer) {
+  const uint b = bit & 1u;
+  if (is_integer) {
+    return (sign_mode == kTexSignSigned) ? (b != 0u ? -1.0f : 0.0f) : float(b);
+  }
+  if (sign_mode == kTexSignSigned) {
+    return (b != 0u) ? -1.0f : 0.0f;
+  }
+  if (sign_mode == kTexSignUnsignedBiased) {
+    return (b != 0u) ? 1.0f : -1.0f;
+  }
+  // Both unsigned (0/1) and PWL gamma (pwl(0)=0, pwl(1)=1) evaluate to float(b).
+  return float(b);
+}
+
+inline float4 xenos_unpack_1bit_texel(uint byte_val, uint bit_index,
+                                      constant TexUntileParams& params) {
+  const bool is_integer = (params.flags & kTexUntileFlagInteger) != 0u;
+  const uint sx = xenos_channel_sign(params, 0u);
+  const uint shift = (params.xenos_format == kTexFmt1_Reverse) ? (7u - bit_index) : bit_index;
+  float v = xenos_decode_1bit((byte_val >> shift) & 1u, sx, is_integer);
+  const int tex_exp_adjust =
+      int(params.flags << (32u - (kTexUntileExpAdjustShift + 6u))) >> (32 - 6);
+  if (tex_exp_adjust != 0) {
+    v = ldexp(v, tex_exp_adjust);
+  }
+  return float4(v, 0.0f, 0.0f, 1.0f);
+}
+
 inline float4 xenos_unpack_texel(device const uint* guest_ram, uint byte_off,
                                  constant TexUntileParams& params) {
   const bool is_expand32 = (params.flags & kTexUntileFlagExpand32) != 0u;
@@ -390,7 +421,16 @@ inline float4 xenos_unpack_texel(device const uint* guest_ram, uint byte_off,
     case kTexFmt8_A:
     case kTexFmt8_B: {
       const uint b = uint(xenos_load_u8(guest_ram, byte_off, params.endian));
-      const float v = xenos_decode_channel(b, 8u, 1.0f / 255.0f, 1.0f / 127.0f, sx, is_integer);
+      // Xenos k_8_A (default swizzle 000r -> alpha) and k_8_B (default swizzle 00r1 -> blue) may
+      // carry their SQ_TEX_0 channel sign in sign_w / sign_z respectively, or in sign_x.
+      uint eff_sign = sx;
+      if (params.xenos_format == kTexFmt8_A && sw != kTexSignUnsigned) {
+        eff_sign = sw;
+      } else if (params.xenos_format == kTexFmt8_B && sz != kTexSignUnsigned) {
+        eff_sign = sz;
+      }
+      const float v =
+          xenos_decode_channel(b, 8u, 1.0f / 255.0f, 1.0f / 127.0f, eff_sign, is_integer);
       c = float4(v, v, v, v);
       pwl_already_applied = true;
       break;
@@ -435,7 +475,7 @@ inline float4 xenos_unpack_texel(device const uint* guest_ram, uint byte_off,
           xenos_decode_channel(w & 0x1Fu, 5u, 1.0f / 31.0f, 1.0f / 15.0f, sx, is_integer),
           xenos_decode_channel((w >> 5u) & 0x1Fu, 5u, 1.0f / 31.0f, 1.0f / 15.0f, sy, is_integer),
           xenos_decode_channel((w >> 10u) & 0x1Fu, 5u, 1.0f / 31.0f, 1.0f / 15.0f, sz, is_integer),
-          float((w >> 15u) & 1u));
+          xenos_decode_1bit((w >> 15u) & 1u, sw, is_integer));
       pwl_already_applied = true;
       break;
     }
@@ -761,6 +801,42 @@ kernel void tex_untile_blocks_to_buffer(uint3 gid [[thread_position_in_grid]],
   }
 }
 
+// Directly untiles & converts uncompressed Xenos 1D textures straight into texture1d<float, write>.
+kernel void tex_untile_uncompressed_1d(uint gid [[thread_position_in_grid]],
+                                       constant TexUntileParams& params [[buffer(0)]],
+                                       device const uint* guest_ram [[buffer(1)]],
+                                       texture1d<float, access::write> dst_tex [[texture(0)]]) {
+  if (gid >= params.width_blocks) {
+    return;
+  }
+  const uint byte_off = xenos_compute_guest_byte_offset(gid, 0u, 0u, params);
+  if (params.xenos_format == kTexFmt1_Reverse || params.xenos_format == kTexFmt1) {
+    const uint b = uint(xenos_load_u8(guest_ram, byte_off, params.endian));
+    const uint px0 = gid * 8u;
+    const uint dst_w = dst_tex.get_width();
+    for (uint bit_i = 0u; bit_i < 8u && (px0 + bit_i) < dst_w; ++bit_i) {
+      dst_tex.write(xenos_unpack_1bit_texel(b, bit_i, params), px0 + bit_i);
+    }
+    return;
+  }
+  if (params.xenos_format == kTexFmtCrY1CbY0Rep || params.xenos_format == kTexFmtY1CrY0CbRep) {
+    float4 c_even;
+    float4 c_odd;
+    xenos_unpack_yuv422_pair(guest_ram, byte_off, params, c_even, c_odd);
+    const uint px0 = gid * 2u;
+    const uint dst_w = dst_tex.get_width();
+    if (px0 < dst_w) {
+      dst_tex.write(c_even, px0);
+    }
+    if (px0 + 1u < dst_w) {
+      dst_tex.write(c_odd, px0 + 1u);
+    }
+    return;
+  }
+  const float4 color = xenos_unpack_texel(guest_ram, byte_off, params);
+  dst_tex.write(color, gid);
+}
+
 // Directly untiles & converts uncompressed Xenos 2D textures straight into texture2d<float, write>.
 kernel void tex_untile_uncompressed_2d(uint2 gid [[thread_position_in_grid]],
                                        constant TexUntileParams& params [[buffer(0)]],
@@ -770,6 +846,15 @@ kernel void tex_untile_uncompressed_2d(uint2 gid [[thread_position_in_grid]],
     return;
   }
   const uint byte_off = xenos_compute_guest_byte_offset(gid.x, gid.y, 0u, params);
+  if (params.xenos_format == kTexFmt1_Reverse || params.xenos_format == kTexFmt1) {
+    const uint b = uint(xenos_load_u8(guest_ram, byte_off, params.endian));
+    const uint px0 = gid.x * 8u;
+    const uint dst_w = dst_tex.get_width();
+    for (uint bit_i = 0u; bit_i < 8u && (px0 + bit_i) < dst_w; ++bit_i) {
+      dst_tex.write(xenos_unpack_1bit_texel(b, bit_i, params), uint2(px0 + bit_i, gid.y));
+    }
+    return;
+  }
   if (params.xenos_format == kTexFmtCrY1CbY0Rep || params.xenos_format == kTexFmtY1CrY0CbRep) {
     float4 c_even;
     float4 c_odd;
@@ -798,6 +883,15 @@ kernel void tex_untile_uncompressed_3d(uint3 gid [[thread_position_in_grid]],
     return;
   }
   const uint byte_off = xenos_compute_guest_byte_offset(gid.x, gid.y, gid.z, params);
+  if (params.xenos_format == kTexFmt1_Reverse || params.xenos_format == kTexFmt1) {
+    const uint b = uint(xenos_load_u8(guest_ram, byte_off, params.endian));
+    const uint px0 = gid.x * 8u;
+    const uint dst_w = dst_tex.get_width();
+    for (uint bit_i = 0u; bit_i < 8u && (px0 + bit_i) < dst_w; ++bit_i) {
+      dst_tex.write(xenos_unpack_1bit_texel(b, bit_i, params), uint3(px0 + bit_i, gid.y, gid.z));
+    }
+    return;
+  }
   if (params.xenos_format == kTexFmtCrY1CbY0Rep || params.xenos_format == kTexFmtY1CrY0CbRep) {
     float4 c_even;
     float4 c_odd;

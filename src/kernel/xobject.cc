@@ -374,6 +374,22 @@ std::uint32_t WaitCoordinator::WakeKeyLocked(const void* key, std::uint32_t max_
   return woken;
 }
 
+WaiterNode* WaitCoordinator::SelectAndWakeOneKeyedWaiterLocked(const void* key,
+                                                               WakeBatch* batch) noexcept {
+  if (key == nullptr) {
+    return nullptr;
+  }
+  const KeyBucket& bucket = key_buckets_[HashWaitKey(key)];
+  for (WaiterNode* node = bucket.head; node != nullptr; node = node->key_next) {
+    if (node->wait_key != key) {
+      continue;
+    }
+    (void)WakeNodeLocked(node, batch);
+    return node;
+  }
+  return nullptr;
+}
+
 void WaitCoordinator::NotifyAllLocked(WakeBatch* batch) noexcept {
   ++epoch_;
   broadcast_wake_count_.fetch_add(1U, std::memory_order_relaxed);
@@ -523,6 +539,50 @@ void XObject::UnlinkWaiterLocked(WaitObjectLink* link) noexcept {
   link->prev = nullptr;
   link->next = nullptr;
   link->linked = false;
+}
+
+std::uint32_t XObject::CountWokenNonWaitAllWaitersLocked() const noexcept {
+  std::uint32_t count = 0U;
+  for (const WaitObjectLink* link = waiter_list_head_; link != nullptr; link = link->next) {
+    if (link->waiter != nullptr && !link->waiter->is_wait_all &&
+        link->waiter->woken.load(std::memory_order_relaxed)) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+bool XObject::ShouldDeferBargeToWokenWaiterLocked(std::uint32_t waiter_thread_id) const noexcept {
+  const std::uint32_t woken_waiters = CountWokenNonWaitAllWaitersLocked();
+  if (woken_waiters == 0U) {
+    return false;
+  }
+  switch (type_) {
+    case ObjectType::kEvent:
+    case ObjectType::kTimer: {
+      const std::uint64_t cur = fast_state_.load(std::memory_order_acquire);
+      return (cur & k_fast_manual_reset_bit) == 0ULL;
+    }
+    case ObjectType::kSemaphore: {
+      const std::uint64_t cur = fast_state_.load(std::memory_order_acquire);
+      if ((cur & k_fast_sem_init_bit) == 0ULL) {
+        return false;
+      }
+      const auto count = static_cast<std::uint32_t>(cur & k_fast_sem_count_mask);
+      return count <= woken_waiters;
+    }
+    case ObjectType::kMutant: {
+      const std::uint64_t cur = fast_state_.load(std::memory_order_acquire);
+      const auto rec =
+          static_cast<std::uint32_t>((cur & k_fast_mutant_rec_mask) >> k_fast_mutant_rec_shift);
+      const auto owner = static_cast<std::uint32_t>(cur & k_fast_mutant_owner_mask);
+      // Never block recursive re-entry by the current owner; defer only when unowned and a woken
+      // FIFO waiter is already waking up to take ownership.
+      return rec == 0U && owner != waiter_thread_id;
+    }
+    default:
+      return false;
+  }
 }
 
 bool XObject::IsSignaledLocked(std::uint32_t /*waiter_thread_id*/, bool /*entered_wait*/,
@@ -956,6 +1016,10 @@ std::uint32_t XObject::WaitMultipleLocked(std::unique_lock<std::mutex>& lock,
     // 3. Evaluate object readiness atomically under WaitCoordinator::mutex().
     if (!wait_all) {
       for (std::size_t i = 0U; i < objects.size(); ++i) {
+        if (!entered_wait && !poll_only &&
+            objects[i]->ShouldDeferBargeToWokenWaiterLocked(waiter_id)) {
+          continue;
+        }
         const std::uint64_t start_pulse = entered_wait ? reg.PulseEpochAt(i) : 0U;
         if (objects[i]->IsSignaledLocked(waiter_id, entered_wait, start_pulse)) {
           const WaitAcquireResult acq =
@@ -973,6 +1037,11 @@ std::uint32_t XObject::WaitMultipleLocked(std::unique_lock<std::mutex>& lock,
     } else {
       bool all_ready = true;
       for (std::size_t i = 0U; i < objects.size(); ++i) {
+        if (!entered_wait && !poll_only &&
+            objects[i]->ShouldDeferBargeToWokenWaiterLocked(waiter_id)) {
+          all_ready = false;
+          break;
+        }
         const std::uint64_t start_pulse = entered_wait ? reg.PulseEpochAt(i) : 0U;
         if (!objects[i]->IsSignaledLocked(waiter_id, entered_wait, start_pulse)) {
           all_ready = false;

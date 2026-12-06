@@ -2051,6 +2051,61 @@ void NetDll_XNetQosLookup_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   ReturnU32(ctx, x_error_success);
 }
 
+// Ordinal 0x0047 (71): NetDll_XNetQosServiceLookup(caller, dwFlags, hEvent, ppxnqos)
+void NetDll_XNetQosServiceLookup_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t event_handle = ArgU32(ctx, 2U);
+  const std::uint32_t out_qos_ptr = ArgGuestAddr(ctx, 3U);
+
+  if (out_qos_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized() ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), out_qos_ptr, sizeof(std::uint32_t),
+                                      /*require_write=*/true)) {
+    SyncLastError(ks, net::wsa_einval);
+    ReturnU32(ctx, static_cast<std::uint32_t>(net::wsa_einval));
+    return;
+  }
+
+  constexpr std::size_t alloc_size = sizeof(GuestXnQosHeader) + sizeof(GuestXnQosInfo);
+  const std::uint32_t qos_guest_addr = ks.AllocateKernelMemory(alloc_size, 16U);
+  if (qos_guest_addr == 0U) {
+    SyncLastError(ks, net::wsa_enobufs);
+    ReturnU32(ctx, static_cast<std::uint32_t>(net::wsa_enobufs));
+    return;
+  }
+
+  const net::INetworkSystem* net = ks.network_system();
+  const bool online_mode = (net != nullptr && net->mode() != net::NetworkMode::kOffline);
+
+  GuestXnQosHeader hdr{};
+  hdr.probes_count = 1U;
+  hdr.probes_pending = 0U;
+  ks.memory()->CopyToGuest(qos_guest_addr, &hdr, sizeof(hdr));
+
+  GuestXnQosInfo info{};
+  info.flags = static_cast<std::uint8_t>(
+      online_mode ? (net::xnet_qos_flag_valid | net::xnet_qos_flag_available)
+                  : net::xnet_qos_flag_valid);
+  if (online_mode) {
+    info.probes_xmit = 4U;
+    info.probes_recv = 4U;
+    info.rtt_min_ms = 1U;
+    info.rtt_med_ms = 1U;
+    info.up_bits_per_sec = 10'000'000U;
+    info.down_bits_per_sec = 10'000'000U;
+  }
+  ks.memory()->CopyToGuest(qos_guest_addr + static_cast<std::uint32_t>(sizeof(GuestXnQosHeader)),
+                           &info, sizeof(info));
+  ks.memory()->Write<std::uint32_t>(out_qos_ptr, qos_guest_addr);
+
+  const std::uint32_t clean_event = event_handle & ~1U;
+  if (clean_event != 0U && event_handle != x_invalid_handle_value) {
+    if (ObjectRef<XEvent> ev = ks.object_table().LookupObject<XEvent>(clean_event); ev) {
+      (void)ev->Set();
+    }
+  }
+  SyncLastError(ks, 0);
+  ReturnU32(ctx, x_error_success);
+}
+
 // Ordinal 0x0048 (72): NetDll_XNetQosRelease(caller, qos_ptr)
 void NetDll_XNetQosRelease_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t qos_ptr = ArgGuestAddr(ctx, 1U);
@@ -2168,6 +2223,8 @@ std::size_t RegisterXamNetExports(KernelState& ks) {
                              &NetDll_XNetDnsRelease_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0045U, "NetDll_XNetQosListen", &NetDll_XNetQosListen_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0046U, "NetDll_XNetQosLookup", &NetDll_XNetQosLookup_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0047U, "NetDll_XNetQosServiceLookup",
+                             &NetDll_XNetQosServiceLookup_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0048U, "NetDll_XNetQosRelease",
                              &NetDll_XNetQosRelease_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0049U, "NetDll_XNetGetTitleXnAddr",
@@ -2182,7 +2239,7 @@ std::size_t RegisterXamNetExports(KernelState& ks) {
   detail::RegisterHleOrdinal(
       ks, lib, 0x0136U, "NetDll_XNetLogonGetTitleID",
       [](KernelState& state, cpu::ppc::PPCContext& ctx) { ReturnU32(ctx, state.title_id()); });
-  return 54U;
+  return 55U;
 }
 
 namespace detail {

@@ -19,9 +19,11 @@ target_playable_count = 40
 total_titles = 50
 target_playable_ratio = 0.80
 v1_release_gate_active = true
-# Sprint #10 complete: locked 30/60 FPS tuning, Xenos packed mip-tails & dynamic >720p eDRAM canvas,
-# engine-agnostic UI layout/occlusion harness, and 10/10 real HW micro-ROM goldens verified on M6.
-last_updated_sprint = 10
+# Sprint #11 Wave 1–2 complete: long-tail xboxkrnl/xam (382 exports, 98.23% corpus, XamAvatar/social/XeCrypt),
+# XMA1 + retail LE XMA MMIO + 4-arg MmMapIoSpace, VMX128 vupkhsh128/vupklsh128, FIFO WaitCoordinator handoff,
+# 29-bit physical VdEnableRingBufferRPtrWriteBack, guest xenos_domain_eval tess, 3D LUT/ROV/SCREEN_EXTENT_REPORT,
+# 10/10 UI-ROI real-hardware specs & EvaluatePlayableRubric; all 10 local titles advancing with 0 crashes.
+last_updated_sprint = 11
 
 # ----------------------------------------------------------------------------
 # Family 1: Blam! Engine (Bungie / 343 Industries — 4 titles)

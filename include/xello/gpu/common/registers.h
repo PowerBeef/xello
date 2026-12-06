@@ -155,6 +155,8 @@ enum class Register : std::uint16_t {
   kVgtHosMinTessLevel = 0x21F2U,
   kVgtHosReuseDepth = 0x21F3U,
   kVgtEventInitiator = 0x21F9U,
+  kVgtDmaBase = 0x21FAU,
+  kVgtDmaSize = 0x21FBU,
   kVgtDrawInitiator = 0x21FCU,
 
   // Depth / Blend / Clip / Rasterizer / Mode Control (0x2200..0x22FF)
@@ -464,6 +466,24 @@ struct VgtDrawInitiator {
   }
   constexpr void set_num_indices(std::uint32_t value) noexcept {
     raw = xello::base::InsertBits(raw, value, 16U, 16U);
+  }
+};
+
+// VGT_DMA_SIZE (0x21FB): index buffer DMA word count & 32-bit/16-bit endian swap mode.
+struct VgtDmaSize {
+  std::uint32_t raw = 0U;
+
+  [[nodiscard]] constexpr std::uint32_t num_words() const noexcept {
+    return xello::base::ExtractBits(raw, 0U, 24U);
+  }
+  constexpr void set_num_words(std::uint32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, value, 0U, 24U);
+  }
+  [[nodiscard]] constexpr Endian swap_mode() const noexcept {
+    return static_cast<Endian>(xello::base::ExtractBits(raw, 30U, 2U));
+  }
+  constexpr void set_swap_mode(Endian value) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(value), 30U, 2U);
   }
 };
 
@@ -1610,6 +1630,10 @@ class RegisterFile {
   }
   [[nodiscard]] std::uint32_t vgt_event_initiator() const noexcept {
     return Read(Register::kVgtEventInitiator);
+  }
+  [[nodiscard]] std::uint32_t vgt_dma_base() const noexcept { return Read(Register::kVgtDmaBase); }
+  [[nodiscard]] VgtDmaSize vgt_dma_size() const noexcept {
+    return VgtDmaSize{.raw = Read(Register::kVgtDmaSize)};
   }
   [[nodiscard]] VgtDrawInitiator vgt_draw_initiator() const noexcept {
     return VgtDrawInitiator{.raw = Read(Register::kVgtDrawInitiator)};

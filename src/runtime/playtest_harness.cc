@@ -1170,9 +1170,13 @@ struct FlatOcclusionBandResult {
   const double total_area = static_cast<double>(rw) * static_cast<double>(rh);
 
   // Horizontal edge scan (catches bottom/top hard-cut occlusion bands & scissor height cuts).
+  // Require both near (±2px) and wide (±4px) steps to share sign so 1-2px UI hairline frames
+  // (e.g., Safe Area white outlines) do not trigger false positives.
   for (int ry = 4; ry < rh - 4; ++ry) {
     const int y_hi = std::min(rh - 1, ry + 2);
     const int y_lo = std::max(0, ry - 2);
+    const int y_wide_hi = std::min(rh - 1, ry + 4);
+    const int y_wide_lo = std::max(0, ry - 4);
     for (const int sign : {-1, 1}) {
       int best_len = 0;
       int best_sx = 0;
@@ -1180,8 +1184,10 @@ struct FlatOcclusionBandResult {
       int cur_sx = 0;
       int gap = 0;
       for (int rx = 0; rx < rw; ++rx) {
-        const double d = luma_at(rx, y_hi) - luma_at(rx, y_lo);
-        const bool ok = (sign < 0) ? (d <= -k_step_thresh) : (d >= k_step_thresh);
+        const double d_near = luma_at(rx, y_hi) - luma_at(rx, y_lo);
+        const double d_wide = luma_at(rx, y_wide_hi) - luma_at(rx, y_wide_lo);
+        const bool ok = (sign < 0) ? (d_near <= -k_step_thresh && d_wide <= -k_step_thresh)
+                                   : (d_near >= k_step_thresh && d_wide >= k_step_thresh);
         if (ok) {
           if (cur_len == 0) {
             cur_sx = rx;
@@ -1251,7 +1257,7 @@ struct FlatOcclusionBandResult {
         const double area_ratio =
             (static_cast<double>(bx1 - bx0) * static_cast<double>(bh)) / total_area;
         const double run_ratio = static_cast<double>(bx1 - bx0) / static_cast<double>(rw);
-        if (area_ratio > best_ratio) {
+        if (area_ratio <= 0.75 && area_ratio > best_ratio) {
           best_ratio = area_ratio;
           best_run_ratio = run_ratio;
           best_orient = "horizontal";
@@ -1272,6 +1278,8 @@ struct FlatOcclusionBandResult {
   for (int rx = 4; rx < rw - 4; ++rx) {
     const int x_hi = std::min(rw - 1, rx + 2);
     const int x_lo = std::max(0, rx - 2);
+    const int x_wide_hi = std::min(rw - 1, rx + 4);
+    const int x_wide_lo = std::max(0, rx - 4);
     for (const int sign : {-1, 1}) {
       int best_len = 0;
       int best_sy = 0;
@@ -1279,8 +1287,10 @@ struct FlatOcclusionBandResult {
       int cur_sy = 0;
       int gap = 0;
       for (int ry = 0; ry < rh; ++ry) {
-        const double d = luma_at(x_hi, ry) - luma_at(x_lo, ry);
-        const bool ok = (sign < 0) ? (d <= -k_step_thresh) : (d >= k_step_thresh);
+        const double d_near = luma_at(x_hi, ry) - luma_at(x_lo, ry);
+        const double d_wide = luma_at(x_wide_hi, ry) - luma_at(x_wide_lo, ry);
+        const bool ok = (sign < 0) ? (d_near <= -k_step_thresh && d_wide <= -k_step_thresh)
+                                   : (d_near >= k_step_thresh && d_wide >= k_step_thresh);
         if (ok) {
           if (cur_len == 0) {
             cur_sy = ry;
@@ -1349,7 +1359,7 @@ struct FlatOcclusionBandResult {
         const double area_ratio =
             (static_cast<double>(bw) * static_cast<double>(by1 - by0)) / total_area;
         const double run_ratio = static_cast<double>(by1 - by0) / static_cast<double>(rh);
-        if (area_ratio > best_ratio) {
+        if (area_ratio <= 0.75 && area_ratio > best_ratio) {
           best_ratio = area_ratio;
           best_run_ratio = run_ratio;
           best_orient = "vertical";
@@ -3618,6 +3628,10 @@ struct PlaytestLaunchTarget {
       report.boot.ok && !report.boot.crashed && all_steps_passed && (report.error_count == 0U);
   report.ok = report.passed;
   report.diagnostics.compatibility_tier = PlaytestHarness::ClassifyCompatibilityTier(report);
+  report.playable_rubric =
+      run_config.reference_spec.has_value()
+          ? PlaytestHarness::EvaluatePlayableRubric(report, *run_config.reference_spec)
+          : PlaytestHarness::EvaluatePlayableRubric(report);
 
   {
     std::ostringstream sum;
@@ -6673,6 +6687,299 @@ CompatibilityTier PlaytestHarness::ClassifyCompatibilityTier(
   return CompatibilityTier::kMenus;
 }
 
+PlayableRubricConfig PlayableRubricConfig::FromReferenceSpec(const ReferenceSpec& spec,
+                                                             double min_soak_duration_ms) {
+  PlayableRubricConfig cfg{};
+  if (spec.native_fps > 0.0) {
+    cfg.target_fps = spec.native_fps;
+  }
+  if (spec.max_fps_drop_pct >= 0.0 && spec.max_fps_drop_pct < 100.0) {
+    cfg.max_fps_drop_pct = spec.max_fps_drop_pct;
+  }
+  if (spec.min_structural_ssim > 0.0) {
+    cfg.min_ref_structural_ssim = spec.min_structural_ssim;
+  }
+  if (spec.max_color_hist_distance > 0.0) {
+    cfg.max_ref_color_hist_distance = spec.max_color_hist_distance;
+  }
+  if (spec.max_tile_seam_score > 0.0) {
+    cfg.max_tile_seam_score = spec.max_tile_seam_score;
+  }
+  cfg.min_soak_duration_ms = std::max(0.0, min_soak_duration_ms);
+  return cfg;
+}
+
+PlayableRubricEvaluation PlaytestHarness::EvaluatePlayableRubric(
+    const PlaytestReport& report, const PlayableRubricConfig& config) {
+  PlayableRubricEvaluation eval{};
+  eval.criteria_total = 5U;
+  eval.effective_target_fps = (config.target_fps > 0.0) ? config.target_fps : 30.0;
+  const double drop_pct = std::clamp(config.max_fps_drop_pct, 0.0, 99.0);
+  eval.effective_min_fps = eval.effective_target_fps * (1.0 - (drop_pct / 100.0));
+  eval.effective_max_p50_ms = (config.max_p50_frame_ms > 0.0)
+                                  ? config.max_p50_frame_ms
+                                  : ((1000.0 / eval.effective_target_fps) * 1.15);
+
+  const auto fmt_double = [](double v, int prec = 2) -> std::string {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(prec) << v;
+    return oss.str();
+  };
+
+  // Criterion 1: Sustained target FPS pacing (avg_fps, p50_ms, steady-state >100 ms hitches).
+  {
+    const bool has_samples = report.perf.sample_count > 0U;
+    const bool avg_fps_ok = has_samples && (report.perf.avg_fps >= eval.effective_min_fps);
+    const bool p50_ok = has_samples && (report.perf.p50_ms > 0.0) &&
+                        (report.perf.p50_ms <= eval.effective_max_p50_ms);
+    const bool hitches_ok =
+        report.perf.steady_state_hitches_gt_100ms <= config.max_steady_hitches_100ms;
+    eval.target_fps_pacing_passed = avg_fps_ok && p50_ok && hitches_ok;
+
+    std::string detail =
+        "avg_fps=" + fmt_double(report.perf.avg_fps, 1) + " (min " +
+        fmt_double(eval.effective_min_fps, 1) + "), p50=" + fmt_double(report.perf.p50_ms, 2) +
+        "ms (max " + fmt_double(eval.effective_max_p50_ms, 2) +
+        "ms), steady_hitches=" + std::to_string(report.perf.steady_state_hitches_gt_100ms) +
+        " (max " + std::to_string(config.max_steady_hitches_100ms) + ")";
+    if (!has_samples) {
+      detail = "no frametime samples collected (" + detail + ")";
+    }
+    eval.criteria.push_back(PlayableRubricCriterion{
+        .name = "target_fps_pacing",
+        .passed = eval.target_fps_pacing_passed,
+        .measured_value = report.perf.avg_fps,
+        .threshold_value = eval.effective_min_fps,
+        .detail = detail,
+    });
+    if (!eval.target_fps_pacing_passed) {
+      eval.failure_reasons.push_back("target_fps_pacing: " + detail);
+    }
+  }
+
+  // Criterion 2: 0 guest crashes, 0 unimplemented ordinals, 0 softlocks/stalls (+ in_game tier).
+  {
+    const std::uint64_t unimpl_hits = std::max<std::uint64_t>(
+        report.diagnostics.unimplemented_ordinals_hit,
+        static_cast<std::uint64_t>(report.boot.unimplemented_ordinals.size()));
+    const bool stalled =
+        report.diagnostics.stalled ||
+        DetectSwapTimelineStall(report.diagnostics.swap_timeline, report.boot.stop_reason);
+    const CompatibilityTier effective_tier =
+        (report.diagnostics.compatibility_tier != CompatibilityTier::kNone)
+            ? report.diagnostics.compatibility_tier
+            : ClassifyCompatibilityTier(report);
+    const bool boot_clean = report.boot.ok && !report.boot.crashed;
+    const bool ordinals_clean = unimpl_hits == 0U;
+    const bool stall_clean = !config.forbid_stalls || !stalled;
+    const bool tier_ok =
+        !config.require_in_game_tier || (effective_tier == CompatibilityTier::kInGame);
+    eval.zero_crashes_and_ordinals_passed = boot_clean && ordinals_clean && stall_clean && tier_ok;
+
+    std::string detail = "boot_ok=" + std::string(report.boot.ok ? "true" : "false") +
+                         ", crashed=" + std::string(report.boot.crashed ? "true" : "false") +
+                         ", unimpl_hits=" + std::to_string(unimpl_hits) +
+                         ", stalled=" + std::string(stalled ? "true" : "false") +
+                         ", tier=" + std::string(ToString(effective_tier));
+    eval.criteria.push_back(PlayableRubricCriterion{
+        .name = "zero_crashes_and_ordinals",
+        .passed = eval.zero_crashes_and_ordinals_passed,
+        .measured_value = static_cast<double>(unimpl_hits + (report.boot.crashed ? 1U : 0U) +
+                                              (stalled ? 1U : 0U)),
+        .threshold_value = 0.0,
+        .detail = detail,
+    });
+    if (!eval.zero_crashes_and_ordinals_passed) {
+      eval.failure_reasons.push_back("zero_crashes_and_ordinals: " + detail);
+    }
+  }
+
+  // Criterion 3: 0 visual / UI / flat-occlusion / seam / magenta errors (+ ref SSIM >= 0.72).
+  {
+    std::uint64_t visual_defects = 0U;
+    std::vector<std::string> defects;
+
+    std::uint32_t error_issues = report.error_count;
+    for (const PlaytestIssue& iss : report.issues) {
+      if (iss.severity == IssueSeverity::kError) {
+        error_issues = std::max(error_issues, 1U);
+      }
+      const bool severe_visual = (iss.category == IssueCategory::kBlackScreen) ||
+                                 (iss.category == IssueCategory::kFlatSolidFrame) ||
+                                 (iss.category == IssueCategory::kFrozenFrame) ||
+                                 (iss.category == IssueCategory::kTileSeamCorruption) ||
+                                 (iss.category == IssueCategory::kMagentaErrorFill) ||
+                                 (iss.category == IssueCategory::kDeadColorChannel) ||
+                                 (iss.category == IssueCategory::kGeometryExplosionSuspect) ||
+                                 (iss.category == IssueCategory::kFlatOcclusionBand) ||
+                                 (iss.category == IssueCategory::kGoldenSsimRegression);
+      if (severe_visual && iss.severity != IssueSeverity::kInfo) {
+        ++visual_defects;
+        if (defects.size() < 4U) {
+          defects.emplace_back(ToString(iss.category));
+        }
+      }
+    }
+    if (error_issues > 0U) {
+      visual_defects += error_issues;
+      defects.push_back("errors=" + std::to_string(error_issues));
+    }
+
+    std::size_t non_black_frames = 0U;
+    double worst_flat_band = 0.0;
+    double worst_seam = 0.0;
+    double worst_ref_ssim = 1.0;
+    bool saw_ref_comparison = false;
+    for (const PlaytestCapturedFrame& cf : report.frames) {
+      if (cf.source == "unavailable" || cf.metrics.width == 0U || cf.metrics.height == 0U) {
+        continue;
+      }
+      if (cf.metrics.non_black_ratio >= 0.005) {
+        ++non_black_frames;
+      }
+      worst_flat_band = std::max(worst_flat_band, cf.metrics.flat_occlusion_band_ratio);
+      worst_seam = std::max(worst_seam, cf.metrics.tile_seam_score);
+      if (cf.metrics.flat_occlusion_band_ratio > config.max_flat_occlusion_band_ratio) {
+        ++visual_defects;
+        defects.push_back("flat_band=" + fmt_double(cf.metrics.flat_occlusion_band_ratio, 4));
+      }
+      if (cf.metrics.tile_seam_score > config.max_tile_seam_score) {
+        ++visual_defects;
+        defects.push_back("tile_seam=" + fmt_double(cf.metrics.tile_seam_score, 3));
+      }
+      if (cf.metrics.has_golden_comparison) {
+        saw_ref_comparison = true;
+        const double eff_ssim = (cf.metrics.ref_structural_ssim > 0.0)
+                                    ? cf.metrics.ref_structural_ssim
+                                    : cf.metrics.golden_ssim;
+        worst_ref_ssim = std::min(worst_ref_ssim, eff_ssim);
+        if (eff_ssim < config.min_ref_structural_ssim) {
+          ++visual_defects;
+          defects.push_back("ref_ssim=" + fmt_double(eff_ssim, 3));
+        }
+        if (cf.metrics.ref_color_hist_distance > config.max_ref_color_hist_distance) {
+          ++visual_defects;
+          defects.push_back("color_hist=" + fmt_double(cf.metrics.ref_color_hist_distance, 3));
+        }
+      }
+    }
+    if (non_black_frames == 0U) {
+      ++visual_defects;
+      defects.emplace_back("no_non_black_frames");
+    }
+
+    eval.visual_and_ui_integrity_passed = (visual_defects == 0U);
+    std::string detail = "non_black_frames=" + std::to_string(non_black_frames) +
+                         ", defects=" + std::to_string(visual_defects) +
+                         ", max_flat_band=" + fmt_double(worst_flat_band, 4) +
+                         ", max_seam=" + fmt_double(worst_seam, 3);
+    if (saw_ref_comparison) {
+      detail += ", min_ref_ssim=" + fmt_double(worst_ref_ssim, 3);
+    }
+    if (!defects.empty()) {
+      detail += " [";
+      for (std::size_t i = 0U; i < defects.size(); ++i) {
+        if (i > 0U) {
+          detail += ", ";
+        }
+        detail += defects[i];
+      }
+      detail += ']';
+    }
+    eval.criteria.push_back(PlayableRubricCriterion{
+        .name = "visual_and_ui_integrity",
+        .passed = eval.visual_and_ui_integrity_passed,
+        .measured_value = static_cast<double>(visual_defects),
+        .threshold_value = 0.0,
+        .detail = detail,
+    });
+    if (!eval.visual_and_ui_integrity_passed) {
+      eval.failure_reasons.push_back("visual_and_ui_integrity: " + detail);
+    }
+  }
+
+  // Criterion 4: Clean multi-voice XMA/XMA2 audio (0 AUHAL dropouts / underruns).
+  {
+    const std::uint64_t underruns = report.telemetry.audio_underruns;
+    eval.audio_zero_dropouts_passed = underruns <= config.max_audio_underruns;
+    const std::string detail = "audio_underruns=" + std::to_string(underruns) + " (max " +
+                               std::to_string(config.max_audio_underruns) + "), frames_rendered=" +
+                               std::to_string(report.telemetry.audio_frames_rendered);
+    eval.criteria.push_back(PlayableRubricCriterion{
+        .name = "audio_zero_dropouts",
+        .passed = eval.audio_zero_dropouts_passed,
+        .measured_value = static_cast<double>(underruns),
+        .threshold_value = static_cast<double>(config.max_audio_underruns),
+        .detail = detail,
+    });
+    if (!eval.audio_zero_dropouts_passed) {
+      eval.failure_reasons.push_back("audio_zero_dropouts: " + detail);
+    }
+  }
+
+  // Criterion 5: <= 3.5 GiB peak RSS (3584.0 MiB) + optional steady-state RSS slope bound.
+  {
+    const bool peak_ok = report.perf.peak_rss_mib <= config.max_peak_rss_mib;
+    bool slope_ok = true;
+    if (config.max_rss_slope_mib_per_min.has_value() && report.perf.rss_steady_sample_count >= 2U) {
+      slope_ok = report.perf.rss_slope_mib_per_min <= *config.max_rss_slope_mib_per_min;
+    }
+    eval.memory_rss_budget_passed = peak_ok && slope_ok;
+
+    std::string detail = "peak_rss=" + fmt_double(report.perf.peak_rss_mib, 1) + " MiB (max " +
+                         fmt_double(config.max_peak_rss_mib, 1) +
+                         " MiB), slope=" + fmt_double(report.perf.rss_slope_mib_per_min, 2) +
+                         " MiB/min";
+    if (config.max_rss_slope_mib_per_min.has_value()) {
+      detail += " (max " + fmt_double(*config.max_rss_slope_mib_per_min, 2) + " MiB/min)";
+    }
+    eval.criteria.push_back(PlayableRubricCriterion{
+        .name = "memory_rss_budget",
+        .passed = eval.memory_rss_budget_passed,
+        .measured_value = report.perf.peak_rss_mib,
+        .threshold_value = config.max_peak_rss_mib,
+        .detail = detail,
+    });
+    if (!eval.memory_rss_budget_passed) {
+      eval.failure_reasons.push_back("memory_rss_budget: " + detail);
+    }
+  }
+
+  // Optional 15-minute certification soak floor (when min_soak_duration_ms > 0.0).
+  eval.soak_duration_passed =
+      (config.min_soak_duration_ms <= 0.0) || (report.elapsed_ms >= config.min_soak_duration_ms);
+  if (!eval.soak_duration_passed) {
+    eval.failure_reasons.push_back("soak_duration: elapsed=" + fmt_double(report.elapsed_ms, 1) +
+                                   "ms < required=" + fmt_double(config.min_soak_duration_ms, 1) +
+                                   "ms");
+  }
+
+  eval.criteria_passed =
+      static_cast<std::uint32_t>(eval.target_fps_pacing_passed ? 1U : 0U) +
+      static_cast<std::uint32_t>(eval.zero_crashes_and_ordinals_passed ? 1U : 0U) +
+      static_cast<std::uint32_t>(eval.visual_and_ui_integrity_passed ? 1U : 0U) +
+      static_cast<std::uint32_t>(eval.audio_zero_dropouts_passed ? 1U : 0U) +
+      static_cast<std::uint32_t>(eval.memory_rss_budget_passed ? 1U : 0U);
+  eval.playable = (eval.criteria_passed == eval.criteria_total) && eval.soak_duration_passed;
+
+  std::ostringstream sum;
+  sum << (eval.playable ? "PLAYABLE" : "NOT_PLAYABLE") << " (" << eval.criteria_passed << "/"
+      << eval.criteria_total << " criteria"
+      << (eval.soak_duration_passed ? "" : ", soak_duration=FAIL") << ")";
+  if (!eval.failure_reasons.empty()) {
+    sum << " | failed: " << eval.failure_reasons.front();
+  }
+  eval.summary = sum.str();
+  return eval;
+}
+
+PlayableRubricEvaluation PlaytestHarness::EvaluatePlayableRubric(
+    const PlaytestReport& report, const ReferenceSpec& reference_spec,
+    double min_soak_duration_ms) {
+  return EvaluatePlayableRubric(
+      report, PlayableRubricConfig::FromReferenceSpec(reference_spec, min_soak_duration_ms));
+}
+
 std::filesystem::path PlaytestHarness::ResolveDiscSwapPath(
     std::string_view step_disc_path, const std::filesystem::path& title_path,
     const std::filesystem::path& disc2_path) {
@@ -7095,6 +7402,52 @@ std::string PlaytestHarness::SerializeReportJson(const PlaytestReport& report) {
   }
   os << "    ]\n"
      << "  }";
+
+  if (report.playable_rubric.has_value()) {
+    const PlayableRubricEvaluation& pr = *report.playable_rubric;
+    os << ",\n"
+       << "  \"playable_rubric\": {\n"
+       << R"(    "playable": )" << (pr.playable ? "true" : "false") << ",\n"
+       << R"(    "criteria_passed": )" << pr.criteria_passed << ",\n"
+       << R"(    "criteria_total": )" << pr.criteria_total << ",\n"
+       << R"(    "target_fps_pacing_passed": )" << (pr.target_fps_pacing_passed ? "true" : "false")
+       << ",\n"
+       << R"(    "zero_crashes_and_ordinals_passed": )"
+       << (pr.zero_crashes_and_ordinals_passed ? "true" : "false") << ",\n"
+       << R"(    "visual_and_ui_integrity_passed": )"
+       << (pr.visual_and_ui_integrity_passed ? "true" : "false") << ",\n"
+       << R"(    "audio_zero_dropouts_passed": )"
+       << (pr.audio_zero_dropouts_passed ? "true" : "false") << ",\n"
+       << R"(    "memory_rss_budget_passed": )" << (pr.memory_rss_budget_passed ? "true" : "false")
+       << ",\n"
+       << R"(    "soak_duration_passed": )" << (pr.soak_duration_passed ? "true" : "false") << ",\n"
+       << R"(    "effective_target_fps": )" << std::setprecision(2) << pr.effective_target_fps
+       << ",\n"
+       << R"(    "effective_min_fps": )" << pr.effective_min_fps << ",\n"
+       << R"(    "effective_max_p50_ms": )" << pr.effective_max_p50_ms << ",\n"
+       << R"(    "summary": ")" << JsonEscape(pr.summary) << "\",\n"
+       << "    \"criteria\": [\n";
+    for (std::size_t i = 0U; i < pr.criteria.size(); ++i) {
+      const auto& c = pr.criteria[i];
+      os << "      {\n"
+         << R"(        "name": ")" << JsonEscape(c.name) << "\",\n"
+         << R"(        "passed": )" << (c.passed ? "true" : "false") << ",\n"
+         << R"(        "measured_value": )" << std::setprecision(4) << c.measured_value << ",\n"
+         << R"(        "threshold_value": )" << c.threshold_value << ",\n"
+         << R"(        "detail": ")" << JsonEscape(c.detail) << "\"\n"
+         << "      }" << ((i + 1U < pr.criteria.size()) ? "," : "") << "\n";
+    }
+    os << "    ],\n"
+       << "    \"failure_reasons\": [";
+    for (std::size_t i = 0U; i < pr.failure_reasons.size(); ++i) {
+      if (i > 0U) {
+        os << ", ";
+      }
+      os << "\"" << JsonEscape(pr.failure_reasons[i]) << "\"";
+    }
+    os << "]\n"
+       << "  }";
+  }
 
   if (report.ab_tier_comparison.has_value() && report.ab_tier_comparison->enabled) {
     const AbTierComparisonSummary& ab = *report.ab_tier_comparison;

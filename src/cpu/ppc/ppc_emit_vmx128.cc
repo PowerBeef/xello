@@ -1391,9 +1391,11 @@ bool EmitVmx128Instruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
       ctx.StoreVr(instr.vd, EmitIntVecUnpack(b, ctx.LoadVr(instr.vb), hir::PackType::kSbyteLo));
       return true;
     case PpcOpcode::kVupkhsh:
+    case PpcOpcode::kVupkhsh128:
       ctx.StoreVr(instr.vd, EmitIntVecUnpack(b, ctx.LoadVr(instr.vb), hir::PackType::kShortHi));
       return true;
     case PpcOpcode::kVupklsh:
+    case PpcOpcode::kVupklsh128:
       ctx.StoreVr(instr.vd, EmitIntVecUnpack(b, ctx.LoadVr(instr.vb), hir::PackType::kShortLo));
       return true;
     case PpcOpcode::kVpkpx:

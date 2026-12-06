@@ -172,7 +172,7 @@ struct TextureFormatInfo {
   }
   const auto log2_bpp = static_cast<std::uint32_t>(std::countr_zero(bytes_per_block));
   const std::uint32_t aligned_w = (width_blocks + 31U) & ~31U;
-  const std::uint32_t aligned_h = (height_blocks + 15U) & ~15U;
+  const std::uint32_t aligned_h = (height_blocks + 31U) & ~31U;
   const std::uint32_t macro_w = aligned_w >> 5U;
   const std::uint32_t macro_h = aligned_h >> 4U;
 
@@ -196,12 +196,12 @@ struct TextureFormatInfo {
          (bank_pipe << 6U);
 }
 
-// Returns true when an uncompressed non-1D integer texture (`SQ_TEX_3::num_format != 0`) applies
+// Returns true when an uncompressed integer texture (`SQ_TEX_3::num_format != 0`) applies
 // `SQ_TEX_3::exp_adjust` during GPU compute untile (before storing into a host float texture)
 // rather than in the sampling shader's `tfetch` post-scale.
 [[nodiscard]] constexpr bool TextureUsesPreappliedIntegerExpAdjust(
-    bool is_block_compressed, TextureDimension dimension, std::uint32_t num_format) noexcept {
-  return (num_format != 0U) && !is_block_compressed && (dimension != TextureDimension::k1D);
+    bool is_block_compressed, TextureDimension /*dimension*/, std::uint32_t num_format) noexcept {
+  return (num_format != 0U) && !is_block_compressed;
 }
 
 // Convenience helper returning the tiled 3D block index (TiledOffset3D(...) / bytes_per_block).

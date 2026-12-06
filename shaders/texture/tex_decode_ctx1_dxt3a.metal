@@ -107,7 +107,7 @@ inline uint2 xenos_fetch_8byte_block(uint bx, uint by, uint bz,
   if (tiled) {
     const uint aligned_w = (params.guest_pitch_blocks + 31u) & ~31u;
     if (is_3d) {
-      const uint aligned_h = (params.guest_height_blocks + 15u) & ~15u;
+      const uint aligned_h = (params.guest_height_blocks + 31u) & ~31u;
       const uint blk = xenos_tiled_offset_3d(gx, gy, gz, aligned_w, aligned_h, kLog2BlockBytes8);
       byte_off += blk << kLog2BlockBytes8;
     } else {

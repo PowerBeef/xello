@@ -1767,3 +1767,96 @@ TEST_CASE("A64 Bink/VC-1 vsubshs, vrlh, vsrh, vcmpgtuh.+mfocrf, lvsl and UMA dir
     }
   }
 }
+
+TEST_CASE(
+    "Bink VMX128 Primary-6 unary unpacks: raw XDK vupkhsh128/vupklsh128 vs vupkhsb128/vupklsb128",
+    "[cpu][a64][bink][vmx128]") {
+  BinkCpuFixture fix;
+
+  // Exact raw XDK encodings from Diablo III Bink vertical deblocking filter (0x82D3D710):
+  //   0x19C08FE4 = vupklsh128 v46, v17  (signed halfwords [4..7] -> signed 32-bit words)
+  //   0x19A08FA4 = vupkhsh128 v45, v17  (signed halfwords [0..3] -> signed 32-bit words)
+  // Plus raw XDK byte-unpack encodings:
+  //   0x1AA0D385 = vupkhsb128 v53, v58  (signed bytes [0..7]  -> signed 16-bit halfwords)
+  //   0x1B6013C4 = vupklsb128 v59, v2   (signed bytes [8..15] -> signed 16-bit halfwords)
+  constexpr std::uint32_t k_lvx128_v17_r3 = EncVmx128Ls(3U, 17U, 0U, 3U);
+  constexpr std::uint32_t k_lvx128_v58_r4 = EncVmx128Ls(3U, 58U, 0U, 4U);
+  constexpr std::uint32_t k_lvx128_v2_r4 = EncVmx128Ls(3U, 2U, 0U, 4U);
+  constexpr std::uint32_t k_stvx128_v45_r5 = EncVmx128Ls(7U, 45U, 0U, 5U);
+  constexpr std::uint32_t k_stvx128_v46_r6 = EncVmx128Ls(7U, 46U, 0U, 6U);
+  constexpr std::uint32_t k_stvx128_v53_r7 = EncVmx128Ls(7U, 53U, 0U, 7U);
+  constexpr std::uint32_t k_stvx128_v59_r8 = EncVmx128Ls(7U, 59U, 0U, 8U);
+
+  const std::vector<std::uint32_t> code = {
+      k_lvx128_v17_r3,
+      0x19C08FE4U,  // vupklsh128 v46, v17
+      0x19A08FA4U,  // vupkhsh128 v45, v17
+      k_stvx128_v45_r5, k_stvx128_v46_r6, k_lvx128_v58_r4, k_lvx128_v2_r4,
+      0x1AA0D385U,  // vupkhsb128 v53, v58
+      0x1B6013C4U,  // vupklsb128 v59, v2
+      k_stvx128_v53_r7, k_stvx128_v59_r8, k_ppc_blr,
+  };
+  const DualTierEntry fn = fix.CompileBothTiers(code, "bink_vmx128_primary6_unpacks");
+
+  const std::uint32_t buf_base =
+      fix.mem.AllocateVirtual(0x00010000U, 0x00010000U, PageAccess::kReadWrite);
+  REQUIRE(buf_base != 0U);
+  const std::uint32_t in_h_va = buf_base + 0x000U;
+  const std::uint32_t in_b_va = buf_base + 0x010U;
+  const std::uint32_t out_hsh_va = buf_base + 0x020U;
+  const std::uint32_t out_lsh_va = buf_base + 0x030U;
+  const std::uint32_t out_hsb_va = buf_base + 0x040U;
+  const std::uint32_t out_lsb_va = buf_base + 0x050U;
+
+  // Include exact -144 (0xFF70) halfword that previously sign-extended as bytes (0xFFFF0070)
+  // and caused an out-of-bounds SIGBUS in Diablo III's Bink deblocking clamp-table lookup!
+  const std::array<std::int16_t, 8U> in_halfwords = {
+      -144, 32767, -32768, 0, -1, 144, -256, 255,
+  };
+  for (std::size_t i = 0U; i < 8U; ++i) {
+    fix.mem.Write<std::int16_t>(in_h_va + static_cast<std::uint32_t>(i * 2U), in_halfwords[i]);
+  }
+
+  const std::array<std::int8_t, 16U> in_bytes = {
+      -128, -1, 0, 1, 127, -42, 42, -16, -127, -2, 2, 16, 64, -64, 126, -126,
+  };
+  for (std::size_t i = 0U; i < 16U; ++i) {
+    fix.mem.Write<std::int8_t>(in_b_va + static_cast<std::uint32_t>(i), in_bytes[i]);
+  }
+
+  for (const std::uint32_t entry_pc : {fn.tier1_pc, fn.tier2_pc}) {
+    for (std::uint32_t off = 0x020U; off < 0x060U; off += 4U) {
+      fix.mem.Write<std::uint32_t>(buf_base + off, 0xDEADBEEFU);
+    }
+
+    PPCContext ctx = fix.MakeCtx();
+    ctx.r[3] = in_h_va;
+    ctx.r[4] = in_b_va;
+    ctx.r[5] = out_hsh_va;
+    ctx.r[6] = out_lsh_va;
+    ctx.r[7] = out_hsb_va;
+    ctx.r[8] = out_lsb_va;
+    REQUIRE(fix.backend.Execute(&ctx, entry_pc));
+
+    // vupkhsh128: halfwords [0..3] sign-extended to 32-bit signed integers.
+    for (std::size_t i = 0U; i < 4U; ++i) {
+      const auto got = fix.mem.Read<std::int32_t>(out_hsh_va + static_cast<std::uint32_t>(i * 4U));
+      CHECK(got == static_cast<std::int32_t>(in_halfwords[i]));
+    }
+    // vupklsh128: halfwords [4..7] sign-extended to 32-bit signed integers.
+    for (std::size_t i = 0U; i < 4U; ++i) {
+      const auto got = fix.mem.Read<std::int32_t>(out_lsh_va + static_cast<std::uint32_t>(i * 4U));
+      CHECK(got == static_cast<std::int32_t>(in_halfwords[4U + i]));
+    }
+    // vupkhsb128: bytes [0..7] sign-extended to 16-bit signed halfwords.
+    for (std::size_t i = 0U; i < 8U; ++i) {
+      const auto got = fix.mem.Read<std::int16_t>(out_hsb_va + static_cast<std::uint32_t>(i * 2U));
+      CHECK(got == static_cast<std::int16_t>(in_bytes[i]));
+    }
+    // vupklsb128: bytes [8..15] sign-extended to 16-bit signed halfwords.
+    for (std::size_t i = 0U; i < 8U; ++i) {
+      const auto got = fix.mem.Read<std::int16_t>(out_lsb_va + static_cast<std::uint32_t>(i * 2U));
+      CHECK(got == static_cast<std::int16_t>(in_bytes[8U + i]));
+    }
+  }
+}

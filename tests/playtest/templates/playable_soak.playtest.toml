@@ -1,0 +1,409 @@
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Generic Xello Playtest Template: 15-Minute Playable Rubric Certification Soak
+# Aligned with docs/COMPATIBILITY_MATRIX.toml (`Playable` rubric) and PlaytestHarness::EvaluatePlayableRubric():
+#   1. Sustained 30/60 FPS target pacing on Apple Silicon (M3-M6) with 0 steady-state hitches > 100 ms
+#   2. Zero guest crashes, zero unimplemented kernel ordinals, and zero stalls/softlocks
+#   3. Faithful 3D visuals (0 visual/UI/flat-occlusion/geometry-explosion/seam/magenta errors;
+#      auto-validates [[checkpoints.ui_rois]] and ref_structural_ssim >= 0.72 when --playtest-ref-spec is set)
+#   4. Clean multi-voice XMA/XMA2 audio (0 AUHAL dropouts / underruns)
+#   5. Peak UMA RSS <= 3.5 GiB (3584 MiB) with flat steady-state slope (<= 5.0 MiB/min across 15 min)
+#
+# Default wall-clock budget: 900,000 ms (15 minutes); override for fast smoke probes via:
+#   --playtest-max-ms=90000
+
+name = "playable_soak"
+description = "15-minute Playable rubric certification soak (900,000 ms default; override via --playtest-max-ms) driving title-agnostic boot -> menus -> 3D gameplay -> 5/10/15-min combat/traversal/save checkpoints while enforcing 0 steady hitches, 0 AUHAL underruns, 0 occlusion/visual errors, and <= 3.5 GiB peak RSS."
+default_max_ms = 900000
+sample_interval_ms = 4
+warmup_ms = 30000
+
+# Stage 1: Cold boot splash & intro logos -> title_screen
+[[steps]]
+action = "wait"
+label = "wait_boot_splash"
+duration_ms = 12000
+wait_swaps = 45
+
+[[steps]]
+action = "press"
+label = "skip_intro_start"
+button = "START"
+user_index = 0
+duration_ms = 140
+release_after_ms = 250
+
+[[steps]]
+action = "wait"
+label = "wait_title_screen"
+duration_ms = 10000
+wait_swaps = 180
+
+[[steps]]
+action = "capture"
+label = "title_screen"
+settle_non_black_swaps = 20
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_title_screen_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+# Stage 2: Title screen -> storage/profile confirmation -> main_menu
+[[steps]]
+action = "press"
+label = "press_start_title"
+button = "START"
+user_index = 0
+duration_ms = 140
+release_after_ms = 300
+
+[[steps]]
+action = "wait"
+label = "wait_storage_prompt"
+duration_ms = 8000
+wait_swaps = 90
+
+[[steps]]
+action = "press"
+label = "confirm_storage_profile"
+button = "A"
+user_index = 0
+duration_ms = 140
+release_after_ms = 300
+
+[[steps]]
+action = "wait"
+label = "wait_main_menu"
+duration_ms = 8000
+wait_swaps = 90
+
+[[steps]]
+action = "capture"
+label = "main_menu"
+settle_non_black_swaps = 20
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_main_menu_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+# Stage 3: Enter gameplay -> opening_scene -> early_gameplay
+[[steps]]
+action = "press"
+label = "menu_confirm_primary"
+button = "A"
+user_index = 0
+duration_ms = 140
+release_after_ms = 320
+
+[[steps]]
+action = "wait"
+label = "wait_submenu_or_mode"
+duration_ms = 6000
+wait_swaps = 60
+
+[[steps]]
+action = "press"
+label = "menu_confirm_secondary"
+button = "A"
+user_index = 0
+duration_ms = 140
+release_after_ms = 320
+
+[[steps]]
+action = "wait"
+label = "wait_opening_scene"
+duration_ms = 10000
+wait_swaps = 150
+
+[[steps]]
+action = "capture"
+label = "opening_scene"
+settle_non_black_swaps = 20
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_opening_scene_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "press"
+label = "advance_opening_start"
+button = "START"
+user_index = 0
+duration_ms = 140
+release_after_ms = 260
+
+[[steps]]
+action = "press"
+label = "advance_opening_a"
+button = "A"
+user_index = 0
+duration_ms = 140
+release_after_ms = 260
+
+[[steps]]
+action = "wait"
+label = "wait_world_load"
+duration_ms = 10000
+wait_swaps = 180
+
+[[steps]]
+action = "analog"
+label = "gameplay_wave_1_move_and_pan"
+user_index = 0
+lx = 0.20
+ly = 0.90
+rx = 0.45
+ry = 0.0
+rt = 0.85
+ramp_ms = 150
+duration_ms = 1500
+
+[[steps]]
+action = "press"
+label = "gameplay_wave_1_action"
+button = "A"
+user_index = 0
+duration_ms = 160
+release_after_ms = 240
+
+[[steps]]
+action = "wait"
+label = "settle_early_gameplay"
+duration_ms = 3000
+wait_swaps = 45
+
+[[steps]]
+action = "capture"
+label = "early_gameplay"
+settle_non_black_swaps = 20
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_early_gameplay_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_perf"
+label = "verify_early_gameplay_rubric"
+max_rss_mib = 3584.0
+max_hitches_100ms = 0
+max_audio_underruns = 0
+
+# Stage 4: Heavy lighting / combat stress checkpoint
+[[steps]]
+action = "analog"
+label = "gameplay_wave_2_strafe_and_triggers"
+user_index = 0
+lx = -0.40
+ly = 0.85
+rx = -0.55
+ry = 0.10
+lt = 0.75
+rt = 1.0
+ramp_ms = 150
+duration_ms = 1500
+
+[[steps]]
+action = "press"
+label = "gameplay_wave_2_skills"
+buttons = ["RB", "X"]
+user_index = 0
+duration_ms = 160
+release_after_ms = 240
+
+[[steps]]
+action = "wait"
+label = "wait_lighting_stress"
+duration_ms = 8000
+wait_swaps = 150
+
+[[steps]]
+action = "capture"
+label = "heavy_lighting_stress"
+settle_non_black_swaps = 20
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_heavy_lighting_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_perf"
+label = "verify_heavy_lighting_rubric"
+max_rss_mib = 3584.0
+max_hitches_100ms = 0
+max_audio_underruns = 0
+
+# Stage 5: Playable Soak Checkpoint A (~5 min sustained multi-zone streaming & save pulse)
+[[steps]]
+action = "wait"
+label = "playable_soak_interval_5min"
+duration_ms = 240000
+wait_swaps = 7200
+
+[[steps]]
+action = "analog"
+label = "playable_soak_wave_5min"
+user_index = 0
+lx = 0.35
+ly = 0.90
+rx = 0.50
+ry = -0.05
+rt = 0.90
+ramp_ms = 200
+duration_ms = 1800
+
+[[steps]]
+action = "press"
+label = "playable_soak_pause_save_5min"
+button = "START"
+user_index = 0
+duration_ms = 140
+release_after_ms = 450
+
+[[steps]]
+action = "press"
+label = "playable_soak_resume_5min"
+button = "B"
+user_index = 0
+duration_ms = 140
+release_after_ms = 300
+
+[[steps]]
+action = "capture"
+label = "playable_soak_5min"
+settle_non_black_swaps = 20
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_playable_soak_5min_visual"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_perf"
+label = "verify_playable_soak_5min_rubric"
+max_rss_mib = 3584.0
+max_hitches_100ms = 0
+max_audio_underruns = 0
+max_rss_slope_mib_per_min = 8.0
+
+# Stage 6: Playable Soak Checkpoint B (~10 min sustained combat/traversal wave)
+[[steps]]
+action = "wait"
+label = "playable_soak_interval_10min"
+duration_ms = 290000
+wait_swaps = 8700
+
+[[steps]]
+action = "analog"
+label = "playable_soak_wave_10min"
+user_index = 0
+lx = -0.35
+ly = 0.90
+rx = -0.50
+ry = 0.08
+lt = 0.65
+rt = 0.95
+ramp_ms = 200
+duration_ms = 1800
+
+[[steps]]
+action = "press"
+label = "playable_soak_action_10min"
+buttons = ["A", "RB"]
+user_index = 0
+duration_ms = 160
+release_after_ms = 250
+
+[[steps]]
+action = "capture"
+label = "playable_soak_10min"
+settle_non_black_swaps = 20
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_playable_soak_10min_visual"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_perf"
+label = "verify_playable_soak_10min_rubric"
+max_rss_mib = 3584.0
+max_hitches_100ms = 0
+max_audio_underruns = 0
+max_rss_slope_mib_per_min = 5.0
+
+# Stage 7: Playable Soak Final Gate (~15 min multi-level completion)
+[[steps]]
+action = "wait"
+label = "playable_soak_interval_15min"
+duration_ms = 290000
+wait_swaps = 8700
+
+[[steps]]
+action = "release"
+label = "neutralize_playable_soak_inputs"
+user_index = 0
+duration_ms = 150
+
+[[steps]]
+action = "capture"
+label = "playable_soak_15min"
+settle_non_black_swaps = 20
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_playable_soak_15min_visual"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_perf"
+label = "verify_playable_soak_15min_final_rubric"
+max_rss_mib = 3584.0
+max_hitches_100ms = 0
+max_audio_underruns = 0
+max_rss_slope_mib_per_min = 5.0

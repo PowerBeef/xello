@@ -1260,6 +1260,8 @@ struct MetadataCollector {
   // Tracks per-channel writes before read (detects PS interpolator inputs r0..r15 accurately even
   // after partial-lane writes like `mov r0.w, c0.x`).
   std::array<std::uint8_t, max_gpr_count> written_gpr_masks{};
+  bool r0x_overwritten = false;
+  bool last_vfetch_computed_index = false;
   std::set<std::tuple<std::uint32_t, std::uint8_t, std::int32_t, std::uint8_t, bool, bool, bool>>
       seen_vfetch;
   std::unordered_map<std::uint8_t, TextureBindingRecord> seen_tfetch;
@@ -1305,7 +1307,11 @@ struct MetadataCollector {
                       std::uint8_t write_mask = 0xFU) noexcept {
     if (is_relative) {
       meta.uses_dynamic_indexing = true;
+      r0x_overwritten = true;
       return;
+    }
+    if (reg == 0U && (write_mask & 0x1U) != 0U) {
+      r0x_overwritten = true;
     }
     if (reg < max_gpr_count) {
       meta.max_gpr_used = std::max(meta.max_gpr_used, reg + 1U);
@@ -1364,6 +1370,10 @@ struct MetadataCollector {
               RecordGprWrite(alu.vector_dst_gpr, alu.vector_dst_rel, alu.vector_write_mask);
             } else if (alu.vector_dst_gpr < max_gpr_count) {
               meta.max_gpr_used = std::max(meta.max_gpr_used, alu.vector_dst_gpr + 1U);
+              if (alu.vector_dst_rel ||
+                  (alu.vector_dst_gpr == 0U && (alu.vector_write_mask & 0x1U) != 0U)) {
+                r0x_overwritten = true;
+              }
             }
           }
           if (alu.has_scalar && alu.scalar_writes_gpr) {
@@ -1371,6 +1381,10 @@ struct MetadataCollector {
               RecordGprWrite(alu.scalar_dst_gpr, alu.scalar_dst_rel, alu.scalar_write_mask);
             } else if (alu.scalar_dst_gpr < max_gpr_count) {
               meta.max_gpr_used = std::max(meta.max_gpr_used, alu.scalar_dst_gpr + 1U);
+              if (alu.scalar_dst_rel ||
+                  (alu.scalar_dst_gpr == 0U && (alu.scalar_write_mask & 0x1U) != 0U)) {
+                r0x_overwritten = true;
+              }
             }
           }
           break;
@@ -1381,16 +1395,28 @@ struct MetadataCollector {
           if (vf.pred_select) {
             meta.uses_predication = true;
           }
+          const bool r0x_modified = r0x_overwritten || meta.uses_dynamic_indexing;
+          bool computed_index = false;
           if (!vf.uses_latched_vidx) {
             const auto src_ch = static_cast<std::uint32_t>(vf.src_channel);
             const std::uint8_t src_mask =
                 (src_ch < 4U) ? static_cast<std::uint8_t>(1U << src_ch) : 0xFU;
             RecordGprRead(vf.src_reg, vf.src_reg_am, src_mask);
+            computed_index = (vf.src_reg != 0U) || (vf.src_channel != SwizzleChannel::kX) ||
+                             vf.src_reg_am || (vf.stride == 0U) || r0x_modified;
+            if (!vf.is_mini_fetch) {
+              last_vfetch_computed_index = computed_index;
+            }
+          } else {
+            computed_index = last_vfetch_computed_index || (vf.stride == 0U);
           }
           if (!vf.pred_select) {
             RecordGprWrite(vf.dst_reg, vf.dst_reg_am, vf.dst_write_mask);
           } else if (vf.dst_reg < max_gpr_count) {
             meta.max_gpr_used = std::max(meta.max_gpr_used, vf.dst_reg + 1U);
+            if (vf.dst_reg_am || (vf.dst_reg == 0U && (vf.dst_write_mask & 0x1U) != 0U)) {
+              r0x_overwritten = true;
+            }
           }
           if (vf.dst_write_mask != 0U) {
             const auto key = std::make_tuple(vf.fetch_slot, vf.stride, vf.offset,
@@ -1405,7 +1431,19 @@ struct MetadataCollector {
                   .is_signed = vf.is_signed,
                   .is_normalized = vf.is_normalized,
                   .signed_rf_mode = vf.signed_rf_mode,
+                  .uses_computed_index = computed_index,
               });
+            } else if (computed_index) {
+              for (auto& existing : meta.vertex_bindings) {
+                if (existing.fetch_slot == vf.fetch_slot && existing.stride == vf.stride &&
+                    existing.offset == vf.offset && existing.format == vf.format &&
+                    existing.is_signed == vf.is_signed &&
+                    existing.is_normalized == vf.is_normalized &&
+                    existing.signed_rf_mode == vf.signed_rf_mode) {
+                  existing.uses_computed_index = true;
+                  break;
+                }
+              }
             }
           }
           break;

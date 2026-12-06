@@ -231,7 +231,6 @@ class MultiRateResampler {
 
   alignas(16) std::array<std::array<float, multirate_buffer_capacity + multirate_sinc_half_taps>,
                          xaudio_channels> buffer_{};
-  alignas(16) std::array<std::int16_t, multirate_buffer_capacity> scratch_pcm16_{};
   alignas(
       16) std::array<std::array<float, xaudio_frame_samples>, xaudio_channels> scratch_mix_out_{};
 };

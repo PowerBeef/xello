@@ -777,3 +777,97 @@ TEST_CASE("Sprint 9: Concurrent .NET CF SMC writes on neighboring JIT slots neve
   CHECK(ks.object_table().ActiveHandleCount() == 0U);
   ks.Shutdown();
 }
+
+TEST_CASE(
+    "A64Backend: lock-free concurrent DispatchExternTrampoline + sharded extern_calls accounting",
+    "[cpu][a64][concurrency][extern]") {
+  Memory mem;
+  REQUIRE(mem.Initialize());
+  REQUIRE(mem.AllocateAt(0x82000000U, 0x00010000U, PageAccess::kExecuteReadWrite));
+
+  A64Backend backend;
+  A64BackendConfig cfg{};
+  cfg.code_cache_size = 4ULL * 1024ULL * 1024ULL;
+  cfg.install_exception_handler = false;
+  REQUIRE(backend.Initialize(&mem, cfg));
+
+  // Compile a tiny guest function that issues a single CallExtern(0x0154) and returns.
+  constexpr std::uint32_t k_fn_pc = 0x82001000U;
+  constexpr std::uint64_t k_sym_id = 0x0154ULL;
+  HIRBuilder b;
+  b.CallExtern(k_sym_id);
+  b.Return();
+  b.Finalize();
+  REQUIRE(backend.CompileHIR(b.Module(), k_fn_pc, "extern_hot_loop").ok);
+
+  std::atomic<std::uint64_t> handler_invocations{0U};
+  std::atomic<std::uint64_t> handler_version_hits{0U};
+  auto make_handler = [&](std::uint64_t tag) {
+    return [&, tag](PPCContext* ctx, std::uint64_t sym_id) {
+      if (ctx != nullptr && sym_id == k_sym_id) {
+        ctx->r[3] = tag + 1ULL;
+        handler_invocations.fetch_add(1U, std::memory_order_relaxed);
+        handler_version_hits.fetch_add(tag, std::memory_order_relaxed);
+      }
+    };
+  };
+  backend.SetExternCallHandler(make_handler(1U));
+
+  constexpr std::uint32_t k_threads = 6U;
+  constexpr std::uint32_t k_iters_per_thread = 4000U;
+  std::atomic<bool> start_go{false};
+  std::atomic<bool> stop_rotator{false};
+  std::atomic<std::uint32_t> bad_results{0U};
+
+  // Concurrently rotate the published ExternCallHandler while 6 threads hammer DispatchExtern.
+  std::thread rotator([&]() {
+    while (!start_go.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    for (std::uint64_t ver = 2U; !stop_rotator.load(std::memory_order_relaxed); ++ver) {
+      backend.SetExternCallHandler(make_handler((ver & 1U) + 1U));
+      std::this_thread::yield();
+    }
+  });
+
+  std::vector<std::thread> workers;
+  workers.reserve(k_threads);
+  for (std::uint32_t t = 0U; t < k_threads; ++t) {
+    workers.emplace_back([&]() {
+      PPCContext ctx{};
+      while (!start_go.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      for (std::uint32_t i = 0U; i < k_iters_per_thread; ++i) {
+        ctx.r[3] = 0ULL;
+        if (!backend.Execute(&ctx, k_fn_pc) || (ctx.r[3] != 2ULL && ctx.r[3] != 3ULL)) {
+          bad_results.fetch_add(1U, std::memory_order_relaxed);
+        }
+      }
+    });
+  }
+
+  start_go.store(true, std::memory_order_release);
+  for (auto& w : workers) {
+    w.join();
+  }
+  stop_rotator.store(true, std::memory_order_relaxed);
+  rotator.join();
+
+  constexpr std::uint64_t k_expected =
+      static_cast<std::uint64_t>(k_threads) * static_cast<std::uint64_t>(k_iters_per_thread);
+  CHECK(bad_results.load(std::memory_order_relaxed) == 0U);
+  CHECK(handler_invocations.load(std::memory_order_relaxed) == k_expected);
+  CHECK(handler_version_hits.load(std::memory_order_relaxed) >= k_expected);
+  CHECK(backend.stats().extern_calls == k_expected);
+
+  // Clearing handler stops further invocations while still accounting extern calls safely.
+  backend.SetExternCallHandler({});
+  PPCContext post_ctx{};
+  post_ctx.r[3] = 0x55AAULL;
+  REQUIRE(backend.Execute(&post_ctx, k_fn_pc));
+  CHECK(post_ctx.r[3] == 0x55AAULL);
+  CHECK(backend.stats().extern_calls == k_expected + 1ULL);
+
+  backend.Shutdown();
+}

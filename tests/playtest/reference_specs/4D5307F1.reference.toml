@@ -1,0 +1,144 @@
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Real Xbox 360 Hardware Graphics Reference Manifest for Fable II (Rev 2) (Lionhead Engine).
+# Strictly clean-room metadata + verified real Xbox 360 sources (Xbox 360 exclusive; excludes
+# Xbox One X / Series X|S 4K Heutchy backwards compatibility enhancements and Xenia).
+# Local reference keyframes extracted by developers live ONLY under:
+#   .local-baselines/playtest/4D5307F1/reference/<checkpoint_id>.png  (strictly .gitignore'd)
+
+[title]
+title_id = "4D5307F1"
+name = "Fable II (Rev 2)"
+engine = "Lionhead"
+publisher = "Microsoft Game Studios"
+release_year = 2008
+
+[hardware_spec]
+native_width = 1120
+native_height = 720
+aa_mode = "2x MSAA on native 1120x720 sub-HD framebuffer with full-screen temporal/post-process motion-blur filter"
+target_fps = 30
+vsync_behavior = "30 fps cap with v-sync enabled; generally stable in rural Albion zones with occasional frame-rate dips and stutters in dense Bowerstone Market crowds or rapid camera turns"
+hdr_edram_notes = """Lionhead Engine (Lionhead Studios) on ATI Xenos 10 MiB eDRAM:
+- Native horizontal sub-HD 1120x720 framebuffer with 2x MSAA inside 10 MiB eDRAM, upscaled horizontally to 1280x720 with Lionhead's signature soft storybook bloom and per-object/camera motion-blur post-processing.
+- Heavy 7e3 FP10 HDR sunlight/snow/lantern bloom, depth-of-field, and depth-as-color eDRAM resolves (automatic Tier-A -> Tier-B ROV escalation via gpu.edram_mode = "auto").
+- Plays 720p Bink 1.9 intro FMVs (Microsoft Game Studios / Lionhead logos via PS=40d5408bf2f2a312 YCbCr->RGB shader) and streams multi-voice XMA/XMA2 orchestral music & British voice acting.
+- Original retail Xbox 360 hardware exclusive (never released on PC or remastered; strictly exclude Xbox One X / Series X|S 4K BC and Xenia)."""
+
+[perceptual_thresholds]
+min_structural_ssim = 0.72
+max_color_hist_distance = 0.22
+max_tile_seam_score = 1.25
+max_fps_drop_pct = 15.0
+allow_dynamic_sky_particles = true
+
+[[sources]]
+kind = "hardware_longplay"
+url = "https://www.mobygames.com/game/38461/fable-ii/screenshots/xbox-360/"
+channel_or_site = "MobyGames (Xbox 360 Hardware Gallery)"
+verified_hardware = "Xbox 360"
+notes = "Platform-segregated original retail Xbox 360 screenshots verifying 1120x720 2x MSAA soft storybook bloom, Bowerstone Old Town winter palette, golden breadcrumb trail, and parchment HUD styling."
+
+[[sources]]
+kind = "hardware_longplay"
+url = "https://www.trueachievements.com/game/Fable-II/screenshots"
+channel_or_site = "TrueAchievements (Xbox 360 Screenshot Gallery)"
+verified_hardware = "Xbox 360"
+notes = "Original Xbox 360 hardware capture gallery covering Bowerstone Old Town childhood intro, Guild Cave, Bower Lake, and Albion combat lighting."
+
+[[sources]]
+kind = "hardware_longplay"
+url = "https://www.trueachievements.com/game/Fable-2/walkthrough"
+channel_or_site = "TrueAchievements (Xbox 360 Walkthrough)"
+verified_hardware = "Xbox 360"
+notes = "Retail Xbox 360 progression walkthrough covering New Game storybook menu, Bowerstone Old Town (Childhood), Guild Cave, and Bower Lake."
+
+[[sources]]
+kind = "hardware_longplay"
+url = "https://www.speedrun.com/fable_ii"
+channel_or_site = "Speedrun.com (Xbox 360 Exclusive — filter: Platform = Xbox 360)"
+verified_hardware = "Xbox 360"
+notes = "Verified unedited retail Xbox 360 console runs (strictly filter to Xbox 360 hardware to exclude Xbox One X / Series X|S 4K backwards compatibility and Xenia)."
+
+[[sources]]
+kind = "technical_analysis"
+url = "https://www.eurogamer.net/articles/fable-ii-review"
+channel_or_site = "Eurogamer (Original 2008 Retail Xbox 360 Review)"
+verified_hardware = "Xbox 360"
+notes = "Contemporary 2008 retail Xbox 360 review documenting Lionhead's painterly Albion lighting, motion-blur post-processing, dog companion animation, and 30 fps console presentation."
+
+[[checkpoints]]
+id = "title_screen"
+expected_menu_inputs = "Boot disc -> wait past Microsoft Game Studios & Lionhead Studios Bink logos -> settle on Fable II Press Start / storybook splash"
+local_reference_png = ".local-baselines/playtest/4D5307F1/reference/title_screen.png"
+visual_expectations = "Warm illustrated storybook / sunlit Albion backdrop with crisp weathered gold-and-ivory 'FABLE II' emblem, clean centered Press Start prompt, smooth Bink-to-3D handoff without 8x8 YCbCr highlight flecks, and soft shadow roll-off."
+known_emulation_glitches_to_watch = "8x8 highlight flecks on MGS/Lionhead Bink 1.9 YCbCr->RGB intro shader (PS=40d5408bf2f2a312), milky PWL gamma washout on dark vignette edges, stretched 1120x720 viewport clipping HUD text, or missing XMA2 title theme."
+
+  [[checkpoints.ui_rois]]
+  name = "title_center_composition"
+  x0 = 0.15
+  y0 = 0.15
+  x1 = 0.85
+  y1 = 0.88
+  min_non_black_ratio = 0.15
+  max_flat_occlusion_band_ratio = 0.08
+  min_centroid_x = 0.25
+  max_centroid_x = 0.75
+
+[[checkpoints]]
+id = "main_menu"
+expected_menu_inputs = "Press START -> dismiss storage/profile prompt (A) -> settle on storybook Main Menu (New Game / Continue / Downloadable Content / Options)"
+local_reference_png = ".local-baselines/playtest/4D5307F1/reference/main_menu.png"
+visual_expectations = "Crisp storybook parchment and warm lantern-lit background with sharp serif menu list ('New Game', 'Downloadable Content', 'Language', 'Subtitles'), clean golden selection highlight, and legible Xbox 360 A/B button prompts along the footer."
+known_emulation_glitches_to_watch = "Black boxes replacing serif font glyphs from alpha-blend or texture format mismatch, missing parchment panel backdrop, corrupted button icon sprites, or deadlocked XamShowDeviceSelectorUI storage prompt."
+
+  [[checkpoints.ui_rois]]
+  name = "main_menu_panel"
+  x0 = 0.05
+  y0 = 0.15
+  x1 = 0.95
+  y1 = 0.90
+  min_non_black_ratio = 0.20
+  min_edge_energy = 0.002
+  max_flat_occlusion_band_ratio = 0.08
+
+[[checkpoints]]
+id = "opening_scene"
+expected_menu_inputs = "Select 'New Game' (A) -> choose Hero gender (A) -> wait past opening sparrow flight over snow-dusted Bowerstone Old Town into childhood street scene with Rose"
+local_reference_png = ".local-baselines/playtest/4D5307F1/reference/opening_scene.png"
+visual_expectations = "Soft cool winter daylight and warm glowing window lanterns over snow-dusted Bowerstone Old Town rooftops, animated falling snow particles, crisp Hero & Rose character silhouettes, and signature Lionhead soft bloom + subtle camera motion blur."
+known_emulation_glitches_to_watch = "Infamous Fable II pitch-black or glowing neon-blue Hero/NPC skin vertex corruption (broken skinning/morph-target vertex fetch or vupkd3d128 unpack), severe black/magenta NaN bloom squares over snowy highlights, broken motion-blur velocity buffer smearing the screen, or 80x16 eDRAM tile seams."
+
+[[checkpoints]]
+id = "early_gameplay"
+expected_menu_inputs = "Move forward (LS up) along Bowerstone Old Town snowy street with Rose -> follow glowing golden breadcrumb trail -> interact with townsfolk / Murgo's stall (A/D-pad expressions)"
+local_reference_png = ".local-baselines/playtest/4D5307F1/reference/early_gameplay.png"
+visual_expectations = "Native 1120x720 2x MSAA third-person framing upscaled cleanly to 1280x720 with shimmering golden breadcrumb trail ribbon along cobblestones, clean top-left green/red health/expression HUD frame when active, bottom contextual D-pad/face-button prompts, grounded soft character shadows, and steady ~30 fps pacing."
+known_emulation_glitches_to_watch = "Missing or invisible golden breadcrumb particle trail, deformed/black character mesh vertices, hard-cut horizontal occlusion band from >720p shadow/post-process RT clamp, broken contextual D-pad expression overlay alignment, or XMA2 voice/music crackle."
+
+  [[checkpoints.ui_rois]]
+  name = "gameplay_viewport_integrity"
+  x0 = 0.05
+  y0 = 0.05
+  x1 = 0.95
+  y1 = 0.95
+  min_non_black_ratio = 0.50
+  min_unique_colors_5bit = 48
+  max_flat_occlusion_band_ratio = 0.08
+
+  [[checkpoints.ui_rois]]
+  name = "contextual_hud_lower_band"
+  x0 = 0.15
+  y0 = 0.72
+  x1 = 0.85
+  y1 = 0.96
+  min_non_black_ratio = 0.20
+  max_flat_occlusion_band_ratio = 0.08
+
+[[checkpoints]]
+id = "heavy_lighting_stress"
+expected_menu_inputs = "Enter Bower Lake sunlit forest clearing or cast charged Will magic (B) amidst glowing lanterns, water reflections, and dense foliage -> pan RS across sun shafts"
+local_reference_png = ".local-baselines/playtest/4D5307F1/reference/heavy_lighting_stress.png"
+visual_expectations = "Rich painterly 7e3 FP10 HDR sunlight shafts filtering through Bower Lake canopy, shimmering reflective water surface with accurate depth-fog falloff, luminous blue/amber Will spell particles without black NaN boxes, preserved sRGB 1..12 shadow detail under trees, and ~26-30 fps pacing at <= 3.5 GiB UMA residency."
+known_emulation_glitches_to_watch = "Full-screen whiteout or spreading black NaN bloom blocks from 7e3 HDR overflow, broken planar water reflections (PA_CL_UCP user clip planes or depth-as-color ROV), flickering foliage alpha-to-coverage, >100 ms warm PSO hitches, or RSS leak across region streaming gates."

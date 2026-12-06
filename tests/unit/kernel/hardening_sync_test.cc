@@ -1305,8 +1305,10 @@ TEST_CASE(
   CHECK(static_cast<std::int32_t>(fx.mem.Read<std::uint32_t>(
             cs_va + offsetof(GuestRtlCriticalSection, recursion_count))) == 3);
 
-  // Non-owner RtlLeaveCriticalSection and RtlTryEnterCriticalSection from another thread must not
-  // disturb ownership or guest fields.
+  // Non-owner RtlTryEnterCriticalSection from another thread must fail without disturbing
+  // ownership. Authentic Xbox 360 / NT RtlLeaveCriticalSection decrements RecursionCount even from
+  // a different thread (used by worker-pool group locks). Verify recursive cross-thread leave
+  // decrements 3 -> 2 while keeping ownership, and leaving an unlocked CS remains a safe no-op.
   std::atomic<bool> other_try_failed{false};
   std::thread non_owner([&]() {
     auto octx = fx.MakeCtx({cs_va});
@@ -1320,10 +1322,12 @@ TEST_CASE(
   CHECK(fx.mem.Read<std::uint32_t>(cs_va + offsetof(GuestRtlCriticalSection, owning_thread)) ==
         main_tid);
   CHECK(static_cast<std::int32_t>(fx.mem.Read<std::uint32_t>(
-            cs_va + offsetof(GuestRtlCriticalSection, recursion_count))) == 3);
+            cs_va + offsetof(GuestRtlCriticalSection, lock_count))) == 1);
+  CHECK(static_cast<std::int32_t>(fx.mem.Read<std::uint32_t>(
+            cs_va + offsetof(GuestRtlCriticalSection, recursion_count))) == 2);
 
-  // Unwind all 3 levels cleanly back to lock_count == -1.
-  for (int rem = 2; rem >= 0; --rem) {
+  // Unwind the remaining 2 levels cleanly back to lock_count == -1.
+  for (int rem = 1; rem >= 0; --rem) {
     ctx = fx.MakeCtx({cs_va});
     RtlLeaveCriticalSection(fx.ks, ctx);
     CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
@@ -1334,6 +1338,16 @@ TEST_CASE(
     CHECK(fx.mem.Read<std::uint32_t>(cs_va + offsetof(GuestRtlCriticalSection, owning_thread)) ==
           (rem == 0 ? 0U : main_tid));
   }
+
+  // Extra RtlLeaveCriticalSection on an already-unlocked CS must remain a safe no-op.
+  ctx = fx.MakeCtx({cs_va});
+  RtlLeaveCriticalSection(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(static_cast<std::int32_t>(fx.mem.Read<std::uint32_t>(
+            cs_va + offsetof(GuestRtlCriticalSection, lock_count))) == -1);
+  CHECK(static_cast<std::int32_t>(fx.mem.Read<std::uint32_t>(
+            cs_va + offsetof(GuestRtlCriticalSection, recursion_count))) == 0);
+  CHECK(fx.mem.Read<std::uint32_t>(cs_va + offsetof(GuestRtlCriticalSection, owning_thread)) == 0U);
 
   // 2. Zero-filled uninitialized guest RTL_CRITICAL_SECTION (never called RtlInitialize*):
   //    both RtlEnterCriticalSection and RtlTryEnterCriticalSection must auto-init safely without
@@ -1614,4 +1628,236 @@ TEST_CASE(
   CHECK(fx.mem.Read<std::uint32_t>(cs_va + offsetof(GuestRtlCriticalSection, owning_thread)) == 0U);
   // Lock-free fast path finishes 1M enter+leave pairs well within 5s even under unoptimized ASan.
   CHECK(elapsed_ms < 5000);
+}
+
+TEST_CASE("Sprint #11 FIFO handoff prevents barging starvation and supports cross-thread CS leave",
+          "[kernel][xboxkrnl][sync]") {
+  SyncHardeningFixture fx;
+
+  // 1. Critical section FIFO handoff anti-starvation (Fable II Sprint #10 regression):
+  //    A tight barging loop (leave + immediate re-enter) must hand off ownership to a blocked
+  //    waiter rather than starving it. Exercise both aligned fast path and unaligned fallback path.
+  for (const std::uint32_t offset : {0xD80U, 0xDC2U}) {
+    const std::uint32_t cs_va = fx.scratch + offset;
+    auto init_ctx = fx.MakeCtx({cs_va});
+    RtlInitializeCriticalSection(fx.ks, init_ctx);
+    REQUIRE(static_cast<std::uint32_t>(init_ctx.r[3]) == x_status_success);
+
+    // Hold lock recursively (depth=2) before starting the waiter so waiter deterministically parks.
+    auto ctx = fx.MakeCtx({cs_va});
+    RtlEnterCriticalSection(fx.ks, ctx);
+    ctx = fx.MakeCtx({cs_va});
+    RtlEnterCriticalSection(fx.ks, ctx);
+
+    std::atomic<bool> waiter_started{false};
+    std::atomic<bool> waiter_acquired{false};
+    std::thread waiter([&]() {
+      waiter_started.store(true, std::memory_order_release);
+      auto wctx = fx.MakeCtx({cs_va});
+      RtlEnterCriticalSection(fx.ks, wctx);
+      CHECK(static_cast<std::uint32_t>(wctx.r[3]) == x_status_success);
+      waiter_acquired.store(true, std::memory_order_release);
+      wctx = fx.MakeCtx({cs_va});
+      RtlLeaveCriticalSection(fx.ks, wctx);
+    });
+
+    while (!waiter_started.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    std::uint32_t barge_iters = 0U;
+    constexpr std::uint32_t max_barge_iters = 200'000U;
+    while (!waiter_acquired.load(std::memory_order_acquire) && barge_iters < max_barge_iters) {
+      ctx = fx.MakeCtx({cs_va});
+      RtlLeaveCriticalSection(fx.ks, ctx);
+      ctx = fx.MakeCtx({cs_va});
+      RtlLeaveCriticalSection(fx.ks, ctx);
+      ctx = fx.MakeCtx({cs_va});
+      RtlEnterCriticalSection(fx.ks, ctx);
+      ctx = fx.MakeCtx({cs_va});
+      RtlEnterCriticalSection(fx.ks, ctx);
+      ++barge_iters;
+    }
+
+    ctx = fx.MakeCtx({cs_va});
+    RtlLeaveCriticalSection(fx.ks, ctx);
+    ctx = fx.MakeCtx({cs_va});
+    RtlLeaveCriticalSection(fx.ks, ctx);
+    waiter.join();
+
+    CHECK(waiter_acquired.load(std::memory_order_acquire));
+    CHECK(barge_iters < max_barge_iters);
+  }
+
+  // 2. Cross-thread RtlLeaveCriticalSection release & waiter wakeup (Midnight Club: LA worker
+  //    group lock regression): Thread A enters, Thread C blocks, Thread B releases on behalf of
+  //    the worker group -> Thread C wakes up and acquires ownership. Both aligned and fallback.
+  for (const std::uint32_t offset : {0xE00U, 0xE42U}) {
+    const std::uint32_t cs_va = fx.scratch + offset;
+    auto init_ctx = fx.MakeCtx({cs_va});
+    RtlInitializeCriticalSection(fx.ks, init_ctx);
+    REQUIRE(static_cast<std::uint32_t>(init_ctx.r[3]) == x_status_success);
+
+    std::atomic<bool> a_locked{false};
+    std::atomic<bool> allow_a_exit{false};
+    std::thread thread_a([&]() {
+      auto actx = fx.MakeCtx({cs_va});
+      RtlEnterCriticalSection(fx.ks, actx);
+      CHECK(static_cast<std::uint32_t>(actx.r[3]) == x_status_success);
+      a_locked.store(true, std::memory_order_release);
+      while (!allow_a_exit.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+    });
+
+    while (!a_locked.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+
+    std::atomic<bool> c_started{false};
+    std::atomic<bool> c_acquired{false};
+    std::uint32_t c_observed_owner = 0U;
+    std::uint32_t c_self_id = 0U;
+    std::thread thread_c([&]() {
+      c_self_id = XObject::CurrentWaiterThreadId();
+      c_started.store(true, std::memory_order_release);
+      auto cctx = fx.MakeCtx({cs_va});
+      RtlEnterCriticalSection(fx.ks, cctx);
+      CHECK(static_cast<std::uint32_t>(cctx.r[3]) == x_status_success);
+      c_observed_owner =
+          fx.mem.Read<std::uint32_t>(cs_va + offsetof(GuestRtlCriticalSection, owning_thread));
+      c_acquired.store(true, std::memory_order_release);
+      cctx = fx.MakeCtx({cs_va});
+      RtlLeaveCriticalSection(fx.ks, cctx);
+    });
+
+    while (!c_started.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    CHECK(!c_acquired.load(std::memory_order_acquire));
+
+    // Thread B (distinct from Thread A) releases the critical section.
+    std::thread thread_b([&]() {
+      auto bctx = fx.MakeCtx({cs_va});
+      RtlLeaveCriticalSection(fx.ks, bctx);
+      CHECK(static_cast<std::uint32_t>(bctx.r[3]) == x_status_success);
+    });
+    thread_b.join();
+    thread_c.join();
+    allow_a_exit.store(true, std::memory_order_release);
+    thread_a.join();
+
+    CHECK(c_acquired.load(std::memory_order_acquire));
+    CHECK(c_observed_owner == c_self_id);
+    CHECK(static_cast<std::int32_t>(fx.mem.Read<std::uint32_t>(
+              cs_va + offsetof(GuestRtlCriticalSection, lock_count))) == -1);
+    CHECK(fx.mem.Read<std::uint32_t>(cs_va + offsetof(GuestRtlCriticalSection, owning_thread)) ==
+          0U);
+  }
+
+  // 3. ExAcquireReadWriteLockExclusive / ExReleaseReadWriteLock FIFO handoff anti-starvation.
+  {
+    const std::uint32_t rwl_va = fx.scratch + 0xE80U;
+    auto ctx = fx.MakeCtx({rwl_va});
+    ExInitializeReadWriteLock(fx.ks, ctx);
+    ctx = fx.MakeCtx({rwl_va});
+    ExAcquireReadWriteLockExclusive(fx.ks, ctx);
+
+    std::atomic<bool> waiter_started{false};
+    std::atomic<bool> waiter_acquired{false};
+    std::thread waiter([&]() {
+      waiter_started.store(true, std::memory_order_release);
+      auto wctx = fx.MakeCtx({rwl_va});
+      ExAcquireReadWriteLockExclusive(fx.ks, wctx);
+      waiter_acquired.store(true, std::memory_order_release);
+      wctx = fx.MakeCtx({rwl_va});
+      ExReleaseReadWriteLock(fx.ks, wctx);
+    });
+
+    while (!waiter_started.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    std::uint32_t iters = 0U;
+    constexpr std::uint32_t max_iters = 100'000U;
+    while (!waiter_acquired.load(std::memory_order_acquire) && iters < max_iters) {
+      ctx = fx.MakeCtx({rwl_va});
+      ExReleaseReadWriteLock(fx.ks, ctx);
+      ctx = fx.MakeCtx({rwl_va});
+      ExAcquireReadWriteLockExclusive(fx.ks, ctx);
+      ++iters;
+    }
+
+    ctx = fx.MakeCtx({rwl_va});
+    ExReleaseReadWriteLock(fx.ks, ctx);
+    waiter.join();
+
+    CHECK(waiter_acquired.load(std::memory_order_acquire));
+    CHECK(iters < max_iters);
+  }
+
+  // 4. XObject (XMutant + XSemaphore) FIFO handoff anti-starvation & timeout relay.
+  {
+    auto mutant = MakeObject<XMutant>(&fx.ks);
+    REQUIRE(mutant->Initialize(/*initial_owner=*/true));
+
+    std::atomic<bool> waiter_started{false};
+    std::atomic<bool> waiter_acquired{false};
+    std::thread waiter([&]() {
+      waiter_started.store(true, std::memory_order_release);
+      CHECK(mutant->Wait(std::nullopt, /*alertable=*/false) == x_status_success);
+      waiter_acquired.store(true, std::memory_order_release);
+      CHECK(mutant->ReleaseMutant(0U, /*abandon=*/false) == x_status_success);
+    });
+
+    while (!waiter_started.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    std::uint32_t iters = 0U;
+    constexpr std::uint32_t max_iters = 100'000U;
+    while (!waiter_acquired.load(std::memory_order_acquire) && iters < max_iters) {
+      CHECK(mutant->ReleaseMutant(0U, /*abandon=*/false) == x_status_success);
+      CHECK(mutant->Wait(std::nullopt, /*alertable=*/false) == x_status_success);
+      ++iters;
+    }
+    CHECK(mutant->ReleaseMutant(0U, /*abandon=*/false) == x_status_success);
+    waiter.join();
+
+    CHECK(waiter_acquired.load(std::memory_order_acquire));
+    CHECK(iters < max_iters);
+
+    // Timeout relay: if the first waiter times out after another waiter is queued behind it,
+    // releasing the semaphore must still wake the second waiter with zero lost wakeups.
+    auto sem = MakeObject<XSemaphore>(&fx.ks);
+    REQUIRE(sem->Initialize(/*initial_count=*/0, /*maximum_count=*/2));
+
+    std::atomic<bool> w1_done{false};
+    std::atomic<bool> w2_started{false};
+    std::atomic<bool> w2_acquired{false};
+    std::thread w1([&]() {
+      (void)sem->Wait(15'000'000ULL, /*alertable=*/false);
+      w1_done.store(true, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    std::thread w2([&]() {
+      w2_started.store(true, std::memory_order_release);
+      const std::uint32_t st = sem->Wait(2'000'000'000ULL, /*alertable=*/false);
+      w2_acquired.store(st == x_status_success, std::memory_order_release);
+    });
+    while (!w2_started.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    std::int32_t prev = -1;
+    CHECK(sem->Release(1, &prev) == x_status_success);
+    w1.join();
+    w2.join();
+    CHECK(w1_done.load(std::memory_order_acquire));
+    CHECK(w2_acquired.load(std::memory_order_acquire));
+  }
 }

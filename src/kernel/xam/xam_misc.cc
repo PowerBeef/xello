@@ -39,8 +39,11 @@ constexpr std::uint32_t x_e_out_of_memory = 0x8007000EU;
 constexpr std::uint32_t x_e_invalid_arg = 0x80070057U;
 constexpr std::uint32_t x_e_not_impl = 0x80004001U;
 constexpr std::uint32_t xparty_e_not_in_party = 0x807D0003U;
+constexpr std::uint32_t x_app_id_xlivebase = 0x000000F9U;
 constexpr std::uint32_t x_app_id_xmp = 0x000000FAU;
+constexpr std::uint32_t x_app_id_xgi = 0x000000FBU;
 constexpr std::uint32_t x_app_id_xam = 0x000000FEU;
+constexpr std::uint32_t x_e_no_more_files = 0x80070012U;
 constexpr std::uint32_t xam_msg_content_query_volume_device_type = 0x00020021U;
 constexpr std::uint32_t xam_msg_enable_inactivity_processing = 0x00021012U;
 constexpr std::uint32_t xmp_msg_override_bg_music = 0x00070002U;
@@ -581,11 +584,101 @@ void XamShowKeyboardUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       });
 }
 
+// Ordinal 0x02BF (703): DWORD XamShowFriendsUI(user_index)
+void XamShowFriendsUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  UiDialogRequest req{};
+  req.kind = UiDialogKind::kFriends;
+  req.user_index = ArgU32(ctx, 0U);
+  ExecuteSystemUiDialog(ks, ctx, req, /*overlapped_ptr=*/0U);
+}
+
+// Ordinal 0x02C0 (704): DWORD XamShowMessagesUI(user_index)
+void XamShowMessagesUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  UiDialogRequest req{};
+  req.kind = UiDialogKind::kMessages;
+  req.user_index = ArgU32(ctx, 0U);
+  ExecuteSystemUiDialog(ks, ctx, req, /*overlapped_ptr=*/0U);
+}
+
+// Ordinal 0x02C4 (708): DWORD XamShowGamerCardUI(user_index)
+void XamShowGamerCardUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  UiDialogRequest req{};
+  req.kind = UiDialogKind::kGamerCard;
+  req.user_index = ArgU32(ctx, 0U);
+  ExecuteSystemUiDialog(ks, ctx, req, /*overlapped_ptr=*/0U);
+}
+
 // Ordinal 0x02C5 (709): XamShowAchievementsUI(user_index)
 void XamShowAchievementsUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   UiDialogRequest req{};
   req.kind = UiDialogKind::kAchievements;
   req.user_index = ArgU32(ctx, 0U);
+  ExecuteSystemUiDialog(ks, ctx, req, /*overlapped_ptr=*/0U);
+}
+
+// Ordinal 0x02C6 (710): DWORD XamShowPlayerReviewUI(user_index, target_xuid)
+void XamShowPlayerReviewUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  UiDialogRequest req{};
+  req.kind = UiDialogKind::kPlayerReview;
+  req.user_index = ArgU32(ctx, 0U);
+  req.target_xuid = ArgU64(ctx, 1U);
+  ExecuteSystemUiDialog(ks, ctx, req, /*overlapped_ptr=*/0U);
+}
+
+// Ordinal 0x02C7 (711) & 0x02E8 (744):
+//   DWORD XamShowMarketplaceUI(user_index, entry_point, offer_id, content_categories)
+//   DWORD XamShowMarketplaceUIEx(user_index, entry_point, offer_id, content_categories, flags)
+void XamShowMarketplaceUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  UiDialogRequest req{};
+  req.kind = UiDialogKind::kMarketplace;
+  req.user_index = ArgU32(ctx, 0U);
+  req.entry_point = ArgU32(ctx, 1U);
+  req.offer_id = ArgU64(ctx, 2U);
+  req.content_type = ArgU32(ctx, 3U);
+  req.flags = ArgU32(ctx, 4U);
+  ExecuteSystemUiDialog(ks, ctx, req, /*overlapped_ptr=*/0U);
+}
+
+// Ordinal 0x02C8 (712): DWORD XamShowPlayersUI(user_index)
+void XamShowPlayersUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  UiDialogRequest req{};
+  req.kind = UiDialogKind::kPlayers;
+  req.user_index = ArgU32(ctx, 0U);
+  ExecuteSystemUiDialog(ks, ctx, req, /*overlapped_ptr=*/0U);
+}
+
+// Ordinal 0x02CC (716):
+//   DWORD XamShowMessageComposeUI(user_index, recipient_count, recipients_ptr, text_ptr)
+void XamShowMessageComposeUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t user_index = ArgU32(ctx, 0U);
+  const std::uint32_t recipient_count = ArgU32(ctx, 1U);
+  const std::uint32_t recipients_ptr = ArgGuestAddr(ctx, 2U);
+  const std::uint32_t text_ptr = ArgGuestAddr(ctx, 3U);
+
+  UiDialogRequest req{};
+  req.kind = UiDialogKind::kMessageCompose;
+  req.user_index = user_index;
+  if (ks.memory() != nullptr && ks.memory()->IsInitialized()) {
+    if (recipient_count > 0U && recipients_ptr != 0U &&
+        detail::IsGuestRangeAccessible(*ks.memory(), recipients_ptr, sizeof(std::uint64_t),
+                                       /*require_write=*/false)) {
+      req.target_xuid = ks.memory()->Read<std::uint64_t>(recipients_ptr);
+    }
+    if (text_ptr != 0U &&
+        detail::IsGuestRangeAccessible(*ks.memory(), text_ptr, sizeof(std::uint16_t),
+                                       /*require_write=*/false)) {
+      req.text = detail::ReadGuestUtf16BeString(*ks.memory(), text_ptr, 512U);
+    }
+  }
+  ExecuteSystemUiDialog(ks, ctx, req, /*overlapped_ptr=*/0U);
+}
+
+// Ordinal 0x02CE (718): DWORD XamShowFriendRequestUI(user_index, target_xuid)
+void XamShowFriendRequestUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  UiDialogRequest req{};
+  req.kind = UiDialogKind::kFriendRequest;
+  req.user_index = ArgU32(ctx, 0U);
+  req.target_xuid = ArgU64(ctx, 1U);
   ExecuteSystemUiDialog(ks, ctx, req, /*overlapped_ptr=*/0U);
 }
 
@@ -698,12 +791,29 @@ void XamShowDeviceSelectorUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
                         });
 }
 
-// Ordinal 0x02C8 (712) & 0x02D5 (725): XamShowGamerCardUI / XamShowGamerCardUIForXUID
+// Ordinal 0x02D5 (725): XamShowGamerCardUIForXUID(user_index, target_xuid)
 void XamShowGamerCardUIForXUID_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   UiDialogRequest req{};
   req.kind = UiDialogKind::kGamerCard;
   req.user_index = ArgU32(ctx, 0U);
   req.target_xuid = ArgU64(ctx, 1U);
+  ExecuteSystemUiDialog(ks, ctx, req, /*overlapped_ptr=*/0U);
+}
+
+// Ordinal 0x02D6 (726): DWORD XamShowForcedNameChangeUI(user_index)
+void XamShowForcedNameChangeUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  UiDialogRequest req{};
+  req.kind = UiDialogKind::kForcedNameChange;
+  req.user_index = ArgU32(ctx, 0U);
+  ExecuteSystemUiDialog(ks, ctx, req, /*overlapped_ptr=*/0U);
+}
+
+// Ordinal 0x02D7 (727): DWORD XamShowLiveUpsellUI(user_index, entry_point)
+void XamShowLiveUpsellUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  UiDialogRequest req{};
+  req.kind = UiDialogKind::kLiveUpsell;
+  req.user_index = ArgU32(ctx, 0U);
+  req.entry_point = ArgU32(ctx, 1U);
   ExecuteSystemUiDialog(ks, ctx, req, /*overlapped_ptr=*/0U);
 }
 
@@ -719,6 +829,39 @@ void XamShowDirtyDiscErrorUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   ExecuteSystemUiDialog(ks, ctx, req, /*overlapped_ptr=*/0U);
 }
 
+// Ordinal 0x02E7 (743):
+//   DWORD XamShowMarketplaceDownloadItemsUI(user_index, entry_point, offer_ids_ptr, offer_count,
+//                                           out_result_ptr, overlapped_ptr)
+void XamShowMarketplaceDownloadItemsUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t user_index = ArgU32(ctx, 0U);
+  const std::uint32_t entry_point = ArgU32(ctx, 1U);
+  const std::uint32_t offer_ids_ptr = ArgGuestAddr(ctx, 2U);
+  const std::uint32_t offer_count = ArgU32(ctx, 3U);
+  const std::uint32_t out_result_ptr = ArgGuestAddr(ctx, 4U);
+  const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 5U);
+
+  UiDialogRequest req{};
+  req.kind = UiDialogKind::kMarketplaceDownload;
+  req.user_index = user_index;
+  req.entry_point = entry_point;
+  req.flags = offer_count;
+  if (offer_count > 0U && offer_ids_ptr != 0U && ks.memory() != nullptr &&
+      detail::IsGuestRangeAccessible(*ks.memory(), offer_ids_ptr, sizeof(std::uint64_t),
+                                     /*require_write=*/false)) {
+    req.offer_id = ks.memory()->Read<std::uint64_t>(offer_ids_ptr);
+  }
+
+  ExecuteSystemUiDialog(
+      ks, ctx, req, overlapped_ptr,
+      [out_result_ptr](KernelState& live_ks, const UiDialogResponse& resp) {
+        if (out_result_ptr != 0U && live_ks.memory() != nullptr &&
+            detail::IsGuestRangeAccessible(*live_ks.memory(), out_result_ptr, sizeof(std::uint32_t),
+                                           /*require_write=*/true)) {
+          live_ks.memory()->Write<std::uint32_t>(out_result_ptr, resp.result_code);
+        }
+      });
+}
+
 // Ordinal 0x02EC (748): BOOL XamIsUIActive()
 void XamIsUIActive_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const XamState* xam = FindXamState(ks);
@@ -728,7 +871,7 @@ void XamIsUIActive_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 // Ordinal 0x0305 (773): DWORD XamShowPartyUI(user_index)
 void XamShowPartyUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   UiDialogRequest req{};
-  req.kind = UiDialogKind::kGamerCard;
+  req.kind = UiDialogKind::kParty;
   req.user_index = ArgU32(ctx, 0U);
   ExecuteSystemUiDialog(ks, ctx, req, /*overlapped_ptr=*/0U);
 }
@@ -736,10 +879,15 @@ void XamShowPartyUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 // Ordinal 0x030B (779): DWORD XamShowCommunitySessionsUI(user_index, flags)
 void XamShowCommunitySessionsUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   UiDialogRequest req{};
-  req.kind = UiDialogKind::kGamerCard;
+  req.kind = UiDialogKind::kCommunitySessions;
   req.user_index = ArgU32(ctx, 0U);
   req.flags = ArgU32(ctx, 1U);
   ExecuteSystemUiDialog(ks, ctx, req, /*overlapped_ptr=*/0U);
+}
+
+// Ordinal 0x09BB (2491): DWORD XamMediaVerificationCreate(hw_thread)
+void XamMediaVerificationCreate_Shim(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+  ReturnU32(ctx, x_error_success);
 }
 
 // ============================================================================
@@ -884,6 +1032,15 @@ void XMsgInProcessCall_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       return;
     }
     if (message == detail::xam_msg_content_aggregate_close) {
+      ReturnHResult(ctx, x_error_success);
+      return;
+    }
+  } else if (app_id == x_app_id_xlivebase || app_id == x_app_id_xgi) {
+    if (message == detail::xam_msg_friends_enumerate) {
+      ReturnHResult(ctx, x_e_no_more_files);
+      return;
+    }
+    if (message == detail::xam_msg_friends_close) {
       ReturnHResult(ctx, x_error_success);
       return;
     }
@@ -1607,8 +1764,64 @@ void XamState::Shutdown() {
   {
     std::scoped_lock lock(mutex_);
     voice_contexts_.clear();
+    avatar_state_ = AvatarRuntimeState{};
   }
   content_manager_.Shutdown();
+}
+
+void XamState::InitializeAvatar(std::uint32_t coordinate_system, std::uint32_t flags) noexcept {
+  std::scoped_lock lock(mutex_);
+  avatar_state_.initialized = true;
+  avatar_state_.coordinate_system = coordinate_system;
+  avatar_state_.init_flags = flags;
+}
+
+void XamState::ShutdownAvatar() noexcept {
+  std::scoped_lock lock(mutex_);
+  avatar_state_.initialized = false;
+  avatar_state_.coordinate_system = 0U;
+  avatar_state_.init_flags = 0U;
+  avatar_state_.custom_asset_count = 0U;
+}
+
+bool XamState::IsAvatarInitialized() const noexcept {
+  std::scoped_lock lock(mutex_);
+  return avatar_state_.initialized;
+}
+
+void XamState::SetAvatarManifest(
+    std::uint32_t user_index,
+    const std::array<std::uint8_t, avatar_metadata_bytes>& manifest) noexcept {
+  if (user_index >= max_user_slots) {
+    return;
+  }
+  std::scoped_lock lock(mutex_);
+  avatar_state_.user_manifests[user_index] = manifest;
+  avatar_state_.has_custom_manifest[user_index] = true;
+}
+
+bool XamState::TryGetAvatarManifest(
+    std::uint32_t user_index,
+    std::array<std::uint8_t, avatar_metadata_bytes>* out_manifest) const noexcept {
+  if (user_index >= max_user_slots || out_manifest == nullptr) {
+    return false;
+  }
+  std::scoped_lock lock(mutex_);
+  if (!avatar_state_.has_custom_manifest[user_index]) {
+    return false;
+  }
+  *out_manifest = avatar_state_.user_manifests[user_index];
+  return true;
+}
+
+std::uint32_t XamState::IncrementAvatarCustomAssetCount() noexcept {
+  std::scoped_lock lock(mutex_);
+  return ++avatar_state_.custom_asset_count;
+}
+
+std::uint32_t XamState::NextAvatarRandomSequence() noexcept {
+  std::scoped_lock lock(mutex_);
+  return ++avatar_state_.random_counter;
 }
 
 void XamState::TrackVoiceContext(std::uint32_t guest_ptr) {
@@ -2078,20 +2291,36 @@ std::size_t RegisterXamMiscExports(KernelState& ks) {
                              &XamNotifyCreateListenerInternal_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x02BCU, "XamShowSigninUI", &XamShowSigninUI_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x02BDU, "XamShowSigninUIEx", &XamShowSigninUIEx_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x02BFU, "XamShowFriendsUI", &XamShowFriendsUI_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x02C0U, "XamShowMessagesUI", &XamShowMessagesUI_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x02C1U, "XamShowKeyboardUI", &XamShowKeyboardUI_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x02C4U, "XamShowGamerCardUI", &XamShowGamerCardUI_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x02C5U, "XamShowAchievementsUI",
                              &XamShowAchievementsUI_Shim);
-  detail::RegisterHleOrdinal(ks, lib, 0x02C8U, "XamShowGamerCardUI",
-                             &XamShowGamerCardUIForXUID_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x02C6U, "XamShowPlayerReviewUI",
+                             &XamShowPlayerReviewUI_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x02C7U, "XamShowMarketplaceUI", &XamShowMarketplaceUI_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x02C8U, "XamShowPlayersUI", &XamShowPlayersUI_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x02CAU, "XamShowMessageBoxUI", &XamShowMessageBoxUI_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x02CBU, "XamShowDeviceSelectorUI",
                              &XamShowDeviceSelectorUI_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x02CCU, "XamShowMessageComposeUI",
+                             &XamShowMessageComposeUI_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x02CEU, "XamShowFriendRequestUI",
+                             &XamShowFriendRequestUI_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x02D5U, "XamShowGamerCardUIForXUID",
                              &XamShowGamerCardUIForXUID_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x02D6U, "XamShowForcedNameChangeUI",
+                             &XamShowForcedNameChangeUI_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x02D7U, "XamShowLiveUpsellUI", &XamShowLiveUpsellUI_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x02D9U, "XamShowDirtyDiscErrorUI",
                              &XamShowDirtyDiscErrorUI_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x02DCU, "XamShowMessageBoxUIEx",
                              &XamShowMessageBoxUIEx_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x02E7U, "XamShowMarketplaceDownloadItemsUI",
+                             &XamShowMarketplaceDownloadItemsUI_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x02E8U, "XamShowMarketplaceUIEx",
+                             &XamShowMarketplaceUI_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x02ECU, "XamIsUIActive", &XamIsUIActive_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0305U, "XamShowPartyUI", &XamShowPartyUI_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x030BU, "XamShowCommunitySessionsUI",
@@ -2118,6 +2347,8 @@ std::size_t RegisterXamMiscExports(KernelState& ks) {
                              &XamVoiceIsActiveProcess_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x04A9U, "XamGetLocale", &XamGetLocale_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x05D7U, "XGetLocale", &XGetLocale_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x09BBU, "XamMediaVerificationCreate",
+                             &XamMediaVerificationCreate_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x09C4U, "XamBackgroundDownloadSetMode",
                              [](KernelState& state, cpu::ppc::PPCContext& ctx) {
                                GetXamState(state).set_background_download_mode(ArgU32(ctx, 0U));
@@ -2129,7 +2360,7 @@ std::size_t RegisterXamMiscExports(KernelState& ks) {
   detail::RegisterHleOrdinal(ks, lib, 0x0B0BU, "XamPartySetCustomData",
                              &XamPartySetCustomData_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0B10U, "XamPartyGetBandwidth", &XamPartyGetBandwidth_Shim);
-  return 67U;
+  return 79U;
 }
 
 std::size_t RegisterXamExports(KernelState& ks, const XamConfig& config) {
@@ -2142,6 +2373,7 @@ std::size_t RegisterXamExports(KernelState& ks, const XamConfig& config) {
   count += RegisterXamContentExports(ks);
   count += RegisterXamMiscExports(ks);
   count += RegisterXamNetExports(ks);
+  count += RegisterXamAvatarExports(ks);
   return count;
 }
 

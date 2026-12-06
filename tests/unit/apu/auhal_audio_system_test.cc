@@ -275,3 +275,74 @@ TEST_CASE("AuhalAudioSystem full lifecycle, guest frame submit, CVars, and laten
     CHECK_FALSE(hw_apu.xaudio_bridge().IsPumpThreadRunning());
   }
 }
+
+TEST_CASE(
+    "Sprint11: AuhalDriver idle-when-empty cold boot and client disconnect produce zero false "
+    "underruns",
+    "[apu][auhal][sprint11]") {
+  Memory mem;
+  REQUIRE(mem.Initialize(MemoryConfig{.protect_zero = true}));
+
+  AuhalAudioConfig cfg{};
+  cfg.headless_mode = true;
+  cfg.enable_pump_thread = false;
+  cfg.enable_xma_worker = false;
+  cfg.requested_buffer_frames = 128U;
+  cfg.force_stereo = true;
+  cfg.respect_cvars = false;
+
+  AuhalAudioSystem apu(cfg);
+  REQUIRE(apu.Initialize(&mem));
+
+  // 1. Cold boot before any XAudio2 client submits a frame: 20 RT callbacks produce pure silence
+  //    with 0 false underruns.
+  std::array<float, 128U * 2U> out{};
+  for (int i = 0; i < 20; ++i) {
+    out.fill(1.0F);
+    apu.driver().RenderForTest(out.data(), 128U);
+    for (const float s : out) {
+      CHECK(s == 0.0F);
+    }
+  }
+  CHECK(apu.ring_buffer().underruns() == 0U);
+
+  // 2. Register client, submit 2 frames, render active audio, then disconnect all clients and
+  //    drain cleanly -> smooth fade-out to silence with 0 false underruns.
+  std::uint32_t client_idx = 0xFFU;
+  REQUIRE(apu.RegisterClient({}, 0U, &client_idx));
+  xello::apu::AudioFrame tone{};
+  tone.samples.fill(0.25F);
+  REQUIRE(apu.xaudio_bridge().SubmitHostFrame(tone));
+  REQUIRE(apu.xaudio_bridge().SubmitHostFrame(tone));
+
+  apu.driver().RenderForTest(out.data(), 128U);
+  float active_peak = 0.0F;
+  for (const float s : out) {
+    active_peak = std::max(active_peak, std::abs(s));
+  }
+  CHECK(active_peak > 0.1F);
+  CHECK(apu.ring_buffer().underruns() == 0U);
+
+  REQUIRE(apu.UnregisterClient(client_idx));
+  CHECK(apu.driver().IsIdleWhenEmpty());
+  for (int i = 0; i < 12; ++i) {
+    apu.driver().RenderForTest(out.data(), 128U);
+  }
+  CHECK(apu.ring_buffer().underruns() == 0U);
+  for (const float s : out) {
+    CHECK(s == 0.0F);
+  }
+
+  // 3. Real active-stream starvation (client registered + frame submitted, then ring starved)
+  //    MUST still record a genuine underrun!
+  REQUIRE(apu.RegisterClient({}, 0U, &client_idx));
+  REQUIRE(apu.xaudio_bridge().SubmitHostFrame(tone));
+  CHECK_FALSE(apu.driver().IsIdleWhenEmpty());
+  for (int i = 0; i < 6; ++i) {
+    apu.driver().RenderForTest(out.data(), 128U);
+  }
+  CHECK(apu.ring_buffer().underruns() > 0U);
+
+  REQUIRE(apu.UnregisterClient(client_idx));
+  apu.Shutdown();
+}

@@ -74,12 +74,30 @@ local_reference_png = ".local-baselines/playtest/4D530910/reference/title_screen
 visual_expectations = "Bright, clean studio-lit Ferrari 458 Italia (or rotating hero vehicle) in minimalist white/cool-grey Top Gear / ForzaTech homespace, razor-sharp 4x MSAA bodywork silhouettes, accurate clear-coat specular reflection highlights, crisp crimson-and-white 'FORZA MOTORSPORT 4' logo, and 'PRESS START' prompt."
 known_emulation_glitches_to_watch = "Missing or pitch-black car clear-coat reflections from broken dynamic cube-map readbacks, washed-out blown-out white homespace floor due to 7e3 HDR/PWL gamma error, blocky square shadow artifacts under chassis, or XMA2 engine/music audio stutter."
 
+  [[checkpoints.ui_rois]]
+  name = "title_homespace_frame"
+  x0 = 0.08
+  y0 = 0.10
+  x1 = 0.92
+  y1 = 0.90
+  min_non_black_ratio = 0.20
+  max_flat_occlusion_band_ratio = 0.08
+
 [[checkpoints]]
 id = "main_menu"
 expected_menu_inputs = "Press START -> confirm storage/profile (A) -> complete or exit opening demo race -> settle on Forza 4 Home / Career Hub"
 local_reference_png = ".local-baselines/playtest/4D530910/reference/main_menu.png"
 visual_expectations = "Live 3D homespace vehicle turntable with 4x MSAA, crisp white minimalist tile navigation bar ('PLAY CAREER', 'COMMUNITY', 'AUTOVISTA', 'MY PROFILE'), properly rendered car thumbnail previews (generated via GPU-to-CPU readback), and clean reflections across windshield glass."
 known_emulation_glitches_to_watch = "Blank black or corrupted rainbow car preview thumbnails (GPU-to-CPU resolve readback failure), dark/corrupted windshield tint anomalies, missing baked vinyl/livery decals on hood/doors, or 80x16 eDRAM tile seams across bright studio sky gradients."
+
+  [[checkpoints.ui_rois]]
+  name = "menu_navigation_viewport"
+  x0 = 0.05
+  y0 = 0.08
+  x1 = 0.95
+  y1 = 0.92
+  min_non_black_ratio = 0.25
+  max_flat_occlusion_band_ratio = 0.08
 
 [[checkpoints]]
 id = "opening_scene"
@@ -94,6 +112,27 @@ expected_menu_inputs = "Hold RT (throttle 0.85) + gentle LS steering along Berne
 local_reference_png = ".local-baselines/playtest/4D530910/reference/early_gameplay.png"
 visual_expectations = "Native 1280x720 Xbox 360 racing HUD anchored cleanly: top-left lap/position/split time, bottom-left translucent mini-map track spline, bottom-right analog tachometer & digital gear/speed readout, clean 2x MSAA Predicated Tiling trackside guardrails and PA_SU_POLY_OFFSET road decals, subtle speed motion blur without smearing HUD text, and locked 60 fps v-sync."
 known_emulation_glitches_to_watch = "2x-wide red/green ROV tile corruption if 32-bpp eDRAM format 10/12 (AS_16_16_16_16) is misclassified as 64-bpp, double-gamma washed blacks on non-PWL *_AS_16 targets, distorted speed/detail blur obscuring the road ahead, missing decoupled 30 Hz rear-view mirror reflection, or XMA2 engine loop seam clicks."
+
+  [[checkpoints.ui_rois]]
+  name = "tachometer_bottom_right"
+  x0 = 0.74
+  y0 = 0.68
+  x1 = 0.96
+  y1 = 0.94
+  min_non_black_ratio = 0.25
+  min_edge_energy = 0.003
+  min_centroid_x = 0.20
+  max_centroid_x = 0.80
+  max_flat_occlusion_band_ratio = 0.08
+
+  [[checkpoints.ui_rois]]
+  name = "track_minimap_bottom_left"
+  x0 = 0.03
+  y0 = 0.66
+  x1 = 0.24
+  y1 = 0.94
+  min_non_black_ratio = 0.20
+  max_flat_occlusion_band_ratio = 0.08
 
 [[checkpoints]]
 id = "heavy_lighting_stress"

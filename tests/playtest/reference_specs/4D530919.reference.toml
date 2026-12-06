@@ -74,12 +74,43 @@ local_reference_png = ".local-baselines/playtest/4D530919/reference/title_screen
 visual_expectations = "Deep cool steel-blue/slate orbital backdrop with Requiem/UNSC Forward Unto Dawn silhouette, crisp white centered 'HALO 4' logotype with subtle cool-cyan bloom halo, clean 'PRESS START' prompt anchored lower-center, smooth FXAA edges with zero banding or black-crushed gradient steps."
 known_emulation_glitches_to_watch = "Black-box NaN bloom explosion in 7e3 FP10 HDR resolve, missing orbital background skybox due to memexport vertex stream stall, PWL gamma washout making dark slate look milky grey, 80x16 eDRAM tile seams across full-screen lens flares, or XMA2 title choir audio crackle."
 
+  [[checkpoints.ui_rois]]
+  name = "title_logo_and_prompt"
+  x0 = 0.08
+  y0 = 0.15
+  x1 = 0.92
+  y1 = 0.88
+  min_non_black_ratio = 0.10
+  min_edge_energy = 0.002
+  max_flat_occlusion_band_ratio = 0.08
+
 [[checkpoints]]
 id = "main_menu"
 expected_menu_inputs = "Press START -> dismiss storage device prompt (A) if shown -> settle on Campaign / Infinity / Forge menu lobby"
 local_reference_png = ".local-baselines/playtest/4D530919/reference/main_menu.png"
 visual_expectations = "Animated 3D real-time UNSC Infinity orbital dock background behind translucent dark-slate menu rail on left ('CAMPAIGN', 'INFINITY', 'FORGE', 'THEATER', 'SETTINGS'), crisp white/cyan vector typography, subtle depth-of-field blur on distant hull geometry, and smooth 30 fps camera orbit."
 known_emulation_glitches_to_watch = "Missing or corrupted 3D background geometry behind menu cards, broken alpha blending causing opaque black menu boxes, inverted depth-of-field blur from 20e4 depth-as-color aliasing failure, or deadlocked menu input when XamInputGetState reports invalid slot."
+
+  [[checkpoints.ui_rois]]
+  name = "main_menu_rail"
+  x0 = 0.08
+  y0 = 0.35
+  x1 = 0.42
+  y1 = 0.78
+  min_non_black_ratio = 0.25
+  min_edge_energy = 0.003
+  max_flat_occlusion_band_ratio = 0.08
+  max_border_clip_ratio = 0.85
+
+  [[checkpoints.ui_rois]]
+  name = "main_menu_orbital_backdrop"
+  x0 = 0.44
+  y0 = 0.15
+  x1 = 0.96
+  y1 = 0.74
+  min_non_black_ratio = 0.40
+  min_unique_colors_5bit = 48
+  max_flat_occlusion_band_ratio = 0.08
 
 [[checkpoints]]
 id = "opening_scene"
@@ -94,6 +125,30 @@ expected_menu_inputs = "Complete cryo exit prompt (press X/A/LS forward as promp
 local_reference_png = ".local-baselines/playtest/4D530919/reference/early_gameplay.png"
 visual_expectations = "Native 1280x720 30 fps Xbox 360 FXAA framing (strictly original Blam! console output, excluding Halo MCC) with curved Master Chief Mjolnir visor HUD border around periphery, top-center blue shield bar, top-right Assault Rifle ammo counter & icon, bottom-left motion tracker radar disc, clean weapon viewmodel specular reflections, and grounded dynamic shadows on metallic deck grates."
 known_emulation_glitches_to_watch = "Missing or stretched visor HUD overlay due to kRectangleList / Predicated Tiling scissor mismatch, floating/missing scorch decals and bullet casings (memexport streams), physics fast-forward when 30 Hz VdSwap VBlank lock is bypassed, inverted 20e4 depth culling weapons behind walls, or 6-thread Xenon 128 B LL/SC job deadlock."
+
+  [[checkpoints.ui_rois]]
+  name = "shield_bar_top_center"
+  x0 = 0.36
+  y0 = 0.04
+  x1 = 0.64
+  y1 = 0.12
+  min_non_black_ratio = 0.25
+  min_centroid_x = 0.25
+  max_centroid_x = 0.75
+  max_flat_occlusion_band_ratio = 0.08
+
+  [[checkpoints.ui_rois]]
+  name = "motion_tracker_bottom_left"
+  x0 = 0.03
+  y0 = 0.72
+  x1 = 0.18
+  y1 = 0.94
+  min_non_black_ratio = 0.25
+  min_centroid_x = 0.20
+  max_centroid_x = 0.80
+  min_centroid_y = 0.20
+  max_centroid_y = 0.80
+  max_flat_occlusion_band_ratio = 0.08
 
 [[checkpoints]]
 id = "heavy_lighting_stress"

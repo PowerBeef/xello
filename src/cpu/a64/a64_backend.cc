@@ -231,6 +231,11 @@ void A64Backend::Shutdown() {
     std::scoped_lock lock(smc_listeners_->mutex);
     smc_listeners_->listeners.clear();
   }
+  {
+    std::unique_lock lock(callback_mutex_);
+    active_extern_handler_.store(nullptr, std::memory_order_release);
+    retired_extern_handlers_.clear();
+  }
   A64ExceptionHandler::UnregisterMmioCallbacks(&code_cache_);
   A64ExceptionHandler::RegisterReservationTable(nullptr);
   exception_handler_.Uninstall();
@@ -578,7 +583,14 @@ void A64Backend::SetResolveCallback(ResolveCallback callback) {
 
 void A64Backend::SetExternCallHandler(ExternCallHandler handler) {
   std::unique_lock lock(callback_mutex_);
-  extern_call_handler_ = std::move(handler);
+  if (!handler) {
+    active_extern_handler_.store(nullptr, std::memory_order_release);
+    return;
+  }
+  auto slot = std::make_unique<ExternHandlerSlot>(ExternHandlerSlot{std::move(handler)});
+  const ExternHandlerSlot* ptr = slot.get();
+  retired_extern_handlers_.push_back(std::move(slot));
+  active_extern_handler_.store(ptr, std::memory_order_release);
 }
 
 void A64Backend::SetTrapHandler(TrapHandler handler) {
@@ -614,12 +626,16 @@ A64Backend::SmcListenerGuard A64Backend::CreateSmcListenerGuard(SmcInvalidationL
 }
 
 A64BackendStats A64Backend::stats() const noexcept {
+  std::uint64_t total_extern_calls = 0U;
+  for (const ExternCallStripe& stripe : stat_extern_call_stripes_) {
+    total_extern_calls += stripe.count.load(std::memory_order_relaxed);
+  }
   return A64BackendStats{
       .functions_compiled = stat_functions_compiled_.load(std::memory_order_relaxed),
       .total_host_bytes = stat_total_host_bytes_.load(std::memory_order_relaxed),
       .total_compile_time_ns = stat_total_compile_time_ns_.load(std::memory_order_relaxed),
       .smc_invalidations = stat_smc_invalidations_.load(std::memory_order_relaxed),
-      .extern_calls = stat_extern_calls_.load(std::memory_order_relaxed),
+      .extern_calls = total_extern_calls,
       .lazy_resolutions = stat_lazy_resolutions_.load(std::memory_order_relaxed),
       .mmio_reads = stat_mmio_reads_.load(std::memory_order_relaxed),
       .mmio_writes = stat_mmio_writes_.load(std::memory_order_relaxed),
@@ -664,17 +680,20 @@ void A64Backend::DispatchExternTrampoline(void* backend_ptr, ppc::PPCContext* ct
     return;
   }
 
-  backend->stat_extern_calls_.fetch_add(1U, std::memory_order_relaxed);
-  {
+  // Shard extern-call counting across 16 cache-line-isolated stripes and dispatch through the
+  // lock-free published ExternHandlerSlot so high-frequency HLE calls (e.g. KeTlsGetValue across
+  // 6 concurrent Xbox 360 hardware threads) never contend on callback_mutex_ or a single counter.
+  const auto ctx_bits = reinterpret_cast<std::uintptr_t>(ctx);
+  const std::size_t stripe =
+      ((((ctx_bits >> 7U) ^ (ctx_bits >> 11U) ^ (ctx_bits >> 15U)) * 0x9E3779B97F4A7C15ULL) >>
+       60U) &
+      (k_extern_call_stripes - 1U);
+  backend->stat_extern_call_stripes_[stripe].count.fetch_add(1U, std::memory_order_relaxed);
+  if (const ExternHandlerSlot* slot =
+          backend->active_extern_handler_.load(std::memory_order_acquire);
+      slot != nullptr) {
     try {
-      ExternCallHandler handler;
-      {
-        std::unique_lock lock(backend->callback_mutex_);
-        handler = backend->extern_call_handler_;
-      }
-      if (handler) {
-        handler(ctx, extern_symbol_id);
-      }
+      slot->handler(ctx, extern_symbol_id);
     } catch (...) {
       (void)std::fprintf(stderr, "[xello-a64] Unhandled exception in extern call 0x%" PRIx64 "\n",
                          extern_symbol_id);

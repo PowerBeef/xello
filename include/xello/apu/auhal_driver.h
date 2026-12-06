@@ -78,6 +78,16 @@ class AuhalDriver {
     return master_gain_.load(std::memory_order_acquire);
   }
 
+  // Marks the driver as intentionally idle when the ring buffer is empty (e.g. cold boot before
+  // XAudio2 client registration or title relaunch with 0 active clients) so the RT DAC outputs
+  // click-free silence without recording false stream underruns.
+  void SetIdleWhenEmpty(bool idle) noexcept {
+    idle_when_empty_.store(idle, std::memory_order_release);
+  }
+  [[nodiscard]] bool IsIdleWhenEmpty() const noexcept {
+    return idle_when_empty_.load(std::memory_order_acquire);
+  }
+
   // Invokes the EXACT same allocation-free render body used by CoreAudio's static RenderCallback
   // so unit tests can wrap it in a global `operator new` trap proving 0 heap allocations.
   void RenderForTest(float* out_interleaved, std::uint32_t frame_count) noexcept;
@@ -173,6 +183,7 @@ class AuhalDriver {
   std::atomic<bool> headless_{false};
   std::atomic<bool> muted_{false};
   std::atomic<bool> force_stereo_{false};
+  std::atomic<bool> idle_when_empty_{false};
   std::atomic<float> master_gain_{1.0F};
   std::atomic<double> last_resample_ratio_{1.0};
   std::atomic<std::uint64_t> frames_rendered_{0U};

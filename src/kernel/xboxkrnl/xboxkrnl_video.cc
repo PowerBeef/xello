@@ -92,15 +92,74 @@ inline constexpr std::uint32_t retail_vd_swap_slot_dwords = 64U;
   return dim >= 16U && dim <= 4096U;
 }
 
-[[nodiscard]] gpu::DisplayMode QueryEffectiveDisplayMode(const KernelState& ks) noexcept {
+[[nodiscard]] gpu::DisplayMode QueryEffectiveDisplayMode(KernelState& ks) {
+  gpu::DisplayMode mode{};
+  const auto state = GetXboxkrnlState(ks);
   if (gpu::IGraphicsSystem* gs = ks.graphics_system(); gs != nullptr) {
-    return gs->GetCurrentDisplayMode();
+    mode = gs->GetCurrentDisplayMode();
+  } else {
+    std::scoped_lock lock(state->video_mutex);
+    mode = state->fallback_display_mode;
   }
-  return gpu::DisplayMode{};
+
+  // Reconcile XConfig AV_REGION (category 0x0002, setting 0x0002) when mode has not explicitly
+  // selected a non-NTSC standard:
+  //   0x00001000 = NTSC-M (video_standard = 1, 60 Hz)
+  //   0x00002000 = NTSC-J (video_standard = 2, 60 Hz)
+  //   0x00003000 = PAL-50 (video_standard = 3, 50 Hz)
+  //   0x00003100 = PAL-60 (video_standard = 3, 60 Hz)
+  std::uint32_t av_region = 0x00001000U;
+  {
+    std::scoped_lock lock(state->misc_mutex);
+    constexpr std::uint32_t k_av_region_key = (0x0002U << 16U) | 0x0002U;
+    if (const auto it = state->xconfig_settings.find(k_av_region_key);
+        it != state->xconfig_settings.end() && it->second.size() >= 4U) {
+      av_region = base::LoadBigEndian<std::uint32_t>(it->second.data());
+    }
+  }
+
+  if (mode.refresh_rate >= 49.0F && mode.refresh_rate <= 51.0F) {
+    mode.video_standard = 3U;  // PAL-50
+  } else if (mode.video_standard == 1U) {
+    if (av_region == 0x00002000U) {
+      mode.video_standard = 2U;  // NTSC-J
+    } else if (av_region == 0x00003000U) {
+      mode.video_standard = 3U;  // PAL-50
+      if (!mode.is_hi_def) {
+        mode.refresh_rate = 50.0F;
+        mode.is_interlaced = true;
+      }
+    } else if (av_region == 0x00003100U) {
+      mode.video_standard = 3U;  // PAL-60
+    }
+  }
+
+  if (mode.refresh_rate <= 0.0F) {
+    mode.refresh_rate =
+        (mode.video_standard == 3U && !mode.is_hi_def && av_region == 0x00003000U) ? 50.0F : 60.0F;
+  }
+  return mode;
 }
 
-void WriteGuestVideoMode(memory::Memory& mem, std::uint32_t video_mode_ptr,
+void WriteGuestVideoMode(KernelState& ks, memory::Memory& mem, std::uint32_t video_mode_ptr,
                          const gpu::DisplayMode& mode) {
+  if (!IsGuestRangeAccessible(mem, video_mode_ptr, sizeof(GuestVideoMode),
+                              /*require_write=*/true)) {
+    return;
+  }
+
+  // Read XConfig AV_PACK (category 0x0002, setting 0x000B) for authentic unknown_0x8a indicator.
+  std::uint32_t av_pack = 1U;  // Default HDMI
+  {
+    const auto state = GetXboxkrnlState(ks);
+    std::scoped_lock lock(state->misc_mutex);
+    constexpr std::uint32_t k_av_pack_key = (0x0002U << 16U) | 0x000BU;
+    if (const auto it = state->xconfig_settings.find(k_av_pack_key);
+        it != state->xconfig_settings.end() && it->second.size() >= 4U) {
+      av_pack = base::LoadBigEndian<std::uint32_t>(it->second.data());
+    }
+  }
+
   GuestVideoMode guest_mode{};
   guest_mode.display_width = mode.width;
   guest_mode.display_height = mode.height;
@@ -108,9 +167,13 @@ void WriteGuestVideoMode(memory::Memory& mem, std::uint32_t video_mode_ptr,
   guest_mode.is_widescreen = mode.is_widescreen ? 1U : 0U;
   guest_mode.is_hi_def = mode.is_hi_def ? 1U : 0U;
   guest_mode.refresh_rate = mode.refresh_rate;
-  guest_mode.video_standard = mode.video_standard;
-  guest_mode.unknown_0x8a = 0x4AU;
+  guest_mode.video_standard = (mode.video_standard != 0U) ? mode.video_standard : 1U;
+  // Retail Xbox 360 XVIDEO_MODE: 0x4A for HD/component/HDMI packs, 0x05 for SD composite/SCART.
+  guest_mode.unknown_0x8a = (mode.is_hi_def || av_pack == 1U) ? 0x4AU : 0x05U;
   guest_mode.unknown_0x01 = 1U;
+  guest_mode.reserved[0] = 0U;
+  guest_mode.reserved[1] = 0U;
+  guest_mode.reserved[2] = 0U;
   mem.CopyToGuest(video_mode_ptr, &guest_mode, sizeof(guest_mode));
 }
 
@@ -395,8 +458,17 @@ void VdInitializeRingBuffer(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 void VdEnableRingBufferRPtrWriteBack(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t ptr = ArgGuestAddr(ctx, 0U);
   const std::uint32_t block_size_log2 = ArgU32(ctx, 1U);
+  // Xbox 360 CP_RB_RPTR_ADDR is a 29-bit physical DMA address (retail d3d9.lib passes the raw
+  // physical address returned by MmGetPhysicalAddress, e.g. 0x00A2103C for 0xE0A2003C). Promote
+  // raw physical addresses (< 512 MiB) to their unambiguous 1:1 physical mirror (0xA0000000|phys)
+  // so CommandProcessor never mistakes them for overlapping guest virtual heap allocations in
+  // [0x00010000, 0x20000000) (which corrupts guest heap and freezes CP_RB_RPTR at 0 on wrap!).
+  std::uint32_t resolved_ptr = ptr;
+  if (ptr != 0U && ptr < static_cast<std::uint32_t>(memory::physical_ram_size)) {
+    resolved_ptr = memory::physical_mirror_64k_base | ptr;
+  }
   if (gpu::IGraphicsSystem* gs = ks.graphics_system(); gs != nullptr) {
-    gs->EnableReadPointerWriteBack(ptr, block_size_log2);
+    gs->EnableReadPointerWriteBack(resolved_ptr, block_size_log2);
   }
   ReturnU32(ctx, 0U);
 }
@@ -656,7 +728,7 @@ void VdQueryVideoMode(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     ReturnU32(ctx, 0U);
     return;
   }
-  WriteGuestVideoMode(*mem, video_mode_ptr, QueryEffectiveDisplayMode(ks));
+  WriteGuestVideoMode(ks, *mem, video_mode_ptr, QueryEffectiveDisplayMode(ks));
   ReturnU32(ctx, 0U);
 }
 
@@ -726,14 +798,18 @@ void VdGetDisplayModeOverride(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
 void VdQueryVideoFlags(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const gpu::DisplayMode mode = QueryEffectiveDisplayMode(ks);
+  // Authentic Xbox 360 VdQueryVideoFlags() bitmask:
+  //   bit 0 (0x1): widescreen (16:9)
+  //   bit 1 (0x2): HD capable (width >= 1024 or is_hi_def)
+  //   bit 2 (0x4): 1080p full-HD (width >= 1920)
   std::uint32_t flags = 0U;
   if (mode.is_widescreen) {
     flags |= 0x00000001U;
   }
-  if (mode.is_hi_def) {
+  if (mode.width >= 1024U || mode.is_hi_def) {
     flags |= 0x00000002U;
   }
-  if (mode.is_interlaced) {
+  if (mode.width >= 1920U) {
     flags |= 0x00000004U;
   }
   ReturnU32(ctx, flags);
@@ -760,8 +836,7 @@ void VdSetDisplayModeOverride(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t height = ArgU32(ctx, 1U);
   const std::uint32_t refresh_bits = ArgU32(ctx, 2U);
 
-  if (gpu::IGraphicsSystem* gs = ks.graphics_system(); gs != nullptr) {
-    gpu::DisplayMode mode = gs->GetCurrentDisplayMode();
+  auto apply_override = [&](gpu::DisplayMode& mode) {
     if (width >= 320U && width <= 3840U) {
       mode.width = width;
     }
@@ -779,7 +854,30 @@ void VdSetDisplayModeOverride(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     }
     mode.is_hi_def = (mode.height >= 720U);
     mode.is_widescreen = (mode.aspect_ratio >= 1.5F);
+    if (mode.refresh_rate >= 49.0F && mode.refresh_rate <= 51.0F) {
+      // PAL-50 (50.0 Hz): standard PAL video_standard=3, interlaced for SD (576i/480i).
+      mode.video_standard = 3U;
+      mode.is_interlaced = !mode.is_hi_def;
+    } else if (mode.height == 576U) {
+      // PAL-60 (60.0 Hz 576p).
+      mode.video_standard = 3U;
+      mode.is_interlaced = false;
+    } else {
+      mode.is_interlaced = false;
+      if (mode.video_standard == 0U) {
+        mode.video_standard = 1U;
+      }
+    }
+  };
+
+  if (gpu::IGraphicsSystem* gs = ks.graphics_system(); gs != nullptr) {
+    gpu::DisplayMode mode = gs->GetCurrentDisplayMode();
+    apply_override(mode);
     gs->SetDisplayMode(mode);
+  } else {
+    const auto state = GetXboxkrnlState(ks);
+    std::scoped_lock lock(state->video_mutex);
+    apply_override(state->fallback_display_mode);
   }
   ReturnStatus(ctx, x_status_success);
 }

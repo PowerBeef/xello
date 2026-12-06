@@ -690,5 +690,61 @@ TEST_CASE("PPC decoder: unknown opcodes, metadata bounds, and full disasm branch
   REQUIRE(Disassemble((4U << 26U) | (1U << 21U) | (3U << 11U) | 974U) == "vupklpx v1, v3");
 }
 
+TEST_CASE("PPC decoder: VMX128 Primary-6 unary unpacks (vupkhsb/lsb vs vupkhsh/lsh)",
+          "[ppc][decoder][vmx128]") {
+  // Raw retail XDK encodings (Diablo III Bink deblocking filter 0x82D3D710 & audio/image unpacks):
+  //   0x380 (b10=0, b5=0) -> vupkhsb128 (signed bytes -> 16-bit halfwords)
+  //   0x3C0 (b10=0, b5=0) -> vupklsb128 (signed bytes -> 16-bit halfwords)
+  //   0x7A0 (b10=1, b5=1) -> vupkhsh128 (signed halfwords -> 32-bit words)
+  //   0x7E0 (b10=1, b5=1) -> vupklsh128 (signed halfwords -> 32-bit words)
+  const DecodedInstr d_hsh = DecodeInstruction(0x19A08FA4U);
+  REQUIRE(d_hsh.opcode == PpcOpcode::kVupkhsh128);
+  REQUIRE(d_hsh.vd == 45U);
+  REQUIRE(d_hsh.va == 0U);
+  REQUIRE(d_hsh.vb == 17U);
+  REQUIRE(Disassemble(d_hsh) == "vupkhsh128 v45, v17");
+
+  const DecodedInstr d_lsh = DecodeInstruction(0x19C08FE4U);
+  REQUIRE(d_lsh.opcode == PpcOpcode::kVupklsh128);
+  REQUIRE(d_lsh.vd == 46U);
+  REQUIRE(d_lsh.va == 0U);
+  REQUIRE(d_lsh.vb == 17U);
+  REQUIRE(Disassemble(d_lsh) == "vupklsh128 v46, v17");
+
+  const DecodedInstr d_hsh2 = DecodeInstruction(0x1B00E7A5U);
+  REQUIRE(d_hsh2.opcode == PpcOpcode::kVupkhsh128);
+  REQUIRE(d_hsh2.vd == 56U);
+  REQUIRE(d_hsh2.va == 0U);
+  REQUIRE(d_hsh2.vb == 60U);
+  REQUIRE(Disassemble(d_hsh2) == "vupkhsh128 v56, v60");
+
+  const DecodedInstr d_lsh2 = DecodeInstruction(0x1AE0E7E5U);
+  REQUIRE(d_lsh2.opcode == PpcOpcode::kVupklsh128);
+  REQUIRE(d_lsh2.vd == 55U);
+  REQUIRE(d_lsh2.va == 0U);
+  REQUIRE(d_lsh2.vb == 60U);
+  REQUIRE(Disassemble(d_lsh2) == "vupklsh128 v55, v60");
+
+  const DecodedInstr d_hsb = DecodeInstruction(0x1AA0D385U);
+  REQUIRE(d_hsb.opcode == PpcOpcode::kVupkhsb128);
+  REQUIRE(d_hsb.vd == 53U);
+  REQUIRE(d_hsb.va == 0U);
+  REQUIRE(d_hsb.vb == 58U);
+  REQUIRE(Disassemble(d_hsb) == "vupkhsb128 v53, v58");
+
+  const DecodedInstr d_lsb = DecodeInstruction(0x1B6013C4U);
+  REQUIRE(d_lsb.opcode == PpcOpcode::kVupklsb128);
+  REQUIRE(d_lsb.vd == 59U);
+  REQUIRE(d_lsb.va == 0U);
+  REQUIRE(d_lsb.vb == 2U);
+  REQUIRE(Disassemble(d_lsb) == "vupklsb128 v59, v2");
+
+  // Reserved mixed bit-10/bit-5 patterns (0x3A0, 0x3E0, 0x780, 0x7C0) must decode as kUnknown.
+  for (const std::uint32_t reserved_xo : {0x3A0U, 0x3E0U, 0x780U, 0x7C0U}) {
+    const std::uint32_t raw = (6U << 26U) | (1U << 21U) | (2U << 11U) | reserved_xo;
+    CHECK(DecodeInstruction(raw).opcode == PpcOpcode::kUnknown);
+  }
+}
+
 }  // namespace
 }  // namespace xello::cpu::ppc

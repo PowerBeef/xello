@@ -5969,3 +5969,293 @@ label = "early_gameplay_probe"
 
   fs::remove_all(scratch_root, ec);
 }
+
+TEST_CASE(
+    "Sprint 11: 10/10 real-hardware reference specs with engine-agnostic ui_rois, "
+    "playable_soak template, 1px hairline border non-false-positive & EvaluatePlayableRubric",
+    "[runtime][playtest][refspec][playable_rubric][sprint11]") {
+  const fs::path playtest_dir =
+      fs::path(__FILE__).parent_path().parent_path().parent_path() / "playtest";
+  const fs::path ref_dir = playtest_dir / "reference_specs";
+
+  // 1. Verify all 10 real Xbox 360 hardware reference manifests load cleanly via
+  //    LoadReferenceSpecFromFile() with perceptual parity thresholds & >= 2 ui_rois each.
+  constexpr std::array<std::string_view, 10U> k_expected_title_ids = {
+      "394F07D4", "434307D4", "43430840", "4D5307F1", "4D53082D",
+      "4D53085F", "4D530910", "4D530919", "545407F8", "584109C0",
+  };
+  for (const std::string_view tid_str : k_expected_title_ids) {
+    const fs::path spec_path = ref_dir / (std::string(tid_str) + ".reference.toml");
+    INFO("spec_path=" << spec_path.string());
+    REQUIRE(fs::exists(spec_path));
+    const auto loaded = LoadReferenceSpecFromFile(spec_path);
+    INFO("err=" << loaded.error_message);
+    REQUIRE(loaded.ok);
+    CHECK(TitleProfile::FormatTitleId(loaded.spec.title_id) == tid_str);
+    CHECK_FALSE(loaded.spec.title_name.empty());
+    CHECK_FALSE(loaded.spec.engine.empty());
+    CHECK(loaded.spec.native_width > 0U);
+    CHECK(loaded.spec.native_height > 0U);
+    CHECK(loaded.spec.native_fps >= 30.0);
+    CHECK(loaded.spec.min_structural_ssim >= 0.72);
+    CHECK(loaded.spec.max_color_hist_distance <= 0.22);
+    CHECK(loaded.spec.max_tile_seam_score <= 1.25);
+    CHECK(loaded.spec.checkpoints.size() == 5U);
+    std::size_t total_ui_rois = 0U;
+    for (const auto& cp : loaded.spec.checkpoints) {
+      total_ui_rois += cp.ui_rois.size();
+    }
+    CHECK(total_ui_rois >= 2U);
+  }
+
+  // Verify specific real-hardware specs on the 3 new Sprint #11 manifests.
+  {
+    const auto fable2 = LoadReferenceSpecFromFile(ref_dir / "4D5307F1.reference.toml");
+    REQUIRE(fable2.ok);
+    CHECK(fable2.spec.native_width == 1120U);
+    CHECK(fable2.spec.native_height == 720U);
+    CHECK(fable2.spec.native_fps == Catch::Approx(30.0));
+
+    const auto viva = LoadReferenceSpecFromFile(ref_dir / "4D53085F.reference.toml");
+    REQUIRE(viva.ok);
+    CHECK(viva.spec.native_width == 1280U);
+    CHECK(viva.spec.native_height == 720U);
+    CHECK(viva.spec.native_fps == Catch::Approx(30.0));
+
+    const auto fez = LoadReferenceSpecFromFile(ref_dir / "584109C0.reference.toml");
+    REQUIRE(fez.ok);
+    CHECK(fez.spec.native_width == 1280U);
+    CHECK(fez.spec.native_height == 720U);
+    CHECK(fez.spec.native_fps == Catch::Approx(60.0));
+  }
+
+  // 2. Verify playable_soak.playtest.toml template parses cleanly with 15-min soak gates.
+  {
+    const fs::path soak_tpl = playtest_dir / "templates" / "playable_soak.playtest.toml";
+    REQUIRE(fs::exists(soak_tpl));
+    const auto loaded_tpl = PlaytestScript::LoadFromFile(soak_tpl);
+    INFO("err=" << loaded_tpl.error_message);
+    REQUIRE(loaded_tpl.ok);
+    REQUIRE(loaded_tpl.script != nullptr);
+    CHECK(loaded_tpl.script->name == "playable_soak");
+    CHECK(loaded_tpl.script->default_max_ms == 900000U);
+    CHECK(loaded_tpl.script->warmup_ms == 30000U);
+    CHECK(loaded_tpl.script->steps.size() >= 30U);
+    bool saw_15min_gate = false;
+    for (const auto& st : loaded_tpl.script->steps) {
+      if (st.label == "verify_playable_soak_15min_final_rubric") {
+        saw_15min_gate = true;
+        CHECK(st.max_rss_mib.value_or(0.0) == Catch::Approx(3584.0));
+        CHECK(st.max_hitches_100ms.value_or(99U) == 0U);
+        CHECK(st.max_audio_underruns.value_or(99U) == 0U);
+        CHECK(st.max_rss_slope_mib_per_min.value_or(99.0) == Catch::Approx(5.0));
+      }
+    }
+    CHECK(saw_15min_gate);
+  }
+
+  // 3. Regression guard: thin 1px bright UI hairline frame (e.g., Safe Area white box) over a
+  //    textured 3D scene MUST NOT false-trigger DetectFlatOcclusionBand!
+  {
+    RgbaImage safe_area = MakeTextured3dRoadSceneImage(320U, 180U);
+    for (std::uint32_t y = 45U; y < 135U; ++y) {
+      for (std::uint32_t x = 64U; x < 256U; ++x) {
+        const std::size_t off = (static_cast<std::size_t>(y) * 320U + x) * 4U;
+        const double wave = 0.5 + 0.5 * std::sin(static_cast<double>(x) * 0.07) *
+                                      std::cos(static_cast<double>(y) * 0.09);
+        safe_area.rgba[off + 0U] = static_cast<std::uint8_t>(std::clamp(
+            static_cast<int>(safe_area.rgba[off + 0U]) + static_cast<int>(55.0 * wave), 0, 255));
+      }
+    }
+    for (std::uint32_t x = 12U; x < 308U; ++x) {
+      for (const std::uint32_t y : {12U, 167U}) {
+        const std::size_t off = (static_cast<std::size_t>(y) * 320U + x) * 4U;
+        safe_area.rgba[off + 0U] = 250U;
+        safe_area.rgba[off + 1U] = 250U;
+        safe_area.rgba[off + 2U] = 250U;
+      }
+    }
+    for (std::uint32_t y = 12U; y < 168U; ++y) {
+      for (const std::uint32_t x : {12U, 307U}) {
+        const std::size_t off = (static_cast<std::size_t>(y) * 320U + x) * 4U;
+        safe_area.rgba[off + 0U] = 250U;
+        safe_area.rgba[off + 1U] = 250U;
+        safe_area.rgba[off + 2U] = 250U;
+      }
+    }
+    const FrameVisualMetrics sa_m = FrameQualityAnalyzer::Analyze(safe_area);
+    CHECK(sa_m.unique_colors_5bit >= 48U);
+    CHECK(sa_m.flat_occlusion_band_ratio == Catch::Approx(0.0));
+    CHECK(sa_m.flat_occlusion_band_orientation == "none");
+  }
+
+  // 4. Exhaustive EvaluatePlayableRubric() checks across all 5 objective COMPATIBILITY_MATRIX
+  //    criteria + optional 15-min soak duration + ReferenceSpec auto-binding + JSON output.
+  auto make_passing_report = []() -> PlaytestReport {
+    PlaytestReport r{};
+    r.ok = true;
+    r.passed = true;
+    r.elapsed_ms = 920000.0;
+    r.boot.ok = true;
+    r.boot.crashed = false;
+    r.boot.swaps = 54000U;
+    r.boot.stop_reason = "max_ms_cap";
+    r.diagnostics.compatibility_tier = CompatibilityTier::kInGame;
+    r.diagnostics.unimplemented_ordinals_hit = 0U;
+    r.diagnostics.stalled = false;
+
+    r.perf.sample_count = 54000U;
+    r.perf.avg_fps = 58.5;
+    r.perf.p50_ms = 16.72;
+    r.perf.p95_ms = 18.40;
+    r.perf.p99_ms = 21.10;
+    r.perf.steady_state_hitches_gt_100ms = 0U;
+    r.perf.peak_rss_mib = 1310.0;
+    r.perf.rss_steady_sample_count = 200U;
+    r.perf.rss_slope_mib_per_min = 0.45;
+
+    r.telemetry.audio_underruns = 0U;
+    r.telemetry.audio_frames_rendered = 44000000U;
+
+    PlaytestCapturedFrame cf{};
+    cf.capture_index = 1U;
+    cf.label = "early_gameplay";
+    cf.source = "metal4_readback";
+    cf.metrics.width = 1280U;
+    cf.metrics.height = 720U;
+    cf.metrics.non_black_ratio = 0.96;
+    cf.metrics.tile_seam_score = 1.03;
+    cf.metrics.flat_occlusion_band_ratio = 0.0;
+    cf.metrics.has_golden_comparison = true;
+    cf.metrics.ref_structural_ssim = 0.84;
+    cf.metrics.ref_color_hist_distance = 0.09;
+    r.frames.push_back(cf);
+    return r;
+  };
+
+  // 4a. Clean 60 FPS Diablo III reference spec + 15-min soak -> PLAYABLE (5/5).
+  const auto d3_spec = LoadReferenceSpecFromFile(ref_dir / "394F07D4.reference.toml");
+  REQUIRE(d3_spec.ok);
+  {
+    PlaytestReport pass_rep = make_passing_report();
+    const PlayableRubricEvaluation eval =
+        PlaytestHarness::EvaluatePlayableRubric(pass_rep, d3_spec.spec, 900000.0);
+    INFO("summary=" << eval.summary);
+    CHECK(eval.playable);
+    CHECK(eval.criteria_passed == 5U);
+    CHECK(eval.criteria_total == 5U);
+    CHECK(eval.target_fps_pacing_passed);
+    CHECK(eval.zero_crashes_and_ordinals_passed);
+    CHECK(eval.visual_and_ui_integrity_passed);
+    CHECK(eval.audio_zero_dropouts_passed);
+    CHECK(eval.memory_rss_budget_passed);
+    CHECK(eval.soak_duration_passed);
+    CHECK(eval.failure_reasons.empty());
+    CHECK(eval.effective_target_fps == Catch::Approx(60.0));
+    CHECK(eval.effective_min_fps == Catch::Approx(48.0));
+
+    pass_rep.playable_rubric = eval;
+    const std::string json = PlaytestHarness::SerializeReportJson(pass_rep);
+    CHECK(json.find(R"("playable_rubric": {)") != std::string::npos);
+    CHECK(json.find(R"("playable": true)") != std::string::npos);
+    CHECK(json.find(R"("criteria_passed": 5)") != std::string::npos);
+    CHECK(json.find(R"("name": "target_fps_pacing")") != std::string::npos);
+    CHECK(json.find(R"("name": "memory_rss_budget")") != std::string::npos);
+  }
+
+  // 4b. Criterion 1 fail: low FPS or steady-state hitch > 0.
+  {
+    PlaytestReport r = make_passing_report();
+    r.perf.avg_fps = 38.0;
+    const auto eval = PlaytestHarness::EvaluatePlayableRubric(r, d3_spec.spec);
+    CHECK_FALSE(eval.playable);
+    CHECK_FALSE(eval.target_fps_pacing_passed);
+    CHECK(eval.criteria_passed == 4U);
+
+    PlaytestReport r_hitch = make_passing_report();
+    r_hitch.perf.steady_state_hitches_gt_100ms = 2U;
+    const auto eval_h = PlaytestHarness::EvaluatePlayableRubric(r_hitch, d3_spec.spec);
+    CHECK_FALSE(eval_h.playable);
+    CHECK_FALSE(eval_h.target_fps_pacing_passed);
+  }
+
+  // 4c. Criterion 2 fail: crash, unimplemented ordinal, stall, or menus-only tier.
+  {
+    PlaytestReport r_crash = make_passing_report();
+    r_crash.boot.crashed = true;
+    CHECK_FALSE(PlaytestHarness::EvaluatePlayableRubric(r_crash, d3_spec.spec)
+                    .zero_crashes_and_ordinals_passed);
+
+    PlaytestReport r_ord = make_passing_report();
+    r_ord.diagnostics.unimplemented_ordinals_hit = 2U;
+    CHECK_FALSE(PlaytestHarness::EvaluatePlayableRubric(r_ord, d3_spec.spec)
+                    .zero_crashes_and_ordinals_passed);
+
+    PlaytestReport r_stall = make_passing_report();
+    r_stall.diagnostics.stalled = true;
+    CHECK_FALSE(PlaytestHarness::EvaluatePlayableRubric(r_stall, d3_spec.spec)
+                    .zero_crashes_and_ordinals_passed);
+
+    PlaytestReport r_menus = make_passing_report();
+    r_menus.diagnostics.compatibility_tier = CompatibilityTier::kMenus;
+    CHECK_FALSE(PlaytestHarness::EvaluatePlayableRubric(r_menus, d3_spec.spec)
+                    .zero_crashes_and_ordinals_passed);
+  }
+
+  // 4d. Criterion 3 fail: flat occlusion band, low ref_structural_ssim, or UI ROI error.
+  {
+    PlaytestReport r_band = make_passing_report();
+    r_band.frames[0].metrics.flat_occlusion_band_ratio = 0.14;
+    CHECK_FALSE(PlaytestHarness::EvaluatePlayableRubric(r_band, d3_spec.spec)
+                    .visual_and_ui_integrity_passed);
+
+    PlaytestReport r_ssim = make_passing_report();
+    r_ssim.frames[0].metrics.ref_structural_ssim = 0.61;
+    CHECK_FALSE(PlaytestHarness::EvaluatePlayableRubric(r_ssim, d3_spec.spec)
+                    .visual_and_ui_integrity_passed);
+
+    PlaytestReport r_err = make_passing_report();
+    r_err.error_count = 1U;
+    r_err.issues.push_back(PlaytestIssue{
+        .severity = IssueSeverity::kError,
+        .category = IssueCategory::kAssertionFailed,
+        .diagnosis = "roi 'health_bar' dominant_channel failed",
+    });
+    CHECK_FALSE(PlaytestHarness::EvaluatePlayableRubric(r_err, d3_spec.spec)
+                    .visual_and_ui_integrity_passed);
+  }
+
+  // 4e. Criterion 4 fail: AUHAL audio underruns > 0.
+  {
+    PlaytestReport r_audio = make_passing_report();
+    r_audio.telemetry.audio_underruns = 3U;
+    const auto eval = PlaytestHarness::EvaluatePlayableRubric(r_audio, d3_spec.spec);
+    CHECK_FALSE(eval.playable);
+    CHECK_FALSE(eval.audio_zero_dropouts_passed);
+    CHECK(eval.criteria_passed == 4U);
+  }
+
+  // 4f. Criterion 5 fail: RSS > 3.5 GiB (3584 MiB), RSS slope leak, or short soak duration.
+  {
+    PlaytestReport r_rss = make_passing_report();
+    r_rss.perf.peak_rss_mib = 3720.0;
+    const auto eval = PlaytestHarness::EvaluatePlayableRubric(r_rss, d3_spec.spec);
+    CHECK_FALSE(eval.playable);
+    CHECK_FALSE(eval.memory_rss_budget_passed);
+
+    PlayableRubricConfig slope_cfg = PlayableRubricConfig::FromReferenceSpec(d3_spec.spec);
+    slope_cfg.max_rss_slope_mib_per_min = 5.0;
+    PlaytestReport r_leak = make_passing_report();
+    r_leak.perf.rss_slope_mib_per_min = 12.5;
+    CHECK_FALSE(
+        PlaytestHarness::EvaluatePlayableRubric(r_leak, slope_cfg).memory_rss_budget_passed);
+
+    PlaytestReport r_short = make_passing_report();
+    r_short.elapsed_ms = 60000.0;
+    const auto eval_short =
+        PlaytestHarness::EvaluatePlayableRubric(r_short, d3_spec.spec, 900000.0);
+    CHECK_FALSE(eval_short.playable);
+    CHECK(eval_short.criteria_passed == 5U);
+    CHECK_FALSE(eval_short.soak_duration_passed);
+  }
+}

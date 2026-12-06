@@ -1640,6 +1640,39 @@ TEST_CASE("xam.xex offline XNet and Winsock stubs behave deterministically witho
   ctx.r[3] = 1U;
   ctx.r[4] = qos_guest_ptr;
   CHECK(h.CallByName("xam.xex", "NetDll_XNetQosRelease", ctx) == x_error_success);
+
+  // NetDll_XNetQosServiceLookup (ordinal 0x0047 / 71): completes with 1 XNQOSINFO entry,
+  // signals hEvent (even when low bit is set), and frees cleanly via NetDll_XNetQosRelease.
+  CHECK(qos_ev->Reset() == 1);
+  CHECK(!qos_ev->IsSignaled());
+  h.memory.Write<std::uint32_t>(qos_out_ptr, 0U);
+  ctx = h.MakeContext();
+  ctx.r[3] = 1U;
+  ctx.r[4] = 0U;
+  ctx.r[5] = qos_ev_h | 1U;
+  ctx.r[6] = qos_out_ptr;
+  CHECK(h.CallByOrdinal("xam.xex", 0x0047U, ctx) == x_error_success);
+  CHECK(qos_ev->IsSignaled());
+  const auto svc_qos_ptr = h.memory.Read<std::uint32_t>(qos_out_ptr);
+  REQUIRE(svc_qos_ptr != 0U);
+  CHECK(h.memory.Read<std::uint32_t>(svc_qos_ptr + 0U) == 1U);  // probes_count
+  CHECK(h.memory.Read<std::uint32_t>(svc_qos_ptr + 4U) == 0U);  // probes_pending
+  CHECK((h.memory.Read<std::uint8_t>(svc_qos_ptr + 8U) & xello::net::xnet_qos_flag_valid) != 0U);
+
+  ctx = h.MakeContext();
+  ctx.r[3] = 1U;
+  ctx.r[4] = svc_qos_ptr;
+  CHECK(h.CallByName("xam.xex", "NetDll_XNetQosRelease", ctx) == x_error_success);
+
+  // Null ppxnqos returns WSAEINVAL cleanly.
+  ctx = h.MakeContext();
+  ctx.r[3] = 1U;
+  ctx.r[4] = 0U;
+  ctx.r[5] = 0U;
+  ctx.r[6] = 0U;
+  CHECK(h.CallByName("xam.xex", "NetDll_XNetQosServiceLookup", ctx) ==
+        static_cast<std::uint32_t>(xello::net::wsa_einval));
+
   CHECK(h.ks.object_table().RemoveHandle(qos_ev_h) == x_status_success);
 
   // Socket stubs fail cleanly and populate WSAGetLastError.
@@ -5541,7 +5574,7 @@ TEST_CASE("Sprint 10: XNA / .NET CF Xbox LIVE Party & Community UI Exports",
     int ui_calls = 0;
     GetXamState(h.ks).SetUiCallback([&ui_calls](const UiDialogRequest& req) {
       ++ui_calls;
-      CHECK(req.kind == UiDialogKind::kGamerCard);
+      CHECK(req.kind == (ui_calls == 1 ? UiDialogKind::kParty : UiDialogKind::kCommunitySessions));
       UiDialogResponse resp{};
       resp.result_code = x_error_success;
       return resp;
@@ -5838,6 +5871,770 @@ TEST_CASE(
         cm.EnumerateContent(0ULL, k_title_id, 0x00007000U, storage_device_id_any, true);
     REQUIRE(god_list.size() == 1U);
     CHECK(god_list[0].file_name == god_file);
+  }
+
+  CHECK(h.ks.hle_dispatcher().UniqueUnimplementedCount() == 0U);
+  CHECK(h.ks.object_table().ActiveHandleCount() == 0U);
+}
+
+TEST_CASE(
+    "Sprint 11 Track 1: Disc-embedded STFS DLC edge cases (extracted game:, 128-char display, "
+    "license bits, cross-title aggregate & CreateInternal stack-garbage safety)",
+    "[kernel][xam][content]") {
+  constexpr std::uint32_t k_host_tid = 0x43430840U;
+  constexpr std::uint32_t k_pirs_tid = 0x5841144CU;
+  constexpr std::uint32_t k_other_tid = 0x4D53085FU;
+
+  TempDirGuard root_dir("xello_s11_dlc_root");
+  TempDirGuard extracted_disc_dir("xello_s11_extracted_disc");
+
+  XamTestHarness h;
+  XamConfig xam_cfg{};
+  xam_cfg.content_root = root_dir.path() / "content";
+  xam_cfg.profile_root = root_dir.path() / "profiles";
+  h.Init(xam_cfg, k_pirs_tid);
+  ContentManager& cm = GetXamState(h.ks).content_manager();
+
+  const std::string ep1_file = "D84A892AF34BBA3691A8025E455CCD4A1276585F58";
+  const std::string other_file = "162EB7AE7E3CAB11CD30B9D2F837C0A11492E15F58";
+  REQUIRE(ep1_file.size() == content_max_file_name_chars);
+
+  // Display name exceeding 64 UTF-16 code units (tests 0x520 probe window & 128-char preservation).
+  const std::string long_display_name =
+      "Episode Two Extended Compilation Pack With Very Long UTF16BE Display Title Beyond Sixty "
+      "Four";
+  REQUIRE(long_display_name.size() > 64U);
+
+  const std::filesystem::path ep1_path = extracted_disc_dir.path() / "Content" /
+                                         "0000000000000000" / "43430840" / "00000002" / ep1_file;
+  const std::filesystem::path other_path = extracted_disc_dir.path() / "Content" /
+                                           "0000000000000000" / "4D53085F" / "00000002" /
+                                           other_file;
+  WriteMinimalSyntheticStfs(ep1_path, xello::vfs::StfsMagic::kPirs, k_pirs_tid,
+                            content_type_marketplace_content, long_display_name, "ep_data.bin",
+                            "EXTRACTED_DISC_EP_DATA");
+  WriteMinimalSyntheticStfs(other_path, xello::vfs::StfsMagic::kPirs, k_other_tid,
+                            content_type_marketplace_content, "Other Title DLC", "other.bin",
+                            "OTHER_TITLE_PAYLOAD");
+
+  // Patch STFS license entry 0 at 0x22C (id = 0xFFFFFFFFFFFFFFFF, bits = 0x0000000F) and full
+  // >64-char UTF-16BE display name at 0x411.
+  {
+    std::fstream f(ep1_path, std::ios::binary | std::ios::in | std::ios::out);
+    REQUIRE(f.is_open());
+    std::array<std::uint8_t, 16> lic_entry{};
+    xello::base::StoreBigEndian<std::uint64_t>(lic_entry.data() + 0U, 0xFFFFFFFFFFFFFFFFULL);
+    xello::base::StoreBigEndian<std::uint32_t>(lic_entry.data() + 8U, 0x0000000FU);
+    xello::base::StoreBigEndian<std::uint32_t>(lic_entry.data() + 12U, 0U);
+    f.seekp(0x22C);
+    f.write(reinterpret_cast<const char*>(lic_entry.data()),
+            static_cast<std::streamsize>(lic_entry.size()));
+
+    std::array<xello::base::be<std::uint16_t>, content_max_display_name_chars> disp_u16{};
+    for (std::size_t i = 0U; i < long_display_name.size() && (i + 1U) < disp_u16.size(); ++i) {
+      disp_u16[i] = static_cast<std::uint16_t>(static_cast<unsigned char>(long_display_name[i]));
+    }
+    f.seekp(0x411);
+    f.write(reinterpret_cast<const char*>(disp_u16.data()),
+            static_cast<std::streamsize>(disp_u16.size() * sizeof(std::uint16_t)));
+  }
+
+  // 1. Mount extracted disc directory directly at `game:` (NO \Device\Cdrom0 or `disc:` symlink).
+  REQUIRE(h.vfs.MountDevice(std::make_unique<xello::vfs::HostPathDevice>(
+              R"(\Device\ExtractedGame0)", extracted_disc_dir.path(), /*read_only=*/true)) ==
+          xello::vfs::VfsStatus::kSuccess);
+  REQUIRE(h.vfs.RegisterSymbolicLink("game:", R"(\Device\ExtractedGame0)"));
+
+  CHECK(cm.ScanDiscEmbeddedContent() == 2U);
+  // Matches BOTH the STFS header TitleID (k_pirs_tid) AND directory TitleID (k_host_tid).
+  const std::vector<ContentPackageInfo> by_pirs = cm.GetDiscoveredDlcPackages(k_pirs_tid);
+  REQUIRE(by_pirs.size() == 1U);
+  CHECK(by_pirs[0].display_name == long_display_name);
+  CHECK(by_pirs[0].stfs_license_bits == 0x0000000FU);
+  CHECK(by_pirs[0].directory_title_id == k_host_tid);
+
+  const std::vector<ContentPackageInfo> by_host = cm.GetDiscoveredDlcPackages(k_host_tid);
+  REQUIRE(by_host.size() == 1U);
+  CHECK(by_host[0].file_name == ep1_file);
+
+  // 2. XamContentCreateInternal (0x0271) with a 308-byte GuestXContentData whose trailing stack
+  //    bytes at +0x134..+0x13F contain non-zero stack garbage MUST still mount active-title DLC.
+  const std::uint32_t root_va = h.scratch_base + 0x000U;
+  const std::uint32_t cdata_va = h.scratch_base + 0x040U;
+  const std::uint32_t disp_va = h.scratch_base + 0x200U;
+  const std::uint32_t lic_va = h.scratch_base + 0x204U;
+  (void)WriteGuestString(h.memory, root_va, "ep_garbage", 32U);
+  GuestXContentData cdata{};
+  cdata.device_id = storage_device_id_hdd;
+  cdata.content_type = content_type_marketplace_content;
+  std::memcpy(cdata.file_name, ep1_file.data(), content_max_file_name_chars);
+  h.memory.CopyToGuest(cdata_va, &cdata, sizeof(cdata));
+  // Write uninitialized stack garbage immediately after the 308-byte GuestXContentData!
+  h.memory.Write<std::uint32_t>(cdata_va + 0x134U, 0xDEADBEEFU);
+  h.memory.Write<std::uint64_t>(cdata_va + 0x138U, 0xCAFEBABE12345678ULL);
+
+  // Truncate on read-only STFS returns ERROR_ACCESS_DENIED.
+  {
+    auto tctx = h.MakeContext();
+    tctx.r[3] = root_va;
+    tctx.r[4] = cdata_va;
+    tctx.r[5] = content_flag_truncate_existing;
+    tctx.r[6] = disp_va;
+    tctx.r[7] = lic_va;
+    tctx.r[8] = 0U;
+    tctx.r[9] = 0ULL;
+    tctx.r[10] = 0U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x0271U, tctx) == x_error_access_denied);
+  }
+
+  // Open existing mounts zero-copy and reads inner file payload despite stack garbage at +0x134.
+  {
+    h.memory.Write<std::uint32_t>(disp_va, 0U);
+    h.memory.Write<std::uint32_t>(lic_va, 0U);
+    auto mctx = h.MakeContext();
+    mctx.r[3] = root_va;
+    mctx.r[4] = cdata_va;
+    mctx.r[5] = content_flag_open_existing;
+    mctx.r[6] = disp_va;
+    mctx.r[7] = lic_va;
+    mctx.r[8] = 0U;
+    mctx.r[9] = 0ULL;
+    mctx.r[10] = 0U;
+    REQUIRE(h.CallByOrdinal("xam.xex", 0x0271U, mctx) == x_error_success);
+    CHECK(h.memory.Read<std::uint32_t>(disp_va) == content_disposition_existing);
+    CHECK(h.memory.Read<std::uint32_t>(lic_va) == default_offline_license_mask);
+
+    std::vector<std::byte> payload;
+    REQUIRE(h.vfs.ReadFileAll(R"(ep_garbage:\ep_data.bin)", &payload) ==
+            xello::vfs::VfsStatus::kSuccess);
+    CHECK(std::string(reinterpret_cast<const char*>(payload.data()), payload.size()) ==
+          "EXTRACTED_DISC_EP_DATA");
+    REQUIRE(cm.CloseContent("ep_garbage") == x_error_success);
+  }
+
+  // 3. XamContentAggregateCreateEnumerator (0x0279) with target_title_id == 0xFFFFFFFF
+  //    (XCONTENT_CROSS_TITLE_ALL) enumerates DLC across BOTH TitleIDs.
+  {
+    const std::uint32_t handle_va = h.scratch_base + 0x240U;
+    const std::uint32_t items_va = h.scratch_base + 0x244U;
+    const std::uint32_t agg_buf_va = h.scratch_base + 0x280U;
+    auto ctx = h.MakeContext();
+    ctx.r[3] = 0xFFFFFFFFFFFFFFFFULL;
+    ctx.r[4] = storage_device_id_any;
+    ctx.r[5] = content_type_marketplace_content;
+    ctx.r[6] = 0xFFFFFFFFU;
+    ctx.r[7] = handle_va;
+    REQUIRE(h.CallByOrdinal("xam.xex", 0x0279U, ctx) == x_error_success);
+    const auto agg_h = h.memory.Read<std::uint32_t>(handle_va);
+    REQUIRE(agg_h != 0U);
+
+    std::uint32_t found_count = 0U;
+    for (int i = 0; i < 4; ++i) {
+      ctx = h.MakeContext();
+      ctx.r[3] = agg_h;
+      ctx.r[4] = 0U;
+      ctx.r[5] = agg_buf_va;
+      ctx.r[6] = static_cast<std::uint32_t>(sizeof(GuestXContentAggregateData));
+      ctx.r[7] = items_va;
+      ctx.r[8] = 0U;
+      const std::uint64_t rc = h.CallByOrdinal("xam.xex", 0x0250U, ctx);
+      if (rc == x_error_no_more_files) {
+        break;
+      }
+      REQUIRE(rc == x_error_success);
+      ++found_count;
+    }
+    CHECK(found_count == 2U);
+    REQUIRE(h.ks.object_table().RemoveHandle(agg_h) == x_status_success);
+  }
+
+  // 4. XamContentCreateEnumerator (0x025C) & XamContentCreateDeviceEnumerator (0x025D) expose
+  //    valid private headers via XamGetPrivateEnumStructureFromHandle (0x024F) with 0 handle leaks.
+  {
+    const std::uint32_t buf_sz_va = h.scratch_base + 0x500U;
+    const std::uint32_t handle_va = h.scratch_base + 0x504U;
+    const std::uint32_t priv_va_out = h.scratch_base + 0x508U;
+
+    auto ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = storage_device_id_any;
+    ctx.r[5] = content_type_marketplace_content;
+    ctx.r[6] = 0U;
+    ctx.r[7] = 4U;
+    ctx.r[8] = buf_sz_va;
+    ctx.r[9] = handle_va;
+    REQUIRE(h.CallByOrdinal("xam.xex", 0x025CU, ctx) == x_error_success);
+    const auto content_h = h.memory.Read<std::uint32_t>(handle_va);
+    REQUIRE(content_h != 0U);
+
+    ctx = h.MakeContext();
+    ctx.r[3] = content_h;
+    ctx.r[4] = priv_va_out;
+    REQUIRE(h.CallByOrdinal("xam.xex", 0x024FU, ctx) == x_error_success);
+    const auto priv_ptr = h.memory.Read<std::uint32_t>(priv_va_out);
+    REQUIRE(priv_ptr != 0U);
+    CHECK(h.memory.Read<std::uint32_t>(priv_ptr + 0x00U) == 0x000000FEU);
+    CHECK(h.memory.Read<std::uint32_t>(priv_ptr + 0x04U) == 0x00020005U);
+    CHECK(h.memory.Read<std::uint32_t>(priv_ptr + 0x18U) == content_h);
+    if (ObjectRef<XObject> obj = h.ks.object_table().LookupByGuestPtr(priv_ptr); obj) {
+      CHECK(obj->ReleasePointerReference());
+      obj.Reset();
+    }
+    REQUIRE(h.ks.object_table().RemoveHandle(content_h) == x_status_success);
+
+    ctx = h.MakeContext();
+    ctx.r[3] = content_type_saved_game;
+    ctx.r[4] = 0U;
+    ctx.r[5] = 2U;
+    ctx.r[6] = buf_sz_va;
+    ctx.r[7] = handle_va;
+    REQUIRE(h.CallByOrdinal("xam.xex", 0x025DU, ctx) == x_error_success);
+    const auto dev_h = h.memory.Read<std::uint32_t>(handle_va);
+    REQUIRE(dev_h != 0U);
+
+    ctx = h.MakeContext();
+    ctx.r[3] = dev_h;
+    ctx.r[4] = priv_va_out;
+    REQUIRE(h.CallByOrdinal("xam.xex", 0x024FU, ctx) == x_error_success);
+    const auto dev_priv_ptr = h.memory.Read<std::uint32_t>(priv_va_out);
+    REQUIRE(dev_priv_ptr != 0U);
+    CHECK(h.memory.Read<std::uint32_t>(dev_priv_ptr + 0x04U) == 0x0002000BU);
+    CHECK(h.memory.Read<std::uint32_t>(dev_priv_ptr + 0x18U) == dev_h);
+    if (ObjectRef<XObject> obj = h.ks.object_table().LookupByGuestPtr(dev_priv_ptr); obj) {
+      CHECK(obj->ReleasePointerReference());
+      obj.Reset();
+    }
+    REQUIRE(h.ks.object_table().RemoveHandle(dev_h) == x_status_success);
+  }
+
+  CHECK(h.ks.hle_dispatcher().UniqueUnimplementedCount() == 0U);
+  CHECK(h.ks.object_table().ActiveHandleCount() == 0U);
+}
+
+TEST_CASE("Sprint 11 Track 1: Clean-room XamAvatar* subsystem lifecycle (0x05DC..0x05F7)",
+          "[kernel][xam][avatar]") {
+  XamTestHarness h;
+  h.Init({}, 0x584109C0U);
+
+  const std::uint32_t manifest_va = h.scratch_base + 0x000U;
+  const std::uint32_t manifest2_va = h.scratch_base + 0x400U;
+  const std::uint32_t random_va = h.scratch_base + 0x800U;   // 3 * 0x3E8 = 0xBB8 bytes
+  const std::uint32_t assets_va = h.scratch_base + 0x1800U;  // 0x1000 bytes
+  const std::uint32_t xuids_va = h.scratch_base + 0x2900U;
+  const std::uint32_t out_u32_va = h.scratch_base + 0x2940U;
+  const std::uint32_t ov_va = h.scratch_base + 0x2960U;
+
+  // 1. Initialize & verify per-KernelState avatar flag.
+  {
+    auto ctx = h.MakeContext();
+    ctx.r[3] = 1U;  // coordinate system
+    ctx.r[4] = 0U;  // flags
+    CHECK(h.CallByOrdinal("xam.xex", 0x05DCU, ctx) == x_error_success);
+    CHECK(GetXamState(h.ks).IsAvatarInitialized());
+  }
+
+  // 2. XamAvatarGetManifestLocalUser (0x05DE) — signed-in slot 0 succeeds; signed-out slot 2 fails.
+  {
+    h.memory.ZeroGuest(manifest_va, XamState::avatar_metadata_bytes);
+    auto ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = manifest_va;
+    ctx.r[5] = 0U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x05DEU, ctx) == x_error_success);
+    CHECK(h.memory.Read<std::uint32_t>(manifest_va + 0x00U) == 1U);  // male body type
+    CHECK(h.memory.Read<std::uint32_t>(manifest_va + 0x04U) == 1U);  // metadata version
+
+    ctx = h.MakeContext();
+    ctx.r[3] = 2U;  // unsigned-in slot
+    ctx.r[4] = manifest_va;
+    ctx.r[5] = 0U;
+    CHECK(static_cast<std::uint32_t>(h.CallByOrdinal("xam.xex", 0x05DEU, ctx)) == 0x80070525U);
+  }
+
+  // 3. XamAvatarSetManifest (0x05E4) persists custom manifest and round-trips via LocalUser & XUID.
+  {
+    h.memory.ZeroGuest(manifest_va, XamState::avatar_metadata_bytes);
+    h.memory.Write<std::uint32_t>(manifest_va + 0x00U, 2U);
+    h.memory.Write<std::uint32_t>(manifest_va + 0x04U, 7U);
+    h.memory.Write<std::uint32_t>(manifest_va + 0x20U, 0xCAFE1234U);
+
+    h.memory.ZeroGuest(ov_va, sizeof(GuestXamOverlapped));
+    auto ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = manifest_va;
+    ctx.r[5] = ov_va;
+    CHECK(h.CallByOrdinal("xam.xex", 0x05E4U, ctx) == x_error_io_pending);
+
+    auto res_ctx = h.MakeContext();
+    res_ctx.r[3] = ov_va;
+    res_ctx.r[4] = out_u32_va;
+    res_ctx.r[5] = 0U;
+    CHECK(h.CallByName("xam.xex", "XamGetOverlappedResult", res_ctx) == x_error_success);
+    CHECK(h.memory.Read<std::uint32_t>(out_u32_va) == XamState::avatar_metadata_bytes);
+
+    h.memory.ZeroGuest(manifest2_va, XamState::avatar_metadata_bytes);
+    ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = manifest2_va;
+    ctx.r[5] = 0U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x05DEU, ctx) == x_error_success);
+    CHECK(h.memory.Read<std::uint32_t>(manifest2_va + 0x20U) == 0xCAFE1234U);
+
+    // XamAvatarGetManifestsByXuid (0x05DF) matches signed-in profile 0 custom manifest.
+    const auto prof0 = GetXamState(h.ks).profile_manager().GetProfile(0U);
+    REQUIRE(prof0.has_value());
+    h.memory.Write<std::uint64_t>(xuids_va, prof0.value_or(UserProfile{}).xuid);
+    h.memory.ZeroGuest(manifest2_va, XamState::avatar_metadata_bytes);
+    ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = 1U;
+    ctx.r[5] = xuids_va;
+    ctx.r[6] = manifest2_va;
+    ctx.r[7] = 0U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x05DFU, ctx) == x_error_success);
+    CHECK(h.memory.Read<std::uint32_t>(manifest2_va + 0x20U) == 0xCAFE1234U);
+  }
+
+  // 4. XamAvatarGetMetadataRandom (0x05EB) generates distinct female-masked metadata blocks.
+  {
+    h.memory.ZeroGuest(ov_va, sizeof(GuestXamOverlapped));
+    auto ctx = h.MakeContext();
+    ctx.r[3] = 2U;  // female mask
+    ctx.r[4] = 2U;  // count
+    ctx.r[5] = random_va;
+    ctx.r[6] = ov_va;
+    CHECK(h.CallByOrdinal("xam.xex", 0x05EBU, ctx) == x_error_io_pending);
+    auto res_ctx = h.MakeContext();
+    res_ctx.r[3] = ov_va;
+    res_ctx.r[4] = out_u32_va;
+    res_ctx.r[5] = 0U;
+    CHECK(h.CallByName("xam.xex", "XamGetOverlappedResult", res_ctx) == x_error_success);
+    CHECK(h.memory.Read<std::uint32_t>(out_u32_va) == 2U * XamState::avatar_metadata_bytes);
+    CHECK(h.memory.Read<std::uint32_t>(random_va + 0x00U) == 2U);
+    CHECK(h.memory.Read<std::uint32_t>(random_va + XamState::avatar_metadata_bytes) == 2U);
+    CHECK(h.memory.Read<std::uint64_t>(random_va + 0x08U) !=
+          h.memory.Read<std::uint64_t>(random_va + XamState::avatar_metadata_bytes + 0x08U));
+  }
+
+  // 5. XamAvatarGetAssetsResultSize (0x05E0, 2-arg & 3-arg) + XamAvatarGetAssets (0x05E1) +
+  //    XamAvatarGenerateMipMaps (0x05E2) + XamAvatarSetCustomAsset (0x05E3).
+  {
+    h.memory.Write<std::uint32_t>(out_u32_va, 0U);
+    auto ctx = h.MakeContext();
+    ctx.r[3] = 0xFFFFFFFFU;
+    ctx.r[4] = out_u32_va;
+    CHECK(h.CallByOrdinal("xam.xex", 0x05E0U, ctx) == x_error_success);
+    const auto req_sz = h.memory.Read<std::uint32_t>(out_u32_va);
+    CHECK(req_sz == 0x1000U);
+
+    // 3-arg variant `(metadata_ptr, component_mask, out_size_ptr)`.
+    h.memory.Write<std::uint32_t>(out_u32_va, 0U);
+    ctx = h.MakeContext();
+    ctx.r[3] = manifest_va;
+    ctx.r[4] = 0x000000FFU;  // non-mapped integer mask
+    ctx.r[5] = out_u32_va;
+    CHECK(h.CallByOrdinal("xam.xex", 0x05E0U, ctx) == x_error_success);
+    CHECK(h.memory.Read<std::uint32_t>(out_u32_va) == 0x1000U);
+
+    ctx = h.MakeContext();
+    ctx.r[3] = manifest_va;
+    ctx.r[4] = 0xFFFFFFFFU;
+    ctx.r[5] = 0U;
+    ctx.r[6] = req_sz;
+    ctx.r[7] = assets_va;
+    ctx.r[8] = 0U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x05E1U, ctx) == x_error_success);
+    CHECK(h.memory.Read<std::uint32_t>(assets_va + 0x00U) == req_sz);
+    CHECK(h.memory.Read<std::uint32_t>(assets_va + 0x08U) == 0U);
+
+    ctx = h.MakeContext();
+    ctx.r[3] = assets_va;
+    ctx.r[4] = assets_va + 0x100U;
+    ctx.r[5] = 0U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x05E2U, ctx) == x_error_success);
+
+    ctx = h.MakeContext();
+    ctx.r[3] = 1U;
+    ctx.r[4] = 64U;
+    ctx.r[5] = assets_va;
+    CHECK(h.CallByOrdinal("xam.xex", 0x05E3U, ctx) == x_error_success);
+  }
+
+  // 6. XamAvatarBeginEnumAssets / EnumAssets / EndEnumAssets + LoadAnimation + SignedOut +
+  //    InstalledAssetPackageDescription + Shutdown (zero handle leaks).
+  {
+    h.memory.Write<std::uint32_t>(out_u32_va, 0U);
+    auto ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = out_u32_va;
+    REQUIRE(h.CallByOrdinal("xam.xex", 0x05E8U, ctx) == x_error_success);
+    const auto enum_h = h.memory.Read<std::uint32_t>(out_u32_va);
+    REQUIRE(enum_h != 0U);
+
+    const std::uint32_t count_va = h.scratch_base + 0x2944U;
+    h.memory.Write<std::uint32_t>(count_va, 99U);
+    ctx = h.MakeContext();
+    ctx.r[3] = enum_h;
+    ctx.r[4] = assets_va;
+    ctx.r[5] = 0x200U;
+    ctx.r[6] = count_va;
+    ctx.r[7] = 0U;
+    CHECK(static_cast<std::uint32_t>(h.CallByOrdinal("xam.xex", 0x05EAU, ctx)) == 0x80070012U);
+    CHECK(h.memory.Read<std::uint32_t>(count_va) == 0U);
+
+    ctx = h.MakeContext();
+    ctx.r[3] = enum_h;
+    CHECK(h.CallByOrdinal("xam.xex", 0x05E9U, ctx) == x_error_success);
+
+    ctx = h.MakeContext();
+    ctx.r[3] = 1U;
+    ctx.r[4] = 0U;
+    ctx.r[5] = out_u32_va;
+    ctx.r[6] = 0U;
+    CHECK(static_cast<std::uint32_t>(h.CallByOrdinal("xam.xex", 0x05E7U, ctx)) == 0x80070002U);
+
+    h.memory.Write<std::uint32_t>(out_u32_va, 42U);
+    ctx = h.MakeContext();
+    ctx.r[3] = out_u32_va;
+    CHECK(h.CallByOrdinal("xam.xex", 0x05EEU, ctx) == x_error_success);
+    CHECK(h.memory.Read<std::uint32_t>(out_u32_va) == 0U);
+
+    ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = manifest_va;
+    CHECK(static_cast<std::uint32_t>(h.CallByOrdinal("xam.xex", 0x05EFU, ctx)) == 0x80070057U);
+
+    h.memory.Write<std::uint32_t>(out_u32_va, 128U);
+    ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = assets_va;
+    ctx.r[5] = out_u32_va;
+    CHECK(static_cast<std::uint32_t>(h.CallByOrdinal("xam.xex", 0x05F7U, ctx)) == 0x80070002U);
+    CHECK(h.memory.Read<std::uint32_t>(out_u32_va) == 0U);
+
+    ctx = h.MakeContext();
+    CHECK(h.CallByOrdinal("xam.xex", 0x05DDU, ctx) == x_error_success);
+    CHECK(!GetXamState(h.ks).IsAvatarInitialized());
+  }
+
+  CHECK(h.ks.hle_dispatcher().UniqueUnimplementedCount() == 0U);
+  CHECK(h.ks.object_table().ActiveHandleCount() == 0U);
+}
+
+TEST_CASE(
+    "Sprint 11 Track 1: Long-tail XAM social/marketplace UI dialogs, gamerpic tiles, "
+    "friends enumerator, and XamMediaVerificationCreate",
+    "[kernel][xam][ui][user]") {
+  XamTestHarness h;
+  h.Init({}, 0x5841144CU);
+  XamState& xam = GetXamState(h.ks);
+
+  std::vector<UiDialogRequest> captured_dialogs;
+  xam.SetUiCallback([&captured_dialogs](const UiDialogRequest& req) -> UiDialogResponse {
+    captured_dialogs.push_back(req);
+    UiDialogResponse resp{};
+    resp.result_code = x_error_success;
+    return resp;
+  });
+
+  // Create notification listener to verify authentic XN_SYS_UI(1 -> 0) pacing.
+  auto lctx = h.MakeContext();
+  lctx.r[3] = x_notify_area_system;
+  const auto listener_h =
+      static_cast<std::uint32_t>(h.CallByName("xam.xex", "XamNotifyCreateListener", lctx));
+  REQUIRE(listener_h != 0U);
+
+  const std::uint32_t nid_va = h.scratch_base + 0x000U;
+  const std::uint32_t nparam_va = h.scratch_base + 0x004U;
+  const auto pop_notify = [&]() -> std::pair<bool, std::pair<std::uint32_t, std::uint32_t>> {
+    auto nctx = h.MakeContext();
+    nctx.r[3] = listener_h;
+    nctx.r[4] = 0U;
+    nctx.r[5] = nid_va;
+    nctx.r[6] = nparam_va;
+    const bool ok = h.CallByName("xam.xex", "XNotifyGetNext", nctx) == 1ULL;
+    return {ok, {h.memory.Read<std::uint32_t>(nid_va), h.memory.Read<std::uint32_t>(nparam_va)}};
+  };
+  while (pop_notify().first) {
+  }
+
+  // 1. Synchronous social / marketplace UI catalog calls.
+  const std::uint32_t recip_va = h.scratch_base + 0x040U;
+  const std::uint32_t text_va = h.scratch_base + 0x060U;
+  const std::uint32_t offers_va = h.scratch_base + 0x100U;
+  const std::uint32_t out_res_va = h.scratch_base + 0x120U;
+  const std::uint32_t ov_va = h.scratch_base + 0x140U;
+  h.memory.Write<std::uint64_t>(recip_va, 0x0009000011223344ULL);
+  h.WriteUtf16Guest(text_va, "Join Co-op!");
+  h.memory.Write<std::uint64_t>(offers_va, 0x5841144C00000002ULL);
+
+  {
+    auto ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x02BFU, ctx) == x_error_success);  // XamShowFriendsUI
+
+    ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x02C0U, ctx) == x_error_success);  // XamShowMessagesUI
+
+    ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x02C4U, ctx) == x_error_success);  // XamShowGamerCardUI
+
+    ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = 0x0009000011223344ULL;
+    CHECK(h.CallByOrdinal("xam.xex", 0x02C6U, ctx) == x_error_success);  // XamShowPlayerReviewUI
+
+    ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = 2U;  // entry_point
+    ctx.r[5] = 0x5841144C00000002ULL;
+    ctx.r[6] = 0x00000002U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x02C7U, ctx) == x_error_success);  // XamShowMarketplaceUI
+
+    ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x02C8U, ctx) == x_error_success);  // XamShowPlayersUI
+
+    ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = 1U;
+    ctx.r[5] = recip_va;
+    ctx.r[6] = text_va;
+    CHECK(h.CallByOrdinal("xam.xex", 0x02CCU, ctx) == x_error_success);  // XamShowMessageComposeUI
+
+    ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = 0x0009000055667788ULL;
+    CHECK(h.CallByOrdinal("xam.xex", 0x02CEU, ctx) == x_error_success);  // XamShowFriendRequestUI
+
+    ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x02D6U, ctx) == x_error_success);  // ForcedNameChangeUI
+
+    ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = 1U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x02D7U, ctx) == x_error_success);  // XamShowLiveUpsellUI
+
+    ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = 3U;
+    ctx.r[5] = 0x5841144C00000003ULL;
+    ctx.r[6] = 0U;
+    ctx.r[7] = 1U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x02E8U, ctx) == x_error_success);  // XamShowMarketplaceUIEx
+  }
+
+  REQUIRE(captured_dialogs.size() == 11U);
+  CHECK(captured_dialogs[0].kind == UiDialogKind::kFriends);
+  CHECK(captured_dialogs[1].kind == UiDialogKind::kMessages);
+  CHECK(captured_dialogs[2].kind == UiDialogKind::kGamerCard);
+  CHECK(captured_dialogs[3].kind == UiDialogKind::kPlayerReview);
+  CHECK(captured_dialogs[4].kind == UiDialogKind::kMarketplace);
+  CHECK(captured_dialogs[4].offer_id == 0x5841144C00000002ULL);
+  CHECK(captured_dialogs[5].kind == UiDialogKind::kPlayers);
+  CHECK(captured_dialogs[6].kind == UiDialogKind::kMessageCompose);
+  CHECK(captured_dialogs[6].target_xuid == 0x0009000011223344ULL);
+  CHECK(captured_dialogs[6].text == "Join Co-op!");
+  CHECK(captured_dialogs[7].kind == UiDialogKind::kFriendRequest);
+  CHECK(captured_dialogs[7].target_xuid == 0x0009000055667788ULL);
+
+  // Drain sync notifications, then verify async XamShowMarketplaceDownloadItemsUI (0x02E7) with
+  // deferred XN_SYS_UI(1 -> 0) + XOVERLAPPED completion!
+  while (pop_notify().first) {
+  }
+  xam.set_force_async_ui_completion(true);
+  h.memory.Write<std::uint32_t>(out_res_va, 0xFFFFFFFFU);
+  h.memory.ZeroGuest(ov_va, sizeof(GuestXamOverlapped));
+  {
+    auto ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = 1U;
+    ctx.r[5] = offers_va;
+    ctx.r[6] = 1U;
+    ctx.r[7] = out_res_va;
+    ctx.r[8] = ov_va;
+    CHECK(h.CallByOrdinal("xam.xex", 0x02E7U, ctx) == x_error_io_pending);
+
+    const auto n1 = pop_notify();
+    REQUIRE(n1.first);
+    CHECK(n1.second.first == x_notify_sys_ui);
+    CHECK(n1.second.second == 1U);
+
+    const std::uint32_t len_va = h.scratch_base + 0x160U;
+    auto wctx = h.MakeContext();
+    wctx.r[3] = ov_va;
+    wctx.r[4] = len_va;
+    wctx.r[5] = 1U;  // wait
+    CHECK(h.CallByName("xam.xex", "XamGetOverlappedResult", wctx) == x_error_success);
+    CHECK(h.memory.Read<std::uint32_t>(out_res_va) == x_error_success);
+
+    const auto n2 = pop_notify();
+    REQUIRE(n2.first);
+    CHECK(n2.second.first == x_notify_sys_ui);
+    CHECK(n2.second.second == 0U);
+  }
+  xam.set_force_async_ui_completion(false);
+  REQUIRE(h.ks.object_table().RemoveHandle(listener_h) == x_status_success);
+
+  // 2. XamMediaVerificationCreate (0x09BB / 2491).
+  {
+    auto ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x09BBU, ctx) == x_error_success);
+  }
+
+  // 3. XamReadTile (0x02EF), XamReadTileToTexture (0x02F5), and XamParseGamerTileKey (0x030A).
+  {
+    const std::uint32_t tile_sz_va = h.scratch_base + 0x200U;
+    const std::uint32_t tile_buf_va = h.scratch_base + 0x240U;
+    const std::uint32_t tex_buf_va = h.scratch_base + 0x400U;
+
+    // Size probe -> 67 bytes; insufficient buffer -> ERROR_INSUFFICIENT_BUFFER; full read -> PNG.
+    h.memory.Write<std::uint32_t>(tile_sz_va, 0U);
+    auto ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = 0x5841144CU;
+    ctx.r[5] = 1ULL;
+    ctx.r[6] = 0U;
+    ctx.r[7] = 0U;
+    ctx.r[8] = tile_sz_va;
+    ctx.r[9] = 0U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x02EFU, ctx) == x_error_success);
+    const auto png_sz = h.memory.Read<std::uint32_t>(tile_sz_va);
+    REQUIRE(png_sz == 67U);
+
+    h.memory.Write<std::uint32_t>(tile_sz_va, 16U);
+    ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = 0x5841144CU;
+    ctx.r[5] = 1ULL;
+    ctx.r[6] = 0U;
+    ctx.r[7] = tile_buf_va;
+    ctx.r[8] = tile_sz_va;
+    ctx.r[9] = 0U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x02EFU, ctx) == x_error_insufficient_buffer);
+
+    h.memory.Write<std::uint32_t>(tile_sz_va, png_sz);
+    ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = 0x5841144CU;
+    ctx.r[5] = 1ULL;
+    ctx.r[6] = 0U;
+    ctx.r[7] = tile_buf_va;
+    ctx.r[8] = tile_sz_va;
+    ctx.r[9] = 0U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x02EFU, ctx) == x_error_success);
+    CHECK(h.memory.Read<std::uint32_t>(tile_buf_va) == 0x89504E47U);  // PNG magic
+
+    // XamReadTileToTexture (0x02F5): 8x8 ARGB8888 (pitch=32, height=8, 256 bytes) overlapped.
+    h.memory.ZeroGuest(tex_buf_va, 256U);
+    h.memory.ZeroGuest(ov_va, sizeof(GuestXamOverlapped));
+    ctx = h.MakeContext();
+    ctx.r[3] = 1U;
+    ctx.r[4] = 0x5841144CU;
+    ctx.r[5] = 0x0000000100000002ULL;
+    ctx.r[6] = 0U;
+    ctx.r[7] = tex_buf_va;
+    ctx.r[8] = 32U;
+    ctx.r[9] = 8U;
+    ctx.r[10] = ov_va;
+    CHECK(h.CallByOrdinal("xam.xex", 0x02F5U, ctx) == x_error_io_pending);
+    auto rctx = h.MakeContext();
+    rctx.r[3] = ov_va;
+    rctx.r[4] = tile_sz_va;
+    rctx.r[5] = 0U;
+    CHECK(h.CallByName("xam.xex", "XamGetOverlappedResult", rctx) == x_error_success);
+    CHECK(h.memory.Read<std::uint32_t>(tile_sz_va) == 256U);
+    CHECK((h.memory.Read<std::uint32_t>(tex_buf_va) >> 24U) == 0xFFU);  // opaque alpha
+
+    // XamParseGamerTileKey (0x030A): 16-hex ASCII & 24-hex UTF-16BE.
+    const std::uint32_t key_va = h.scratch_base + 0x600U;
+    const std::uint32_t out1_va = h.scratch_base + 0x680U;
+    const std::uint32_t out2_va = h.scratch_base + 0x684U;
+    const std::uint32_t out3_va = h.scratch_base + 0x688U;
+    (void)WriteGuestString(h.memory, key_va, "5841144C00020010", 32U);
+    ctx = h.MakeContext();
+    ctx.r[3] = key_va;
+    ctx.r[4] = out1_va;
+    ctx.r[5] = out2_va;
+    ctx.r[6] = out3_va;
+    CHECK(h.CallByOrdinal("xam.xex", 0x030AU, ctx) == x_error_success);
+    CHECK(h.memory.Read<std::uint32_t>(out1_va) == 0x5841144CU);
+    CHECK(h.memory.Read<std::uint32_t>(out2_va) == 0x0002U);
+    CHECK(h.memory.Read<std::uint32_t>(out3_va) == 0x0010U);
+
+    h.WriteUtf16Guest(key_va, "4D53085F1122334455667788");
+    ctx = h.MakeContext();
+    ctx.r[3] = key_va;
+    ctx.r[4] = out1_va;
+    ctx.r[5] = out2_va;
+    ctx.r[6] = out3_va;
+    CHECK(h.CallByOrdinal("xam.xex", 0x030AU, ctx) == x_error_success);
+    CHECK(h.memory.Read<std::uint32_t>(out1_va) == 0x4D53085FU);
+    CHECK(h.memory.Read<std::uint32_t>(out2_va) == 0x11223344U);
+    CHECK(h.memory.Read<std::uint32_t>(out3_va) == 0x55667788U);
+  }
+
+  // 4. Friends enumerator via retail XDK path (XamCreateEnumeratorHandle app=0xF9 + XamEnumerate +
+  //    XamGetPrivateEnumStructureFromHandle + XMsgInProcessCall) + Achievement/Stats/TitlesPlayed
+  //    enumerators all close with ActiveHandleCount() == 0.
+  {
+    const std::uint32_t h_va = h.scratch_base + 0x700U;
+    const std::uint32_t priv_out_va = h.scratch_base + 0x704U;
+    const std::uint32_t items_va = h.scratch_base + 0x708U;
+    const std::uint32_t buf_va = h.scratch_base + 0x740U;
+
+    auto ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = 0x000000F9U;  // XLiveBase
+    ctx.r[5] = 0x00050002U;  // friends enumerate
+    ctx.r[6] = 0x00050003U;  // friends close
+    ctx.r[7] = 0x20U;
+    ctx.r[8] = 16U;
+    ctx.r[9] = 0U;
+    ctx.r[10] = h_va;
+    REQUIRE(h.CallByOrdinal("xam.xex", 0x024EU, ctx) == x_error_success);
+    const auto fr_h = h.memory.Read<std::uint32_t>(h_va);
+    REQUIRE(fr_h != 0U);
+
+    ctx = h.MakeContext();
+    ctx.r[3] = fr_h;
+    ctx.r[4] = 0U;
+    ctx.r[5] = buf_va;
+    ctx.r[6] = 0x100U;
+    ctx.r[7] = items_va;
+    ctx.r[8] = 0U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x0250U, ctx) == x_error_no_more_files);
+    CHECK(h.memory.Read<std::uint32_t>(items_va) == 0U);
+
+    ctx = h.MakeContext();
+    ctx.r[3] = 0x000000F9U;
+    ctx.r[4] = 0x00050002U;
+    ctx.r[5] = 0U;
+    ctx.r[6] = 0U;
+    CHECK(static_cast<std::uint32_t>(h.CallByOrdinal("xam.xex", 0x01F4U, ctx)) == 0x80070012U);
+
+    ctx = h.MakeContext();
+    ctx.r[3] = 0x000000F9U;
+    ctx.r[4] = 0x00050003U;
+    ctx.r[5] = 0U;
+    ctx.r[6] = 0U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x01F4U, ctx) == x_error_success);
+
+    ctx = h.MakeContext();
+    ctx.r[3] = fr_h;
+    ctx.r[4] = priv_out_va;
+    REQUIRE(h.CallByOrdinal("xam.xex", 0x024FU, ctx) == x_error_success);
+    const auto fr_priv = h.memory.Read<std::uint32_t>(priv_out_va);
+    CHECK(h.memory.Read<std::uint32_t>(fr_priv + 0x18U) == fr_h);
+    if (ObjectRef<XObject> obj = h.ks.object_table().LookupByGuestPtr(fr_priv); obj) {
+      CHECK(obj->ReleasePointerReference());
+      obj.Reset();
+    }
+    REQUIRE(h.ks.object_table().RemoveHandle(fr_h) == x_status_success);
   }
 
   CHECK(h.ks.hle_dispatcher().UniqueUnimplementedCount() == 0U);

@@ -1156,10 +1156,28 @@ kernel void tess_memexport_kernel(constant TessPatchParams& params [[buffer(0)]]
     return;
   }
 
-  const float raw_u =
+  float raw_u =
       (params.tess_mode == kTessModeAdaptive) ? params.inside_factor_u : params.uniform_tess_level;
-  const float raw_v =
+  float raw_v =
       (params.tess_mode == kTessModeAdaptive) ? params.inside_factor_v : params.uniform_tess_level;
+  if (params.tess_mode == kTessModeAdaptive) {
+    if ((params.flags & kTessFlagAdaptiveGuestFactors) != 0u) {
+      const uint fbase = params.adaptive_factors_base_bytes + patch_id * 24u;
+      if (params.patch_topology == kTessTopoLine) {
+        raw_u = as_type<float>(
+            read_guest_u32_rw(guest_ram, fbase + 0u, params.adaptive_factors_endian));
+        raw_v = raw_u;
+      } else {
+        raw_u = as_type<float>(
+            read_guest_u32_rw(guest_ram, fbase + 16u, params.adaptive_factors_endian));
+        raw_v = as_type<float>(
+            read_guest_u32_rw(guest_ram, fbase + 20u, params.adaptive_factors_endian));
+      }
+    } else if (params.patch_topology == kTessTopoLine) {
+      raw_u = params.edge_factors.x;
+      raw_v = raw_u;
+    }
+  }
   const float cu = clamp_tess_factor(raw_u, params.min_tess_level, params.max_tess_level);
   const float cv = clamp_tess_factor(raw_v, params.min_tess_level, params.max_tess_level);
   const uint nu = factor_to_segments(cu, params.tess_mode);

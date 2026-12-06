@@ -14,10 +14,13 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <mach/mach.h>
+#include <malloc/malloc.h>
 #include <memory>
 #include <numbers>
 #include <thread>
@@ -33,6 +36,22 @@ using xello::apu::XmaPacketHeader;
 using xello::memory::Memory;
 using xello::memory::MemoryConfig;
 using xello::memory::PageAccess;
+
+std::uint64_t CurrentLiveHeapBytes() noexcept {
+#if defined(__has_feature) && __has_feature(address_sanitizer)
+  task_vm_info_data_t vm_info{};
+  mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+  if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm_info), &count) !=
+      KERN_SUCCESS) {
+    return 0U;
+  }
+  return vm_info.phys_footprint;
+#else
+  malloc_statistics_t stats{};
+  malloc_zone_statistics(nullptr, &stats);
+  return static_cast<std::uint64_t>(stats.size_in_use);
+#endif
+}
 
 // MSB-first bit writer for constructing exact, authentic XMA2 packets and frames.
 class BitWriter {
@@ -565,20 +584,23 @@ TEST_CASE("XmaDecoder schedules all 320 contexts via 0x7FEA0000 MMIO and AudioWo
   // Verify WorkerThreadMain stays outside synthetic AudioWorkInterval ([KRN-NEW-06]).
   CHECK_FALSE(decoder.IsWorkIntervalActive());
 
-  // Configure context table base pointer via guest MMIO write to 0x7FEA1940.
+  // Configure context table base pointer via retail LE MMIO 0x7FEA1800 (`ContextArrayAddress`).
+  const std::uint32_t ctx_table_phys = Memory::PhysicalMirrorToPhysical(ctx_table_ptr);
   mem.Write<std::uint32_t>(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_context_array_ptr,
-                           ctx_table_ptr);
-  CHECK(mem.Read<std::uint32_t>(xello::apu::xma_mmio_base_addr +
-                                xello::apu::xma_mmio_context_array_ptr) == ctx_table_ptr);
+                           std::byteswap(ctx_table_phys));
+  CHECK(std::byteswap(mem.Read<std::uint32_t>(xello::apu::xma_mmio_base_addr +
+                                              xello::apu::xma_mmio_context_array_ptr)) ==
+        ctx_table_phys);
 
-  // Enable and kick ALL 320 contexts concurrently through the 10-word 320-bit MMIO mask bank!
+  // Enable and kick ALL 320 contexts concurrently through the 10-word 320-bit LE MMIO mask bank!
   for (std::uint32_t w = 0U; w < xello::apu::xma_mmio_mask_word_count; ++w) {
     mem.Write<std::uint32_t>(
         xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_enable_mask_base + (w * 4U),
         0xFFFFFFFFU);
   }
-  CHECK(mem.Read<std::uint32_t>(xello::apu::xma_mmio_base_addr +
-                                xello::apu::xma_mmio_status_mask_base) == 0xFFFFFFFFU);
+  CHECK(std::byteswap(mem.Read<std::uint32_t>(xello::apu::xma_mmio_base_addr +
+                                              xello::apu::xma_mmio_status_mask_base)) ==
+        0xFFFFFFFFU);
 
   // Wait for dedicated AudioWorkInterval worker thread to decode all 320 contexts!
   REQUIRE(WaitUntil(
@@ -595,12 +617,14 @@ TEST_CASE("XmaDecoder schedules all 320 contexts via 0x7FEA0000 MMIO and AudioWo
   CHECK(stats.muted_contexts == 0U);
   CHECK_FALSE(stats.work_interval_active);
 
-  // Exercise single-context MMIO kick/disable/clear + bitmask disable/clear banks.
-  mem.Write<std::uint32_t>(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_kick_context, 0U);
-  mem.Write<std::uint32_t>(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_disable_context,
-                           0U);
+  // Exercise single-bit retail LE MMIO kick (0x1940), lock/disable (0x1A40), and clear (0x1A80).
+  mem.Write<std::uint32_t>(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_kick_mask_base,
+                           std::byteswap(1U << 0U));
+  mem.Write<std::uint32_t>(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_lock_mask_base,
+                           std::byteswap(1U << 0U));
   CHECK_FALSE(decoder.context(0U)->is_enabled());
-  mem.Write<std::uint32_t>(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_clear_context, 0U);
+  mem.Write<std::uint32_t>(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_clear_mask_base,
+                           std::byteswap(1U << 0U));
 
   for (std::uint32_t w = 0U; w < xello::apu::xma_mmio_mask_word_count; ++w) {
     mem.Write<std::uint32_t>(
@@ -852,14 +876,15 @@ TEST_CASE("XmaDecoder handles buffer-0->1 straddling, packet skip, streaming FIF
   CHECK(decoder.HandleMmioRead32(0x1000U) == 0U);
   CHECK(decoder.HandleMmioRead32(xello::apu::xma_mmio_base_addr + 0x0100U) == 0U);
   decoder.HandleMmioWrite32(0x1000U, 1U);
-  decoder.HandleMmioWrite32(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_enable_context,
-                            2U);
-  decoder.HandleMmioWrite32(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_lock_context,
-                            0x80000002U);
+  decoder.HandleMmioWrite32(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_hardware_control,
+                            0x03000000U);
+  CHECK(decoder.HandleMmioRead32(xello::apu::xma_mmio_base_addr +
+                                 xello::apu::xma_mmio_hardware_control) == 0x03000000U);
   decoder.HandleMmioWrite32(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_kick_mask_base,
-                            0x04U);
-  decoder.HandleMmioWrite32(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_disable_mask_base,
-                            0x04U);
+                            std::byteswap(0x04U));
+  CHECK(decoder.context(2U)->is_enabled());
+  decoder.HandleMmioWrite32(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_lock_mask_base,
+                            std::byteswap(0x04U));
   CHECK_FALSE(decoder.context(2U)->is_enabled());
   CHECK(decoder.TickOnce() == 0U);
 
@@ -1446,5 +1471,1079 @@ TEST_CASE("64-concurrent-voice XMA2 + MultiRateResampler vDSP + SPSC ring + Auha
   CHECK(avg_quantum_ms < 5.33);
 
   driver.Stop();
+  decoder.Shutdown();
+}
+
+TEST_CASE(
+    "Sprint11: Legacy XMA1 32-bit packet header layout, 11-bit skip_count, packet/buffer "
+    "straddling, looping, and XMA1<->XMA2 slot reuse",
+    "[apu][xma][xma1][sprint11]") {
+  REQUIRE(xello::apu::HasXma2Decoder());
+
+  // 1. Raw hex-anchored verification of Xbox 360 XMA1 32-bit big-endian packet header layout:
+  //    [31:28] sequence_number (4b), [27:26] unknown (2b), [25:11] bit_offset (15b),
+  //    [10:0]  skip_count (11b, 0x7FF = EOS)
+  //    Contrast with XMA2: [31:26] frame_count (6b), [25:11] frame_offset (15b),
+  //    [10:8] metadata (3b), [7:0] skip_count (8b, 0xFF = EOS).
+  {
+    // seq=0xA (10), unknown=0b10 (2), bit_offset=0x1234 (4660), skip_count=0x1FF (511)
+    // Raw word = (0xA << 28) | (0x2 << 26) | (0x1234 << 11) | 0x1FF = 0xA891A1FF
+    constexpr std::uint32_t raw_xma1_word = 0xA891A1FFU;
+    const xello::apu::Xma1PacketHeader parsed = xello::apu::ParseXma1PacketHeader(raw_xma1_word);
+    CHECK(parsed.sequence_number == 0x0AU);
+    CHECK(parsed.unknown == 0x02U);
+    CHECK(parsed.bit_offset == 0x1234U);
+    CHECK(parsed.skip_count == 0x01FFU);
+    CHECK(xello::apu::PackXma1PacketHeader(parsed) == raw_xma1_word);
+
+    // XMA1 EOS header: seq=0xF, unknown=2, bit_offset=0x7FFF, skip_count=0x7FF -> 0xFBFFFFFF
+    constexpr std::uint32_t raw_xma1_eos = 0xFBFFFFFFU;
+    const xello::apu::Xma1PacketHeader eos_hdr = xello::apu::ParseXma1PacketHeader(raw_xma1_eos);
+    CHECK(eos_hdr.sequence_number == 0x0FU);
+    CHECK(eos_hdr.unknown == 0x02U);
+    CHECK(eos_hdr.bit_offset == 0x7FFFU);
+    CHECK(eos_hdr.skip_count == xello::apu::xma1_packet_skip_eos);
+    CHECK(xello::apu::PackXma1PacketHeader(eos_hdr) == raw_xma1_eos);
+
+    // XMA2 raw hex anchor: frame_count=5, frame_offset=0x0020, metadata=1, skip_count=0xFF
+    // Raw word = (5 << 26) | (0x20 << 11) | (1 << 8) | 0xFF = 0x140101FF
+    constexpr std::uint32_t raw_xma2_word = 0x140101FFU;
+    const XmaPacketHeader xma2_hdr = xello::apu::ParseXmaPacketHeader(raw_xma2_word);
+    CHECK(xma2_hdr.frame_count == 5U);
+    CHECK(xma2_hdr.frame_offset_in_bits == 0x0020U);
+    CHECK(xma2_hdr.packet_metadata == 1U);
+    CHECK(xma2_hdr.packet_skip_count == xello::apu::xma_packet_skip_eos);
+    CHECK(xello::apu::PackXmaPacketHeader(xma2_hdr) == raw_xma2_word);
+  }
+
+  Memory mem;
+  REQUIRE(mem.Initialize(MemoryConfig{.protect_zero = true}));
+
+  // 2. Verify XMA1 11-bit skip_count > 255 (specifically skip_count = 0x1FF = 511, whose low 8
+  //    bits are 0xFF — MUST NOT be misclassified as XMA2 8-bit EOS!) and skip_count = 0x101 (257).
+  {
+    constexpr std::uint32_t total_pkts = 514U;  // > 512 packets (> 1 MiB)
+    const std::uint32_t big_buf = mem.AllocatePhysical(
+        total_pkts * xello::apu::xma_packet_size_bytes, 4096U, PageAccess::kReadWrite);
+    REQUIRE(big_buf != 0U);
+    mem.ZeroGuest(big_buf, total_pkts * xello::apu::xma_packet_size_bytes);
+
+    // Packet 0: XMA1 frame 0 + 0x7FFF terminator, 11-bit skip_count = 0x1FF (511) -> jumps to
+    // Packet 512 (0 + 1 + 511)!
+    std::array<std::uint8_t, xello::apu::xma_packet_size_bytes> pkt0{};
+    xello::base::StoreBigEndian<std::uint32_t>(
+        pkt0.data(), xello::apu::PackXma1PacketHeader(xello::apu::Xma1PacketHeader{
+                         .sequence_number = 0U,
+                         .unknown = 2U,
+                         .bit_offset = 0U,
+                         .skip_count = 0x1FFU,
+                     }));
+    const BitWriter f0 = MakeValidXma2MonoFrame(false);
+    for (std::uint32_t b = 0U; b < f0.bit_count(); ++b) {
+      WriteBitToPacket(pkt0, xello::apu::xma_packet_header_bits + b, f0.ReadBit(b));
+    }
+    WriteBitsToPacket(pkt0, xello::apu::xma_packet_header_bits + f0.bit_count(), 0x7FFFU, 15U);
+
+    // Packet 512: XMA1 frame 1 + 0x7FFF terminator, 11-bit skip_count = 0x7FF (true XMA1 EOS).
+    std::array<std::uint8_t, xello::apu::xma_packet_size_bytes> pkt512{};
+    xello::base::StoreBigEndian<std::uint32_t>(
+        pkt512.data(), xello::apu::PackXma1PacketHeader(xello::apu::Xma1PacketHeader{
+                           .sequence_number = 1U,
+                           .unknown = 2U,
+                           .bit_offset = 0U,
+                           .skip_count = xello::apu::xma1_packet_skip_eos,
+                       }));
+    const BitWriter f1 = MakeValidXma2MonoFrame(false);
+    for (std::uint32_t b = 0U; b < f1.bit_count(); ++b) {
+      WriteBitToPacket(pkt512, xello::apu::xma_packet_header_bits + b, f1.ReadBit(b));
+    }
+    WriteBitsToPacket(pkt512, xello::apu::xma_packet_header_bits + f1.bit_count(), 0x7FFFU, 15U);
+
+    mem.CopyToGuest(big_buf, pkt0.data(), pkt0.size());
+    mem.CopyToGuest(big_buf + (512U * xello::apu::xma_packet_size_bytes), pkt512.data(),
+                    pkt512.size());
+
+    XmaContextData d{};
+    d.input_buffer_0_ptr = big_buf;
+    d.input_buffer_0_packet_count = static_cast<std::uint16_t>(total_pkts);
+    d.input_buffer_0_valid = true;
+    d.is_xma1 = true;
+
+    XmaContext::ExtractedFrame ext{};
+    REQUIRE(XmaContext::ExtractNextFrameFromGuest(mem, &d, &ext));
+    CHECK(ext.bit_length == 31U);
+    CHECK_FALSE(ext.hit_end_of_stream);
+
+    // Second extraction MUST skip 511 packets to land directly on Packet 512 (NOT EOS!).
+    REQUIRE(XmaContext::ExtractNextFrameFromGuest(mem, &d, &ext));
+    CHECK(ext.bit_length == 31U);
+    CHECK(ext.start_bit_offset == (512U * xello::apu::xma_packet_size_bits) + 32U);
+
+    // Third extraction hits 0x7FFF + 0x7FF XMA1 EOS cleanly.
+    CHECK_FALSE(XmaContext::ExtractNextFrameFromGuest(mem, &d, &ext));
+    CHECK(ext.hit_end_of_stream);
+    CHECK_FALSE(d.input_buffer_0_valid);
+  }
+
+  // 3. Verify truncated <15-bit zero-padding at the end of an XMA1 packet followed by a fresh
+  //    bit_offset == 0 next packet never merges padding into the next packet's frame header!
+  {
+    const std::uint32_t pad_buf = mem.AllocatePhysical(0x10000U, 4096U, PageAccess::kReadWrite);
+    REQUIRE(pad_buf != 0U);
+    std::array<std::uint8_t, xello::apu::xma_packet_size_bytes> p0{};
+    std::array<std::uint8_t, xello::apu::xma_packet_size_bytes> p1{};
+
+    // Put a 31-bit frame ending 6 bits before the end of Packet 0 (leaving 6 zero-padding bits!).
+    constexpr std::uint32_t p0_frame_start = xello::apu::xma_packet_size_bits - 31U - 6U;
+    xello::base::StoreBigEndian<std::uint32_t>(
+        p0.data(), xello::apu::PackXma1PacketHeader(xello::apu::Xma1PacketHeader{
+                       .sequence_number = 3U,
+                       .unknown = 2U,
+                       .bit_offset = static_cast<std::uint16_t>(p0_frame_start -
+                                                                xello::apu::xma_packet_header_bits),
+                       .skip_count = 0U,
+                   }));
+    const BitWriter f0 = MakeValidXma2MonoFrame(false);
+    for (std::uint32_t b = 0U; b < f0.bit_count(); ++b) {
+      WriteBitToPacket(p0, p0_frame_start + b, f0.ReadBit(b));
+    }
+    // Trailing 6 bits of p0 stay 0 (zero-padding).
+
+    // Packet 1 declares bit_offset == 0 (fresh frame starts immediately at bit 32).
+    xello::base::StoreBigEndian<std::uint32_t>(
+        p1.data(), xello::apu::PackXma1PacketHeader(xello::apu::Xma1PacketHeader{
+                       .sequence_number = 4U,
+                       .unknown = 2U,
+                       .bit_offset = 0U,
+                       .skip_count = xello::apu::xma1_packet_skip_eos,
+                   }));
+    const BitWriter f1 = MakeValidXma2MonoFrame(false);
+    for (std::uint32_t b = 0U; b < f1.bit_count(); ++b) {
+      WriteBitToPacket(p1, xello::apu::xma_packet_header_bits + b, f1.ReadBit(b));
+    }
+    WriteBitsToPacket(p1, xello::apu::xma_packet_header_bits + f1.bit_count(), 0x7FFFU, 15U);
+
+    mem.CopyToGuest(pad_buf, p0.data(), p0.size());
+    mem.CopyToGuest(pad_buf + xello::apu::xma_packet_size_bytes, p1.data(), p1.size());
+
+    XmaContextData pd{};
+    pd.input_buffer_0_ptr = pad_buf;
+    pd.input_buffer_0_packet_count = 2U;
+    pd.input_buffer_0_valid = true;
+    pd.is_xma1 = true;
+
+    XmaContext::ExtractedFrame ext{};
+    REQUIRE(XmaContext::ExtractNextFrameFromGuest(mem, &pd, &ext));
+    CHECK(ext.bit_length == 31U);
+    REQUIRE(XmaContext::ExtractNextFrameFromGuest(mem, &pd, &ext));
+    CHECK(ext.bit_length == 31U);
+    CHECK(ext.start_bit_offset == xello::apu::xma_packet_size_bits + 32U);
+  }
+
+  // 4. Real AV_CODEC_ID_XMA1 packet-straddling + cross-buffer (buf0 -> buf1) infinite (255) and
+  //    finite (2) loops with exact 128-sample subframe seam trimming + exclusive straddled tail!
+  const std::uint32_t ctx_va = mem.AllocatePhysical(0x10000U, 4096U, PageAccess::kReadWrite);
+  const std::uint32_t in_buf0 = mem.AllocatePhysical(0x10000U, 4096U, PageAccess::kReadWrite);
+  const std::uint32_t in_buf1 = mem.AllocatePhysical(0x10000U, 4096U, PageAccess::kReadWrite);
+  const std::uint32_t out_buf0 = mem.AllocatePhysical(0x10000U, 4096U, PageAccess::kReadWrite);
+  const std::uint32_t out_buf1 = mem.AllocatePhysical(0x10000U, 4096U, PageAccess::kReadWrite);
+  REQUIRE(ctx_va != 0U);
+  REQUIRE(in_buf0 != 0U);
+  REQUIRE(in_buf1 != 0U);
+  REQUIRE(out_buf0 != 0U);
+  REQUIRE(out_buf1 != 0U);
+
+  std::array<std::uint8_t, xello::apu::xma_packet_size_bytes> x1_b0_p0{};
+  std::array<std::uint8_t, xello::apu::xma_packet_size_bytes> x1_b0_p1{};
+  std::array<std::uint8_t, xello::apu::xma_packet_size_bytes> x1_b1_p0{};
+
+  const BitWriter sf0 = MakeValidXma2StereoFrame(false);  // 36 bits
+  const BitWriter sf1 = MakeValidXma2StereoFrame(false);  // 36 bits
+  const BitWriter sf2 = MakeValidXma2StereoFrame(false);  // 36 bits
+
+  // buf0 pkt0 (seq=0): Frame 0 at bit 32, followed by 0x7FFF -> pkt1.
+  xello::base::StoreBigEndian<std::uint32_t>(
+      x1_b0_p0.data(), xello::apu::PackXma1PacketHeader(xello::apu::Xma1PacketHeader{
+                           .sequence_number = 0U,
+                           .unknown = 2U,
+                           .bit_offset = 0U,
+                           .skip_count = 0U,
+                       }));
+  for (std::uint32_t b = 0U; b < sf0.bit_count(); ++b) {
+    WriteBitToPacket(x1_b0_p0, xello::apu::xma_packet_header_bits + b, sf0.ReadBit(b));
+  }
+  WriteBitsToPacket(x1_b0_p0, xello::apu::xma_packet_header_bits + sf0.bit_count(), 0x7FFFU, 15U);
+
+  // buf0 pkt1 (seq=1): Frame 1 (36 bits) starts 12 bits before end of pkt1 (bit 16372 -> straddles
+  // both its 15-bit length prefix AND payload across buf0 -> buf1 with 24 tail bits in buf1!).
+  constexpr std::uint32_t x1_p1_straddle = xello::apu::xma_packet_size_bits - 12U;  // 16372
+  constexpr std::uint32_t x1_b0_straddle_bit =
+      xello::apu::xma_packet_size_bits + x1_p1_straddle;  // 32756
+  constexpr std::uint32_t x1_tail_bits = 36U - 12U;       // 24 bits in buf1
+  xello::base::StoreBigEndian<std::uint32_t>(
+      x1_b0_p1.data(), xello::apu::PackXma1PacketHeader(xello::apu::Xma1PacketHeader{
+                           .sequence_number = 1U,
+                           .unknown = 2U,
+                           .bit_offset = static_cast<std::uint16_t>(
+                               x1_p1_straddle - xello::apu::xma_packet_header_bits),
+                           .skip_count = xello::apu::xma1_packet_skip_eos,
+                       }));
+  for (std::uint32_t b = 0U; b < 12U; ++b) {
+    WriteBitToPacket(x1_b0_p1, x1_p1_straddle + b, sf1.ReadBit(b));
+  }
+
+  // buf1 pkt0 (seq=2): 24 continuation bits of Frame 1 at [32..56), then Frame 2 at [56..92),
+  // then 0x7FFF with XMA1 EOS 0x7FF.
+  xello::base::StoreBigEndian<std::uint32_t>(
+      x1_b1_p0.data(), xello::apu::PackXma1PacketHeader(xello::apu::Xma1PacketHeader{
+                           .sequence_number = 2U,
+                           .unknown = 2U,
+                           .bit_offset = x1_tail_bits,
+                           .skip_count = xello::apu::xma1_packet_skip_eos,
+                       }));
+  for (std::uint32_t b = 12U; b < 36U; ++b) {
+    WriteBitToPacket(x1_b1_p0, xello::apu::xma_packet_header_bits + (b - 12U), sf1.ReadBit(b));
+  }
+  constexpr std::uint32_t x1_f2_start = xello::apu::xma_packet_header_bits + x1_tail_bits;  // 56
+  for (std::uint32_t b = 0U; b < sf2.bit_count(); ++b) {
+    WriteBitToPacket(x1_b1_p0, x1_f2_start + b, sf2.ReadBit(b));
+  }
+  WriteBitsToPacket(x1_b1_p0, x1_f2_start + sf2.bit_count(), 0x7FFFU, 15U);
+
+  mem.CopyToGuest(in_buf0, x1_b0_p0.data(), x1_b0_p0.size());
+  mem.CopyToGuest(in_buf0 + xello::apu::xma_packet_size_bytes, x1_b0_p1.data(), x1_b0_p1.size());
+  mem.CopyToGuest(in_buf1, x1_b1_p0.data(), x1_b1_p0.size());
+
+  XmaDecoder decoder;
+  REQUIRE(decoder.Initialize(&mem, XmaDecoderConfig{.enable_worker_thread = false}));
+
+  // 4a. Infinite (255) cross-buffer straddling stereo XMA1 loop with 128-sample seam trim.
+  XmaContextData x1_inf{};
+  x1_inf.input_buffer_0_ptr = in_buf0;
+  x1_inf.input_buffer_0_packet_count = 2U;
+  x1_inf.input_buffer_0_valid = true;
+  x1_inf.input_buffer_1_ptr = in_buf1;
+  x1_inf.input_buffer_1_packet_count = 1U;
+  x1_inf.input_buffer_1_valid = true;
+  x1_inf.output_buffer_ptr = out_buf0;
+  x1_inf.output_buffer_block_count = 31U;
+  x1_inf.output_buffer_valid = true;
+  x1_inf.subframe_decode_count = 6U;  // Exact 1 trimmed 2-frame pass (3 + 3 subframes)
+  x1_inf.loop_start = xello::apu::xma_packet_header_bits;
+  x1_inf.loop_end = x1_b0_straddle_bit;
+  x1_inf.loop_count = xello::apu::xma_infinite_loop_count;
+  x1_inf.loop_subframe_start = 1U;
+  x1_inf.loop_subframe_end = 2U;
+  x1_inf.sample_rate = 2U;  // 44.1 kHz
+  x1_inf.is_stereo = true;
+  x1_inf.is_xma1 = true;
+  x1_inf.StoreToGuest(mem, ctx_va);
+
+  REQUIRE(decoder.BindContextGuestPtr(0U, ctx_va));
+  REQUIRE(decoder.EnableContext(0U));
+  CHECK(decoder.context(0U)->is_xma1_codec_active());
+
+  std::uint32_t x1_inf_loops = 0U;
+  std::uint32_t x1_inf_subframes = 0U;
+  for (int tick = 0; tick < 12; ++tick) {
+    XmaContextData cur = XmaContextData::LoadFromGuest(mem, ctx_va);
+    cur.output_buffer_read_offset = cur.output_buffer_write_offset;
+    cur.output_buffer_valid = true;
+    cur.StoreToGuest(mem, ctx_va);
+    const auto r = decoder.ProcessContext(0U);
+    x1_inf_loops += r.loops_taken;
+    x1_inf_subframes += r.subframes_written;
+    CHECK(r.subframes_written == 6U);
+  }
+  const XmaContextData x1_inf_after = XmaContextData::LoadFromGuest(mem, ctx_va);
+  CHECK(x1_inf_after.loop_count == xello::apu::xma_infinite_loop_count);
+  CHECK(x1_inf_after.error_status == 0U);
+  CHECK(x1_inf_loops >= 12U);
+  CHECK(x1_inf_subframes == 72U);
+
+  // 4b. Finite (2) cross-buffer straddling XMA1 loop where loop_end targets the interior of
+  //     Frame 1's straddled tail in buf1 (bit 44 in [32..56)), verifying exact 24 trimmed
+  //     subframes (7 frames -> 24 subframes, zero 64-sample shift).
+  const std::uint32_t ctx_fin_va = ctx_va + 128U;
+  XmaContextData x1_fin{};
+  x1_fin.input_buffer_0_ptr = in_buf0;
+  x1_fin.input_buffer_0_packet_count = 2U;
+  x1_fin.input_buffer_0_valid = true;
+  x1_fin.input_buffer_1_ptr = in_buf1;
+  x1_fin.input_buffer_1_packet_count = 1U;
+  x1_fin.input_buffer_1_valid = true;
+  x1_fin.output_buffer_ptr = out_buf1;
+  x1_fin.output_buffer_block_count = 31U;
+  x1_fin.output_buffer_valid = true;
+  x1_fin.subframe_decode_count = 15U;
+  x1_fin.loop_start = xello::apu::xma_packet_header_bits;
+  x1_fin.loop_end = 44U;  // Inside Frame 1's 24-bit straddled tail [32..56) in buf1!
+  x1_fin.loop_count = 2U;
+  x1_fin.loop_subframe_start = 1U;
+  x1_fin.loop_subframe_end = 2U;
+  x1_fin.sample_rate = 0U;  // 24 kHz
+  x1_fin.is_stereo = true;
+  x1_fin.is_xma1 = true;
+  x1_fin.StoreToGuest(mem, ctx_fin_va);
+
+  REQUIRE(decoder.BindContextGuestPtr(1U, ctx_fin_va));
+  REQUIRE(decoder.EnableContext(1U));
+  CHECK(decoder.context(1U)->is_xma1_codec_active());
+
+  std::uint32_t x1_fin_loops = 0U;
+  std::uint32_t x1_fin_frames = 0U;
+  std::uint32_t x1_fin_subframes = 0U;
+  for (int tick = 0; tick < 8; ++tick) {
+    XmaContextData cur = XmaContextData::LoadFromGuest(mem, ctx_fin_va);
+    cur.output_buffer_read_offset = cur.output_buffer_write_offset;
+    cur.output_buffer_valid = true;
+    cur.StoreToGuest(mem, ctx_fin_va);
+    const auto r = decoder.ProcessContext(1U);
+    x1_fin_loops += r.loops_taken;
+    x1_fin_frames += r.frames_decoded;
+    x1_fin_subframes += r.subframes_written;
+  }
+  const XmaContextData x1_fin_after = XmaContextData::LoadFromGuest(mem, ctx_fin_va);
+  CHECK(x1_fin_loops == 2U);
+  CHECK(x1_fin_frames == 7U);
+  CHECK(x1_fin_subframes == 24U);
+  CHECK(x1_fin_after.loop_count == 0U);
+  CHECK_FALSE(x1_fin_after.input_buffer_0_valid);
+  CHECK_FALSE(x1_fin_after.input_buffer_1_valid);
+  CHECK(x1_fin_after.error_status == 0U);
+
+  // 4c. Straddled final frame where loop_end == exact exclusive end_in_cursor_buf (bit 56) in
+  //     buf1 immediately followed by 0x7FFF sentinel MUST loop cleanly!
+  {
+    std::array<std::uint8_t, xello::apu::xma_packet_size_bytes> tail_b1{};
+    xello::base::StoreBigEndian<std::uint32_t>(
+        tail_b1.data(), xello::apu::PackXma1PacketHeader(xello::apu::Xma1PacketHeader{
+                            .sequence_number = 2U,
+                            .unknown = 2U,
+                            .bit_offset = x1_tail_bits,
+                            .skip_count = xello::apu::xma1_packet_skip_eos,
+                        }));
+    for (std::uint32_t b = 12U; b < 36U; ++b) {
+      WriteBitToPacket(tail_b1, xello::apu::xma_packet_header_bits + (b - 12U), sf1.ReadBit(b));
+    }
+    WriteBitsToPacket(tail_b1, x1_f2_start, 0x7FFFU, 15U);  // 0x7FFF immediately at bit 56!
+    const std::uint32_t tail_b1_va = in_buf1 + 0x4000U;
+    mem.CopyToGuest(tail_b1_va, tail_b1.data(), tail_b1.size());
+
+    XmaContextData td{};
+    td.input_buffer_0_ptr = in_buf0;
+    td.input_buffer_0_packet_count = 2U;
+    td.input_buffer_0_valid = true;
+    td.input_buffer_1_ptr = tail_b1_va;
+    td.input_buffer_1_packet_count = 1U;
+    td.input_buffer_1_valid = true;
+    td.loop_start = xello::apu::xma_packet_header_bits;
+    td.loop_end = x1_f2_start;  // Exact exclusive end (bit 56) before 0x7FFF!
+    td.loop_count = 1U;
+    td.is_xma1 = true;
+
+    std::optional<std::uint8_t> t_loop_buf;
+    XmaContext::ExtractedFrame t_ext{};
+    REQUIRE(XmaContext::ExtractNextFrameFromGuest(mem, &td, &t_ext, &t_loop_buf));
+    CHECK_FALSE(t_ext.crossed_loop_end);
+    REQUIRE(XmaContext::ExtractNextFrameFromGuest(mem, &td, &t_ext, &t_loop_buf));
+    CHECK(t_ext.crossed_loop_end);
+    CHECK(td.loop_count == 0U);
+    CHECK(td.current_buffer == 0U);
+    CHECK(td.input_buffer_read_offset == xello::apu::xma_packet_header_bits);
+  }
+
+  // 5. Clean XMA1 <-> XMA2 codec re-open and cutscene slot reuse on the SAME context slot (slot 0),
+  //    testing both Disable->Reset->Reconfigure->Enable AND direct un-reset format/ring switch!
+  const std::uint32_t x2_mono_in = in_buf0 + 0x4000U;
+  const std::uint32_t x2_stereo_in = in_buf0 + 0x6000U;
+  const std::uint32_t x1_mono_in = in_buf0 + 0x8000U;
+  const auto write_single_pkt = [&](std::uint32_t guest_dst, bool is_xma1, bool is_stereo,
+                                    int frame_count) {
+    std::array<std::uint8_t, xello::apu::xma_packet_size_bytes> pkt{};
+    if (is_xma1) {
+      xello::base::StoreBigEndian<std::uint32_t>(
+          pkt.data(), xello::apu::PackXma1PacketHeader(xello::apu::Xma1PacketHeader{
+                          .sequence_number = 0U,
+                          .unknown = 2U,
+                          .bit_offset = 0U,
+                          .skip_count = xello::apu::xma1_packet_skip_eos,
+                      }));
+    } else {
+      xello::base::StoreBigEndian<std::uint32_t>(
+          pkt.data(), xello::apu::PackXmaPacketHeader(XmaPacketHeader{
+                          .frame_count = static_cast<std::uint8_t>(frame_count),
+                          .frame_offset_in_bits = 0U,
+                          .packet_metadata = 1U,
+                          .packet_skip_count = xello::apu::xma_packet_skip_eos,
+                      }));
+    }
+    std::uint32_t cur = xello::apu::xma_packet_header_bits;
+    for (int f = 0; f < frame_count; ++f) {
+      const BitWriter fw = is_stereo ? MakeValidXma2StereoFrame(f + 1 < frame_count)
+                                     : MakeValidXma2MonoFrame(f + 1 < frame_count);
+      for (std::uint32_t b = 0U; b < fw.bit_count(); ++b) {
+        WriteBitToPacket(pkt, cur++, fw.ReadBit(b));
+      }
+    }
+    WriteBitsToPacket(pkt, cur, 0x7FFFU, 15U);
+    mem.CopyToGuest(guest_dst, pkt.data(), pkt.size());
+  };
+  write_single_pkt(x2_mono_in, false, false, 4);
+  write_single_pkt(x2_stereo_in, false, true, 4);
+  write_single_pkt(x1_mono_in, true, false, 4);
+
+  struct ReuseStage {
+    bool is_xma1;
+    bool is_stereo;
+    std::uint8_t rate_code;
+    std::uint32_t in_va;
+    std::uint32_t out_va;
+    bool use_reset;
+  };
+  const std::array<ReuseStage, 6> stages = {{
+      {.is_xma1 = false,
+       .is_stereo = true,
+       .rate_code = 3U,
+       .in_va = x2_stereo_in,
+       .out_va = out_buf1,
+       .use_reset = true},
+      {.is_xma1 = true,
+       .is_stereo = false,
+       .rate_code = 0U,
+       .in_va = x1_mono_in,
+       .out_va = out_buf0,
+       .use_reset = false},
+      {.is_xma1 = false,
+       .is_stereo = false,
+       .rate_code = 1U,
+       .in_va = x2_mono_in,
+       .out_va = out_buf1,
+       .use_reset = true},
+      {.is_xma1 = true,
+       .is_stereo = true,
+       .rate_code = 2U,
+       .in_va = in_buf0,
+       .out_va = out_buf0,
+       .use_reset = false},
+      {.is_xma1 = false,
+       .is_stereo = true,
+       .rate_code = 3U,
+       .in_va = x2_stereo_in,
+       .out_va = out_buf1,
+       .use_reset = true},
+      {.is_xma1 = true,
+       .is_stereo = false,
+       .rate_code = 3U,
+       .in_va = x1_mono_in,
+       .out_va = out_buf0,
+       .use_reset = true},
+  }};
+
+  for (const ReuseStage& st : stages) {
+    if (st.use_reset) {
+      REQUIRE(decoder.DisableContext(0U));
+      REQUIRE(decoder.ResetContext(0U));
+      CHECK(decoder.context(0U)->pending_subframe_count() == 0U);
+      CHECK(decoder.context(0U)->pending_frame_window_count() == 0U);
+    }
+
+    XmaContextData d{};
+    d.input_buffer_0_ptr = st.in_va;
+    d.input_buffer_0_packet_count = 1U;
+    d.input_buffer_0_valid = true;
+    d.output_buffer_ptr = st.out_va;
+    d.output_buffer_block_count = 4U;  // Small ring intentionally leaves pending subframes!
+    d.output_buffer_valid = true;
+    d.subframe_decode_count = 2U;
+    d.sample_rate = st.rate_code;
+    d.is_stereo = st.is_stereo;
+    d.is_xma1 = st.is_xma1;
+    d.StoreToGuest(mem, ctx_va);
+
+    if (st.use_reset) {
+      REQUIRE(decoder.EnableContext(0U));
+      CHECK(decoder.context(0U)->is_xma1_codec_active() == st.is_xma1);
+    }
+
+    const auto r = decoder.ProcessContext(0U);
+    CHECK(r.did_work);
+    CHECK(r.frames_decoded >= 1U);
+    CHECK(r.subframes_written >= 1U);
+    CHECK(decoder.context(0U)->is_xma1_codec_active() == st.is_xma1);
+    CHECK(XmaContextData::LoadFromGuest(mem, ctx_va).error_status == 0U);
+    CHECK(decoder.CaptureStats().muted_contexts == 0U);
+  }
+
+  decoder.Shutdown();
+}
+
+TEST_CASE(
+    "Sprint11: 128-voice & 320-voice concurrent XMA1/XMA2 saturation and rapid cutscene "
+    "reset/reuse soak",
+    "[apu][xma][vdsp][rt][sprint11]") {
+  REQUIRE(xello::apu::HasXma2Decoder());
+
+  for (const std::uint32_t voice_count : {128U, xello::apu::max_xma_contexts}) {
+    DYNAMIC_SECTION("Concurrent saturation + rapid cutscene reuse at " << voice_count
+                                                                       << " voices") {
+      Memory mem;
+      REQUIRE(mem.Initialize(MemoryConfig{.protect_zero = true}));
+
+      constexpr std::uint32_t out_blocks_per_voice = 8U;
+      constexpr std::uint32_t out_stride_bytes = out_blocks_per_voice * 512U;
+      const std::uint32_t ctx_table_ptr =
+          mem.AllocatePhysical(0x10000U, 4096U, PageAccess::kReadWrite);
+      const std::uint32_t in_pool_ptr =
+          mem.AllocatePhysical(0x20000U, 4096U, PageAccess::kReadWrite);
+      const std::uint32_t out_pool_ptr = mem.AllocatePhysical(
+          voice_count * out_stride_bytes + 0x10000U, 4096U, PageAccess::kReadWrite);
+      REQUIRE(ctx_table_ptr != 0U);
+      REQUIRE(in_pool_ptr != 0U);
+      REQUIRE(out_pool_ptr != 0U);
+
+      // Build 4 real looping packets: XMA1 mono, XMA1 stereo, XMA2 mono, XMA2 stereo.
+      const auto build_loop_pkt = [](bool is_xma1, bool is_stereo, std::uint32_t* out_loop_end) {
+        std::array<std::uint8_t, xello::apu::xma_packet_size_bytes> pkt{};
+        if (is_xma1) {
+          xello::base::StoreBigEndian<std::uint32_t>(
+              pkt.data(), xello::apu::PackXma1PacketHeader(xello::apu::Xma1PacketHeader{
+                              .sequence_number = 0U,
+                              .unknown = 2U,
+                              .bit_offset = 0U,
+                              .skip_count = xello::apu::xma1_packet_skip_eos,
+                          }));
+        } else {
+          xello::base::StoreBigEndian<std::uint32_t>(
+              pkt.data(), xello::apu::PackXmaPacketHeader(XmaPacketHeader{
+                              .frame_count = 4U,
+                              .frame_offset_in_bits = 0U,
+                              .packet_metadata = 1U,
+                              .packet_skip_count = xello::apu::xma_packet_skip_eos,
+                          }));
+        }
+        std::uint32_t cur = xello::apu::xma_packet_header_bits;
+        for (int f = 0; f < 4; ++f) {
+          const BitWriter fw =
+              is_stereo ? MakeValidXma2StereoFrame(f < 3) : MakeValidXma2MonoFrame(f < 3);
+          for (std::uint32_t b = 0U; b < fw.bit_count(); ++b) {
+            WriteBitToPacket(pkt, cur++, fw.ReadBit(b));
+          }
+        }
+        *out_loop_end = cur;
+        WriteBitsToPacket(pkt, cur, 0x7FFFU, 15U);
+        return pkt;
+      };
+
+      std::array<std::uint32_t, 4> pkt_vas{};
+      std::array<std::uint32_t, 4> pkt_loop_ends{};
+      for (std::uint32_t kind = 0U; kind < 4U; ++kind) {
+        const bool is_xma1 = (kind & 2U) != 0U;
+        const bool is_stereo = (kind & 1U) != 0U;
+        const auto pkt = build_loop_pkt(is_xma1, is_stereo, &pkt_loop_ends[kind]);
+        pkt_vas[kind] = in_pool_ptr + (kind * 0x4000U);
+        mem.CopyToGuest(pkt_vas[kind], pkt.data(), pkt.size());
+      }
+
+      const auto write_voice_ctx = [&](std::uint32_t id, std::uint32_t kind,
+                                       std::uint8_t rate_code) {
+        const bool is_xma1 = (kind & 2U) != 0U;
+        const bool is_stereo = (kind & 1U) != 0U;
+        XmaContextData d{};
+        d.input_buffer_0_ptr = pkt_vas[kind];
+        d.input_buffer_0_packet_count = 1U;
+        d.input_buffer_0_valid = true;
+        d.output_buffer_ptr = out_pool_ptr + (id * out_stride_bytes);
+        d.output_buffer_block_count = static_cast<std::uint8_t>(out_blocks_per_voice);
+        d.output_buffer_valid = true;
+        d.subframe_decode_count = 4U;
+        d.sample_rate = rate_code;
+        d.is_stereo = is_stereo;
+        d.is_xma1 = is_xma1;
+        d.loop_start = xello::apu::xma_packet_header_bits;
+        d.loop_end = pkt_loop_ends[kind];
+        d.loop_count = xello::apu::xma_infinite_loop_count;
+        d.StoreToGuest(mem, ctx_table_ptr + (id * xello::apu::xma_context_guest_bytes));
+      };
+
+      for (std::uint32_t id = 0U; id < voice_count; ++id) {
+        write_voice_ctx(id, id & 3U, static_cast<std::uint8_t>(id & 3U));
+      }
+
+      XmaDecoder decoder;
+      XmaDecoderConfig cfg{};
+      cfg.enable_worker_thread = true;
+      cfg.worker_cadence_us = 1000U;
+      REQUIRE(decoder.Initialize(&mem, cfg));
+      REQUIRE(decoder.IsWorkerRunning());
+
+      // Configure table & enable all `voice_count` voices via batched 320-bit MMIO mask writes!
+      mem.Write<std::uint32_t>(
+          xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_context_array_ptr, ctx_table_ptr);
+      const std::uint32_t mask_words = (voice_count + 31U) / 32U;
+      for (std::uint32_t w = 0U; w < mask_words; ++w) {
+        const std::uint32_t rem = voice_count - (w * 32U);
+        const std::uint32_t mask = (rem >= 32U) ? 0xFFFFFFFFU : ((1U << rem) - 1U);
+        mem.Write<std::uint32_t>(
+            xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_enable_mask_base + (w * 4U),
+            std::byteswap(mask));
+      }
+
+      // 1. Fair scheduling check: EVERY SINGLE VOICE 0..voice_count-1 (including 64..319!) MUST
+      //    decode frames & write subframes without starvation!
+      REQUIRE(WaitUntil(
+          [&]() {
+            for (std::uint32_t id = 0U; id < voice_count; ++id) {
+              if (decoder.context(id)->total_subframes_written() < 4U) {
+                return false;
+              }
+            }
+            return true;
+          },
+          std::chrono::milliseconds(10000)));
+
+      // 2. Drive continuous consumer + SPSC ring + AUHAL RT render + concurrent rapid cutscene
+      //    Disable -> Reset -> Reconfigure (flipping XMA1 <-> XMA2, mono <-> stereo, rate) ->
+      //    Enable and Lock -> Unlock churn across high-index & low-index voices!
+      xello::apu::SpscAudioRingBuffer ring(4U);
+      xello::apu::AuhalDriver driver(&ring);
+      REQUIRE(driver.StartHeadless(
+          xello::apu::AuhalDriverConfig{.requested_buffer_frames = 256U, .force_stereo = true}));
+
+      // Create 5 representative multi-rate resamplers (22.05 / 24 / 32 / 44.1 / 48 kHz -> 48 kHz)
+      // mixed into the AUHAL SPSC ring alongside the 128/320 live XMA contexts.
+      constexpr std::array<std::uint32_t, 5> mix_rates = {22050U, 24000U, 32000U, 44100U, 48000U};
+      std::array<std::unique_ptr<xello::apu::MultiRateResampler>, 5> mix_rs;
+      std::array<double, 5> synth_phases{};
+      for (std::size_t r = 0U; r < mix_rates.size(); ++r) {
+        mix_rs[r] = std::make_unique<xello::apu::MultiRateResampler>(xello::apu::MultiRateConfig{
+            .source_rate_hz = mix_rates[r],
+            .target_rate_hz = xello::apu::xaudio_sample_rate_hz,
+            .channels = 2U,
+        });
+      }
+
+      constexpr double two_pi = 2.0 * std::numbers::pi;
+      std::array<std::int16_t, xello::apu::xma_samples_per_subframe * 2U> pcm_sf{};
+      std::array<float, xello::apu::xaudio_frame_samples * 2U> rt_out{};
+
+      const auto push_mixed_quantum = [&]() {
+        xello::apu::AudioFrame frame{};
+        frame.Clear();
+        for (std::size_t r = 0U; r < mix_rates.size(); ++r) {
+          while (mix_rs[r]->AvailableInputFrames() < 384U) {
+            const double inc = (two_pi * (220.0 + (80.0 * static_cast<double>(r)))) /
+                               static_cast<double>(mix_rates[r]);
+            for (std::uint32_t s = 0U; s < xello::apu::xma_samples_per_subframe; ++s) {
+              const auto v = static_cast<std::int16_t>(
+                  std::lrintf(18000.0F * static_cast<float>(std::sin(synth_phases[r]))));
+              synth_phases[r] += inc;
+              if (synth_phases[r] >= two_pi) {
+                synth_phases[r] -= two_pi;
+              }
+              pcm_sf[s * 2U] = v;
+              pcm_sf[(s * 2U) + 1U] = v;
+            }
+            REQUIRE(mix_rs[r]->PushInterleavedPcm16(pcm_sf.data(), 2U,
+                                                    xello::apu::xma_samples_per_subframe) ==
+                    xello::apu::xma_samples_per_subframe);
+          }
+          REQUIRE(mix_rs[r]->MixIntoFrame(&frame, 0.16F, xello::apu::xaudio_frame_samples, false) ==
+                  xello::apu::xaudio_frame_samples);
+        }
+        REQUIRE(ring.TryPush(frame));
+      };
+
+      // Pre-fill 2 quanta so RT steady state has 0 underruns.
+      push_mixed_quantum();
+      push_mixed_quantum();
+
+      constexpr std::uint32_t soak_rounds = 24U;
+      std::uint64_t heap_after_warmup = 0U;
+      for (std::uint32_t round = 0U; round < soak_rounds; ++round) {
+        // Advance guest output ring read offsets across ALL voices so worker decodes continuously.
+        for (std::uint32_t id = 0U; id < voice_count; ++id) {
+          const std::uint32_t ctx_va = ctx_table_ptr + (id * xello::apu::xma_context_guest_bytes);
+          const auto w0 = mem.Read<std::uint32_t>(ctx_va + 0U);
+          const auto write_off = static_cast<std::uint8_t>((w0 >> 27U) & 0x1FU);
+          mem.Write<std::uint32_t>(ctx_va + (9U * 4U), write_off);
+          const auto w1_peek = mem.Read<std::uint32_t>(ctx_va + 4U);
+          if ((w1_peek & (1U << 31U)) == 0U) {
+            REQUIRE(decoder.LockContext(id));
+            const auto w1_locked = mem.Read<std::uint32_t>(ctx_va + 4U);
+            mem.Write<std::uint32_t>(ctx_va + 4U, w1_locked | (1U << 31U));
+            REQUIRE(decoder.UnlockContext(id));
+          }
+        }
+
+        // Rapid cutscene context reuse wave on 16 voices per round (flipping XMA1 <-> XMA2,
+        // mono <-> stereo, sample rate) + Lock/Unlock contention on 8 other voices!
+        const std::uint32_t reuse_base = (round * 16U) % voice_count;
+        for (std::uint32_t k = 0U; k < 16U; ++k) {
+          const std::uint32_t id = (reuse_base + k) % voice_count;
+          REQUIRE(decoder.DisableContext(id));
+          REQUIRE(decoder.ResetContext(id));
+          CHECK(decoder.context(id)->pending_subframe_count() == 0U);
+          CHECK(decoder.context(id)->pending_frame_window_count() == 0U);
+          const std::uint32_t next_kind = (id + round + 1U) & 3U;
+          const auto next_rate = static_cast<std::uint8_t>((id + round) & 3U);
+          write_voice_ctx(id, next_kind, next_rate);
+          REQUIRE(decoder.EnableContext(id));
+        }
+
+        const std::uint32_t lock_base = ((round * 16U) + 64U) % voice_count;
+        for (std::uint32_t k = 0U; k < 8U; ++k) {
+          const std::uint32_t id = (lock_base + k) % voice_count;
+          REQUIRE(decoder.LockContext(id));
+          REQUIRE(decoder.UnlockContext(id));
+        }
+
+        // Batch-kick all active voices via 32-bit MMIO mask bank writes.
+        for (std::uint32_t w = 0U; w < mask_words; ++w) {
+          const std::uint32_t rem = voice_count - (w * 32U);
+          const std::uint32_t mask = (rem >= 32U) ? 0xFFFFFFFFU : ((1U << rem) - 1U);
+          mem.Write<std::uint32_t>(
+              xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_kick_mask_base + (w * 4U),
+              std::byteswap(mask));
+        }
+
+        push_mixed_quantum();
+        driver.RenderForTest(rt_out.data(), xello::apu::xaudio_frame_samples);
+        for (const float s : rt_out) {
+          REQUIRE(std::isfinite(s));
+        }
+        if (round == 3U) {
+          heap_after_warmup = CurrentLiveHeapBytes();
+        }
+      }
+
+      const std::uint64_t heap_after_soak = CurrentLiveHeapBytes();
+      if (heap_after_warmup > 0U && heap_after_soak > heap_after_warmup) {
+        const std::uint64_t heap_growth_bytes = heap_after_soak - heap_after_warmup;
+#if defined(__has_feature) && __has_feature(address_sanitizer)
+        constexpr std::uint64_t max_allowed_heap_growth = 128ULL * 1024ULL * 1024ULL;
+#else
+        // Exact live malloc bytes across 320 XMA1<->XMA2 codec re-opens (each XMADecodeCtx is
+        // ~5.7 MiB, so even a single leaked codec context would exceed 4 MiB immediately).
+        constexpr std::uint64_t max_allowed_heap_growth = 4ULL * 1024ULL * 1024ULL;
+#endif
+        INFO("heap_after_warmup=" << heap_after_warmup << " heap_after_soak=" << heap_after_soak
+                                  << " heap_growth_bytes=" << heap_growth_bytes);
+        CHECK(heap_growth_bytes <= max_allowed_heap_growth);
+      }
+
+      // Confirm post-churn voices continue decoding smoothly with zero starvation or errors.
+      const std::uint64_t frames_before = decoder.CaptureStats().frames_decoded;
+      REQUIRE(WaitUntil(
+          [&]() { return decoder.CaptureStats().frames_decoded > frames_before + voice_count; },
+          std::chrono::milliseconds(5000)));
+
+      const auto stats = decoder.CaptureStats();
+      INFO("voice_count=" << voice_count << " active=" << stats.contexts_active << " frames="
+                          << stats.frames_decoded << " subframes=" << stats.subframes_written
+                          << " cycles=" << stats.worker_cycles
+                          << " contention_skips=" << stats.worker_lock_contention_skips
+                          << " notify_fast=" << stats.notify_fast_paths
+                          << " last_cycle_us=" << stats.last_cycle_duration_us
+                          << " max_cycle_us=" << stats.max_cycle_duration_us);
+      CHECK(stats.contexts_active == voice_count);
+      CHECK(stats.muted_contexts == 0U);
+      CHECK(ring.underruns() == 0U);
+      CHECK(ring.overruns() == 0U);
+
+      // Verify every single voice (0..voice_count-1) decoded frames & wrote subframes with 0 error.
+      for (std::uint32_t id = 0U; id < voice_count; ++id) {
+        CHECK(decoder.context(id)->total_frames_decoded() >= 1U);
+        CHECK(decoder.context(id)->total_subframes_written() >= 4U);
+        const XmaContextData after = XmaContextData::LoadFromGuest(
+            mem, ctx_table_ptr + (id * xello::apu::xma_context_guest_bytes));
+        CHECK(after.error_status == 0U);
+      }
+
+      driver.Stop();
+      decoder.Shutdown();
+    }
+  }
+}
+
+TEST_CASE(
+    "Sprint11: Authentic retail Xbox 360 XMA LE MMIO register map, Forza 4 raw 10-word layout, "
+    "29-bit physical DMA, and 256-byte stereo output ring bounds",
+    "[apu][xma][sprint11]") {
+  // 1. Anchor PackWords/UnpackWords directly to raw Forza Motorsport 4 retail XDK hex words!
+  std::array<std::uint32_t, xello::apu::xma_context_word_count> raw_words{};
+  raw_words[0U] = 0x02300001U;  // in0_pkts=1, loop=0, in0_v=1, in1_v=1, out_blks=8, out_w=0
+  raw_words[1U] = 0x90400001U;  // in1_pkts=1, sf_dec=4, rate=2 (44.1kHz), stereo=0, out_v=1
+  raw_words[2U] = 0x00000020U;  // in_read_offset=32
+  raw_words[3U] = 0x00000020U;  // loop_start=32
+  raw_words[4U] = 0x80001234U;  // cur_buf=1, loop_end=0x1234
+  raw_words[5U] = 0x15E45800U;  // raw 29-bit physical in0_ptr
+  raw_words[6U] = 0x15E46000U;  // raw 29-bit physical in1_ptr
+  raw_words[7U] = 0x15E44100U;  // raw 29-bit physical out_ptr
+  raw_words[8U] = 0x15E44900U;  // work_buffer_ptr (exactly out_ptr + 8 * 256 = +0x800!)
+  raw_words[9U] = 0x00000003U;  // out_read_offset=3, err_status=0, err_set=0
+
+  const XmaContextData f4 = XmaContextData::UnpackWords(raw_words);
+  CHECK(f4.input_buffer_0_packet_count == 1U);
+  CHECK(f4.input_buffer_1_packet_count == 1U);
+  CHECK(f4.input_buffer_0_valid);
+  CHECK(f4.input_buffer_1_valid);
+  CHECK(f4.output_buffer_block_count == 8U);
+  CHECK(f4.output_buffer_write_offset == 0U);
+  CHECK(f4.subframe_decode_count == 4U);
+  CHECK(f4.subframe_skip_count == 0U);
+  CHECK(f4.sample_rate == 2U);
+  CHECK(f4.SampleRateHz() == 44100U);
+  CHECK_FALSE(f4.is_stereo);
+  CHECK_FALSE(f4.is_xma1);
+  CHECK(f4.output_buffer_valid);
+  CHECK(f4.input_buffer_read_offset == 32U);
+  CHECK(f4.loop_start == 32U);
+  CHECK(f4.loop_end == 0x1234U);
+  CHECK(f4.current_buffer == 1U);
+  CHECK(f4.input_buffer_0_ptr == 0x15E45800U);
+  CHECK(f4.input_buffer_1_ptr == 0x15E46000U);
+  CHECK(f4.output_buffer_ptr == 0x15E44100U);
+  CHECK(f4.work_buffer_ptr == 0x15E44900U);
+  CHECK(f4.output_buffer_read_offset == 3U);
+
+  std::array<std::uint32_t, xello::apu::xma_context_word_count> repacked{};
+  f4.PackWords(&repacked);
+  for (std::uint32_t i = 0U; i < 10U; ++i) {
+    CHECK(repacked[i] == raw_words[i]);
+  }
+
+  // Verify Word 1 loop_subframe_start [19:17] and loop_subframe_end [13:12] exact bit positions.
+  std::array<std::uint32_t, xello::apu::xma_context_word_count> loop_sf_words{};
+  loop_sf_words[1U] = (3U << 12U) | (5U << 17U) | (1U << 29U) | (1U << 31U);
+  const XmaContextData loop_sf = XmaContextData::UnpackWords(loop_sf_words);
+  CHECK(loop_sf.loop_subframe_end == 3U);
+  CHECK(loop_sf.loop_subframe_start == 5U);
+  CHECK(loop_sf.is_stereo);
+  CHECK(loop_sf.output_buffer_valid);
+
+  // 2. Authentic retail LE MMIO map (0x1800, 0x1804, 0x1818, 0x181C, 0x1940, 0x1A40, 0x1A80) +
+  //    29-bit physical DMA resolution + 256-byte stereo ring bounds (zero overwrite into
+  //    immediately adjacent work_buffer_ptr!).
+  Memory mem;
+  REQUIRE(mem.Initialize(MemoryConfig{.protect_zero = true}));
+
+  const std::uint32_t ctx_table_va = mem.AllocatePhysical(0x10000U, 65536U, PageAccess::kReadWrite);
+  const std::uint32_t in_va = mem.AllocatePhysical(0x10000U, 4096U, PageAccess::kReadWrite);
+  const std::uint32_t out_and_work_va =
+      mem.AllocatePhysical(0x10000U, 4096U, PageAccess::kReadWrite);
+  REQUIRE(ctx_table_va != 0U);
+  REQUIRE(in_va != 0U);
+  REQUIRE(out_and_work_va != 0U);
+
+  // Place a valid stereo XMA2 packet (2 stereo frames) at in_va.
+  std::array<std::uint8_t, xello::apu::xma_packet_size_bytes> pkt{};
+  const XmaPacketHeader hdr{
+      .frame_count = 2U,
+      .frame_offset_in_bits = 0U,
+      .packet_metadata = 1U,
+      .packet_skip_count = xello::apu::xma_packet_skip_eos,
+  };
+  xello::base::StoreBigEndian<std::uint32_t>(pkt.data(), xello::apu::PackXmaPacketHeader(hdr));
+  std::uint32_t cur = xello::apu::xma_packet_header_bits;
+  const BitWriter sf0 = MakeValidXma2StereoFrame(true);
+  for (std::uint32_t b = 0U; b < sf0.bit_count(); ++b) {
+    WriteBitToPacket(pkt, cur++, sf0.ReadBit(b));
+  }
+  const BitWriter sf1 = MakeValidXma2StereoFrame(false);
+  for (std::uint32_t b = 0U; b < sf1.bit_count(); ++b) {
+    WriteBitToPacket(pkt, cur++, sf1.ReadBit(b));
+  }
+  WriteBitsToPacket(pkt, cur, 0x7FFFU, 15U);
+  mem.CopyToGuest(in_va, pkt.data(), pkt.size());
+
+  // 8 hardware output blocks = 8 * 256 = 2048 bytes, followed immediately by canary work buffer.
+  constexpr std::uint32_t ring_blocks = 8U;
+  constexpr std::uint32_t ring_bytes = ring_blocks * xello::apu::xma_output_block_bytes;
+  const std::uint32_t work_va = out_and_work_va + ring_bytes;
+  constexpr std::uint32_t work_canary_words = 128U;
+  for (std::uint32_t i = 0U; i < work_canary_words; ++i) {
+    mem.Write<std::uint32_t>(work_va + (i * 4U), 0xDEADBEEFU ^ i);
+  }
+
+  // Pass raw 29-bit physical RAM addresses (matching retail MmGetPhysicalAddress).
+  const std::uint32_t ctx_table_phys = Memory::PhysicalMirrorToPhysical(ctx_table_va);
+  const std::uint32_t in_phys = Memory::PhysicalMirrorToPhysical(in_va);
+  const std::uint32_t out_phys = Memory::PhysicalMirrorToPhysical(out_and_work_va);
+  const std::uint32_t work_phys = Memory::PhysicalMirrorToPhysical(work_va);
+
+  XmaContextData ctx_d{};
+  ctx_d.input_buffer_0_ptr = in_phys;
+  ctx_d.input_buffer_0_packet_count = 1U;
+  ctx_d.input_buffer_0_valid = true;
+  ctx_d.output_buffer_ptr = out_phys;
+  ctx_d.work_buffer_ptr = work_phys;
+  ctx_d.output_buffer_block_count = static_cast<std::uint8_t>(ring_blocks);
+  ctx_d.output_buffer_valid = true;
+  ctx_d.subframe_decode_count = 4U;
+  ctx_d.sample_rate = 3U;
+  ctx_d.is_stereo = true;
+  ctx_d.StoreToGuest(mem, ctx_table_va);
+
+  XmaDecoder decoder;
+  REQUIRE(decoder.Initialize(&mem, XmaDecoderConfig{.enable_worker_thread = false}));
+
+  // Program 0x7FEA1800 via retail LE stwbrx, verify lwbrx readback returns 29-bit physical base.
+  mem.Write<std::uint32_t>(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_context_array_ptr,
+                           std::byteswap(ctx_table_phys));
+  CHECK(std::byteswap(mem.Read<std::uint32_t>(xello::apu::xma_mmio_base_addr +
+                                              xello::apu::xma_mmio_context_array_ptr)) ==
+        ctx_table_phys);
+
+  // Writing 0x7FEA1804 HardwareControl (0x02000000 / 0x03000000) must NOT spuriously enable ctx 0.
+  mem.Write<std::uint32_t>(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_hardware_control,
+                           0x03000000U);
+  CHECK(mem.Read<std::uint32_t>(xello::apu::xma_mmio_base_addr +
+                                xello::apu::xma_mmio_hardware_control) == 0x03000000U);
+  CHECK(decoder.CaptureStats().contexts_active == 0U);
+
+  // Polling 0x7FEA1818 CurrentContextIndex rotates across 0..319 with bit 9 (0x200) ALWAYS clear.
+  const std::uint32_t poll0 = std::byteswap(mem.Read<std::uint32_t>(
+      xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_current_context));
+  const std::uint32_t poll1 = std::byteswap(mem.Read<std::uint32_t>(
+      xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_current_context));
+  CHECK(poll0 != poll1);
+  CHECK((poll0 & 0x200U) == 0U);
+  CHECK((poll1 & 0x200U) == 0U);
+  CHECK(poll1 < xello::apu::max_xma_contexts);
+
+  // Kick context 0 via retail LE 0x7FEA1940, tick & consume ring until stereo stream drains.
+  mem.Write<std::uint32_t>(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_kick_mask_base,
+                           std::byteswap(1U << 0U));
+  CHECK(decoder.context(0U)->is_enabled());
+
+  std::uint32_t total_blocks_consumed = 0U;
+  for (int iter = 0; iter < 16; ++iter) {
+    (void)decoder.ProcessContext(0U);
+    XmaContextData snap = XmaContextData::LoadFromGuest(mem, ctx_table_va);
+    CHECK(snap.error_status == 0U);
+    CHECK(snap.output_buffer_write_offset < ring_blocks);
+    const std::uint32_t delta =
+        (snap.output_buffer_write_offset + ring_blocks - snap.output_buffer_read_offset) %
+        ring_blocks;
+    if (delta > 0U || !snap.output_buffer_valid) {
+      total_blocks_consumed += (delta > 0U) ? delta : ring_blocks;
+      snap.output_buffer_read_offset = snap.output_buffer_write_offset;
+      snap.output_buffer_valid = true;
+      snap.StoreToGuest(mem, ctx_table_va);
+    }
+    if (!snap.input_buffer_0_valid && decoder.context(0U)->pending_subframe_count() == 0U) {
+      break;
+    }
+  }
+  CHECK(decoder.context(0U)->total_frames_decoded() == 2U);
+  CHECK(total_blocks_consumed >= 8U);
+
+  // Adjacent work_buffer_ptr memory MUST be 100% untouched (zero 512-byte stereo overflow!).
+  for (std::uint32_t i = 0U; i < work_canary_words; ++i) {
+    CHECK(mem.Read<std::uint32_t>(work_va + (i * 4U)) == (0xDEADBEEFU ^ i));
+  }
+
+  // Retail 0x7FEA1A40 ContextLock locks & disables; 0x7FEA1A80 ContextClear resets decoder state
+  // WITHOUT zeroing guest-owned RAM words (matching XMAPlaybackAllocateContexts).
+  mem.Write<std::uint32_t>(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_lock_mask_base,
+                           std::byteswap(1U << 0U));
+  CHECK(decoder.context(0U)->is_locked());
+  CHECK_FALSE(decoder.context(0U)->is_enabled());
+
+  mem.Write<std::uint32_t>(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_clear_mask_base,
+                           std::byteswap(1U << 0U));
+  CHECK_FALSE(decoder.context(0U)->is_locked());
+  CHECK_FALSE(decoder.context(0U)->is_enabled());
+  CHECK(XmaContextData::LoadFromGuest(mem, ctx_table_va).output_buffer_ptr == out_phys);
+
+  decoder.Shutdown();
+}
+
+TEST_CASE(
+    "Sprint11: Short one-shot XMA2 confirm-chime contexts complete and drain cleanly without "
+    "stalling",
+    "[apu][xma][sprint11]") {
+  Memory mem;
+  REQUIRE(mem.Initialize(MemoryConfig{.protect_zero = true}));
+
+  constexpr std::uint32_t chime_voices = 6U;
+  const std::uint32_t ctx_table_va = mem.AllocatePhysical(0x10000U, 65536U, PageAccess::kReadWrite);
+  const std::uint32_t chime_pkt_va = mem.AllocatePhysical(0x10000U, 4096U, PageAccess::kReadWrite);
+  const std::uint32_t out_pool_va = mem.AllocatePhysical(0x20000U, 4096U, PageAccess::kReadWrite);
+  REQUIRE(ctx_table_va != 0U);
+  REQUIRE(chime_pkt_va != 0U);
+  REQUIRE(out_pool_va != 0U);
+
+  // Build a short 1-frame one-shot stereo XMA2 confirm chime (packet_skip_count = 0xFF EOS).
+  std::array<std::uint8_t, xello::apu::xma_packet_size_bytes> pkt{};
+  const XmaPacketHeader hdr{
+      .frame_count = 1U,
+      .frame_offset_in_bits = 0U,
+      .packet_metadata = 1U,
+      .packet_skip_count = xello::apu::xma_packet_skip_eos,
+  };
+  xello::base::StoreBigEndian<std::uint32_t>(pkt.data(), xello::apu::PackXmaPacketHeader(hdr));
+  std::uint32_t cur = xello::apu::xma_packet_header_bits;
+  const BitWriter frame = MakeValidXma2StereoFrame(true);
+  for (std::uint32_t b = 0U; b < frame.bit_count(); ++b) {
+    WriteBitToPacket(pkt, cur++, frame.ReadBit(b));
+  }
+  WriteBitsToPacket(pkt, cur, 0x7FFFU, 15U);
+  mem.CopyToGuest(chime_pkt_va, pkt.data(), pkt.size());
+
+  const std::uint32_t ctx_table_phys = Memory::PhysicalMirrorToPhysical(ctx_table_va);
+  const std::uint32_t chime_pkt_phys = Memory::PhysicalMirrorToPhysical(chime_pkt_va);
+  constexpr std::uint32_t out_blocks = 25U;  // Matches RE:Rev2 25-block stereo rings.
+  constexpr std::uint32_t out_stride = 0x2000U;
+
+  for (std::uint32_t i = 0U; i < chime_voices; ++i) {
+    XmaContextData d{};
+    d.input_buffer_0_ptr = chime_pkt_phys;
+    d.input_buffer_0_packet_count = 1U;
+    d.input_buffer_0_valid = true;
+    d.input_buffer_read_offset = xello::apu::xma_packet_header_bits;
+    d.output_buffer_ptr = Memory::PhysicalMirrorToPhysical(out_pool_va + (i * out_stride));
+    d.output_buffer_block_count = static_cast<std::uint8_t>(out_blocks);
+    d.output_buffer_valid = true;
+    d.subframe_decode_count = 4U;
+    d.sample_rate = 3U;
+    d.is_stereo = true;
+    d.StoreToGuest(mem, ctx_table_va + (i * xello::apu::xma_context_guest_bytes));
+  }
+
+  XmaDecoder decoder;
+  REQUIRE(decoder.Initialize(&mem, XmaDecoderConfig{.enable_worker_thread = false}));
+  mem.Write<std::uint32_t>(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_context_array_ptr,
+                           std::byteswap(ctx_table_phys));
+  mem.Write<std::uint32_t>(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_kick_mask_base,
+                           std::byteswap((1U << chime_voices) - 1U));
+
+  for (int tick = 0; tick < 8; ++tick) {
+    (void)decoder.TickOnce();
+    for (std::uint32_t i = 0U; i < chime_voices; ++i) {
+      const std::uint32_t slot_va = ctx_table_va + (i * xello::apu::xma_context_guest_bytes);
+      XmaContextData snap = XmaContextData::LoadFromGuest(mem, slot_va);
+      if (snap.output_buffer_read_offset != snap.output_buffer_write_offset ||
+          !snap.output_buffer_valid) {
+        snap.output_buffer_read_offset = snap.output_buffer_write_offset;
+        snap.output_buffer_valid = true;
+        snap.StoreToGuest(mem, slot_va);
+      }
+    }
+  }
+
+  // Every single one-shot chime context MUST finish cleanly: 0 errors, input_buffer_0_valid
+  // cleared, 0 pending subframes stranded, and real subframes delivered.
+  for (std::uint32_t i = 0U; i < chime_voices; ++i) {
+    const XmaContextData after = XmaContextData::LoadFromGuest(
+        mem, ctx_table_va + (i * xello::apu::xma_context_guest_bytes));
+    CHECK(after.error_status == 0U);
+    CHECK_FALSE(after.input_buffer_0_valid);
+    CHECK(decoder.context(i)->total_frames_decoded() == 1U);
+    CHECK(decoder.context(i)->total_subframes_written() > 0U);
+    CHECK(decoder.context(i)->pending_subframe_count() == 0U);
+  }
+
   decoder.Shutdown();
 }

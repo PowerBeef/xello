@@ -66,6 +66,17 @@ local_reference_png = ".local-baselines/playtest/545407F8/reference/title_screen
 visual_expectations = "Sun-baked orange-magenta Los Angeles skyline / palm silhouette backdrop with warm California lens bloom, crisp chrome-and-white 'MIDNIGHT CLUB: LOS ANGELES' emblem centered, clean 'PRESS START' prompt, and smooth 2x MSAA vehicle silhouettes."
 known_emulation_glitches_to_watch = "Chromatic red/green/cyan corrupted metallic paint reflections on title hero car, black-box NaN bloom over LA sunset glare, missing skybox gradients from 7e3 HDR decode bug, or XMA2 licensed soundtrack crackle."
 
+  [[checkpoints.ui_rois]]
+  name = "title_emblem_center"
+  x0 = 0.15
+  y0 = 0.20
+  x1 = 0.85
+  y1 = 0.82
+  min_non_black_ratio = 0.08
+  min_centroid_x = 0.25
+  max_centroid_x = 0.75
+  max_flat_occlusion_band_ratio = 0.08
+
 [[checkpoints]]
 id = "main_menu"
 expected_menu_inputs = "Press START -> select storage device (A) -> transition into starter car selection garage / Hollywood street pause menu"
@@ -86,6 +97,27 @@ expected_menu_inputs = "Hold RT (accelerate) down Sunset Strip weaving past traf
 local_reference_png = ".local-baselines/playtest/545407F8/reference/early_gameplay.png"
 visual_expectations = "Native 1280x720 2x MSAA Xbox 360 street view (strictly sharp 720p, never PS3 960x720 QAA or patched 60 fps) with bottom-left circular LA street radar minimap and glowing route spline, bottom-right sleek curved tachometer/speedometer + blue nitrous bar, Z-fight-free PA_SU_POLY_OFFSET road markings, subtle radial speed motion blur without smearing UI, and ~30 fps pacing."
 known_emulation_glitches_to_watch = "Corrupted or pitch-black speedometer/minimap HUD overlays, road-stripe decal Z-fighting (ROV slope-scaled polygon-offset bug), smeared full-screen motion blur failing to clear previous frame buffer, missing tire smoke / spark particles (memexport stream-out failure), or stall during GPS 3D satellite zoom-out."
+
+  [[checkpoints.ui_rois]]
+  name = "gps_radar_bottom_left"
+  x0 = 0.03
+  y0 = 0.66
+  x1 = 0.26
+  y1 = 0.94
+  min_non_black_ratio = 0.20
+  min_centroid_x = 0.20
+  max_centroid_x = 0.80
+  max_flat_occlusion_band_ratio = 0.08
+
+  [[checkpoints.ui_rois]]
+  name = "tachometer_nitrous_bottom_right"
+  x0 = 0.72
+  y0 = 0.68
+  x1 = 0.96
+  y1 = 0.94
+  min_non_black_ratio = 0.20
+  min_edge_energy = 0.002
+  max_flat_occlusion_band_ratio = 0.08
 
 [[checkpoints]]
 id = "heavy_lighting_stress"

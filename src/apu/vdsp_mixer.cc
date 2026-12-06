@@ -590,11 +590,17 @@ void MultiRateResampler::Reset() noexcept {
 }
 
 void MultiRateResampler::Configure(const MultiRateConfig& config) noexcept {
+  const std::uint32_t old_channels = channels_;
   source_rate_hz_ =
       std::clamp(config.source_rate_hz, min_multirate_sample_rate_hz, max_multirate_sample_rate_hz);
   target_rate_hz_ =
       std::clamp(config.target_rate_hz, min_multirate_sample_rate_hz, max_multirate_sample_rate_hz);
   channels_ = std::clamp(config.channels, 1U, xaudio_channels);
+  if (primed_ && channels_ > old_channels) {
+    for (std::uint32_t ch = old_channels; ch < channels_; ++ch) {
+      buffer_[ch].fill(0.0F);
+    }
+  }
   pitch_ratio_ =
       std::isfinite(config.pitch_ratio)
           ? std::clamp(config.pitch_ratio, min_multirate_step_ratio, max_multirate_step_ratio)
@@ -728,17 +734,10 @@ std::uint32_t MultiRateResampler::PushInterleavedPcm16(const std::int16_t* pcm_i
   const float scale = pcm16_to_float_scale;
   const auto n = static_cast<vDSP_Length>(accepted);
 
+  const auto in_stride = static_cast<vDSP_Stride>(num_channels);
   for (std::uint32_t ch = 0U; ch < copy_ch; ++ch) {
     float* dst = buffer_[ch].data() + write_offset;
-    if (num_channels == 1U) {
-      vDSP_vflt16(pcm_interleaved, 1, dst, 1, n);
-    } else {
-      std::int16_t* tmp = scratch_pcm16_.data();
-      for (std::uint32_t i = 0U; i < accepted; ++i) {
-        tmp[i] = pcm_interleaved[(static_cast<std::size_t>(i) * num_channels) + ch];
-      }
-      vDSP_vflt16(tmp, 1, dst, 1, n);
-    }
+    vDSP_vflt16(pcm_interleaved + ch, in_stride, dst, 1, n);
     vDSP_vsmul(dst, 1, &scale, dst, 1, n);
   }
 
@@ -773,8 +772,9 @@ float MultiRateResampler::EvaluateSincSample(std::uint32_t ch, std::uint32_t idx
   const std::uint32_t ph1 = ph0 + 1U;
   const auto ph_alpha = static_cast<float>(scaled_ph - static_cast<double>(ph0));
 
-  // Fast path: upsampling and unity + crystal-drift (<= 1.02) uses full-bandwidth band 0.
-  if (step_ratio <= 1.02) {
+  // Fast path: upsampling and unity + crystal-drift (<= 1.005) uses full-bandwidth band 0 with a
+  // C0-continuous handoff into downsampling anti-aliasing bands above 1.005.
+  if (step_ratio <= max_drift_resample_ratio) {
     return DotPolyphaseBand(*table_, 0U, ph0, ph1, ph_alpha, src);
   }
 
@@ -785,7 +785,7 @@ float MultiRateResampler::EvaluateSincSample(std::uint32_t ch, std::uint32_t idx
     ++b0;
   }
   const std::uint32_t b1 = b0 + 1U;
-  const double r0 = PolyphaseTable::band_ratios[b0];
+  const double r0 = (b0 == 0U) ? max_drift_resample_ratio : PolyphaseTable::band_ratios[b0];
   const double r1 = PolyphaseTable::band_ratios[b1];
   const auto band_alpha = static_cast<float>(std::clamp((step_ratio - r0) / (r1 - r0), 0.0, 1.0));
 

@@ -26,11 +26,60 @@
 #include <mach/mach_vm.h>
 #include <map>
 #include <mutex>
+#include <ranges>
 #include <unordered_map>
 
 namespace xello::kernel::xboxkrnl {
 
 namespace {
+
+[[nodiscard]] bool IsMemReadable(const memory::Memory* mem, std::uint32_t addr,
+                                 std::size_t size) noexcept {
+  if (mem == nullptr || !mem->IsInitialized() || addr == 0U || size == 0U) {
+    return false;
+  }
+  const std::uint64_t end_excl =
+      static_cast<std::uint64_t>(addr) + static_cast<std::uint64_t>(size);
+  if (end_excl > 0x100000000ULL) {
+    return false;
+  }
+  const auto end_incl = static_cast<std::uint32_t>(end_excl - 1ULL);
+  for (std::uint32_t page = addr & ~(memory::guest_page_size_4k - 1U);;
+       page += memory::guest_page_size_4k) {
+    const auto entry = mem->shadow_page_table().LoadAddress(page);
+    if (!entry.IsAllocated() || !entry.IsReadable()) {
+      return false;
+    }
+    if (page >= (end_incl & ~(memory::guest_page_size_4k - 1U))) {
+      break;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] bool IsMemWritable(const memory::Memory* mem, std::uint32_t addr,
+                                 std::size_t size) noexcept {
+  if (mem == nullptr || !mem->IsInitialized() || addr == 0U || size == 0U) {
+    return false;
+  }
+  const std::uint64_t end_excl =
+      static_cast<std::uint64_t>(addr) + static_cast<std::uint64_t>(size);
+  if (end_excl > 0x100000000ULL) {
+    return false;
+  }
+  const auto end_incl = static_cast<std::uint32_t>(end_excl - 1ULL);
+  for (std::uint32_t page = addr & ~(memory::guest_page_size_4k - 1U);;
+       page += memory::guest_page_size_4k) {
+    const auto entry = mem->shadow_page_table().LoadAddress(page);
+    if (!entry.IsAllocated() || !entry.IsWritable()) {
+      return false;
+    }
+    if (page >= (end_incl & ~(memory::guest_page_size_4k - 1U))) {
+      break;
+    }
+  }
+  return true;
+}
 
 struct VirtualRegionRecord {
   std::uint32_t base = 0U;
@@ -668,15 +717,24 @@ void MmQueryStatistics(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
 void NtAllocateEncryptedMemory(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   memory::Memory* mem = ks.memory();
+  const std::uint32_t region_type = ArgU32(ctx, 0U);
   const std::uint32_t region_size = ArgU32(ctx, 1U);
   const std::uint32_t base_addr_ptr = ArgGuestAddr(ctx, 2U);
 
-  if (mem == nullptr || !mem->IsInitialized() || region_size == 0U || base_addr_ptr == 0U) {
+  constexpr std::uint32_t k_max_encrypted_alloc_bytes = 256U * 1024U * 1024U;
+  if (mem == nullptr || !mem->IsInitialized() || region_size == 0U ||
+      region_size > k_max_encrypted_alloc_bytes || base_addr_ptr == 0U ||
+      !IsMemWritable(mem, base_addr_ptr, sizeof(std::uint32_t))) {
     ReturnStatus(ctx, x_status_invalid_parameter);
     return;
   }
 
   const auto aligned_size = base::AlignUp<std::uint32_t>(region_size, memory::guest_page_size_64k);
+  if (aligned_size == 0U || aligned_size > k_max_encrypted_alloc_bytes) {
+    ReturnStatus(ctx, x_status_invalid_parameter);
+    return;
+  }
+
   const std::uint32_t addr = mem->AllocateVirtual(aligned_size, memory::guest_page_size_64k,
                                                   memory::PageAccess::kReadWrite, true);
   if (addr == 0U) {
@@ -684,10 +742,16 @@ void NtAllocateEncryptedMemory(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
 
+  // Always zero-initialize encrypted memory backing before exposing to guest.
+  mem->ZeroGuest(addr, aligned_size);
+
   {
     const auto state = GetXboxkrnlState(ks);
     std::scoped_lock lock(state->memory_mutex);
-    state->encrypted_allocs[addr] = aligned_size;
+    state->encrypted_allocs[addr] = EncryptedAllocRecord{
+        .size = aligned_size,
+        .region_type = region_type,
+    };
   }
 
   mem->Write<std::uint32_t>(base_addr_ptr, addr);
@@ -704,6 +768,7 @@ void NtFreeEncryptedMemory(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   }
 
   std::uint32_t addr_to_free = 0U;
+  std::uint32_t size_to_wipe = 0U;
   bool write_zero_ptr = false;
   {
     const auto state = GetXboxkrnlState(ks);
@@ -711,13 +776,15 @@ void NtFreeEncryptedMemory(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     if (const auto direct_it = state->encrypted_allocs.find(arg1);
         direct_it != state->encrypted_allocs.end()) {
       addr_to_free = arg1;
+      size_to_wipe = direct_it->second.size;
       state->encrypted_allocs.erase(direct_it);
-    } else {
+    } else if (IsMemReadable(mem, arg1, sizeof(std::uint32_t))) {
       const auto indirect = mem->Read<std::uint32_t>(arg1);
       if (const auto ind_it = state->encrypted_allocs.find(indirect);
           ind_it != state->encrypted_allocs.end()) {
         addr_to_free = indirect;
-        write_zero_ptr = true;
+        size_to_wipe = ind_it->second.size;
+        write_zero_ptr = IsMemWritable(mem, arg1, sizeof(std::uint32_t));
         state->encrypted_allocs.erase(ind_it);
       }
     }
@@ -728,6 +795,9 @@ void NtFreeEncryptedMemory(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
 
+  if (size_to_wipe > 0U && IsMemWritable(mem, addr_to_free, size_to_wipe)) {
+    mem->ZeroGuest(addr_to_free, size_to_wipe);
+  }
   (void)mem->Deallocate(addr_to_free);
   if (write_zero_ptr) {
     mem->Write<std::uint32_t>(arg1, 0U);
@@ -796,8 +866,12 @@ void ExQueryPoolBlockSize(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   ReturnU32(ctx, 0U);
 }
 
+// Ordinal 0x00C2 (194): PVOID MmMapIoSpace(ULONG type, ULONG physical_address, SIZE_T num_bytes,
+//                                          ULONG protect)
+// Retail Xbox 360 ABI passes the 32-bit physical address in r4 (with r3 carrying the address-space
+// selector, e.g. `2` for uncached/XMA context I/O mappings, r5=size, r6=PAGE_READWRITE|NOCACHE).
 void MmMapIoSpace(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
-  const std::uint32_t phys_addr = ArgU32(ctx, 0U);
+  const std::uint32_t phys_addr = ArgU32(ctx, 1U);
   if (phys_addr == 0U) {
     ReturnU32(ctx, 0U);
     return;
@@ -807,7 +881,12 @@ void MmMapIoSpace(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
     ReturnU32(ctx, phys_addr);
     return;
   }
-  // Physical RAM maps cleanly into the 64 KiB physical mirror (0xA0000000+).
+  // Already-mirrored physical addresses return directly.
+  if (memory::Memory::IsPhysicalMirrorAddress(phys_addr)) {
+    ReturnU32(ctx, phys_addr);
+    return;
+  }
+  // Physical RAM (< 512 MiB) maps cleanly into the 64 KiB physical mirror (0xA0000000+).
   ReturnU32(ctx,
             memory::Memory::PhysicalToVirtualMirror(phys_addr, memory::PhysicalMirror::kMirror64K));
 }
@@ -904,11 +983,17 @@ inline constexpr std::uint32_t k_ctx_cr_off = 0x118U;
 inline constexpr std::uint32_t k_ctx_xer_off = 0x11CU;
 inline constexpr std::uint32_t k_ctx_fpscr_off = 0x120U;
 inline constexpr std::uint32_t k_ctx_fpr_base_off = 0x128U;
+inline constexpr std::uint32_t k_ctx_fpr_block_size = 8U + (cpu::ppc::num_fprs * 8U);
+inline constexpr std::uint32_t k_ctx_vscr_off = 0x230U;
+inline constexpr std::uint32_t k_ctx_vr_base_off = 0x240U;
+inline constexpr std::uint32_t k_ctx_vr_block_size = 16U + (cpu::ppc::num_vrs * 16U);
 inline constexpr std::uint32_t k_ctx_min_size = 0x128U;
 
 inline constexpr std::uint32_t k_ctx_flag_control = 0x00000001U;
 inline constexpr std::uint32_t k_ctx_flag_floating_point = 0x00000002U;
 inline constexpr std::uint32_t k_ctx_flag_integer = 0x00000004U;
+inline constexpr std::uint32_t k_ctx_flag_vector = 0x00000020U;
+inline constexpr std::size_t k_max_user_mode_fpu_snapshots = 8U;
 
 inline constexpr std::uint32_t k_trap_frame_size = 0x1C0U;
 inline constexpr std::uint32_t k_trap_gpr_base_off = 0x050U;
@@ -977,51 +1062,88 @@ void RestorePpcRegisters(const SavedPpcRegisters& saved, cpu::ppc::PPCContext* c
   std::memcpy(ctx->v, saved.v.data(), sizeof(ctx->v));
 }
 
-[[nodiscard]] bool IsMemReadable(const memory::Memory* mem, std::uint32_t addr,
-                                 std::size_t size) noexcept {
-  if (mem == nullptr || !mem->IsInitialized() || addr == 0U || size == 0U) {
-    return false;
+// Restores KernelMode's PPC64 ABI frame on KeLeaveUserMode exit while preserving volatile
+// UserMode argument registers f0..f13 and v0..v13 (which are caller-saved in KernelMode ABI)
+// and restoring KernelMode's callee-saved FPRs f14..f31 and VRs v14..v31 / v64..v127.
+void RestoreKernelRegistersOnLeaveUserMode(const SavedPpcRegisters& saved_kernel,
+                                           cpu::ppc::PPCContext* ctx) noexcept {
+  std::memcpy(ctx->r, saved_kernel.r.data(), sizeof(ctx->r));
+  ctx->lr = saved_kernel.lr;
+  ctx->ctr = saved_kernel.ctr;
+  std::memcpy(ctx->cr_fields, saved_kernel.cr_fields.data(), sizeof(ctx->cr_fields));
+  ctx->xer_so = saved_kernel.xer_so;
+  ctx->xer_ov = saved_kernel.xer_ov;
+  ctx->xer_ca = saved_kernel.xer_ca;
+  ctx->xer_byte_count = saved_kernel.xer_byte_count;
+  ctx->msr = saved_kernel.msr;
+  ctx->fpscr = saved_kernel.fpscr;
+  ctx->vscr = saved_kernel.vscr;
+  ctx->host_return_lr = saved_kernel.host_return_lr;
+  ctx->dynamic_blr_target_pc = saved_kernel.dynamic_blr_target_pc;
+  for (std::uint32_t i = 14U; i < cpu::ppc::num_fprs; ++i) {
+    ctx->f[i] = saved_kernel.f[i];
   }
-  const std::uint64_t end_excl =
-      static_cast<std::uint64_t>(addr) + static_cast<std::uint64_t>(size);
-  if (end_excl > 0x100000000ULL) {
-    return false;
+  for (std::uint32_t i = 14U; i < 32U; ++i) {
+    ctx->v[i] = saved_kernel.v[i];
   }
-  const auto end_incl = static_cast<std::uint32_t>(end_excl - 1ULL);
-  for (std::uint32_t page = addr & ~(memory::guest_page_size_4k - 1U);;
-       page += memory::guest_page_size_4k) {
-    const auto entry = mem->shadow_page_table().LoadAddress(page);
-    if (!entry.IsAllocated() || !entry.IsReadable()) {
-      return false;
-    }
-    if (page >= (end_incl & ~(memory::guest_page_size_4k - 1U))) {
-      break;
-    }
+  for (std::uint32_t i = 64U; i < cpu::ppc::num_vrs; ++i) {
+    ctx->v[i] = saved_kernel.v[i];
   }
-  return true;
 }
 
-[[nodiscard]] bool IsMemWritable(const memory::Memory* mem, std::uint32_t addr,
-                                 std::size_t size) noexcept {
-  if (mem == nullptr || !mem->IsInitialized() || addr == 0U || size == 0U) {
+void RecordUserModeFpuSnapshot(KernelState& ks, std::uint32_t thread_id, std::uint32_t trap_iar,
+                               std::uint32_t trap_sp, const SavedPpcRegisters& saved_user) {
+  const auto state = GetXboxkrnlState(ks);
+  std::scoped_lock lock(state->memory_mutex);
+  auto& history = state->user_mode_fpu_snapshots[thread_id];
+  std::erase_if(history, [trap_iar, trap_sp](const UserModeFpuSnapshot& s) noexcept {
+    return s.trap_iar == trap_iar && s.trap_sp == trap_sp;
+  });
+  UserModeFpuSnapshot snap{};
+  snap.trap_iar = trap_iar;
+  snap.trap_sp = trap_sp;
+  snap.fpscr = saved_user.fpscr;
+  snap.vscr = saved_user.vscr;
+  snap.f = saved_user.f;
+  snap.v = saved_user.v;
+  history.push_back(snap);
+  while (history.size() > k_max_user_mode_fpu_snapshots) {
+    history.pop_front();
+  }
+}
+
+[[nodiscard]] bool LookupUserModeFpuSnapshot(KernelState& ks, std::uint32_t thread_id,
+                                             std::uint32_t trap_iar, std::uint32_t trap_sp,
+                                             UserModeFpuSnapshot* out_snap) {
+  if (out_snap == nullptr) {
     return false;
   }
-  const std::uint64_t end_excl =
-      static_cast<std::uint64_t>(addr) + static_cast<std::uint64_t>(size);
-  if (end_excl > 0x100000000ULL) {
+  const auto state = GetXboxkrnlState(ks);
+  std::scoped_lock lock(state->memory_mutex);
+  const auto it = state->user_mode_fpu_snapshots.find(thread_id);
+  if (it == state->user_mode_fpu_snapshots.end() || it->second.empty()) {
     return false;
   }
-  const auto end_incl = static_cast<std::uint32_t>(end_excl - 1ULL);
-  for (std::uint32_t page = addr & ~(memory::guest_page_size_4k - 1U);;
-       page += memory::guest_page_size_4k) {
-    const auto entry = mem->shadow_page_table().LoadAddress(page);
-    if (!entry.IsAllocated() || !entry.IsWritable()) {
-      return false;
-    }
-    if (page >= (end_incl & ~(memory::guest_page_size_4k - 1U))) {
-      break;
+  const auto& history = it->second;
+  // 1. Exact (Iar, Sp) match (distinguishes outer trap frame across nested KeEnterUserMode calls).
+  for (const auto& entry : std::views::reverse(history)) {
+    if (entry.trap_iar == trap_iar && entry.trap_sp == trap_sp) {
+      *out_snap = entry;
+      return true;
     }
   }
+  // 2. Stack-pointer match (covers cases where TrapHandler adjusted Iar before
+  // KeContextFromKframes).
+  if (trap_sp != 0U) {
+    for (const auto& entry : std::views::reverse(history)) {
+      if (entry.trap_sp == trap_sp) {
+        *out_snap = entry;
+        return true;
+      }
+    }
+  }
+  // 3. Fallback to most recent UserMode trap snapshot on this thread.
+  *out_snap = history.back();
   return true;
 }
 
@@ -1380,13 +1502,16 @@ void KeContextFromKframes(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
   auto flags = mem->Read<std::uint32_t>(context_va + k_ctx_flags_off);
   if (flags == 0U) {
-    flags = k_ctx_flag_control | k_ctx_flag_integer;
+    flags = k_ctx_flag_control | k_ctx_flag_integer | k_ctx_flag_floating_point | k_ctx_flag_vector;
   }
+  const auto trap_iar = mem->Read<std::uint32_t>(trap_frame_va + k_trap_iar_off);
+  const auto trap_sp = static_cast<std::uint32_t>(
+      mem->Read<std::uint64_t>(trap_frame_va + k_trap_gpr_base_off + 8U));
+
   if ((flags & k_ctx_flag_control) != 0U) {
     mem->Write<std::uint32_t>(context_va + k_ctx_msr_off,
                               mem->Read<std::uint32_t>(trap_frame_va + k_trap_msr_off));
-    mem->Write<std::uint32_t>(context_va + k_ctx_iar_off,
-                              mem->Read<std::uint32_t>(trap_frame_va + k_trap_iar_off));
+    mem->Write<std::uint32_t>(context_va + k_ctx_iar_off, trap_iar);
     mem->Write<std::uint32_t>(context_va + k_ctx_lr_off,
                               mem->Read<std::uint32_t>(trap_frame_va + k_trap_lr_off));
     mem->Write<std::uint64_t>(context_va + k_ctx_ctr_off,
@@ -1400,6 +1525,39 @@ void KeContextFromKframes(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     for (std::uint32_t i = 0U; i < cpu::ppc::num_gprs; ++i) {
       const auto val = mem->Read<std::uint64_t>(trap_frame_va + k_trap_gpr_base_off + (i * 8U));
       mem->Write<std::uint64_t>(context_va + k_ctx_gpr_base_off + (i * 8U), val);
+    }
+  }
+
+  const bool want_fp = (flags & k_ctx_flag_floating_point) != 0U;
+  const bool want_vec = (flags & k_ctx_flag_vector) != 0U;
+  if (want_fp || want_vec) {
+    UserModeFpuSnapshot snap{};
+    bool has_snap = false;
+    if (const XThread* cur = XThread::GetCurrentThread(); cur != nullptr) {
+      has_snap = LookupUserModeFpuSnapshot(ks, cur->thread_id(), trap_iar, trap_sp, &snap);
+    }
+    if (want_fp && IsMemWritable(mem, context_va + k_ctx_fpscr_off, k_ctx_fpr_block_size)) {
+      const std::uint32_t fpscr = has_snap ? snap.fpscr : ctx.fpscr;
+      mem->Write<std::uint64_t>(context_va + k_ctx_fpscr_off, static_cast<std::uint64_t>(fpscr));
+      for (std::uint32_t i = 0U; i < cpu::ppc::num_fprs; ++i) {
+        const double val = has_snap ? snap.f[i] : ctx.f[i];
+        mem->Write<std::uint64_t>(context_va + k_ctx_fpr_base_off + (i * 8U),
+                                  std::bit_cast<std::uint64_t>(val));
+      }
+    }
+    if (want_vec && IsMemWritable(mem, context_va + k_ctx_vscr_off, k_ctx_vr_block_size)) {
+      const std::uint32_t vscr = has_snap ? snap.vscr : ctx.vscr;
+      mem->Write<std::uint32_t>(context_va + k_ctx_vscr_off + 0U, 0U);
+      mem->Write<std::uint32_t>(context_va + k_ctx_vscr_off + 4U, 0U);
+      mem->Write<std::uint32_t>(context_va + k_ctx_vscr_off + 8U, 0U);
+      mem->Write<std::uint32_t>(context_va + k_ctx_vscr_off + 12U, vscr);
+      for (std::uint32_t i = 0U; i < cpu::ppc::num_vrs; ++i) {
+        const cpu::ppc::Vec128& vec = has_snap ? snap.v[i] : ctx.v[i];
+        const std::uint32_t vr_va = context_va + k_ctx_vr_base_off + (i * 16U);
+        for (std::uint32_t lane = 0U; lane < 4U; ++lane) {
+          mem->Write<std::uint32_t>(vr_va + (lane * 4U), vec.u32[lane]);
+        }
+      }
     }
   }
   ReturnU32(ctx, 0U);
@@ -1436,6 +1594,7 @@ void KeDeleteUserMode(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   }
   state->synced_user_mode_ptes.clear();
   state->user_mode_page_dir_va = 0U;
+  state->user_mode_fpu_snapshots.clear();
   ReturnStatus(ctx, x_status_success);
 }
 
@@ -1485,6 +1644,8 @@ bool DispatchUserModeSyscall(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
   SavedPpcRegisters saved_user{};
   SavePpcRegisters(ctx, &saved_user);
+  RecordUserModeFpuSnapshot(ks, cur->thread_id(), post_sc_iar, static_cast<std::uint32_t>(ctx.r[1]),
+                            saved_user);
 
   // Switch stack (`r1`) and KPCR (`r13`) back to KernelMode for the trap handler while keeping
   // UserMode `r14..r31` live so trap prologues that spill `r14..r31` into `KTRAP_FRAME` capture
@@ -1564,8 +1725,9 @@ void KeEnterUserMode(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       .trap_frame_va = trap_frame_va,
   });
 
-  // Load initial UserMode architectural state from guest CONTEXT (always load control + integer
-  // registers because callers such as XNA RuntimeHost leave `ContextFlags == 0` on initial entry).
+  // Load initial UserMode architectural state from guest CONTEXT (always load control, integer,
+  // floating-point, and vector registers when `ContextFlags == 0` because callers such as XNA
+  // RuntimeHost leave `ContextFlags == 0` across UserMode entry/re-entry).
   const auto flags = mem->Read<std::uint32_t>(context_va + k_ctx_flags_off);
   std::uint32_t user_pc = mem->Read<std::uint32_t>(context_va + k_ctx_iar_off) & ~3U;
   ctx.msr = mem->Read<std::uint32_t>(context_va + k_ctx_msr_off);
@@ -1576,12 +1738,22 @@ void KeEnterUserMode(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   }
   ctx.SetCr(mem->Read<std::uint32_t>(context_va + k_ctx_cr_off));
   ctx.SetXer(mem->Read<std::uint32_t>(context_va + k_ctx_xer_off));
-  if ((flags & k_ctx_flag_floating_point) != 0U &&
-      IsMemReadable(mem, context_va + k_ctx_fpr_base_off, cpu::ppc::num_fprs * sizeof(double))) {
+  if ((flags == 0U || (flags & k_ctx_flag_floating_point) != 0U) &&
+      IsMemReadable(mem, context_va + k_ctx_fpscr_off, k_ctx_fpr_block_size)) {
     ctx.fpscr = static_cast<std::uint32_t>(mem->Read<std::uint64_t>(context_va + k_ctx_fpscr_off));
     for (std::uint32_t i = 0U; i < cpu::ppc::num_fprs; ++i) {
       const auto bits = mem->Read<std::uint64_t>(context_va + k_ctx_fpr_base_off + (i * 8U));
       ctx.f[i] = std::bit_cast<double>(bits);
+    }
+  }
+  if ((flags == 0U || (flags & k_ctx_flag_vector) != 0U) &&
+      IsMemReadable(mem, context_va + k_ctx_vscr_off, k_ctx_vr_block_size)) {
+    ctx.vscr = mem->Read<std::uint32_t>(context_va + k_ctx_vscr_off + 12U);
+    for (std::uint32_t i = 0U; i < cpu::ppc::num_vrs; ++i) {
+      const std::uint32_t vr_va = context_va + k_ctx_vr_base_off + (i * 16U);
+      for (std::uint32_t lane = 0U; lane < 4U; ++lane) {
+        ctx.v[i].u32[lane] = mem->Read<std::uint32_t>(vr_va + (lane * 4U));
+      }
     }
   }
   ctx.dynamic_blr_target_pc = 0U;
@@ -1658,7 +1830,7 @@ void KeEnterUserMode(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   }
 
   cur->user_mode_frames().pop_back();
-  RestorePpcRegisters(saved_kernel, &ctx);
+  RestoreKernelRegistersOnLeaveUserMode(saved_kernel, &ctx);
   cpu::ppc::PPCFPSCR::InitHost(ctx.fpscr);
   ReturnU32(ctx, exit_status);
 }

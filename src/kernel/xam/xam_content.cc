@@ -344,7 +344,9 @@ void XamCreateEnumeratorHandle_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) 
   const std::uint32_t flags = ArgU32(ctx, 6U);
   const std::uint32_t out_handle_ptr = ArgGuestAddr(ctx, 7U);
 
-  if (out_handle_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
+  if (out_handle_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized() ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), out_handle_ptr, sizeof(std::uint32_t),
+                                      /*require_write=*/true)) {
     ReturnU32(ctx, x_error_invalid_parameter);
     return;
   }
@@ -373,7 +375,9 @@ void XamGetPrivateEnumStructureFromHandle_Shim(KernelState& ks, cpu::ppc::PPCCon
   const std::uint32_t handle = ArgU32(ctx, 0U);
   const std::uint32_t out_ptr = ArgGuestAddr(ctx, 1U);
 
-  if (out_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
+  if (out_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized() ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), out_ptr, sizeof(std::uint32_t),
+                                      /*require_write=*/true)) {
     ReturnU32(ctx, x_error_invalid_parameter);
     return;
   }
@@ -556,7 +560,15 @@ void XamContentCreateEnumerator_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx)
   const std::uint32_t out_buf_size_ptr = ArgGuestAddr(ctx, 5U);
   const std::uint32_t out_handle_ptr = ArgGuestAddr(ctx, 6U);
 
-  if (out_handle_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
+  if (out_handle_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized() ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), out_handle_ptr, sizeof(std::uint32_t),
+                                      /*require_write=*/true)) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+  if (out_buf_size_ptr != 0U &&
+      !detail::IsGuestRangeAccessible(*ks.memory(), out_buf_size_ptr, sizeof(std::uint32_t),
+                                      /*require_write=*/true)) {
     ReturnU32(ctx, x_error_invalid_parameter);
     return;
   }
@@ -567,11 +579,14 @@ void XamContentCreateEnumerator_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx)
   const std::size_t item_count = items.size();
 
   auto enumerator = MakeObject<XContentEnumerator>(&ks, std::move(items), max_items);
+  enumerator->SetHeaderMetadata(detail::xam_app_id_xam, detail::xam_msg_content_enumerate,
+                                detail::xam_msg_content_close, user_index, content_flags);
   std::uint32_t handle = x_invalid_handle_value;
   if (ks.object_table().AddHandle(enumerator, &handle) != x_status_success) {
     ReturnU32(ctx, x_error_not_enough_memory);
     return;
   }
+  enumerator->SetHandle(handle);
 
   if (out_buf_size_ptr != 0U) {
     ks.memory()->Write<std::uint32_t>(
@@ -589,11 +604,20 @@ void XamContentCreateEnumerator_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx)
 // Ordinal 0x025D (605): XamContentCreateDeviceEnumerator(content_type, content_flags, max_items,
 //                                                        out_buf_size_ptr, out_handle_ptr)
 void XamContentCreateDeviceEnumerator_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t content_flags = ArgU32(ctx, 1U);
   const std::uint32_t max_items = std::max(1U, ArgU32(ctx, 2U));
   const std::uint32_t out_buf_size_ptr = ArgGuestAddr(ctx, 3U);
   const std::uint32_t out_handle_ptr = ArgGuestAddr(ctx, 4U);
 
-  if (out_handle_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
+  if (out_handle_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized() ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), out_handle_ptr, sizeof(std::uint32_t),
+                                      /*require_write=*/true)) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+  if (out_buf_size_ptr != 0U &&
+      !detail::IsGuestRangeAccessible(*ks.memory(), out_buf_size_ptr, sizeof(std::uint32_t),
+                                      /*require_write=*/true)) {
     ReturnU32(ctx, x_error_invalid_parameter);
     return;
   }
@@ -605,11 +629,14 @@ void XamContentCreateDeviceEnumerator_Shim(KernelState& ks, cpu::ppc::PPCContext
   }
 
   auto enumerator = MakeObject<XDeviceEnumerator>(&ks, std::move(devices), max_items);
+  enumerator->SetHeaderMetadata(detail::xam_app_id_xam, detail::xam_msg_device_enumerate,
+                                detail::xam_msg_device_close, 0U, content_flags);
   std::uint32_t handle = x_invalid_handle_value;
   if (ks.object_table().AddHandle(enumerator, &handle) != x_status_success) {
     ReturnU32(ctx, x_error_not_enough_memory);
     return;
   }
+  enumerator->SetHandle(handle);
 
   if (out_buf_size_ptr != 0U) {
     ks.memory()->Write<std::uint32_t>(
@@ -1000,39 +1027,68 @@ void XamContentCreateInternal_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::string root_name = ReadGuestString(*ks.memory(), root_name_ptr, 128U);
   ContentPackageInfo info = ReadGuestContentData(*ks.memory(), content_data_ptr);
 
+  XamState& xam = GetXamState(ks);
   std::uint32_t eff_title_id = ks.title_id();
   std::uint64_t eff_xuid = 0ULL;
+  std::uint32_t user_index = user_index_any;
+  bool used_aggregate_title = false;
   if (detail::IsGuestRangeAccessible(*ks.memory(), content_data_ptr,
-                                     sizeof(GuestXContentData) + sizeof(std::uint32_t),
+                                     sizeof(GuestXContentAggregateData),
                                      /*require_write=*/false)) {
     const auto agg_title = ks.memory()->Read<std::uint32_t>(
         content_data_ptr +
         static_cast<std::uint32_t>(offsetof(GuestXContentAggregateData, title_id)));
-    if (agg_title != 0U) {
+    const auto agg_xuid = ks.memory()->Read<std::uint64_t>(
+        content_data_ptr + static_cast<std::uint32_t>(offsetof(GuestXContentAggregateData, xuid)));
+    const std::optional<std::uint32_t> matched_user =
+        (agg_xuid != 0ULL) ? xam.profile_manager().FindUserIndexByXuid(agg_xuid) : std::nullopt;
+    const bool xuid_looks_valid =
+        (agg_xuid == 0ULL || agg_xuid == 0xFFFFFFFFFFFFFFFFULL || matched_user.has_value());
+    const bool matches_dlc = (agg_title != 0U) && xam.content_manager().HasDiscoveredDlcPackage(
+                                                      agg_title, info.content_type, info.file_name);
+    if (agg_title != 0U &&
+        (ks.title_id() == 0U || agg_title == ks.title_id() || matches_dlc || xuid_looks_valid)) {
       eff_title_id = agg_title;
+      used_aggregate_title = (agg_title != ks.title_id());
+      if (matched_user.has_value()) {
+        user_index = *matched_user;
+        eff_xuid = agg_xuid;
+      } else if (agg_xuid != 0ULL && agg_xuid != 0xFFFFFFFFFFFFFFFFULL) {
+        eff_xuid = agg_xuid;
+      }
+    }
+  } else if (detail::IsGuestRangeAccessible(*ks.memory(), content_data_ptr,
+                                            sizeof(GuestXContentData) + sizeof(std::uint32_t),
+                                            /*require_write=*/false)) {
+    const auto agg_title = ks.memory()->Read<std::uint32_t>(
+        content_data_ptr +
+        static_cast<std::uint32_t>(offsetof(GuestXContentAggregateData, title_id)));
+    if (agg_title != 0U && (ks.title_id() == 0U || agg_title == ks.title_id() ||
+                            xam.content_manager().HasDiscoveredDlcPackage(
+                                agg_title, info.content_type, info.file_name))) {
+      eff_title_id = agg_title;
+      used_aggregate_title = (agg_title != ks.title_id());
     }
   }
-  if (detail::IsGuestRangeAccessible(*ks.memory(), content_data_ptr,
-                                     sizeof(GuestXContentAggregateData),
-                                     /*require_write=*/false)) {
-    eff_xuid = ks.memory()->Read<std::uint64_t>(
-        content_data_ptr + static_cast<std::uint32_t>(offsetof(GuestXContentAggregateData, xuid)));
+  if (eff_xuid == 0ULL) {
+    eff_xuid = ResolveUserXuid(ks, user_index_any);
   }
   info.title_id = eff_title_id;
 
-  XamState& xam = GetXamState(ks);
-  std::uint32_t user_index = user_index_any;
-  if (eff_xuid != 0ULL) {
-    if (const auto found = xam.profile_manager().FindUserIndexByXuid(eff_xuid); found.has_value()) {
-      user_index = *found;
-    }
-  } else {
-    eff_xuid = ResolveUserXuid(ks, user_index_any);
-  }
-
   std::uint32_t disposition = content_disposition_existing;
-  const std::uint32_t err = xam.content_manager().CreateContent(
-      user_index, eff_xuid, eff_title_id, root_name, info, flags, &disposition);
+  std::uint32_t err = xam.content_manager().CreateContent(user_index, eff_xuid, eff_title_id,
+                                                          root_name, info, flags, &disposition);
+  if ((err == x_error_file_not_found || err == x_error_path_not_found) && used_aggregate_title &&
+      ks.title_id() != 0U) {
+    // Caller passed a 308-byte GuestXContentData whose trailing stack bytes did not match a real
+    // cross-title package; fall back cleanly to the active title ID.
+    eff_title_id = ks.title_id();
+    info.title_id = eff_title_id;
+    user_index = user_index_any;
+    eff_xuid = ResolveUserXuid(ks, user_index_any);
+    err = xam.content_manager().CreateContent(user_index, eff_xuid, eff_title_id, root_name, info,
+                                              flags, &disposition);
+  }
 
   XELLO_LOG_DEBUG(base::LogCategory::kKernel,
                   "XamContentCreateInternal(user={}, tid=0x{:08X}, root='{}', file='{}', dev={}, "
@@ -1072,7 +1128,10 @@ void XamContentAggregateCreateEnumerator_Shim(KernelState& ks, cpu::ppc::PPCCont
   }
 
   const bool is_any_xuid = (xuid == 0ULL || xuid == 0xFFFFFFFFULL || xuid == 0xFFFFFFFFFFFFFFFFULL);
-  const std::uint32_t eff_title_id = (target_title_id != 0U) ? target_title_id : ks.title_id();
+  const std::uint32_t eff_title_id =
+      (target_title_id == 0xFFFFFFFFU)
+          ? 0U
+          : ((target_title_id != 0U) ? target_title_id : ks.title_id());
   const std::uint64_t eff_xuid = is_any_xuid ? ResolveUserXuid(ks, user_index_any) : xuid;
   std::uint32_t eff_user_index = 0U;
   if (!is_any_xuid) {

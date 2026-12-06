@@ -553,6 +553,65 @@ enum class CompatibilityTier : std::uint8_t {
 
 [[nodiscard]] std::string_view ToString(CompatibilityTier tier) noexcept;
 
+// ============================================================================
+// Objective `Playable` Rubric Evaluator (docs/COMPATIBILITY_MATRIX.toml)
+// ============================================================================
+
+struct PlayableRubricConfig {
+  // Criterion 1: Sustained 30/60 FPS target pacing on Apple Silicon (M3-M6).
+  double target_fps = 30.0;
+  double max_fps_drop_pct = 15.0;
+  double max_p50_frame_ms = 0.0;  // 0.0 => auto (1000.0 / target_fps * 1.15)
+  std::uint64_t max_steady_hitches_100ms = 0U;
+
+  // Criterion 2: 0 guest crashes, 0 unimplemented ordinals, 0 softlocks/stalls.
+  bool require_in_game_tier = true;
+  bool forbid_stalls = true;
+
+  // Criterion 3: 0 visual / UI / flat-occlusion / ROV / clipping errors (+ ref SSIM >= 0.72).
+  double min_ref_structural_ssim = 0.72;
+  double max_ref_color_hist_distance = 0.22;
+  double max_tile_seam_score = 1.25;
+  double max_flat_occlusion_band_ratio = 0.08;
+
+  // Criterion 4: 0 AUHAL dropouts / underruns.
+  std::uint64_t max_audio_underruns = 0U;
+
+  // Criterion 5: <= 3.5 GiB peak RSS (3584.0 MiB) + optional steady-state RSS slope & soak floor.
+  double max_peak_rss_mib = 3584.0;
+  std::optional<double> max_rss_slope_mib_per_min;
+  double min_soak_duration_ms = 0.0;  // Set to 900000.0 for full 15-min certification gate.
+
+  [[nodiscard]] static PlayableRubricConfig FromReferenceSpec(const ReferenceSpec& spec,
+                                                              double min_soak_duration_ms = 0.0);
+};
+
+struct PlayableRubricCriterion {
+  std::string name;
+  bool passed = false;
+  double measured_value = 0.0;
+  double threshold_value = 0.0;
+  std::string detail;
+};
+
+struct PlayableRubricEvaluation {
+  bool playable = false;
+  bool target_fps_pacing_passed = false;
+  bool zero_crashes_and_ordinals_passed = false;
+  bool visual_and_ui_integrity_passed = false;
+  bool audio_zero_dropouts_passed = false;
+  bool memory_rss_budget_passed = false;
+  bool soak_duration_passed = true;
+  std::uint32_t criteria_passed = 0U;
+  std::uint32_t criteria_total = 5U;
+  double effective_target_fps = 30.0;
+  double effective_min_fps = 25.5;
+  double effective_max_p50_ms = 38.3333;
+  std::vector<PlayableRubricCriterion> criteria;
+  std::vector<std::string> failure_reasons;
+  std::string summary;
+};
+
 // Compact GPU/swap progress checkpoint captured at each playtest step boundary to pinpoint
 // exact stall timestamps and swap counts with zero runtime overhead.
 struct PlaytestSwapTimelinePoint {
@@ -675,6 +734,7 @@ struct PlaytestReport {
   std::vector<PlaytestCapturedFrame> frames;
   std::vector<PlaytestIssue> issues;
   PlaytestDiagnostics diagnostics{};
+  std::optional<PlayableRubricEvaluation> playable_rubric;
   std::optional<AbTierComparisonSummary> ab_tier_comparison;
   std::uint32_t error_count = 0U;
   std::uint32_t warning_count = 0U;
@@ -715,6 +775,19 @@ class PlaytestHarness {
 
   [[nodiscard]] static CompatibilityTier ClassifyCompatibilityTier(
       const PlaytestReport& report) noexcept;
+
+  // Evaluates the 5 objective `Playable` rubric criteria from docs/COMPATIBILITY_MATRIX.toml:
+  //   1. Target FPS pacing (avg_fps, p50_ms, steady_state_hitches_gt_100ms)
+  //   2. Zero guest crashes, zero unimplemented ordinals, zero softlocks/stalls (+ in_game tier)
+  //   3. Zero visual/UI/flat-occlusion/seam/magenta errors (+ ref_structural_ssim >= 0.72)
+  //   4. Zero AUHAL audio dropouts / underruns
+  //   5. Peak UMA RSS <= 3.5 GiB (3584.0 MiB) (+ optional steady-state RSS slope & soak duration)
+  [[nodiscard]] static PlayableRubricEvaluation EvaluatePlayableRubric(
+      const PlaytestReport& report, const PlayableRubricConfig& config = {});
+
+  [[nodiscard]] static PlayableRubricEvaluation EvaluatePlayableRubric(
+      const PlaytestReport& report, const ReferenceSpec& reference_spec,
+      double min_soak_duration_ms = 0.0);
 
   // Resolves a `swap_disc` step's `disc_path` (`{DISC2}` placeholder -> `disc2_path`, or relative
   // sibling filename resolved against `title_path`'s parent directory).

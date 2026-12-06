@@ -259,6 +259,11 @@ class WaitCoordinator {
   std::uint32_t WakeKeyLocked(const void* key, std::uint32_t max_count,
                               WakeBatch* batch = nullptr) noexcept;
 
+  // Selects the head FIFO waiter registered under opaque `key`, ensures it is woken via `batch`,
+  // and returns its node pointer for starvation-free direct ownership handoff (CS / RwLock).
+  [[nodiscard]] WaiterNode* SelectAndWakeOneKeyedWaiterLocked(const void* key,
+                                                              WakeBatch* batch = nullptr) noexcept;
+
   // Installs/clears a temporary WakeBatch pointer while holding mutex() (used by SignalAndWait).
   void SetActiveWakeBatchLocked(WakeBatch* batch) noexcept { active_wake_batch_ = batch; }
 
@@ -451,6 +456,9 @@ class XObject {
   void LinkWaiterLocked(WaitObjectLink* link) noexcept;
   void UnlinkWaiterLocked(WaitObjectLink* link) noexcept;
   [[nodiscard]] bool HasWaitersLocked() const noexcept { return waiter_list_head_ != nullptr; }
+  [[nodiscard]] std::uint32_t CountWokenNonWaitAllWaitersLocked() const noexcept;
+  [[nodiscard]] bool ShouldDeferBargeToWokenWaiterLocked(
+      std::uint32_t waiter_thread_id) const noexcept;
   [[nodiscard]] WaitObjectLink* waiter_list_head_locked() const noexcept {
     return waiter_list_head_;
   }

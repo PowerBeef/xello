@@ -1010,22 +1010,9 @@ std::uint32_t CommandProcessor::ExecutePacketType3(std::uint32_t header,
       ExecuteMemWrite(payload);
       break;
 
-    case Pm4Opcode::kRegToMem: {
-      if (payload.size() >= 2U) {
-        const std::uint32_t reg_index = payload[0] & 0xFFFFU;
-        const auto endian = static_cast<Endian>(payload[1] & 0x3U);
-        std::uint32_t phys_addr = 0U;
-        if (NormalizePhysicalAddress(payload[1] & ~0x3U, &phys_addr)) {
-          const std::uint32_t val = register_file_.Read(reg_index);
-          if (ICommandBackend* backend = backend_.load(std::memory_order_acquire);
-              backend != nullptr) {
-            backend->OnMemoryWrite(phys_addr, val, false, endian);
-          }
-          (void)WritePhysicalWord(phys_addr, val, endian);
-        }
-      }
+    case Pm4Opcode::kRegToMem:
+      ExecuteRegToMem(payload);
       break;
-    }
 
     case Pm4Opcode::kEventWrite:
     case Pm4Opcode::kEventWriteCfl:
@@ -1614,6 +1601,127 @@ void CommandProcessor::ExecuteMemWrite(std::span<const std::uint32_t> payload) {
   }
 }
 
+void CommandProcessor::ExecuteRegToMem(std::span<const std::uint32_t> payload) {
+  if (payload.size() < 2U) {
+    return;
+  }
+  const std::uint32_t reg_info = payload[0];
+  const std::uint32_t reg_index = reg_info & 0xFFFFU;
+  const std::uint32_t raw_loop_count = (reg_info >> 16U) & 0x3FFFU;
+  const bool is_64bit = ((reg_info >> 30U) & 0x1U) != 0U;
+  const bool accum = ((reg_info >> 31U) & 0x1U) != 0U;
+  const auto endian = static_cast<Endian>(payload[1] & 0x3U);
+  std::uint32_t phys_addr = 0U;
+  if (!NormalizePhysicalAddress(payload[1] & ~0x3U, &phys_addr)) {
+    return;
+  }
+
+  const std::uint32_t pair_count =
+      is_64bit ? ((raw_loop_count <= 2U) ? 1U : ((raw_loop_count + 1U) / 2U)) : 0U;
+  std::uint32_t dword_count =
+      is_64bit ? (pair_count * 2U) : std::max<std::uint32_t>(1U, raw_loop_count);
+  const std::uint32_t max_ram_dwords =
+      (phys_addr < xello::memory::physical_ram_size)
+          ? static_cast<std::uint32_t>((xello::memory::physical_ram_size - phys_addr) / 4U)
+          : 0U;
+  dword_count = std::min<std::uint32_t>({dword_count, max_ram_dwords, 4096U});
+  if (is_64bit) {
+    dword_count &= ~1U;
+  }
+  if (dword_count == 0U) {
+    return;
+  }
+
+  ICommandBackend* backend = backend_.load(std::memory_order_acquire);
+
+  if (accum) {
+    // Flush any pending GPU deferred memory writes before read-modify-write accumulation.
+    if (backend != nullptr) {
+      backend->OnFlushPendingWork();
+    }
+    if (is_64bit) {
+      for (std::uint32_t i = 0U; i < dword_count; i += 2U) {
+        const std::uint32_t addr = phys_addr + (i * 4U);
+        std::uint32_t old_lo = 0U;
+        std::uint32_t old_hi = 0U;
+        if (!ReadPhysicalWord(addr, endian, &old_lo) ||
+            !ReadPhysicalWord(addr + 4U, endian, &old_hi)) {
+          break;
+        }
+        const std::uint64_t old64 =
+            static_cast<std::uint64_t>(old_lo) | (static_cast<std::uint64_t>(old_hi) << 32U);
+        const std::uint64_t reg64 =
+            static_cast<std::uint64_t>(register_file_.Read((reg_index + i) & 0xFFFFU)) |
+            (static_cast<std::uint64_t>(register_file_.Read((reg_index + i + 1U) & 0xFFFFU))
+             << 32U);
+        const std::uint64_t sum64 = old64 + reg64;
+        if (backend != nullptr) {
+          backend->OnMemoryWrite(addr, sum64, true, endian);
+        }
+        (void)WritePhysicalWord(addr, static_cast<std::uint32_t>(sum64 & 0xFFFFFFFFULL), endian);
+        (void)WritePhysicalWord(addr + 4U, static_cast<std::uint32_t>(sum64 >> 32U), endian);
+      }
+    } else {
+      for (std::uint32_t i = 0U; i < dword_count; ++i) {
+        const std::uint32_t addr = phys_addr + (i * 4U);
+        std::uint32_t old_val = 0U;
+        if (!ReadPhysicalWord(addr, endian, &old_val)) {
+          break;
+        }
+        const std::uint32_t sum = old_val + register_file_.Read((reg_index + i) & 0xFFFFU);
+        if (backend != nullptr) {
+          backend->OnMemoryWrite(addr, sum, false, endian);
+        }
+        (void)WritePhysicalWord(addr, sum, endian);
+      }
+    }
+    return;
+  }
+
+  std::array<std::uint32_t, 16U> stack_words{};
+  std::vector<std::uint32_t> heap_words;
+  std::span<std::uint32_t> words{};
+  if (dword_count <= stack_words.size()) {
+    words = std::span<std::uint32_t>(stack_words.data(), dword_count);
+  } else {
+    heap_words.resize(dword_count);
+    words = heap_words;
+  }
+  for (std::uint32_t i = 0U; i < dword_count; ++i) {
+    words[i] = register_file_.Read((reg_index + i) & 0xFFFFU);
+  }
+
+  // Preserve strict GPU-timeline ordering alongside deferred PM4_MEM_WRITE / PM4_EVENT_WRITE_EXT.
+  if (backend != nullptr && backend->OnDeferredMemoryWrite(phys_addr, words, endian)) {
+    return;
+  }
+
+  if (is_64bit) {
+    for (std::uint32_t i = 0U; i < dword_count; i += 2U) {
+      const std::uint32_t addr = phys_addr + (i * 4U);
+      const std::uint64_t val64 =
+          static_cast<std::uint64_t>(words[i]) | (static_cast<std::uint64_t>(words[i + 1U]) << 32U);
+      if (backend != nullptr) {
+        backend->OnMemoryWrite(addr, val64, true, endian);
+      }
+      if (!WritePhysicalWord(addr, words[i], endian) ||
+          !WritePhysicalWord(addr + 4U, words[i + 1U], endian)) {
+        break;
+      }
+    }
+  } else {
+    for (std::uint32_t i = 0U; i < dword_count; ++i) {
+      const std::uint32_t addr = phys_addr + (i * 4U);
+      if (backend != nullptr) {
+        backend->OnMemoryWrite(addr, words[i], false, endian);
+      }
+      if (!WritePhysicalWord(addr, words[i], endian)) {
+        break;
+      }
+    }
+  }
+}
+
 void CommandProcessor::ExecuteEventWrite(std::span<const std::uint32_t> payload) {
   if (payload.empty()) {
     return;
@@ -1668,6 +1776,52 @@ void CommandProcessor::ExecuteEventWriteShd(std::span<const std::uint32_t> paylo
 }
 
 void CommandProcessor::ExecuteEventWriteExt(std::span<const std::uint32_t> payload) {
+  if (payload.size() == 2U) {
+    // Authentic Xenos 2-word PM4_EVENT_WRITE_EXT (0x5A): [VGT_EVENT_INITIATOR, phys_addr | endian].
+    // Event 0x1A (SCREEN_EXTENT_REPORT) writes the unclipped screen-space bounding box
+    // [min_x, min_y, max_x, max_y] (4 x uint16_t, typically endian = k8in16) back to guest RAM
+    // for D3D9 Predicated Tiling automatic bin-mask patching.
+    const std::uint32_t event_type = payload[0] & 0x3FU;
+    register_file_.Write(Register::kVgtEventInitiator, event_type);
+    const auto endian = static_cast<Endian>(payload[1] & 0x3U);
+    ICommandBackend* backend = backend_.load(std::memory_order_acquire);
+    if (backend != nullptr) {
+      backend->OnEventWrite(event_type);
+    }
+
+    std::uint32_t phys_addr = 0U;
+    if (NormalizePhysicalAddress(payload[1] & ~0x3U, &phys_addr)) {
+      const ViewportState vp = register_file_.GetViewport();
+      std::uint32_t min_x = 0U;
+      std::uint32_t min_y = 0U;
+      std::uint32_t max_x = 2048U;
+      std::uint32_t max_y = 2048U;
+      if (std::isfinite(vp.x_offset) && std::isfinite(vp.x_scale) && std::isfinite(vp.y_offset) &&
+          std::isfinite(vp.y_scale) && std::abs(vp.x_scale) >= 1.0F &&
+          std::abs(vp.y_scale) >= 1.0F) {
+        const float x0 = vp.x_offset - std::abs(vp.x_scale);
+        const float x1 = vp.x_offset + std::abs(vp.x_scale);
+        const float y0 = vp.y_offset - std::abs(vp.y_scale);
+        const float y1 = vp.y_offset + std::abs(vp.y_scale);
+        if (x1 > x0 && y1 > y0) {
+          min_x = static_cast<std::uint32_t>(std::clamp(std::floor(x0), 0.0F, 8191.0F));
+          min_y = static_cast<std::uint32_t>(std::clamp(std::floor(y0), 0.0F, 8191.0F));
+          max_x = static_cast<std::uint32_t>(std::clamp(std::ceil(x1), 1.0F, 8191.0F));
+          max_y = static_cast<std::uint32_t>(std::clamp(std::ceil(y1), 1.0F, 8191.0F));
+        }
+      }
+      const std::array<std::uint32_t, 2U> words = {
+          (max_x << 16U) | (min_x & 0xFFFFU),
+          (max_y << 16U) | (min_y & 0xFFFFU),
+      };
+      if (backend != nullptr && backend->OnDeferredMemoryWrite(phys_addr, words, endian)) {
+        return;
+      }
+      (void)WritePhysicalWord(phys_addr + 0U, words[0], endian);
+      (void)WritePhysicalWord(phys_addr + 4U, words[1], endian);
+    }
+    return;
+  }
   if (payload.size() < 3U) {
     return;
   }
@@ -1923,6 +2077,20 @@ void CommandProcessor::ExecuteDrawIndx(std::span<const std::uint32_t> payload) {
 
   if (payload.size() == 2U) {
     info.index_count = initiator.num_indices();
+    if (initiator.source_select() == IndexSource::kDma) {
+      const std::uint32_t reg_dma_base = register_file_.vgt_dma_base();
+      const VgtDmaSize reg_dma_size = register_file_.vgt_dma_size();
+      std::uint32_t phys_addr = 0U;
+      if (!NormalizePhysicalAddress(reg_dma_base, &phys_addr)) {
+        XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                       "CommandProcessor: PM4_DRAW_INDX invalid VGT_DMA_BASE 0x{:08X}",
+                       reg_dma_base);
+        return;
+      }
+      info.index_buffer_phys_addr = phys_addr;
+      info.index_buffer_size_words = reg_dma_size.num_words();
+      info.index_endian = reg_dma_size.swap_mode();
+    }
   } else if (initiator.source_select() == IndexSource::kDma) {
     const std::size_t dma_idx = (payload.size() >= 5U) ? 3U : 2U;
     if (payload.size() == 4U) {
@@ -1932,6 +2100,8 @@ void CommandProcessor::ExecuteDrawIndx(std::span<const std::uint32_t> payload) {
       info.index_count = (payload[2] != 0U) ? payload[2] : initiator.num_indices();
     }
     if (payload.size() >= 4U) {
+      register_file_.Write(Register::kVgtDmaBase, payload[dma_idx]);
+      register_file_.Write(Register::kVgtDmaSize, payload[dma_idx + 1U]);
       std::uint32_t phys_addr = 0U;
       if (!NormalizePhysicalAddress(payload[dma_idx], &phys_addr)) {
         XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
@@ -1942,6 +2112,19 @@ void CommandProcessor::ExecuteDrawIndx(std::span<const std::uint32_t> payload) {
       info.index_buffer_phys_addr = phys_addr;
       info.index_buffer_size_words = payload[dma_idx + 1U] & 0x00FFFFFFU;
       info.index_endian = static_cast<Endian>((payload[dma_idx + 1U] >> 30U) & 0x3U);
+    } else {
+      const std::uint32_t reg_dma_base = register_file_.vgt_dma_base();
+      const VgtDmaSize reg_dma_size = register_file_.vgt_dma_size();
+      std::uint32_t phys_addr = 0U;
+      if (!NormalizePhysicalAddress(reg_dma_base, &phys_addr)) {
+        XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                       "CommandProcessor: PM4_DRAW_INDX invalid VGT_DMA_BASE 0x{:08X}",
+                       reg_dma_base);
+        return;
+      }
+      info.index_buffer_phys_addr = phys_addr;
+      info.index_buffer_size_words = reg_dma_size.num_words();
+      info.index_endian = reg_dma_size.swap_mode();
     }
   } else if (initiator.source_select() == IndexSource::kImmediate) {
     if (initiator.num_indices() != 0U) {
@@ -1998,6 +2181,21 @@ void CommandProcessor::ExecuteDrawIndx2(std::span<const std::uint32_t> payload) 
     if (payload.size() > 2U) {
       info.inline_indices = payload.subspan(2U);
     }
+  }
+
+  if (initiator.source_select() == IndexSource::kDma) {
+    const std::uint32_t reg_dma_base = register_file_.vgt_dma_base();
+    const VgtDmaSize reg_dma_size = register_file_.vgt_dma_size();
+    std::uint32_t phys_addr = 0U;
+    if (!NormalizePhysicalAddress(reg_dma_base, &phys_addr)) {
+      XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                     "CommandProcessor: PM4_DRAW_INDX_2 invalid VGT_DMA_BASE 0x{:08X}",
+                     reg_dma_base);
+      return;
+    }
+    info.index_buffer_phys_addr = phys_addr;
+    info.index_buffer_size_words = reg_dma_size.num_words();
+    info.index_endian = reg_dma_size.swap_mode();
   }
 
   DispatchDrawOrResolve(info);

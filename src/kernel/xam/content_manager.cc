@@ -53,12 +53,21 @@ namespace {
 constexpr std::uint32_t stfs_magic_con = 0x434F4E20U;
 constexpr std::uint32_t stfs_magic_live = 0x4C495645U;
 constexpr std::uint32_t stfs_magic_pirs = 0x50495253U;
-constexpr std::size_t stfs_probe_bytes = 0x500U;
+constexpr std::size_t stfs_license_entries_offset = 0x22CU;
+constexpr std::size_t stfs_license_entry_count = 16U;
+constexpr std::size_t stfs_license_entry_bytes = 16U;
+constexpr std::size_t stfs_probe_bytes = 0x520U;
 constexpr std::size_t stfs_content_type_offset = 0x344U;
 constexpr std::size_t stfs_title_id_offset = 0x360U;
 constexpr std::size_t stfs_display_name_offset = 0x411U;
-constexpr std::size_t stfs_display_name_units = 64U;
+constexpr std::size_t stfs_display_name_units = content_max_display_name_chars;
 constexpr int dlc_max_scan_depth = 6;
+
+[[nodiscard]] constexpr bool MatchesPackageTitleId(const ContentPackageInfo& pkg,
+                                                   std::uint32_t title_id) noexcept {
+  return title_id == 0U || pkg.title_id == 0U || pkg.title_id == title_id ||
+         (pkg.directory_title_id != 0U && pkg.directory_title_id == title_id);
+}
 
 [[nodiscard]] bool EqualsIgnoreCaseAscii(std::string_view lhs, std::string_view rhs) noexcept {
   if (lhs.size() != rhs.size()) {
@@ -544,13 +553,26 @@ std::optional<ContentPackageInfo> ContentManager::ProbeStfsPackageHeaderFromByte
   info.device_id = storage_device_id_hdd;
   info.content_type = base::LoadBigEndian<std::uint32_t>(bytes.data() + stfs_content_type_offset);
   info.title_id = base::LoadBigEndian<std::uint32_t>(bytes.data() + stfs_title_id_offset);
+  info.directory_title_id = inferred_title_id;
   info.file_name = SanitizeFilenameComponent(raw_file_name);
   if (info.file_name.empty()) {
     return std::nullopt;
   }
   info.is_stfs_package = true;
 
-  // Decode UTF-16BE display name at offset 0x411 (up to 64 code units in probe window).
+  // Parse STFS license entries (16 x 16 bytes at 0x22C: uint64 id, uint32 bits, uint32 flags).
+  std::uint32_t license_bits = 0U;
+  for (std::size_t i = 0U; i < stfs_license_entry_count; ++i) {
+    const std::size_t entry_off = stfs_license_entries_offset + (i * stfs_license_entry_bytes);
+    const auto lic_id = base::LoadBigEndian<std::uint64_t>(bytes.data() + entry_off);
+    const auto lic_bits = base::LoadBigEndian<std::uint32_t>(bytes.data() + entry_off + 8U);
+    if (lic_id != 0ULL || lic_bits != 0U) {
+      license_bits |= lic_bits;
+    }
+  }
+  info.stfs_license_bits = license_bits;
+
+  // Decode UTF-16BE display name at offset 0x411 (up to 128 code units in probe window).
   const std::size_t avail_units = std::min<std::size_t>(
       stfs_display_name_units, (bytes.size() - stfs_display_name_offset) / 2U);
   std::array<base::be<std::uint16_t>, stfs_display_name_units> units{};
@@ -666,6 +688,13 @@ void ContentManager::RefreshDiscContentPackages() const {
     const std::string disc_target = vfs_->ResolveSymbolicLinks("disc:");
     if (!disc_target.empty() && disc_target[0] == '\\') {
       cdrom = vfs_->FindDeviceShared(disc_target);
+    }
+  }
+  if (!cdrom) {
+    // Extracted compilation/DLC disc folders may be mounted directly at `game:` without Cdrom0.
+    const std::string game_target = vfs_->ResolveSymbolicLinks("game:");
+    if (!game_target.empty() && game_target[0] == '\\') {
+      cdrom = vfs_->FindDeviceShared(game_target);
     }
   }
   const std::uint64_t gen = vfs_->disc_swap_generation();
@@ -841,7 +870,7 @@ std::vector<ContentPackageInfo> ContentManager::GetDiscoveredDlcPackages(
   seen.reserve(dlc_packages_.size() + disc_content_packages_.size());
   const auto append_list = [&](const std::vector<ContentPackageInfo>& list) {
     for (const ContentPackageInfo& pkg : list) {
-      if (title_id != 0U && pkg.title_id != title_id) {
+      if (!MatchesPackageTitleId(pkg, title_id)) {
         continue;
       }
       std::string key = FormatHex32(pkg.title_id);
@@ -878,14 +907,14 @@ std::size_t ContentManager::MountInstalledTitleUpdates(std::uint32_t title_id) {
     }
     root_copy = content_root_;
     for (const ContentPackageInfo& pkg : dlc_packages_) {
-      if (pkg.content_type == content_type_installer &&
-          (pkg.title_id == title_id || pkg.title_id == 0U) && !pkg.host_path.empty()) {
+      if (pkg.content_type == content_type_installer && MatchesPackageTitleId(pkg, title_id) &&
+          !pkg.host_path.empty()) {
         dlc_tu_candidates.push_back(pkg);
       }
     }
     for (const ContentPackageInfo& pkg : disc_content_packages_) {
-      if (pkg.content_type == content_type_installer &&
-          (pkg.title_id == title_id || pkg.title_id == 0U) && pkg.vfs_entry != nullptr) {
+      if (pkg.content_type == content_type_installer && MatchesPackageTitleId(pkg, title_id) &&
+          pkg.vfs_entry != nullptr) {
         dlc_tu_candidates.push_back(pkg);
       }
     }
@@ -1273,20 +1302,31 @@ bool ContentManager::ReadMetadataSidecarLocked(std::uint64_t xuid, std::uint32_t
 const ContentPackageInfo* ContentManager::FindDiscoveredDlcLocked(
     std::uint32_t title_id, std::uint32_t content_type, std::string_view file_name) const {
   for (const ContentPackageInfo& pkg : dlc_packages_) {
-    const bool title_ok = (title_id == 0U || pkg.title_id == 0U || pkg.title_id == title_id);
+    const bool title_ok = MatchesPackageTitleId(pkg, title_id);
     const bool type_ok = (content_type == 0U || pkg.content_type == content_type);
     if (title_ok && type_ok && EqualsIgnoreCaseAscii(pkg.file_name, file_name)) {
       return &pkg;
     }
   }
   for (const ContentPackageInfo& pkg : disc_content_packages_) {
-    const bool title_ok = (title_id == 0U || pkg.title_id == 0U || pkg.title_id == title_id);
+    const bool title_ok = MatchesPackageTitleId(pkg, title_id);
     const bool type_ok = (content_type == 0U || pkg.content_type == content_type);
     if (title_ok && type_ok && EqualsIgnoreCaseAscii(pkg.file_name, file_name)) {
       return &pkg;
     }
   }
   return nullptr;
+}
+
+bool ContentManager::HasDiscoveredDlcPackage(std::uint32_t title_id, std::uint32_t content_type,
+                                             std::string_view file_name) const {
+  const std::string clean_file = SanitizeFilenameComponent(file_name);
+  if (clean_file.empty()) {
+    return false;
+  }
+  RefreshDiscContentPackages();
+  std::scoped_lock lock(mutex_);
+  return FindDiscoveredDlcLocked(title_id, content_type, clean_file) != nullptr;
 }
 
 std::uint32_t ContentManager::CreateContent(std::uint32_t user_index, std::uint64_t user_xuid,
@@ -1325,6 +1365,9 @@ std::uint32_t ContentManager::CreateContent(std::uint32_t user_index, std::uint6
         dlc != nullptr) {
       if (action == content_flag_create_new) {
         return x_error_file_exists;
+      }
+      if (action == content_flag_truncate_existing) {
+        return x_error_access_denied;
       }
       if (dlc->vfs_entry != nullptr) {
         device_to_mount = std::make_unique<vfs::StfsContainerDevice>(
@@ -2104,7 +2147,7 @@ std::vector<ContentPackageInfo> ContentManager::ListContent(std::uint64_t user_x
       (device_id == storage_device_id_any || device_id == storage_device_id_hdd)) {
     const auto append_stfs_list = [&](const std::vector<ContentPackageInfo>& list) {
       for (const ContentPackageInfo& dlc : list) {
-        const bool title_ok = (title_id == 0U || dlc.title_id == 0U || dlc.title_id == title_id);
+        const bool title_ok = MatchesPackageTitleId(dlc, title_id);
         const bool type_ok = (content_type == 0U || dlc.content_type == content_type);
         if (title_ok && type_ok &&
             seen_keys.insert(make_dedup_key(dlc.content_type, dlc.file_name)).second) {

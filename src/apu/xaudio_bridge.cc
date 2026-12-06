@@ -64,18 +64,23 @@ bool XAudioBridge::Initialize(xello::memory::Memory* memory, SpscAudioRingBuffer
     memory_ = memory;
     ring_buffer_ = ring_buffer;
     driver_ = driver;
+    if (driver_ != nullptr) {
+      driver_->SetIdleWhenEmpty(true);
+    }
     for (auto& slot : clients_) {
       slot = ClientSlot{};
     }
     client_staging_frame_.Clear();
     mix_accum_frame_.Clear();
     mix_submitted_mask_ = 0U;
+    mix_has_samples_ = false;
     pump_quantum_depth_ = 0U;
   }
 
   frames_submitted_.store(0U, std::memory_order_relaxed);
   callbacks_invoked_.store(0U, std::memory_order_relaxed);
   workgroup_joined_.store(false, std::memory_order_release);
+  pump_stop_atomic_.store(false, std::memory_order_release);
   initialized_.store(true, std::memory_order_release);
 
   if (config_.enable_pump_thread) {
@@ -96,6 +101,9 @@ void XAudioBridge::Shutdown() noexcept {
     std::scoped_lock lock(clients_mutex_, producer_mutex_);
     memory_ = nullptr;
     ring_buffer_ = nullptr;
+    if (driver_ != nullptr) {
+      driver_->SetIdleWhenEmpty(true);
+    }
     driver_ = nullptr;
     for (std::size_t i = 0U; i < clients_.size(); ++i) {
       detached_callbacks[i] = std::move(clients_[i].callback);
@@ -104,6 +112,7 @@ void XAudioBridge::Shutdown() noexcept {
     client_staging_frame_.Clear();
     mix_accum_frame_.Clear();
     mix_submitted_mask_ = 0U;
+    mix_has_samples_ = false;
     pump_quantum_depth_ = 0U;
   }
 }
@@ -119,17 +128,22 @@ std::uint32_t XAudioBridge::ActiveClientMaskLocked() const noexcept {
 }
 
 void XAudioBridge::FlushMixQuantumLocked() noexcept {
-  if (mix_submitted_mask_ == 0U) {
+  if (!mix_has_samples_) {
+    mix_submitted_mask_ = 0U;
     return;
   }
   if (ring_buffer_ != nullptr) {
     if (AudioFrame* slot = ring_buffer_->BeginWrite(); slot != nullptr) {
       *slot = mix_accum_frame_;
       ring_buffer_->CommitWrite();
+      if (driver_ != nullptr) {
+        driver_->SetIdleWhenEmpty(false);
+      }
     }
   }
   mix_accum_frame_.Clear();
   mix_submitted_mask_ = 0U;
+  mix_has_samples_ = false;
   frames_submitted_.fetch_add(1U, std::memory_order_acq_rel);
 }
 
@@ -168,11 +182,18 @@ bool XAudioBridge::UnregisterClient(std::uint32_t client_index) {
     }
     detached = std::move(clients_[client_index].callback);
     clients_[client_index] = ClientSlot{};
+    // Clear the departing slot's bit from mix_submitted_mask_ while keeping mix_has_samples_ intact
+    // so rapid cutscene unregister -> re-register of the same slot mid-quantum never causes a
+    // spurious duplicate-submit double-flush or loses already-accumulated audio.
+    mix_submitted_mask_ &= ~(1U << client_index);
 
     const std::uint32_t active_mask = ActiveClientMaskLocked();
-    if (pump_quantum_depth_ == 0U && mix_submitted_mask_ != 0U &&
+    if (pump_quantum_depth_ == 0U && mix_has_samples_ &&
         (active_mask == 0U || (mix_submitted_mask_ & active_mask) == active_mask)) {
       FlushMixQuantumLocked();
+    }
+    if (active_mask == 0U && driver_ != nullptr) {
+      driver_->SetIdleWhenEmpty(true);
     }
   }
   return true;
@@ -208,12 +229,13 @@ bool XAudioBridge::SubmitFrame(std::uint32_t client_index, std::uint32_t samples
     FlushMixQuantumLocked();
   }
 
-  if (mix_submitted_mask_ == 0U) {
+  if (!mix_has_samples_) {
     mix_accum_frame_ = client_staging_frame_;
   } else {
     VdspMixer::AccumulateFrame(client_staging_frame_, &mix_accum_frame_);
   }
   mix_submitted_mask_ |= client_bit;
+  mix_has_samples_ = true;
 
   const std::uint32_t active_mask = ActiveClientMaskLocked();
   if (pump_quantum_depth_ == 0U && (mix_submitted_mask_ & active_mask) == active_mask) {
@@ -230,6 +252,9 @@ bool XAudioBridge::SubmitHostFrame(const AudioFrame& frame) noexcept {
   }
   const bool pushed = ring_buffer_->TryPush(frame);
   if (pushed) {
+    if (driver_ != nullptr) {
+      driver_->SetIdleWhenEmpty(false);
+    }
     frames_submitted_.fetch_add(1U, std::memory_order_acq_rel);
   }
   return pushed;
@@ -241,12 +266,14 @@ void XAudioBridge::StartPumpThread() {
     return;
   }
   pump_stop_requested_ = false;
+  pump_stop_atomic_.store(false, std::memory_order_release);
   pump_running_ = true;
   pump_thread_ = xello::base::SpawnThread(xello::base::ThreadRole::kAudioRealtime, "xello-xaudio",
                                           [this]() { PumpThreadMain(); });
 }
 
 void XAudioBridge::StopPumpThread() noexcept {
+  pump_stop_atomic_.store(true, std::memory_order_release);
   std::thread thread_to_join;
   {
     std::scoped_lock lock(pump_mutex_);
@@ -280,7 +307,7 @@ void XAudioBridge::PumpOnce() {
 
   {
     std::scoped_lock lock(clients_mutex_, producer_mutex_);
-    if (pump_quantum_depth_ == 0U && mix_submitted_mask_ != 0U) {
+    if (pump_quantum_depth_ == 0U && mix_has_samples_) {
       // Flush any partial async submissions from the previous quantum before starting a new one.
       FlushMixQuantumLocked();
     }
@@ -303,7 +330,7 @@ void XAudioBridge::PumpOnce() {
       if (self->pump_quantum_depth_ > 0U) {
         --self->pump_quantum_depth_;
       }
-      if (self->pump_quantum_depth_ == 0U && self->mix_submitted_mask_ != 0U) {
+      if (self->pump_quantum_depth_ == 0U && self->mix_has_samples_) {
         self->FlushMixQuantumLocked();
       }
     }
@@ -398,12 +425,16 @@ void XAudioBridge::PumpThreadMain() {
       } else if (!had_clients) {
         PumpOnce();
         had_clients = true;
-        next_hw_sample = hw_rendered + xaudio_frame_samples;
+        // Schedule the second quantum immediately on the next 1 ms poll slice so the ring starts
+        // with a 2-frame cushion (~10.67 ms, right at VdspMixer's midpoint target) and absorbs
+        // guest DPC dispatch jitter without a startup underrun.
+        next_hw_sample = hw_rendered;
       } else {
         if (hw_rendered > next_hw_sample + max_catchup_samples) {
           next_hw_sample = hw_rendered;
         }
-        while (hw_rendered >= next_hw_sample) {
+        while (hw_rendered >= next_hw_sample &&
+               !pump_stop_atomic_.load(std::memory_order_acquire)) {
           PumpOnce();
           next_hw_sample += xaudio_frame_samples;
         }

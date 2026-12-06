@@ -1930,3 +1930,74 @@ TEST_CASE("S7-CPU-01 & S7-CPU-05.3: kLocalUnwindTarget safety, k_multi_def bound
     CHECK(b.Module().IsCfgValid());
   }
 }
+
+TEST_CASE(
+    "ValueReductionPass: bitwise-cone narrowing materializes at cone def and preserves SSA "
+    "dominance",
+    "[hir][passes][value_reduction]") {
+  SECTION(
+      "Same-block earlier truncates unlocked by mid-block And(And(x,C1),C2) fold stay dominated") {
+    // Reproduces the exact retail Forza 4 Disc 2 (0x821C2A00) / RE: Revelations 2 (0x8219C6F8)
+    // sequence: `masked = And(ZeroExtend(x32, i64), C1)` initially has an earlier Truncate, a
+    // mid-block non-truncate `And(masked, C2)` user (which ValueReduction folds into
+    // `And(ZeroExtend(x32, i64), C1 & C2)`), and a later Truncate that then triggers cone
+    // narrowing for ALL Truncate users of `masked`.
+    HIRBuilder b;
+    HIRValue* x32 = b.LoadContext(24U, TypeName::kInt32);
+    HIRValue* zext = b.ZeroExtend(x32, TypeName::kInt64);
+    HIRValue* masked = b.And(zext, b.LoadConstantUint64(0x00FF'FFFFULL));
+
+    // Earlier truncate before the mid-block non-truncate user.
+    HIRValue* trunc_early = b.Truncate(masked, TypeName::kInt32);
+    b.StoreContext(32U, trunc_early);
+
+    // Mid-block non-truncate user that gets folded away by ValueReductionPass `And(And(x,C1),C2)`.
+    HIRValue* combined = b.And(masked, b.LoadConstantUint64(0x0000'FFFFULL));
+    b.StoreContext(40U, combined);
+
+    // Later truncate visited AFTER `combined` stopped using `masked`.
+    HIRValue* trunc_late = b.Truncate(masked, TypeName::kInt32);
+    b.StoreContext(48U, trunc_late);
+    b.Return();
+    b.Finalize();
+
+    CompilerOptions opts;
+    opts.validate_after_each_pass = true;
+    const PassRunResult res = PassManager::RunDefaultPipeline(b.Module(), opts);
+    REQUIRE(res.ok);
+    CHECK(HIRValidator::Validate(b.Module()).valid);
+  }
+
+  SECTION("Cross-block sibling truncates sharing a dominating bitwise cone stay dominated") {
+    HIRBuilder b;
+    HIRLabel* else_lbl = b.NewLabel("else_blk");
+    HIRLabel* exit_lbl = b.NewLabel("exit_blk");
+
+    HIRValue* x32 = b.LoadContext(24U, TypeName::kInt32);
+    HIRValue* cond = b.CompareNe(b.LoadContext(16U, TypeName::kInt32), b.LoadConstantUint32(0U));
+    HIRValue* cone =
+        b.And(b.ZeroExtend(x32, TypeName::kInt64), b.LoadConstantUint64(0x0F0F'0F0FULL));
+    b.BranchFalse(cond, else_lbl);
+
+    // Sibling branch 1: truncate cone.
+    HIRValue* t1 = b.Truncate(cone, TypeName::kInt32);
+    b.StoreContext(32U, t1);
+    b.Branch(exit_lbl);
+
+    // Sibling branch 2 (not dominated by branch 1): also truncate cone.
+    b.MarkLabel(else_lbl);
+    HIRValue* t2 = b.Truncate(cone, TypeName::kInt32);
+    b.StoreContext(40U, t2);
+    b.Branch(exit_lbl);
+
+    b.MarkLabel(exit_lbl);
+    b.Return();
+    b.Finalize();
+
+    CompilerOptions opts;
+    opts.validate_after_each_pass = true;
+    const PassRunResult res = PassManager::RunDefaultPipeline(b.Module(), opts);
+    REQUIRE(res.ok);
+    CHECK(HIRValidator::Validate(b.Module()).valid);
+  }
+}

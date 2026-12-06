@@ -2374,7 +2374,8 @@ bool EdramManager::PrepareRenderPass(const EdramRenderPassRequest& request,
   const EdramModeOverride mode_override =
       request.force_tier_a
           ? EdramModeOverride::kTierA
-          : (retain_msaa_on_tier_b ? EdramModeOverride::kTierB : GetConfiguredEdramModeOverride());
+          : ((request.force_tier_b || retain_msaa_on_tier_b) ? EdramModeOverride::kTierB
+                                                             : GetConfiguredEdramModeOverride());
 
   // Evaluate and commit pass residency through the unified Two-Tier EdramTierPolicy.
   const EdramTierDecision decision = policy.BeginRenderPass(eval_desc, mode_override);
@@ -2432,7 +2433,8 @@ bool EdramManager::PrepareRenderPass(const EdramRenderPassRequest& request,
     // Live Tier-B Bit-Exact ROV Escalation Dispatch (P0-3):
     // 1. On Tier-A -> Tier-B transition, materialize overlapping live Tier-A surfaces into the
     //    10 MiB raw eDRAM buffer with explicit MTL4VisibilityOptionDevice | ResourceAlias barrier.
-    if (decision.transition == EdramTierTransition::kMaterializeTierAToTierB) {
+    if (decision.transition == EdramTierTransition::kMaterializeTierAToTierB ||
+        !impl_->live_tier_a_surfaces.empty()) {
       transition_barrier = impl_->rov_engine->RecordTierTransitionBarrier(
           EdramTier::kTierA_NativeTBDR, EdramTier::kTierB_BitExactROV, GpuStage::kFragment,
           GpuStage::kFragment);
@@ -3339,6 +3341,9 @@ EdramColorResolveRequest EdramManager::BuildColorResolveRequest(const ResolveInf
   if (req.dest_offset_x >= req.dest_pitch_pixels) {
     req.dest_offset_x = 0U;
   }
+  if (pitch != 0U && req.rect_width > (req.dest_pitch_pixels - req.dest_offset_x)) {
+    req.rect_width = req.dest_pitch_pixels - req.dest_offset_x;
+  }
   req.dest_format = info.copy_dest_info.copy_dest_format();
   req.src_rt_format = info.source_color_info.color_format();
   const std::uint32_t slice_h = (dst_h != 0U) ? dst_h : std::max(rt_height, req.rect_height);
@@ -3389,6 +3394,9 @@ EdramDepthTransferRequest EdramManager::BuildDepthResolveRequest(const ResolveIn
   req.guest_offset_y = xello::base::ExtractBits(info.copy_dest_pixel_offset, 16U, 16U);
   if (req.guest_offset_x >= req.guest_pitch_pixels) {
     req.guest_offset_x = 0U;
+  }
+  if (pitch != 0U && req.rect_width > (req.guest_pitch_pixels - req.guest_offset_x)) {
+    req.rect_width = req.guest_pitch_pixels - req.guest_offset_x;
   }
   req.msaa_samples = info.surface_info.msaa_samples();
   req.depth_format = info.source_depth_info.depth_format();

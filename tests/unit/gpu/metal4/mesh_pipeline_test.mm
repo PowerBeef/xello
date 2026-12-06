@@ -2,10 +2,18 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "xello/gpu/metal4/mesh_pipeline.h"
+#include "xello/base/cvar.h"
+#include "xello/gpu/common/command_processor.h"
+#include "xello/gpu/common/edram_math.h"
 #include "xello/gpu/common/registers.h"
 #include "xello/gpu/common/xenos.h"
+#include "xello/gpu/metal4/edram_rov.h"
 #include "xello/gpu/metal4/metal4_barrier_tracker.h"
 #include "xello/gpu/metal4/metal4_context.h"
+#include "xello/gpu/metal4/metal4_graphics_system.h"
+#include "xello/gpu/ucode/msl4_emitter.h"
+#include "xello/gpu/ucode/ucode.h"
+#include "xello/gpu/ucode/ucode_decoder.h"
 #include "xello/memory/memory.h"
 
 #include "primitives/prim_mesh_types.h"
@@ -787,6 +795,759 @@ TEST_CASE("S7-GPU-01: SynthesizeRectangleListCorner perspective & aspect-ratio r
       h0, h1, h2, uv0, uv1, uv2, RectDiagonalMode::kDiagV1V2, 1280.0F, 720.0F);
   CHECK(guarded.v3_position.w > 0.0F);
   CHECK(guarded.v3_position.w == Approx(2.0F));
+}
+
+namespace {
+
+class TessTestUcodeBuilder {
+ public:
+  void AddCf(const ucode::ControlFlowInstruction& cf) { cfs_.push_back(cf); }
+  std::uint32_t AddAlu(const ucode::AluInstruction& alu) {
+    const auto idx = static_cast<std::uint32_t>(body_.size());
+    body_.push_back(ucode::EncodeAlu(alu));
+    return idx;
+  }
+  std::uint32_t AddVFetch(const ucode::VertexFetchInstruction& vf) {
+    const auto idx = static_cast<std::uint32_t>(body_.size());
+    body_.push_back(ucode::EncodeVertexFetch(vf));
+    return idx;
+  }
+  [[nodiscard]] std::vector<std::uint32_t> Build() const {
+    std::vector<ucode::ControlFlowInstruction> padded = cfs_;
+    if ((padded.size() % 2U) != 0U) {
+      padded.push_back(ucode::ControlFlowInstruction{.opcode = ucode::ControlFlowOpcode::kNop});
+    }
+    const auto cf_slots = static_cast<std::uint32_t>(padded.size() / 2U);
+    for (auto& cf : padded) {
+      if (ucode::IsControlFlowExec(cf.opcode)) {
+        cf.address += cf_slots;
+      }
+    }
+    std::vector<std::uint32_t> out;
+    out.reserve((cf_slots + body_.size()) * 3U);
+    for (std::size_t i = 0U; i < padded.size(); i += 2U) {
+      const ucode::RawInstructionSlot pair = ucode::PackControlFlowPair(
+          ucode::EncodeControlFlow(padded[i]), ucode::EncodeControlFlow(padded[i + 1U]));
+      out.push_back(pair.dword_0);
+      out.push_back(pair.dword_1);
+      out.push_back(pair.dword_2);
+    }
+    for (const auto& slot : body_) {
+      out.push_back(slot.dword_0);
+      out.push_back(slot.dword_1);
+      out.push_back(slot.dword_2);
+    }
+    return out;
+  }
+
+ private:
+  std::vector<ucode::ControlFlowInstruction> cfs_;
+  std::vector<ucode::RawInstructionSlot> body_;
+};
+
+void WriteVsFloat4Const(RegisterFile& regs, std::uint32_t slot, std::array<float, 4U> v) {
+  const std::uint32_t base = alu_const_base + (slot * 4U);
+  for (std::uint32_t i = 0U; i < 4U; ++i) {
+    regs.Write(base + i, std::bit_cast<std::uint32_t>(v[i]));
+  }
+}
+
+void WritePsFloat4Const(RegisterFile& regs, std::uint32_t slot, std::array<float, 4U> v) {
+  const std::uint32_t base = alu_const_base + ((256U + slot) * 4U);
+  for (std::uint32_t i = 0U; i < 4U; ++i) {
+    regs.Write(base + i, std::bit_cast<std::uint32_t>(v[i]));
+  }
+}
+
+void WriteVsRaw4Const(RegisterFile& regs, std::uint32_t slot, std::array<std::uint32_t, 4U> w) {
+  const std::uint32_t base = alu_const_base + (slot * 4U);
+  for (std::uint32_t i = 0U; i < 4U; ++i) {
+    regs.Write(base + i, w[i]);
+  }
+}
+
+void ConfigureTessVfc(RegisterFile& regs, std::uint32_t slot, std::uint32_t phys_addr,
+                      std::uint32_t size_dwords, Endian endian) {
+  VertexFetchConstant vfc{};
+  vfc.words[0] = (phys_addr & ~0x3U) | 0x3U;
+  vfc.words[1] = static_cast<std::uint32_t>(endian) | ((size_dwords & 0x00FFFFFFU) << 2U);
+  regs.SetVertexFetchConstant(slot, vfc);
+}
+
+void ConfigureTessVfc0(RegisterFile& regs, std::uint32_t phys_addr, std::uint32_t size_dwords,
+                       Endian endian) {
+  ConfigureTessVfc(regs, 0U, phys_addr, size_dwords, endian);
+}
+
+// Guest domain VS reading 48-byte stride patch records (pos_origin + extent + patch_color) via
+// vfetch r0.x, computing oPos = origin + (u*extent.x, v*extent.y, 0, 0) + c[0], and exporting
+// color (modulated by c[1] when bool b[0]==true) into interpolator oInterp7 (proving > interp3!).
+std::vector<std::uint32_t> BuildGuestDomain48BInterp7VsUcode() {
+  constexpr std::uint8_t k_swiz_yzwx =
+      ucode::EncodeAluSwizzle({ucode::SwizzleChannel::kY, ucode::SwizzleChannel::kZ,
+                               ucode::SwizzleChannel::kW, ucode::SwizzleChannel::kX});
+  const std::uint16_t vf_swiz =
+      ucode::EncodeFetchDstSwizzle({ucode::SwizzleChannel::kX, ucode::SwizzleChannel::kY,
+                                    ucode::SwizzleChannel::kZ, ucode::SwizzleChannel::kW});
+  TessTestUcodeBuilder b;
+  const std::uint32_t vf0 = b.AddVFetch(ucode::VertexFetchInstruction{
+      .src_reg = 0U,
+      .dst_reg = 1U,
+      .dst_swiz = vf_swiz,
+      .const_index = 0U,
+      .const_index_sel = 0U,
+      .format = ucode::VertexFormat::k32_32_32_32Float,
+      .stride = 12U,  // 48-byte stride!
+      .offset = 0,
+  });
+  (void)b.AddVFetch(ucode::VertexFetchInstruction{
+      .src_reg = 0U,
+      .dst_reg = 2U,
+      .dst_swiz = vf_swiz,
+      .const_index = 0U,
+      .const_index_sel = 0U,
+      .format = ucode::VertexFormat::k32_32_32_32Float,
+      .is_mini_fetch = true,
+      .stride = 12U,
+      .offset = 4,
+  });
+  (void)b.AddVFetch(ucode::VertexFetchInstruction{
+      .src_reg = 0U,
+      .dst_reg = 3U,
+      .dst_swiz = vf_swiz,
+      .const_index = 0U,
+      .const_index_sel = 0U,
+      .format = ucode::VertexFormat::k32_32_32_32Float,
+      .is_mini_fetch = true,
+      .stride = 12U,
+      .offset = 8,
+  });
+
+  const std::uint32_t alu_pos = b.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kMulAdd,
+      .vector_dest = 4U,
+      .vector_write_mask = 0xFU,
+      .src_reg = {0U, 2U, 1U},
+      .src_swiz = {k_swiz_yzwx, 0x00U, 0x00U},
+  });
+  (void)b.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kAdd,
+      .vector_dest = static_cast<std::uint8_t>(ucode::export_position),
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {4U, 0U, 0U},
+      .src_is_const = {false, true, false},
+  });
+
+  const std::uint32_t alu_c_true = b.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kMul,
+      .vector_dest = 7U,
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {3U, 1U, 0U},
+      .src_is_const = {false, true, false},
+  });
+  const std::uint32_t alu_c_false = b.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kMax,
+      .vector_dest = 7U,
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {3U, 3U, 0U},
+  });
+
+  b.AddCf(ucode::ControlFlowInstruction{
+      .opcode = ucode::ControlFlowOpcode::kExec,
+      .address = vf0,
+      .count = 3U,
+      .serialize = 0x15U,
+  });
+  b.AddCf(ucode::ControlFlowInstruction{
+      .opcode = ucode::ControlFlowOpcode::kAlloc,
+      .alloc_type = ucode::AllocType::kPosition,
+      .alloc_size = 0U,
+  });
+  b.AddCf(ucode::ControlFlowInstruction{
+      .opcode = ucode::ControlFlowOpcode::kExec,
+      .address = alu_pos,
+      .count = 2U,
+  });
+  b.AddCf(ucode::ControlFlowInstruction{
+      .opcode = ucode::ControlFlowOpcode::kAlloc,
+      .alloc_type = ucode::AllocType::kInterpolators,
+      .alloc_size = 7U,
+  });
+  b.AddCf(ucode::ControlFlowInstruction{
+      .opcode = ucode::ControlFlowOpcode::kCondExec,
+      .address = alu_c_true,
+      .count = 1U,
+      .bool_addr = 0U,
+      .condition = true,
+  });
+  b.AddCf(ucode::ControlFlowInstruction{
+      .opcode = ucode::ControlFlowOpcode::kCondExecEnd,
+      .address = alu_c_false,
+      .count = 1U,
+      .bool_addr = 0U,
+      .condition = false,
+  });
+  return b.Build();
+}
+
+// Guest PS consuming interpolator 7 (r[7], beyond interp0..3!) -> oC0.
+std::vector<std::uint32_t> BuildReadInterp7PsUcode() {
+  TessTestUcodeBuilder b;
+  const std::uint32_t s0 = b.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kMax,
+      .vector_dest = 0U,
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {7U, 7U, 0U},
+  });
+  b.AddCf(ucode::ControlFlowInstruction{
+      .opcode = ucode::ControlFlowOpcode::kAlloc,
+      .alloc_type = ucode::AllocType::kInterpolators,
+      .alloc_size = 7U,
+  });
+  b.AddCf(ucode::ControlFlowInstruction{
+      .opcode = ucode::ControlFlowOpcode::kExecEnd,
+      .address = s0,
+      .count = 1U,
+  });
+  return b.Build();
+}
+
+// Guest domain VS exporting each tessellated quad vertex (patch_index, u, v, w) + c[1] into guest
+// RAM via eA/eM0 memexport at slot = round(u * c[0].x) + round(v * c[0].y) * c[0].z!
+std::vector<std::uint32_t> BuildGuestDomainMemExportVsUcode() {
+  constexpr std::uint8_t k_swiz_xxxx =
+      ucode::EncodeAluSwizzle({ucode::SwizzleChannel::kX, ucode::SwizzleChannel::kX,
+                               ucode::SwizzleChannel::kX, ucode::SwizzleChannel::kX});
+  constexpr std::uint8_t k_swiz_yyyy =
+      ucode::EncodeAluSwizzle({ucode::SwizzleChannel::kY, ucode::SwizzleChannel::kY,
+                               ucode::SwizzleChannel::kY, ucode::SwizzleChannel::kY});
+  constexpr std::uint8_t k_swiz_zzzz =
+      ucode::EncodeAluSwizzle({ucode::SwizzleChannel::kZ, ucode::SwizzleChannel::kZ,
+                               ucode::SwizzleChannel::kZ, ucode::SwizzleChannel::kZ});
+  constexpr std::uint8_t k_swiz_yzwx =
+      ucode::EncodeAluSwizzle({ucode::SwizzleChannel::kY, ucode::SwizzleChannel::kZ,
+                               ucode::SwizzleChannel::kW, ucode::SwizzleChannel::kX});
+
+  TessTestUcodeBuilder b;
+  // r1 = r0.yzwx * c[0]  -> r1.x = u * N, r1.y = v * N
+  const std::uint32_t a0 = b.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kMul,
+      .vector_dest = 1U,
+      .vector_write_mask = 0xFU,
+      .src_reg = {0U, 0U, 0U},
+      .src_is_const = {false, true, false},
+      .src_swiz = {k_swiz_yzwx, 0x00U, 0x00U},
+  });
+  // r2 = r1.yyyy * c[0].zzzz + r1.xxxx  -> linear vertex index [0..24]
+  (void)b.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kMulAdd,
+      .vector_dest = 2U,
+      .vector_write_mask = 0xFU,
+      .src_reg = {1U, 0U, 1U},
+      .src_is_const = {false, true, false},
+      .src_swiz = {k_swiz_yyyy, k_swiz_zzzz, k_swiz_xxxx},
+  });
+  // r3 = r0 + c[1] -> payload (patch_index + c1.x, u + c1.y, v + c1.z, w + c1.w)
+  (void)b.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kAdd,
+      .vector_dest = 3U,
+      .vector_write_mask = 0xFU,
+      .src_reg = {0U, 1U, 0U},
+      .src_is_const = {false, true, false},
+  });
+
+  const std::uint32_t m0 = b.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kAdd,
+      .vector_dest = static_cast<std::uint8_t>(ucode::export_mem_addr),
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {2U, 10U, 0U},
+      .src_is_const = {false, true, false},
+      .src_swiz = {k_swiz_xxxx, 0x00U, 0x00U},
+  });
+  (void)b.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kMax,
+      .vector_dest = static_cast<std::uint8_t>(ucode::export_mem_data_first),
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {3U, 3U, 0U},
+  });
+
+  b.AddCf(ucode::ControlFlowInstruction{
+      .opcode = ucode::ControlFlowOpcode::kExec,
+      .address = a0,
+      .count = 3U,
+  });
+  b.AddCf(ucode::ControlFlowInstruction{
+      .opcode = ucode::ControlFlowOpcode::kAlloc,
+      .alloc_type = ucode::AllocType::kMemory,
+      .alloc_size = 0U,
+  });
+  b.AddCf(ucode::ControlFlowInstruction{
+      .opcode = ucode::ControlFlowOpcode::kExecEnd,
+      .address = m0,
+      .count = 2U,
+  });
+  return b.Build();
+}
+
+// Simple fullscreen VS reading 32B (pos, uv) from vf60 (const_index=20, disjoint from tf0..tf2!)
+// -> oPos, oInterp0.
+std::vector<std::uint32_t> BuildFullscreenUvVsUcode() {
+  const std::uint16_t vf_swiz =
+      ucode::EncodeFetchDstSwizzle({ucode::SwizzleChannel::kX, ucode::SwizzleChannel::kY,
+                                    ucode::SwizzleChannel::kZ, ucode::SwizzleChannel::kW});
+  TessTestUcodeBuilder b;
+  const std::uint32_t vf0 = b.AddVFetch(ucode::VertexFetchInstruction{
+      .src_reg = 0U,
+      .dst_reg = 1U,
+      .dst_swiz = vf_swiz,
+      .const_index = 20U,
+      .const_index_sel = 0U,
+      .format = ucode::VertexFormat::k32_32_32_32Float,
+      .stride = 8U,
+      .offset = 0,
+  });
+  (void)b.AddVFetch(ucode::VertexFetchInstruction{
+      .src_reg = 0U,
+      .dst_reg = 2U,
+      .dst_swiz = vf_swiz,
+      .const_index = 20U,
+      .const_index_sel = 0U,
+      .format = ucode::VertexFormat::k32_32_32_32Float,
+      .is_mini_fetch = true,
+      .stride = 8U,
+      .offset = 4,
+  });
+  const std::uint32_t p0 = b.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kMax,
+      .vector_dest = static_cast<std::uint8_t>(ucode::export_position),
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {1U, 1U, 0U},
+  });
+  const std::uint32_t i0 = b.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kMax,
+      .vector_dest = 0U,
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {2U, 2U, 0U},
+  });
+  b.AddCf(ucode::ControlFlowInstruction{
+      .opcode = ucode::ControlFlowOpcode::kExec,
+      .address = vf0,
+      .count = 2U,
+      .serialize = 0x5U,
+  });
+  b.AddCf(ucode::ControlFlowInstruction{
+      .opcode = ucode::ControlFlowOpcode::kAlloc,
+      .alloc_type = ucode::AllocType::kPosition,
+      .alloc_size = 0U,
+  });
+  b.AddCf(ucode::ControlFlowInstruction{
+      .opcode = ucode::ControlFlowOpcode::kExec,
+      .address = p0,
+      .count = 1U,
+  });
+  b.AddCf(ucode::ControlFlowInstruction{
+      .opcode = ucode::ControlFlowOpcode::kAlloc,
+      .alloc_type = ucode::AllocType::kInterpolators,
+      .alloc_size = 0U,
+  });
+  b.AddCf(ucode::ControlFlowInstruction{
+      .opcode = ucode::ControlFlowOpcode::kExecEnd,
+      .address = i0,
+      .count = 1U,
+  });
+  return b.Build();
+}
+
+}  // namespace
+
+TEST_CASE("Sprint 11: Live Metal 4.1 Guest Domain-Shader Tessellation (xenos_domain_eval + "
+          "interp7 PS on Graphics Mesh & Adaptive Compute Memexport)",
+          "[gpu][metal4][mesh][tess][sprint11][live]") {
+  if (!RequireLiveMetal4Device()) {
+    SKIP("No Metal device available in sandbox; live Metal 4.1 guest tessellation test skipped.");
+  }
+
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+
+  constexpr std::uint32_t k_w = 64U;
+  constexpr std::uint32_t k_h = 64U;
+  Metal4GraphicsConfig cfg{};
+  cfg.default_width = k_w;
+  cfg.default_height = k_h;
+  cfg.enable_vblank_thread = false;
+  cfg.start_command_processor_thread = false;
+  cfg.enable_mmio_hooks = false;
+  cfg.enable_mesh_pipelines = true;
+  cfg.enable_readback_capture = true;
+  cfg.edram_rov_config.enable_cpu_readback = true;
+
+  Metal4GraphicsSystem gpu(cfg);
+  REQUIRE(gpu.Initialize(&mem));
+
+  RegisterFile& regs = gpu.command_processor()->register_file();
+
+  // Configure 64x64 viewport and color target 0 (RGBA8).
+  regs.Write(Register::kPaClVportXScale, std::bit_cast<std::uint32_t>(32.0F));
+  regs.Write(Register::kPaClVportXOffset, std::bit_cast<std::uint32_t>(32.0F));
+  regs.Write(Register::kPaClVportYScale, std::bit_cast<std::uint32_t>(-32.0F));
+  regs.Write(Register::kPaClVportYOffset, std::bit_cast<std::uint32_t>(32.0F));
+  regs.Write(Register::kPaClVportZScale, std::bit_cast<std::uint32_t>(1.0F));
+  regs.Write(Register::kPaClVportZOffset, std::bit_cast<std::uint32_t>(0.0F));
+  regs.Write(Register::kPaClVteCntl, 0x0000043FU);
+  regs.Write(Register::kPaScScreenScissorTl, 0U);
+  regs.Write(Register::kPaScScreenScissorBr, (k_h << 16U) | k_w);
+  regs.Write(Register::kPaScWindowScissorTl, 0U);
+  regs.Write(Register::kPaScWindowScissorBr, (k_h << 16U) | k_w);
+  regs.Write(Register::kRbColorMask, 0xFU);
+  RbSurfaceInfo si{};
+  si.set_surface_pitch(80U);
+  si.set_msaa_samples(MsaaSamples::k1X);
+  regs.Write(Register::kRbSurfaceInfo, si.raw);
+  RbColorInfo ci{};
+  ci.set_color_base(0U);
+  ci.set_color_format(ColorRenderTargetFormat::k_8_8_8_8);
+  regs.Write(Register::kRbColorInfo, ci.raw);
+  RbModeControl mc{};
+  mc.set_edram_mode(EdramMode::kColorDepth);
+  regs.Write(Register::kRbModeControl, mc.raw);
+
+  // 1. Graphics Mesh Tessellation: 48-byte stride guest domain VS + bool const + float const +
+  //    guest PS reading interp7 (> interp3!).
+  constexpr std::uint32_t k_patch_vb = 0x00200000U;
+  constexpr std::uint32_t k_adap_buf = 0x00204000U;
+  // Patch 0 (48 bytes): origin=(-1,-1,0.5,1), extent=(2,2,0,0), base_color=(0.8, 1.0, 0.4, 1.0).
+  WriteGuestFloat4(mem, k_patch_vb + 0U, Float4{-1.0F, -1.0F, 0.5F, 1.0F}, Endian::k8in32);
+  WriteGuestFloat4(mem, k_patch_vb + 16U, Float4{2.0F, 2.0F, 0.0F, 0.0F}, Endian::k8in32);
+  WriteGuestFloat4(mem, k_patch_vb + 32U, Float4{0.8F, 1.0F, 0.4F, 1.0F}, Endian::k8in32);
+  ConfigureTessVfc0(regs, k_patch_vb, 12U, Endian::k8in32);
+
+  WriteVsFloat4Const(regs, 0U, {0.0F, 0.0F, 0.0F, 0.0F});
+  // b[0] = true multiplies base_color by c[1] = (0.5, 0.5, 1.0, 1.0) -> (0.4, 0.5, 0.4, 1.0)!
+  WriteVsFloat4Const(regs, 1U, {0.5F, 0.5F, 1.0F, 1.0F});
+  regs.Write(bool_const_base + 0U, 0x1U);
+
+  gpu.OnShaderLoad(ShaderType::kVertex, 0x00100000U, BuildGuestDomain48BInterp7VsUcode());
+  gpu.OnShaderLoad(ShaderType::kPixel, 0x00101000U, BuildReadInterp7PsUcode());
+
+  // 1A. Adaptive Quad Patch with mismatched guest RAM edge factors (2, 4, 6, 8) via DMA!
+  WriteGuestFloat4(mem, k_adap_buf, Float4{2.0F, 4.0F, 6.0F, 8.0F}, Endian::k8in32);
+  regs.Write(Register::kVgtHosCntl, 2U);  // TessellationMode::kAdaptive
+  regs.Write(Register::kVgtHosMinTessLevel, std::bit_cast<std::uint32_t>(1.0F));
+  regs.Write(Register::kVgtHosMaxTessLevel, std::bit_cast<std::uint32_t>(8.0F));
+
+  DrawCallInfo quad_draw{};
+  quad_draw.primitive_type = PrimitiveType::kQuadPatch;
+  quad_draw.major_mode = MajorMode::kImplicit;
+  quad_draw.index_source = IndexSource::kDma;
+  quad_draw.index_format = IndexFormat::kInt32;
+  quad_draw.index_endian = Endian::k8in32;
+  quad_draw.index_buffer_phys_addr = k_adap_buf;
+  quad_draw.index_count = 4U;
+  gpu.OnDraw(quad_draw);
+
+  // Swap triggers readback of the rendered 64x64 RGBA8 framebuffer.
+  gpu.OnSwap(0U, k_w, k_h);
+  std::vector<std::uint8_t> fb;
+  std::uint32_t fb_w = 0U;
+  std::uint32_t fb_h = 0U;
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&fb, &fb_w, &fb_h));
+  REQUIRE(fb_w == k_w);
+  REQUIRE(fb_h == k_h);
+
+  // Every pixel must be 100% watertightly covered with exact b[0]-modulated interp7 color
+  // (0.4, 0.5, 0.4, 1.0) -> ~(102, 128, 102, 255)!
+  std::uint32_t bad_px = 0U;
+  for (std::uint32_t y = 0U; y < k_h; ++y) {
+    for (std::uint32_t x = 0U; x < k_w; ++x) {
+      const auto px = SampleRgba8(fb, k_w, x, y);
+      if (std::abs(static_cast<int>(px[0]) - 102) > 2 ||
+          std::abs(static_cast<int>(px[1]) - 128) > 2 ||
+          std::abs(static_cast<int>(px[2]) - 102) > 2 || px[3] != 255U) {
+        ++bad_px;
+      }
+    }
+  }
+  CHECK(bad_px == 0U);
+  CHECK(gpu.Stats().pipelines.compiled_guest_tess_psos >= 1U);
+
+  // 1B. Line Patch (Continuous T = 5.5) compiles & executes xenos_tess_line_mesh_main cleanly!
+  regs.Write(Register::kVgtHosCntl, 1U);  // Continuous
+  regs.Write(Register::kVgtHosMaxTessLevel, std::bit_cast<std::uint32_t>(5.5F));
+  DrawCallInfo line_draw{};
+  line_draw.primitive_type = PrimitiveType::kLinePatch;
+  line_draw.index_source = IndexSource::kAutoIndex;
+  line_draw.index_count = 2U;
+  gpu.OnDraw(line_draw);
+  gpu.OnFlushPendingWork();
+  CHECK(gpu.Stats().pipelines.compiled_guest_tess_psos >= 2U);
+
+  // 2. Guest Domain VS on MTL4ComputeCommandEncoder (EdramMode::kNop + eA/eM0 memexport +
+  //    TessellationMode::kAdaptive reading per-patch factors from guest RAM!).
+  constexpr std::uint32_t k_cs_out_phys = 0x00210000U;
+  constexpr std::uint32_t k_cs_adap_phys = 0x00214000U;
+  std::memset(mem.TranslatePhysical(k_cs_out_phys), 0, 25U * 16U);
+  // Adaptive quad patch with factor 4.0 on all edges -> inside_u = 4, inside_v = 4 -> 5x5 = 25 vtx!
+  WriteGuestFloat4(mem, k_cs_adap_phys, Float4{4.0F, 4.0F, 4.0F, 4.0F}, Endian::k8in32);
+
+  gpu.OnShaderLoad(ShaderType::kVertex, 0x00102000U, BuildGuestDomainMemExportVsUcode());
+  WriteVsFloat4Const(regs, 0U, {4.0F, 4.0F, 5.0F, 0.0F});
+  WriteVsFloat4Const(regs, 1U, {10.0F, 0.0F, 0.0F, 0.5F});
+  const ucode::MemExportStreamDesc cs_stream{
+      .base_address_bytes = k_cs_out_phys,
+      .max_elements = 25U,
+      .format = ucode::MemExportFormat::k_32_32_32_32_FLOAT,
+      .endian = ucode::Endian::k8in32,
+      .element_stride_dwords = 4U,
+  };
+  WriteVsRaw4Const(regs, 10U, PackXenosGpuMemExportConstant(cs_stream));
+
+  regs.Write(Register::kVgtHosCntl, 2U);  // Adaptive
+  regs.Write(Register::kVgtHosMinTessLevel, std::bit_cast<std::uint32_t>(1.0F));
+  regs.Write(Register::kVgtHosMaxTessLevel, std::bit_cast<std::uint32_t>(8.0F));
+  mc.set_edram_mode(EdramMode::kNop);
+  regs.Write(Register::kRbModeControl, mc.raw);
+
+  DrawCallInfo cs_tess_draw{};
+  cs_tess_draw.primitive_type = PrimitiveType::kQuadPatch;
+  cs_tess_draw.index_source = IndexSource::kDma;
+  cs_tess_draw.index_format = IndexFormat::kInt32;
+  cs_tess_draw.index_endian = Endian::k8in32;
+  cs_tess_draw.index_buffer_phys_addr = k_cs_adap_phys;
+  cs_tess_draw.index_count = 4U;
+  gpu.OnDraw(cs_tess_draw);
+  REQUIRE(gpu.FlushMemExportForCpuRead(/*wait_for_gpu=*/true) > 0U);
+
+  CHECK(gpu.Stats().pipelines.compiled_guest_tess_compute_psos >= 1U);
+  for (std::uint32_t iv = 0U; iv <= 4U; ++iv) {
+    for (std::uint32_t iu = 0U; iu <= 4U; ++iu) {
+      const std::uint32_t slot = iv * 5U + iu;
+      const Float4 got = ReadGuestFloat4(mem, k_cs_out_phys + slot * 16U, Endian::k8in32);
+      CHECK(got.x == Approx(10.0F).margin(1e-5F));
+      CHECK(got.y == Approx(static_cast<float>(iu) * 0.25F).margin(1e-5F));
+      CHECK(got.z == Approx(static_cast<float>(iv) * 0.25F).margin(1e-5F));
+      CHECK(got.w == Approx(0.5F).margin(1e-5F));
+    }
+  }
+
+  // 3. Tier-B ROV Graphics Tessellation: guest domain VS + guest ROV PS reading interp7!
+  {
+    struct ScopedModeGuard {
+      ScopedModeGuard() {
+        (void)xello::base::CVarRegistry::Instance().Set<std::string>(
+            "gpu.edram_mode", "tier_b", xello::base::CVarSource::kRuntimeOverride);
+      }
+      ~ScopedModeGuard() {
+        (void)xello::base::CVarRegistry::Instance().Set<std::string>(
+            "gpu.edram_mode", "auto", xello::base::CVarSource::kRuntimeOverride);
+      }
+    } rov_guard;
+
+    gpu.OnShaderLoad(ShaderType::kVertex, 0x00100000U, BuildGuestDomain48BInterp7VsUcode());
+    gpu.OnShaderLoad(ShaderType::kPixel, 0x00101000U, BuildReadInterp7PsUcode());
+    WriteVsFloat4Const(regs, 0U, {0.0F, 0.0F, 0.0F, 0.0F});
+    WriteVsFloat4Const(regs, 1U, {0.5F, 0.5F, 1.0F, 1.0F});
+    regs.Write(bool_const_base + 0U, 0x1U);
+    ConfigureTessVfc0(regs, k_patch_vb, 12U, Endian::k8in32);
+    regs.Write(Register::kVgtHosCntl, 0U);  // Discrete
+    regs.Write(Register::kVgtHosMaxTessLevel, std::bit_cast<std::uint32_t>(2.0F));
+    mc.set_edram_mode(EdramMode::kColorDepth);
+    regs.Write(Register::kRbModeControl, mc.raw);
+
+    DrawCallInfo rov_quad{};
+    rov_quad.primitive_type = PrimitiveType::kQuadPatch;
+    rov_quad.index_source = IndexSource::kAutoIndex;
+    rov_quad.index_count = 4U;
+    gpu.OnDraw(rov_quad);
+    gpu.OnFlushPendingWork();
+
+    const std::uint32_t sample_off =
+        EdramSampleOffsetBytes(0U, 1U, 32U, 32U, 0U, MsaaSamples::k1X, false, false);
+    const std::uint32_t raw_px = gpu.edram_rov_engine()->ReadRawEdramWord(sample_off);
+    CHECK(gpu.Stats().tier_b_passes >= 1U);
+    CHECK(gpu.Stats().pipelines.compiled_rov_psos >= 1U);
+    CHECK(std::abs(static_cast<int>(raw_px & 0xFFU) - 102) <= 2);
+    CHECK(std::abs(static_cast<int>((raw_px >> 8U) & 0xFFU) - 128) <= 2);
+    CHECK(std::abs(static_cast<int>((raw_px >> 16U) & 0xFFU) - 102) <= 2);
+    CHECK(((raw_px >> 24U) & 0xFFU) == 255U);
+  }
+
+  gpu.Shutdown();
+  mem.Shutdown();
+}
+
+TEST_CASE("Sprint 11: Live Metal 4.1 Retail Bink 1.9 PS=40d5408bf2f2a312 BT.709 YCbCr-to-RGB "
+          "(1280x720 Y + 640x360 768B-pitch Cb/Cr linear k_8)",
+          "[gpu][metal4][bink][sprint11][live]") {
+  if (!RequireLiveMetal4Device()) {
+    SKIP("No Metal device available in sandbox; live Metal 4.1 Bink BT.709 test skipped.");
+  }
+
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+
+  constexpr std::uint32_t k_w = 1280U;
+  constexpr std::uint32_t k_h = 720U;
+  Metal4GraphicsConfig cfg{};
+  cfg.default_width = k_w;
+  cfg.default_height = k_h;
+  cfg.enable_vblank_thread = false;
+  cfg.start_command_processor_thread = false;
+  cfg.enable_mmio_hooks = false;
+  cfg.enable_mesh_pipelines = true;
+  cfg.enable_readback_capture = true;
+  cfg.edram_rov_config.enable_cpu_readback = true;
+
+  Metal4GraphicsSystem gpu(cfg);
+  REQUIRE(gpu.Initialize(&mem));
+
+  RegisterFile& regs = gpu.command_processor()->register_file();
+  regs.Write(Register::kPaClVportXScale, std::bit_cast<std::uint32_t>(640.0F));
+  regs.Write(Register::kPaClVportXOffset, std::bit_cast<std::uint32_t>(640.0F));
+  regs.Write(Register::kPaClVportYScale, std::bit_cast<std::uint32_t>(-360.0F));
+  regs.Write(Register::kPaClVportYOffset, std::bit_cast<std::uint32_t>(360.0F));
+  regs.Write(Register::kPaClVportZScale, std::bit_cast<std::uint32_t>(1.0F));
+  regs.Write(Register::kPaClVportZOffset, std::bit_cast<std::uint32_t>(0.0F));
+  regs.Write(Register::kPaClVteCntl, 0x0000043FU);
+  regs.Write(Register::kPaScScreenScissorTl, 0U);
+  regs.Write(Register::kPaScScreenScissorBr, (k_h << 16U) | k_w);
+  regs.Write(Register::kPaScWindowScissorTl, 0U);
+  regs.Write(Register::kPaScWindowScissorBr, (k_h << 16U) | k_w);
+  regs.Write(Register::kRbColorMask, 0xFU);
+  RbSurfaceInfo si{};
+  si.set_surface_pitch(1280U);
+  si.set_msaa_samples(MsaaSamples::k1X);
+  regs.Write(Register::kRbSurfaceInfo, si.raw);
+  RbColorInfo ci{};
+  ci.set_color_base(0U);
+  ci.set_color_format(ColorRenderTargetFormat::k_8_8_8_8);
+  regs.Write(Register::kRbColorInfo, ci.raw);
+  RbModeControl mc{};
+  mc.set_edram_mode(EdramMode::kColorDepth);
+  regs.Write(Register::kRbModeControl, mc.raw);
+
+  // Allocate linear k_8 Y (1280x720, pitch=1280 B = 40 tiles) and Cb/Cr (640x360, pitch=768 B =
+  // 24 tiles — exact Viva Pinata Bink 1.9 256-byte-aligned linear pitch!).
+  constexpr std::uint32_t k_y_phys = 0x00300000U;
+  constexpr std::uint32_t k_cb_phys = 0x00400000U;
+  constexpr std::uint32_t k_cr_phys = 0x00480000U;
+  constexpr std::uint32_t k_vb_phys = 0x00500000U;
+
+  auto* y_plane = mem.TranslatePhysical(k_y_phys);
+  auto* cb_plane = mem.TranslatePhysical(k_cb_phys);
+  auto* cr_plane = mem.TranslatePhysical(k_cr_phys);
+  std::memset(y_plane, 16, 1280U * 720U);
+  std::memset(cb_plane, 128, 768U * 360U);
+  std::memset(cr_plane, 128, 768U * 360U);
+
+  // Fill 4 horizontal quadrant test bands (testing highlights, saturated colors, shadows & 768 B
+  // row-pitch stride on lower rows y >= 360!).
+  struct TestPatch {
+    std::uint32_t x0, y0, x1, y1;
+    std::uint8_t yv, cbv, crv;
+  };
+  const std::array<TestPatch, 4U> patches = {{
+      {0U, 0U, 640U, 360U, 235U, 128U, 128U},    // Peak broadcast white (no highlight flecks!)
+      {640U, 0U, 1280U, 360U, 180U, 90U, 210U},  // Warm bright highlight (orange-red)
+      {0U, 360U, 640U, 720U, 140U, 200U, 80U},  // Cool cyan-blue in bottom-left (tests 768 B pitch)
+      {640U, 360U, 1280U, 720U, 60U, 110U, 150U},  // Dark shadow in bottom-right
+  }};
+  for (const auto& p : patches) {
+    for (std::uint32_t y = p.y0; y < p.y1; ++y) {
+      std::memset(y_plane + y * 1280U + p.x0, p.yv, p.x1 - p.x0);
+    }
+    for (std::uint32_t cy = p.y0 / 2U; cy < p.y1 / 2U; ++cy) {
+      std::memset(cb_plane + cy * 768U + (p.x0 / 2U), p.cbv, (p.x1 - p.x0) / 2U);
+      std::memset(cr_plane + cy * 768U + (p.x0 / 2U), p.crv, (p.x1 - p.x0) / 2U);
+    }
+  }
+
+  // Exact Viva Pinata retail SQ_TEX words (only base_address updated to test buffers):
+  //   Y : pitch=40 tiles (1280 B), 1280x720, k_8 linear, swiz=0xA00 (RRR1), clamp=(2,2)
+  //   Cb: pitch=24 tiles (768 B),   640x360, k_8 linear, swiz=0xA00 (RRR1), clamp=(2,2)
+  //   Cr: pitch=24 tiles (768 B),   640x360, k_8 linear, swiz=0xA00 (RRR1), clamp=(2,2)
+  const auto write_tfc = [&](std::uint32_t slot, std::uint32_t phys, std::uint32_t w0_pitch_flags,
+                             std::uint32_t w2_size) {
+    const std::uint32_t base = fetch_const_base + (slot * 6U);
+    regs.Write(base + 0U, w0_pitch_flags);
+    regs.Write(base + 1U, (phys & 0xFFFFF000U) | 0x00000002U);  // format = k_8 (0x02)
+    regs.Write(base + 2U, w2_size);
+    regs.Write(base + 3U, 0x01281400U);  // swiz=0xA00 (RRR1), linear min/mag, mip=point
+    regs.Write(base + 4U, 0x00000003U);
+    regs.Write(base + 5U, 0x00000200U);  // 2D dimension
+  };
+  write_tfc(0U, k_y_phys, 0x0A004802U, 0x0059E4FFU);   // 40 tiles, 1280x720
+  write_tfc(1U, k_cb_phys, 0x06004802U, 0x002CE27FU);  // 24 tiles (768 B), 640x360
+  write_tfc(2U, k_cr_phys, 0x06004802U, 0x002CE27FU);  // 24 tiles (768 B), 640x360
+
+  // Exact 30-dword Viva Pinata Bink 1.9 PS (0x40d5408bf2f2a312) + BT.709 constants c[254]/c[255].
+  constexpr std::array<std::uint32_t, 30U> k_viva_bink_ps = {
+      0x00000000U, 0x6002C400U, 0x12000095U, 0x00001008U, 0x00002200U, 0x00000000U,
+      0x10081001U, 0x1F1FFFF8U, 0x00004000U, 0x10281001U, 0x1F1FFFC7U, 0x00004000U,
+      0x10181001U, 0x1F1FFE3FU, 0x00004000U, 0xC8070001U, 0x00C01A00U, 0xA001FE00U,
+      0xC8050000U, 0x00C4B000U, 0xA101FE00U, 0x00200000U, 0x00000066U, 0xE2000000U,
+      0xC88FC000U, 0x00C1C060U, 0xAB01FF00U, 0x00000000U, 0x00000000U, 0x00000000U,
+  };
+  WritePsFloat4Const(regs, 254U, {1.164383F, -0.213238F, -0.062500F, -0.500000F});
+  WritePsFloat4Const(regs, 255U, {1.792652F, -0.533004F, 2.112418F, 0.000000F});
+
+  // Fullscreen kRectangleList (3 vertices: TL, TR, BL).
+  WriteGuestFloat4(mem, k_vb_phys + 0U, Float4{-1.0F, 1.0F, 0.5F, 1.0F}, Endian::k8in32);
+  WriteGuestFloat4(mem, k_vb_phys + 16U, Float4{0.0F, 0.0F, 0.0F, 1.0F}, Endian::k8in32);
+  WriteGuestFloat4(mem, k_vb_phys + 32U, Float4{1.0F, 1.0F, 0.5F, 1.0F}, Endian::k8in32);
+  WriteGuestFloat4(mem, k_vb_phys + 48U, Float4{1.0F, 0.0F, 0.0F, 1.0F}, Endian::k8in32);
+  WriteGuestFloat4(mem, k_vb_phys + 64U, Float4{-1.0F, -1.0F, 0.5F, 1.0F}, Endian::k8in32);
+  WriteGuestFloat4(mem, k_vb_phys + 80U, Float4{0.0F, 1.0F, 0.0F, 1.0F}, Endian::k8in32);
+  ConfigureTessVfc(regs, 60U, k_vb_phys, 24U, Endian::k8in32);
+
+  gpu.OnShaderLoad(ShaderType::kVertex, 0x00108000U, BuildFullscreenUvVsUcode());
+  gpu.OnShaderLoad(ShaderType::kPixel, 0x00109000U, k_viva_bink_ps);
+
+  DrawCallInfo rect_draw{};
+  rect_draw.primitive_type = PrimitiveType::kRectangleList;
+  rect_draw.index_source = IndexSource::kAutoIndex;
+  rect_draw.index_count = 3U;
+  gpu.OnDraw(rect_draw);
+  gpu.OnSwap(0U, k_w, k_h);
+
+  std::vector<std::uint8_t> fb;
+  std::uint32_t fb_w = 0U;
+  std::uint32_t fb_h = 0U;
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&fb, &fb_w, &fb_h));
+  REQUIRE(fb_w == k_w);
+  REQUIRE(fb_h == k_h);
+
+  for (const auto& p : patches) {
+    const float y_f = static_cast<float>(p.yv) / 255.0F - 0.0625F;
+    const float cb_f = static_cast<float>(p.cbv) / 255.0F - 0.5F;
+    const float cr_f = static_cast<float>(p.crv) / 255.0F - 0.5F;
+    const auto to_u8 = [](float v) -> int {
+      return static_cast<int>(std::lround(std::clamp(v, 0.0F, 1.0F) * 255.0F));
+    };
+    const int exp_r = to_u8(1.164383F * y_f + 1.792652F * cr_f);
+    const int exp_g = to_u8(1.164383F * y_f - 0.213238F * cb_f - 0.533004F * cr_f);
+    const int exp_b = to_u8(1.164383F * y_f + 2.112418F * cb_f);
+
+    // Sample interior of every quadrant (avoiding 2px bilinear seam between quadrants).
+    const std::uint32_t sx = (p.x0 + p.x1) / 2U;
+    const std::uint32_t sy = (p.y0 + p.y1) / 2U;
+    const auto px = SampleRgba8(fb, k_w, sx, sy);
+    CHECK(std::abs(static_cast<int>(px[0]) - exp_r) <= 2);
+    CHECK(std::abs(static_cast<int>(px[1]) - exp_g) <= 2);
+    CHECK(std::abs(static_cast<int>(px[2]) - exp_b) <= 2);
+    CHECK(px[3] == 255U);
+  }
+
+  gpu.Shutdown();
+  mem.Shutdown();
 }
 
 }  // namespace xello::gpu::metal4

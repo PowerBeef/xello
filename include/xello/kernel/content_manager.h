@@ -95,6 +95,8 @@ struct ContentPackageInfo {
   std::uint32_t device_id = storage_device_id_hdd;
   std::uint32_t content_type = content_type_saved_game;
   std::uint32_t title_id = 0U;
+  std::uint32_t directory_title_id = 0U;
+  std::uint32_t stfs_license_bits = 0U;
   std::uint64_t creator_xuid = 0U;
   std::string display_name;
   std::string file_name;
@@ -162,6 +164,8 @@ class ContentManager {
   [[nodiscard]] std::size_t DiscoveredDlcCount() const noexcept;
   [[nodiscard]] std::vector<ContentPackageInfo> GetDiscoveredDlcPackages(
       std::uint32_t title_id = 0U) const;
+  [[nodiscard]] bool HasDiscoveredDlcPackage(std::uint32_t title_id, std::uint32_t content_type,
+                                             std::string_view file_name) const;
 
   // Scans <content_root>/0000000000000000/<TITLE_ID_HEX>/000B0000/ (both STFS CON/LIVE/PIRS
   // packages with content_type == 0x000B0000 and extracted host directories, plus matching

@@ -1,0 +1,151 @@
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Real Xbox 360 Hardware Graphics Reference Manifest for Fez (XNA 3.1 / .NET CF CLR, XBLA).
+# Strictly clean-room metadata + verified real Xbox 360 XBLA sources (excludes 2013 PC/Steam,
+# PS3/PS4/PS Vita, Nintendo Switch, and iOS non-XNA ports, and excludes Xenia emulator footage).
+# Local reference keyframes extracted by developers live ONLY under:
+#   .local-baselines/playtest/584109C0/reference/<checkpoint_id>.png  (strictly .gitignore'd)
+
+[title]
+title_id = "584109C0"
+name = "Fez"
+engine = "XNA / .NET CF CLR"
+publisher = "Trapdoor / Microsoft Studios"
+release_year = 2012
+
+[hardware_spec]
+native_width = 1280
+native_height = 720
+aa_mode = "None (pixel-crisp nearest-filtered 16x16x16 trixel voxel art projected through native 1280x720 orthographic 3D pipeline)"
+target_fps = 60
+vsync_behavior = "Targets 60 fps v-synced on Xbox 360 XBLA with occasional brief dips during heavy level transitions, large trixel rotations, or .NET Compact Framework GC pauses"
+hdr_edram_notes = """Polytron XNA 3.1 / .NET Compact Framework CLR Engine on ATI Xenos 10 MiB eDRAM:
+- Managed C# XNA 3.1 XBLA title (STFS package, TitleID 584109C0) whose runtime CLR dynamically JIT-compiles PowerPC code into guest memory (requires 64 KiB aligned thread stacks and range-precise SMC icache invalidation).
+- Renders 16x16x16 'trixel' voxel structures simplified into contiguous planar 3D meshes (~5,000-250,000 polygons per level, ~50,000 typical) through a native 1280x720 orthographic 3D projection enabling smooth 90-degree world rotations.
+- Uses crisp nearest-neighbor pixel-art textures, soft 7e3 HDR sky/sunset/glow post-process bloom, dynamic time-of-day sky gradients, and rich synthesized XMA2/WAV chiptune soundtrack by Disasterpeace.
+- Strictly original Xbox 360 XBLA build (excludes PC/FNA, PS3/PS4/Vita, Switch, and iOS ports)."""
+
+[perceptual_thresholds]
+min_structural_ssim = 0.74
+max_color_hist_distance = 0.22
+max_tile_seam_score = 1.25
+max_fps_drop_pct = 15.0
+allow_dynamic_sky_particles = true
+
+[[sources]]
+kind = "hardware_longplay"
+url = "https://www.mobygames.com/game/55940/fez/screenshots/xbox-360/"
+channel_or_site = "MobyGames (Xbox 360 Hardware Gallery)"
+verified_hardware = "Xbox 360"
+notes = "Platform-segregated original Xbox 360 XBLA screenshots verifying crisp native 720p nearest-neighbor trixel pixel art, Gomez's white sprite + red fez, pastel sky gradients, and 90-degree orthographic rotation framing."
+
+[[sources]]
+kind = "hardware_longplay"
+url = "https://www.trueachievements.com/game/Fez/walkthrough"
+channel_or_site = "TrueAchievements (Xbox 360 XBLA Walkthrough)"
+verified_hardware = "Xbox 360"
+notes = "Original Xbox 360 XBLA progression guide detailing boot into Gomez's village house, Hexahedron awakening cutscene, LB/RB 90-degree rotation unlock, and golden cube/anti-cube HUD counters."
+
+[[sources]]
+kind = "hardware_longplay"
+url = "https://www.speedrun.com/fez"
+channel_or_site = "Speedrun.com (filter: Platform = Xbox 360)"
+verified_hardware = "Xbox 360"
+notes = "Verified unedited Xbox 360 XBLA console runs (strictly filter to Platform = Xbox 360 to exclude PC/Steam, PS4, Switch, and Xenia captures)."
+
+[[sources]]
+kind = "technical_analysis"
+url = "https://theinstructionlimit.com/behind-fez-trixels-and-why-we-dont-just-say-voxels"
+channel_or_site = "The Instruction Limit (Renaud Bedard — Fez Lead Programmer)"
+verified_hardware = "Xbox 360"
+notes = "Primary developer post-mortem detailing Fez's XNA 1.0->3.1 Xbox 360 architecture, 16x16x16 trixel mesh simplification (~5,000-250,000 polygons/scene, ~50,000 avg), and orthographic 3D rotation pipeline."
+
+[[sources]]
+kind = "technical_analysis"
+url = "https://theinstructionlimit.com/behind-fez-trixels-part-two"
+channel_or_site = "The Instruction Limit (Renaud Bedard — Fez Lead Programmer)"
+verified_hardware = "Xbox 360"
+notes = "Part two of Polytron's Xbox 360 XNA trixel rendering breakdown covering triles, contiguous planar surface extraction, and real-time orthographic 3D projection on Xbox 360."
+
+[[sources]]
+kind = "technical_analysis"
+url = "https://www.eurogamer.net/articles/fez-review"
+channel_or_site = "Eurogamer (Original 2012 Xbox 360 XBLA Review)"
+verified_hardware = "Xbox 360"
+notes = "Contemporary 2012 Xbox 360 XBLA review documenting Fez's crisp 720p pixel-art presentation, seamless 90-degree perspective shifts, atmospheric day/night lighting, and Disasterpeace soundtrack."
+
+[[checkpoints]]
+id = "title_screen"
+expected_menu_inputs = "Boot STFS XBLA package -> wait past Polytron / Trapdoor intro logos -> settle on Fez title screen with rotating golden Hexahedron"
+local_reference_png = ".local-baselines/playtest/584109C0/reference/title_screen.png"
+visual_expectations = "Clean sky-blue/pastel backdrop (or crisp black Polytron splash transitioning into bright sky) with geometric white 'FEZ' block wordmark, smooth golden rotating cube motif, sharp pixel-aligned 'PRESS START' prompt, and smooth 60 fps animation."
+known_emulation_glitches_to_watch = "Early ExTerminateTitleProcess exit during XNA GraphicsDevice / ContentManager initialization before title render, stale CLR JIT SMC code execution, blurry bilinear filtering instead of sharp nearest-neighbor pixel art, or missing XMA2 intro synth chime."
+
+  [[checkpoints.ui_rois]]
+  name = "title_wordmark_region"
+  x0 = 0.15
+  y0 = 0.12
+  x1 = 0.85
+  y1 = 0.88
+  min_non_black_ratio = 0.10
+  max_flat_occlusion_band_ratio = 0.08
+  min_centroid_x = 0.25
+  max_centroid_x = 0.75
+
+[[checkpoints]]
+id = "main_menu"
+expected_menu_inputs = "Press START -> confirm storage device (A) -> settle on Start New Game / Continue / Help & Options menu overlay"
+local_reference_png = ".local-baselines/playtest/584109C0/reference/main_menu.png"
+visual_expectations = "Crisp white pixel-font menu list ('START NEW GAME', 'HELP & OPTIONS', 'UNLOCK FULL GAME' absent when xam.license_mask=-1) over vibrant live village background, sharp gold/white selection cursor, and responsive 60 fps menu transitions."
+known_emulation_glitches_to_watch = "Trial-mode lock ('UNLOCK FULL GAME') if xam.license_mask is not -1, missing bitmap pixel font glyphs (alpha-test/packed-mip untile defect), XNA storage selector deadlock, or CLR exception terminating process."
+
+  [[checkpoints.ui_rois]]
+  name = "main_menu_overlay"
+  x0 = 0.10
+  y0 = 0.15
+  x1 = 0.90
+  y1 = 0.88
+  min_non_black_ratio = 0.20
+  min_edge_energy = 0.002
+  max_flat_occlusion_band_ratio = 0.08
+
+[[checkpoints]]
+id = "opening_scene"
+expected_menu_inputs = "Select 'START NEW GAME' (A) -> wake up inside Gomez's 2D bedroom -> exit door (UP) onto sunlit floating village platforms"
+local_reference_png = ".local-baselines/playtest/584109C0/reference/opening_scene.png"
+visual_expectations = "Crisp pixel-art Gomez character sprite in cozy pastel-toned bedroom transitioning out to bright cerulean sky, floating emerald-and-terracotta village islands, drifting white pixel clouds, sharp nearest-filtered foliage, and locked 60 fps scrolling."
+known_emulation_glitches_to_watch = "Half-pixel texel offset (PA_SU_VTX_CNTL PIX_CENTER) causing shimmering or torn pixel-art sprite seams, inverted Z-buffer hiding Gomez behind village background walls, corrupted CLR-emitted floating-point physics, or missing village ambient audio."
+
+[[checkpoints]]
+id = "early_gameplay"
+expected_menu_inputs = "Climb village platforms (LS/DPAD + A jump) to Geezer -> complete Hexahedron awakening -> press LB/RB to execute 90-degree orthographic 3D world rotation"
+local_reference_png = ".local-baselines/playtest/584109C0/reference/early_gameplay.png"
+visual_expectations = "Native 1280x720 60 fps orthographic 3D village view with Gomez wearing his vibrant red fez, clean 90-degree trixel tower rotation with zero Z-fighting across coplanar cube faces, crisp top-left golden cube/anti-cube HUD counter when visible, and vivid daylight sky palette."
+known_emulation_glitches_to_watch = "Broken orthographic projection or missing side faces during LB/RB 90-degree rotation (cull mode / depth-buffer bug), blurry pixel edges or texture bleeding across trixel atlas tiles, hard-cut occlusion band across sky, CLR GC stall >100 ms during level rotation, or XNA audio voice dropout."
+
+  [[checkpoints.ui_rois]]
+  name = "trixel_viewport_integrity"
+  x0 = 0.05
+  y0 = 0.05
+  x1 = 0.95
+  y1 = 0.95
+  min_non_black_ratio = 0.50
+  min_unique_colors_5bit = 32
+  max_flat_occlusion_band_ratio = 0.08
+
+  [[checkpoints.ui_rois]]
+  name = "hud_top_left_cube_counter"
+  x0 = 0.02
+  y0 = 0.02
+  x1 = 0.25
+  y1 = 0.18
+  min_non_black_ratio = 0.15
+  max_flat_occlusion_band_ratio = 0.08
+
+[[checkpoints]]
+id = "heavy_lighting_stress"
+expected_menu_inputs = "Enter sunset waterfall hub / starry night observatory or rain-storm lighthouse island -> rotate world repeatedly (LB/RB) amidst glowing golden cubes, reflections, and rain particles"
+local_reference_png = ".local-baselines/playtest/584109C0/reference/heavy_lighting_stress.png"
+visual_expectations = "Atmospheric twilight/night sky gradient with glowing neon-gold warp gates, shimmering waterfall/rain reflections, crisp 7e3 FP10 HDR cube glow bloom without NaN blocks or PWL shadow crush (preserving sRGB 1..12 dark sky toe), and fluid ~60 fps orthographic rotation at <= 3.5 GiB UMA residency."
+known_emulation_glitches_to_watch = "Black NaN squares or harsh banding across twilight sky/bloom gradients, missing additive light-beam / rain particles, 80x16 eDRAM tile seams on full-screen post-process glow passes, CLR memory/JIT cache growth across warp-gate zone loads, or XMA2 music desync."

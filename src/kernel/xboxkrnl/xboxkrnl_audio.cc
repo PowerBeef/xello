@@ -125,9 +125,57 @@ void EnsureFallbackXmaMmioRegisteredLocked(KernelState& ks, XboxkrnlState& state
       },
       "xma-mmio-fallback");
   if (ok) {
+    if (state.xma_context_table_va != 0U &&
+        memory::Memory::IsPhysicalMirrorAddress(state.xma_context_table_va)) {
+      const std::uint32_t phys =
+          memory::Memory::PhysicalMirrorToPhysical(state.xma_context_table_va);
+      regs->words[apu::xma_mmio_context_array_ptr >> 2U].store(std::byteswap(phys),
+                                                               std::memory_order_relaxed);
+    }
     state.fallback_xma_mmio_regs = std::move(regs);
     state.fallback_xma_mmio_registered = true;
   }
+}
+
+bool EnsureXmaContextTableAllocatedLocked(KernelState& ks, XboxkrnlState& state,
+                                          apu::XmaDecoder* decoder) {
+  memory::Memory* mem = ks.memory();
+  if (mem == nullptr || !mem->IsInitialized()) {
+    return false;
+  }
+  if (state.xma_context_table_va != 0U) {
+    if (decoder != nullptr && decoder->context_array_ptr() == 0U) {
+      decoder->SetContextArrayPtr(state.xma_context_table_va);
+    }
+    return true;
+  }
+  if (decoder != nullptr && decoder->context_array_ptr() != 0U) {
+    state.xma_context_table_va = decoder->context_array_ptr();
+    state.owns_xma_context_table = false;
+    return true;
+  }
+
+  // Authentic Xbox 360 hardware stores all 320 x 64-byte XMA contexts in a single contiguous
+  // 64 KiB-aligned physical RAM table exposed through MMIO 0x7FEA1800 (`ContextArrayAddress`)
+  // so retail `xaudio2.lib` can derive `hw_ctx_id = (MmGetPhysicalAddress(ctx) - base) / 64`.
+  const auto table_bytes = static_cast<std::uint32_t>(xma_context_count * xma_guest_context_bytes);
+  const std::uint32_t table_va = mem->AllocatePhysical(
+      table_bytes, memory::guest_page_size_64k, memory::PageAccess::kReadWrite,
+      memory::PhysicalMirror::kMirror64K, memory::AllocationFlags{.zero_initialize = true});
+  if (table_va == 0U) {
+    return false;
+  }
+
+  state.xma_context_table_va = table_va;
+  state.owns_xma_context_table = true;
+  if (decoder != nullptr) {
+    decoder->SetContextArrayPtr(table_va);
+  } else if (state.fallback_xma_mmio_regs != nullptr) {
+    const std::uint32_t phys = memory::Memory::PhysicalMirrorToPhysical(table_va);
+    state.fallback_xma_mmio_regs->words[apu::xma_mmio_context_array_ptr >> 2U].store(
+        std::byteswap(phys), std::memory_order_relaxed);
+  }
+  return true;
 }
 
 }  // namespace
@@ -137,11 +185,28 @@ void UnregisterFallbackXmaMmio(KernelState& ks, const std::shared_ptr<XboxkrnlSt
     return;
   }
   bool should_unregister = false;
+  std::uint32_t table_va_to_free = 0U;
   {
     std::scoped_lock lock(state->audio_mutex);
     should_unregister = state->fallback_xma_mmio_registered;
     state->fallback_xma_mmio_registered = false;
     state->fallback_xma_mmio_regs.reset();
+    if (state->owns_xma_context_table && state->xma_context_table_va != 0U) {
+      table_va_to_free = state->xma_context_table_va;
+      state->xma_context_table_va = 0U;
+      state->owns_xma_context_table = false;
+    }
+  }
+  if (table_va_to_free != 0U) {
+    // Unbind all 320 hardware context pointers BEFORE deallocating the backing physical pages so
+    // an active XmaDecoder worker thread can never race teardown.
+    if (apu::XmaDecoder* decoder = GetLiveXmaDecoder(ks);
+        decoder != nullptr && decoder->context_array_ptr() == table_va_to_free) {
+      decoder->SetContextArrayPtr(0U);
+    }
+    if (memory::Memory* mem = ks.memory(); mem != nullptr && mem->IsInitialized()) {
+      (void)mem->Deallocate(table_va_to_free);
+    }
   }
   if (should_unregister) {
     if (memory::Memory* mem = ks.memory(); mem != nullptr && mem->IsInitialized()) {
@@ -252,6 +317,9 @@ void XAudioRegisterRenderDriverClient(KernelState& ks, cpu::ppc::PPCContext& ctx
     std::scoped_lock lock(state->audio_mutex);
     state->audio_client_context_cells.insert_or_assign(client_index, context_cell_va);
     EnsureFallbackXmaMmioRegisteredLocked(ks, *state);
+    if (apu::XmaDecoder* decoder = GetLiveXmaDecoder(ks); decoder != nullptr) {
+      (void)EnsureXmaContextTableAllocatedLocked(ks, *state, decoder);
+    }
   }
 
   mem->Write<std::uint32_t>(out_index_ptr, client_index);
@@ -327,19 +395,24 @@ void XMACreateContext(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const auto state = GetXboxkrnlState(ks);
   std::scoped_lock lock(state->audio_mutex);
   EnsureFallbackXmaMmioRegisteredLocked(ks, *state);
+  const bool have_physical_table = EnsureXmaContextTableAllocatedLocked(ks, *state, decoder);
   for (std::uint32_t idx = 0U; idx < xma_context_count; ++idx) {
     XmaContextRecord& rec = state->xma_contexts[idx];
     if (!rec.allocated) {
-      if (rec.guest_context_ptr == 0U) {
-        rec.guest_context_ptr = ks.AllocateKernelMemory(xma_guest_context_bytes, 64U);
-        if (rec.guest_context_ptr == 0U) {
+      std::uint32_t guest_ptr = 0U;
+      if (have_physical_table) {
+        guest_ptr = state->xma_context_table_va + (idx * xma_guest_context_bytes);
+        mem->ZeroGuest(guest_ptr, xma_guest_context_bytes);
+      } else if (rec.guest_context_ptr != 0U) {
+        guest_ptr = rec.guest_context_ptr;
+        mem->ZeroGuest(guest_ptr, xma_guest_context_bytes);
+      } else {
+        guest_ptr = ks.AllocateKernelMemory(xma_guest_context_bytes, 64U);
+        if (guest_ptr == 0U) {
           ReturnStatus(ctx, x_status_no_memory);
           return;
         }
-      } else {
-        mem->ZeroGuest(rec.guest_context_ptr, xma_guest_context_bytes);
       }
-      const std::uint32_t guest_ptr = rec.guest_context_ptr;
       rec = XmaContextRecord{};
       rec.allocated = true;
       rec.guest_context_ptr = guest_ptr;
@@ -813,8 +886,14 @@ void XMAGetPacketMetadata(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     if (mem != nullptr && mem->IsInitialized() &&
         FindLiveXmaContextIndexLocked(*state, *decoder, context_ptr).has_value()) {
       const apu::XmaContextData data = apu::XmaContextData::LoadFromGuest(*mem, context_ptr);
-      const std::uint32_t buf_ptr =
+      const std::uint32_t raw_buf_ptr =
           (data.current_buffer == 0U) ? data.input_buffer_0_ptr : data.input_buffer_1_ptr;
+      const std::uint32_t buf_ptr =
+          (raw_buf_ptr != 0U && raw_buf_ptr < memory::physical_ram_size &&
+           !mem->shadow_page_table().LoadAddress(raw_buf_ptr).IsAllocated())
+              ? memory::Memory::PhysicalToVirtualMirror(raw_buf_ptr,
+                                                        memory::PhysicalMirror::kMirror64K)
+              : raw_buf_ptr;
       const std::uint32_t pkt_cnt = (data.current_buffer == 0U) ? data.input_buffer_0_packet_count
                                                                 : data.input_buffer_1_packet_count;
       const std::uint32_t pkt_idx = data.input_buffer_read_offset / apu::xma_packet_size_bits;

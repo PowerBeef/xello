@@ -414,9 +414,14 @@ bool ValueReductionPass::Run(HIRModule& module, const CompilerOptions& /*options
           // directly to the truncated width so PPC64 64-bit logical ops over BE 16/32-bit loads
           // collapse to native 16/32-bit ops without ZeroExtend/Truncate barriers.
           bool has_extend_leaf = false;
-          if (CanNarrowBitwiseCone(s1, instr->dest->type, 0U, has_extend_leaf) && has_extend_leaf) {
-            HIRValue* narrowed =
-                MaterializeNarrowedBitwiseCone(module, b, instr, s1, instr->dest->type);
+          if (s1->def != nullptr && s1->def->block != nullptr &&
+              CanNarrowBitwiseCone(s1, instr->dest->type, 0U, has_extend_leaf) && has_extend_leaf) {
+            // Materialize the narrowed cone at `s1->def` (not `instr`) so it inherits `s1->def`'s
+            // exact dominance over EVERY `kTruncate` user of `s1` — including earlier truncates in
+            // the same block whose narrowing was unlocked by a later fold (e.g. And(And(x,C1),C2))
+            // as well as truncates in sibling blocks dominated by `s1->def`.
+            HIRValue* narrowed = MaterializeNarrowedBitwiseCone(module, s1->def->block, s1->def, s1,
+                                                                instr->dest->type);
             Use* u = s1->use_head;
             while (u != nullptr) {
               Use* u_next = u->next;

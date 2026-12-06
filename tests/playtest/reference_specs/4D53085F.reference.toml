@@ -1,0 +1,145 @@
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Real Xbox 360 Hardware Graphics Reference Manifest for Viva Pinata: Trouble in Paradise (Rare Engine).
+# Strictly clean-room metadata + verified real Xbox 360 sources (Xbox 360 exclusive; excludes
+# Xbox One X / Series X|S 4K backwards compatibility enhancements and Xenia).
+# Local reference keyframes extracted by developers live ONLY under:
+#   .local-baselines/playtest/4D53085F/reference/<checkpoint_id>.png  (strictly .gitignore'd)
+
+[title]
+title_id = "4D53085F"
+name = "Viva Pinata: Trouble in Paradise"
+engine = "Rare Engine"
+publisher = "Microsoft Game Studios"
+release_year = 2008
+
+[hardware_spec]
+native_width = 1280
+native_height = 720
+aa_mode = "2x MSAA on native 1280x720 framebuffer inside 10 MiB eDRAM"
+target_fps = 30
+vsync_behavior = "Locked 30 fps with v-sync enabled across typical garden gameplay; minor pacing dips only in heavily populated gardens or dense camera sweeps"
+hdr_edram_notes = """Rare Engine (Rare Ltd.) on ATI Xenos 10 MiB eDRAM:
+- Native 1280x720 framebuffer with 2x MSAA inside 10 MiB eDRAM and bright storybook 7e3 FP10 HDR daylight lighting/bloom.
+- Pioneering use of ATI Xenos hardware tessellation & displacement mapping (documented by Rare at SIGGRAPH 2007) for smoothly sculpted diggable garden terrain, ponds, snow/sand regions, and dense procedural grass/fur shells.
+- Heavy alpha-tested multi-shell paper-fringe rendering on colorful pinatas, 720p Bink 1.9 intro FMVs (MGSLogo / Rare logo via PS=40d5408bf2f2a312), Xbox Live Vision Camera (XUsbcam*) Pinata Vision card scanning hooks, and multi-voice XMA/XMA2 garden audio.
+- Original retail Xbox 360 hardware exclusive (unlike the first Viva Pinata, Trouble in Paradise never shipped on PC; strictly exclude Xbox One X / Series X|S 4K BC and Xenia)."""
+
+[perceptual_thresholds]
+min_structural_ssim = 0.72
+max_color_hist_distance = 0.22
+max_tile_seam_score = 1.25
+max_fps_drop_pct = 15.0
+allow_dynamic_sky_particles = true
+
+[[sources]]
+kind = "hardware_longplay"
+url = "https://www.mobygames.com/game/36737/viva-pinata-trouble-in-paradise/screenshots/xbox-360/"
+channel_or_site = "MobyGames (Xbox 360 Hardware Gallery)"
+verified_hardware = "Xbox 360"
+notes = "Platform-segregated original retail Xbox 360 screenshots verifying native 1280x720 2x MSAA vivid garden palette, tessellated terrain & ponds, layered paper-fringe pinatas, and top/bottom storybook HUD icons."
+
+[[sources]]
+kind = "hardware_longplay"
+url = "https://www.trueachievements.com/game/Viva-Pinata-Trouble-In-Paradise/walkthrough"
+channel_or_site = "TrueAchievements (Xbox 360 Walkthrough)"
+verified_hardware = "Xbox 360"
+notes = "Retail Xbox 360 walkthrough documenting boot flow, new garden creation, shovel/watering-can tutorial with Leafos, Dessert Desert / Pinarctic trapping expeditions, and garden HUD counters."
+
+[[sources]]
+kind = "hardware_longplay"
+url = "https://www.speedrun.com/viva_pinata_trouble_in_paradise"
+channel_or_site = "Speedrun.com (Xbox 360 Exclusive — filter: Platform = Xbox 360)"
+verified_hardware = "Xbox 360"
+notes = "Verified unedited retail Xbox 360 console runs (strictly filter to Xbox 360 hardware to exclude Xbox One X / Series X|S 4K backwards compatibility and Xenia)."
+
+[[sources]]
+kind = "technical_analysis"
+url = "https://advances.realtimerendering.com/s2007/index.html"
+channel_or_site = "ACM SIGGRAPH 2007 — Advances in Real-Time Rendering in Games (Michael Boulton, Rare)"
+verified_hardware = "Xbox 360"
+notes = "Rare's primary SIGGRAPH 2007 technical presentation 'Tessellation in Viva Pinata' documenting Rare Engine's ATI Xenos hardware tessellation, displacement-mapped diggable terrain/ponds, and continuous LOD patch evaluation carried forward into Trouble in Paradise."
+
+[[sources]]
+kind = "technical_analysis"
+url = "https://www.eurogamer.net/articles/viva-pinata-trouble-in-paradise-review"
+channel_or_site = "Eurogamer (Original 2008 Retail Xbox 360 Review)"
+verified_hardware = "Xbox 360"
+notes = "Contemporary 2008 retail Xbox 360 review covering Trouble in Paradise's vibrant lush garden visuals, Dessert Desert / Pinarctic biomes, Pinata Vision camera features, and steady console performance."
+
+[[checkpoints]]
+id = "title_screen"
+expected_menu_inputs = "Boot disc -> wait past Microsoft Game Studios & Rare Bink intro logos -> settle on Viva Pinata: Trouble in Paradise Press Start title screen"
+local_reference_png = ".local-baselines/playtest/4D53085F/reference/title_screen.png"
+visual_expectations = "Bright, cheerful colorful paper-craft island backdrop with vivid saturated 'VIVA PINATA: TROUBLE IN PARADISE' crest, crisp clean Press Start prompt, smooth Bink intro playback free of 8x8 highlight flecks, and vibrant daytime sky gradients."
+known_emulation_glitches_to_watch = "8x8 highlight flecks on MGS/Rare Bink 1.9 YCbCr->RGB intro shader (PS=40d5408bf2f2a312), high-rate HLE kernel polling spin stall during XUsbcam/title init, washed-out PWL gamma sky, or missing XMA2 upbeat title music."
+
+  [[checkpoints.ui_rois]]
+  name = "title_logo_frame"
+  x0 = 0.12
+  y0 = 0.12
+  x1 = 0.88
+  y1 = 0.88
+  min_non_black_ratio = 0.25
+  max_flat_occlusion_band_ratio = 0.08
+  min_centroid_x = 0.25
+  max_centroid_x = 0.75
+
+[[checkpoints]]
+id = "main_menu"
+expected_menu_inputs = "Press START -> confirm storage/profile (A) -> settle on Play Garden / Just for Fun / Create New Garden menu"
+local_reference_png = ".local-baselines/playtest/4D53085F/reference/main_menu.png"
+visual_expectations = "Colorful rounded storybook menu cards over lively animated Pinata Island background, legible high-contrast playful typography, crisp Xbox 360 A/B/X/Y icon badges, and responsive 30 fps navigation."
+known_emulation_glitches_to_watch = "HLE spin stall blocking input delivery after Press Start, missing or solid-black rounded UI button textures (alpha-blend or packed-mip untile defect), or deadlocked XUsbcam / storage enumeration."
+
+  [[checkpoints.ui_rois]]
+  name = "main_menu_cards"
+  x0 = 0.08
+  y0 = 0.12
+  x1 = 0.92
+  y1 = 0.88
+  min_non_black_ratio = 0.30
+  min_edge_energy = 0.002
+  max_flat_occlusion_band_ratio = 0.08
+
+[[checkpoints]]
+id = "opening_scene"
+expected_menu_inputs = "Select 'Play Garden' (A) -> create new garden (A) -> finish Professor Pester / Leafos intro into the initial unkept garden plot"
+local_reference_png = ".local-baselines/playtest/4D53085F/reference/opening_scene.png"
+visual_expectations = "Warm golden sunlit Pinata Island garden plot with richly tessellated soil mounds, wooden perimeter fence, colorful swirling paper confetti/leaves, expressive paper-layered pinata creatures, and crisp top/corner garden status HUD."
+known_emulation_glitches_to_watch = "Flat, jagged, or exploded ground geometry if ATI Xenos hardware tessellation domain shader (xenos_domain_eval) is bypassed or mis-indexed, opaque black halos around pinata paper-fringe alpha shells, or missing sky/horizon fog."
+
+[[checkpoints]]
+id = "early_gameplay"
+expected_menu_inputs = "Move garden cursor (LS) across the soil -> press A/X to swing shovel and clear debris / plant grass seeds -> rotate camera (RS) around garden"
+local_reference_png = ".local-baselines/playtest/4D53085F/reference/early_gameplay.png"
+visual_expectations = "Native 1280x720 2x MSAA garden overhead view with smoothly tessellated grass/soil displacement edges, vibrant multi-hue foliage and pinatas (high color diversity), clean top-left gardener level / chocolate coin counter and bottom tool wheel/prompts, crisp cursor reticle, and locked 30 fps pacing."
+known_emulation_glitches_to_watch = "Torn or collapsed tessellated terrain patches where soil meets pond water (adaptive/continuous tessellation factor or kLinear fallback bug), missing grass blades or black alpha-test cutouts, hard-cut occlusion band across garden floor, misaligned top/bottom HUD counters, or XMA2 sound-effect dropouts."
+
+  [[checkpoints.ui_rois]]
+  name = "garden_scene_vibrancy"
+  x0 = 0.05
+  y0 = 0.08
+  x1 = 0.95
+  y1 = 0.92
+  min_non_black_ratio = 0.65
+  min_unique_colors_5bit = 64
+  min_saturation = 0.12
+  max_flat_occlusion_band_ratio = 0.08
+
+  [[checkpoints.ui_rois]]
+  name = "hud_top_status_strip"
+  x0 = 0.02
+  y0 = 0.02
+  x1 = 0.98
+  y1 = 0.16
+  min_non_black_ratio = 0.25
+  max_flat_occlusion_band_ratio = 0.08
+
+[[checkpoints]]
+id = "heavy_lighting_stress"
+expected_menu_inputs = "Dig a pond and scatter colorful flowers/pinatas under golden-hour dusk lighting -> pan RS quickly across reflective water, glowing lanterns, and multiple roaming pinatas"
+local_reference_png = ".local-baselines/playtest/4D53085F/reference/heavy_lighting_stress.png"
+visual_expectations = "Warm sunset 7e3 FP10 HDR sky/water reflections across tessellated pond basins, dense multi-shell paper-fringe pinata fur/feathers sorting cleanly with alpha-test/2x MSAA, sparkling seed/confetti particles with zero black NaN blocks, and steady 30 fps pacing at <= 3.5 GiB UMA residency."
+known_emulation_glitches_to_watch = "Tessellated pond water clipping through displaced dirt embankments (20e4 depth precision / domain VS mismatch), spreading black NaN bloom blocks on bright specular water ripples, 80x16 eDRAM tile seams across pastel dusk skies, >100 ms warm PSO hitches, or high-rate HLE polling stutter."

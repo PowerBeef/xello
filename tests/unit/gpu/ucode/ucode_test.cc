@@ -6615,7 +6615,7 @@ TEST_CASE("Sprint 7: Raw-XDK reserved scalar clamp, addsc0 c0/c1, exp_bias, tex_
           std::string::npos);
     CHECK(tier_a.msl_source.find("ldexp(tf_") != std::string::npos);
     CHECK(tier_a.msl_source.find("sys.rt_color_exp_bias_packed") != std::string::npos);
-    CHECK(tier_a.msl_source.find("ldexp(out.color0, int4(rt_eb))") != std::string::npos);
+    CHECK(tier_a.msl_source.find("ldexp(out.color0.rgb, int3(rt_eb))") != std::string::npos);
     // MSL 4.1 is C++14-based: must NOT emit C++17 if-init statements!
     CHECK(tier_a.msl_source.find("if (const int ") == std::string::npos);
 
@@ -6624,7 +6624,8 @@ TEST_CASE("Sprint 7: Raw-XDK reserved scalar clamp, addsc0 c0/c1, exp_bias, tex_
     const CompiledShader tier_b = CompileUcodeToMsl4(dwords, ShaderType::kPixel, rov_opts);
     REQUIRE(tier_b.ok);
     CHECK(tier_b.msl_source.find("sys.rt_color_exp_bias_packed") != std::string::npos);
-    CHECK(tier_b.msl_source.find("ldexp(rt_colors[rt_eb_i], int4(rt_eb))") != std::string::npos);
+    CHECK(tier_b.msl_source.find("ldexp(rt_colors[rt_eb_i].rgb, int3(rt_eb))") !=
+          std::string::npos);
     CHECK(tier_b.msl_source.find("((rov_params.flags & (1u << 12u)) != 0u)") != std::string::npos);
     CHECK(tier_b.msl_source.find("atomic_fetch_add_explicit(rov_occlusion_counter") !=
           std::string::npos);
@@ -7128,6 +7129,425 @@ TEST_CASE("Sprint 10 GPU ucode: R500 subsc0/subsc1 src3_reg_negate & Fable II Bi
     CHECK(bink.msl_source.find("tex_0.sample(") != std::string::npos);
     CHECK(bink.msl_source.find("tex_1.sample(") != std::string::npos);
     CHECK(bink.msl_source.find("tex_2.sample(") != std::string::npos);
+  }
+
+  // 3. Raw-XDK hex: Viva Pinata: Trouble in Paradise Bink 1.9 BT.709 YCbCr-to-RGB pixel shader
+  //    (byte-wise FNV-1a = 0x40d5408bf2f2a312, IR hash = 0x32250DBB63E796D5, 30 dwords): locks
+  //    exact tf0 (Y) / tf1 (Cb) / tf2 (Cr) sampling, BT.709 matrix arithmetic via c[254]/c[255],
+  //    exact swizzles, alpha=1.0, and clean Metal 4.1 emission.
+  {
+    constexpr std::array<std::uint32_t, 30U> k_viva_bink_ps = {
+        0x00000000U, 0x6002C400U, 0x12000095U, 0x00001008U, 0x00002200U, 0x00000000U,
+        0x10081001U, 0x1F1FFFF8U, 0x00004000U, 0x10281001U, 0x1F1FFFC7U, 0x00004000U,
+        0x10181001U, 0x1F1FFE3FU, 0x00004000U, 0xC8070001U, 0x00C01A00U, 0xA001FE00U,
+        0xC8050000U, 0x00C4B000U, 0xA101FE00U, 0x00200000U, 0x00000066U, 0xE2000000U,
+        0xC88FC000U, 0x00C1C060U, 0xAB01FF00U, 0x00000000U, 0x00000000U, 0x00000000U,
+    };
+    std::uint64_t byte_fnv = 0xCBF29CE484222325ULL;
+    for (const std::uint32_t w : k_viva_bink_ps) {
+      for (std::uint32_t b = 0U; b < 4U; ++b) {
+        byte_fnv ^= (w >> (b * 8U)) & 0xFFU;
+        byte_fnv *= 0x100000001B3ULL;
+      }
+    }
+    CHECK(byte_fnv == 0x40D5408BF2F2A312ULL);
+    CHECK(ComputeUcodeHash(k_viva_bink_ps, ShaderType::kPixel) == 0x32250DBB63E796D5ULL);
+
+    const CompiledShader bink = CompileUcodeToMsl4(k_viva_bink_ps, ShaderType::kPixel);
+    REQUIRE(bink.ok);
+    CHECK_FALSE(bink.ir_module.metadata.uses_kill);
+    CHECK(bink.ir_module.metadata.color_target_mask == 0x1U);
+    REQUIRE(bink.ir_module.metadata.texture_bindings.size() == 3U);
+    CHECK(bink.ir_module.metadata.texture_bindings[0].fetch_slot == 0U);
+    CHECK(bink.ir_module.metadata.texture_bindings[1].fetch_slot == 1U);
+    CHECK(bink.ir_module.metadata.texture_bindings[2].fetch_slot == 2U);
+    CHECK(bink.msl_source.find("tex_0 [[texture(0)]]") != std::string::npos);
+    CHECK(bink.msl_source.find("tex_1 [[texture(1)]]") != std::string::npos);
+    CHECK(bink.msl_source.find("tex_2 [[texture(2)]]") != std::string::npos);
+    CHECK(bink.msl_source.find("float_consts[254]") != std::string::npos);
+    CHECK(bink.msl_source.find("float_consts[255]") != std::string::npos);
+    CHECK(bink.msl_source.find("tex_0.sample(") != std::string::npos);
+    CHECK(bink.msl_source.find("tex_1.sample(") != std::string::npos);
+    CHECK(bink.msl_source.find("tex_2.sample(") != std::string::npos);
+    CHECK(bink.msl_source.find("out.color0.w = 1.0f;") != std::string::npos);
+  }
+}
+
+TEST_CASE(
+    "Sprint 11: Guest Domain-Shader Hardware Tessellation MSL 4.1 emission (Object+Mesh & "
+    "Compute Memexport)",
+    "[gpu][ucode][tess][sprint11]") {
+  UcodeProgramBuilder vs_b;
+  const std::uint32_t vf_slot = vs_b.AddVFetchSlot(VertexFetchInstruction{
+      .src_reg = 0U,
+      .dst_reg = 1U,
+      .dst_swiz = EncodeFetchDstSwizzle(
+          {SwizzleChannel::kX, SwizzleChannel::kY, SwizzleChannel::kZ, SwizzleChannel::kW}),
+      .const_index = 0U,
+      .const_index_sel = 0U,
+      .format = VertexFormat::k32_32_32_32Float,
+      .stride = 12U,  // 48-byte non-32B stride
+      .offset = 0,
+  });
+  const std::uint32_t pos_slot = vs_b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kAdd,
+      .vector_dest = static_cast<std::uint8_t>(export_position),
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {1U, 0U, 0U},
+      .src_is_const = {false, true, false},
+  });
+  const std::uint32_t interp12_slot = vs_b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kMax,
+      .vector_dest = 12U,
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {0U, 0U, 0U},
+  });
+  const std::uint32_t mem_slot = vs_b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kAdd,
+      .vector_dest = static_cast<std::uint8_t>(export_mem_addr),
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {0U, 10U, 0U},
+      .src_is_const = {false, true, false},
+  });
+  vs_b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kMax,
+      .vector_dest = static_cast<std::uint8_t>(export_mem_data_first),
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {1U, 1U, 0U},
+  });
+
+  vs_b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kExec,
+      .address = vf_slot,
+      .count = 1U,
+      .serialize = 0x1U,
+  });
+  vs_b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kAlloc,
+      .alloc_type = AllocType::kPosition,
+      .alloc_size = 0U,
+  });
+  vs_b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kExec,
+      .address = pos_slot,
+      .count = 1U,
+  });
+  vs_b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kAlloc,
+      .alloc_type = AllocType::kInterpolators,
+      .alloc_size = 12U,
+  });
+  vs_b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kExec,
+      .address = interp12_slot,
+      .count = 1U,
+  });
+  vs_b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kAlloc,
+      .alloc_type = AllocType::kMemory,
+      .alloc_size = 0U,
+  });
+  vs_b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kExecEnd,
+      .address = mem_slot,
+      .count = 2U,
+  });
+  const std::vector<std::uint32_t> vs_dwords = vs_b.Build();
+
+  // 1. Graphics guest tessellation Object+Mesh library with all 16 interpolators & clip planes.
+  EmitOptions tess_mesh_opts{};
+  tess_mesh_opts.emit_tess_mesh_vs = true;
+  tess_mesh_opts.emit_user_clip_planes = true;
+  const CompiledShader tess_mesh =
+      CompileUcodeToMsl4(vs_dwords, ShaderType::kVertex, tess_mesh_opts);
+  REQUIRE(tess_mesh.ok);
+  CHECK(tess_mesh.is_tessellation_domain);
+  CHECK(tess_mesh.is_tess_mesh_vs);
+  CHECK(tess_mesh.entry_point_name == tess_tri_mesh_entry_point_name);
+  CHECK(tess_mesh.msl_source.find("inline XelloDomainVertexOut xenos_domain_eval(") !=
+        std::string::npos);
+  CHECK(tess_mesh.msl_source.find("[[object]] void xenos_tess_object_main(") != std::string::npos);
+  CHECK(tess_mesh.msl_source.find("[[mesh]] void xenos_tess_tri_mesh_main(") != std::string::npos);
+  CHECK(tess_mesh.msl_source.find("[[mesh]] void xenos_tess_line_mesh_main(") != std::string::npos);
+  CHECK(tess_mesh.msl_source.find("float4 interp12 [[user(interp12)]];") != std::string::npos);
+  CHECK(tess_mesh.msl_source.find("float4 interp15 [[user(interp15)]];") != std::string::npos);
+  CHECK(tess_mesh.msl_source.find("float clip_dist [[clip_distance]][6];") != std::string::npos);
+  CHECK(tess_mesh.msl_source.find("xenos_tess_read_adaptive_factors(") != std::string::npos);
+  CHECK(tess_mesh.msl_source.find("[[patch(") == std::string::npos);
+  CHECK(tess_mesh.msl_source.find("drawPatches") == std::string::npos);
+
+  // 2. Compute tessellation + memexport kernel (2D grid + adaptive guest factors + return out fix).
+  EmitOptions tess_cs_opts{};
+  tess_cs_opts.tessellation_domain_mode = true;
+  tess_cs_opts.compute_memexport_mode = true;
+  const CompiledShader tess_cs = CompileUcodeToMsl4(vs_dwords, ShaderType::kVertex, tess_cs_opts);
+  REQUIRE(tess_cs.ok);
+  CHECK(tess_cs.is_tessellation_domain);
+  CHECK(tess_cs.is_compute_memexport);
+  CHECK(tess_cs.entry_point_name == tess_compute_entry_point_name);
+  CHECK(tess_cs.msl_source.find("return out;") != std::string::npos);
+  CHECK(tess_cs.msl_source.find("kernel void xenos_tess_memexport_main(") != std::string::npos);
+  CHECK(tess_cs.msl_source.find("uint2 gid [[thread_position_in_grid]],") != std::string::npos);
+  CHECK(tess_cs.msl_source.find("xenos_tess_read_adaptive_factors(") != std::string::npos);
+  CHECK(tess_cs.msl_source.find("(void)xenos_domain_eval(patch_index, dom,") != std::string::npos);
+
+  // 3. Invalid combinations rejected cleanly.
+  EmitOptions bad_ps{};
+  bad_ps.emit_tess_mesh_vs = true;
+  CHECK_FALSE(CompileUcodeToMsl4(vs_dwords, ShaderType::kPixel, bad_ps).ok);
+  EmitOptions bad_combo{};
+  bad_combo.emit_tess_mesh_vs = true;
+  bad_combo.compute_memexport_mode = true;
+  CHECK_FALSE(CompileUcodeToMsl4(vs_dwords, ShaderType::kVertex, bad_combo).ok);
+}
+
+TEST_CASE(
+    "Sprint 11: SetStreamSourceFreq computed-index vfetch tracking & native BC unsigned-biased "
+    "post-sample MSL emission",
+    "[gpu][ucode][sprint11]") {
+  // 1. Direct r0.x vfetch (non-instanced): uses_computed_index == false.
+  {
+    UcodeProgramBuilder b;
+    const std::uint32_t f0 = b.AddVFetchSlot(VertexFetchInstruction{
+        .opcode = FetchOpcode::kVertexFetch,
+        .src_reg = 0U,
+        .src_swiz = 0U,
+        .dst_reg = 1U,
+        .dst_swiz = EncodeFetchDstSwizzle(
+            {SwizzleChannel::kX, SwizzleChannel::kY, SwizzleChannel::kZ, SwizzleChannel::kOne}),
+        .const_index = 0U,
+        .const_index_sel = 0U,
+        .format = VertexFormat::k32_32_32Float,
+        .stride = 3U,
+        .offset = 0,
+    });
+    const std::uint32_t a0 = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = static_cast<std::uint8_t>(export_position),
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {1U, 1U, 0U},
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec, .address = f0, .count = 1U, .serialize = 0x1U});
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc, .alloc_type = AllocType::kPosition, .alloc_size = 0U});
+    b.AddCf(
+        ControlFlowInstruction{.opcode = ControlFlowOpcode::kExecEnd, .address = a0, .count = 1U});
+    EmitOptions rgb_opts{};
+    rgb_opts.use_rgb_texture_buffers_vfetch = true;
+    const CompiledShader res = CompileUcodeToMsl4(b.Build(), ShaderType::kVertex, rgb_opts);
+    REQUIRE(res.ok);
+    REQUIRE(res.ir_module.metadata.vertex_bindings.size() == 1U);
+    CHECK_FALSE(res.ir_module.metadata.vertex_bindings[0].uses_computed_index);
+    REQUIRE(res.rgb_vfetch_bindings.size() == 1U);
+    CHECK_FALSE(res.rgb_vfetch_bindings[0].uses_computed_index);
+  }
+
+  // 2. SetStreamSourceFreq instanced VS: computes instance/vertex indices via ALU into r1.x/r2.x
+  //    before vfetch_full on vf0 (k32_32_32Float) -> uses_computed_index == true!
+  {
+    UcodeProgramBuilder b;
+    const std::uint32_t a_inst = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMul,
+        .vector_dest = 1U,
+        .vector_write_mask = 0x1U,
+        .src_reg = {0U, 0U, 0U},
+        .src_is_const = {false, true, false},
+    });
+    const std::uint32_t f_vert = b.AddVFetchSlot(VertexFetchInstruction{
+        .opcode = FetchOpcode::kVertexFetch,
+        .src_reg = 1U,
+        .src_swiz = 0U,
+        .dst_reg = 2U,
+        .dst_swiz = EncodeFetchDstSwizzle(
+            {SwizzleChannel::kX, SwizzleChannel::kY, SwizzleChannel::kZ, SwizzleChannel::kOne}),
+        .const_index = 0U,
+        .const_index_sel = 0U,
+        .format = VertexFormat::k32_32_32Float,
+        .is_index_rounded = true,
+        .stride = 3U,
+        .offset = 0,
+    });
+    const std::uint32_t a_out = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = static_cast<std::uint8_t>(export_position),
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {2U, 2U, 0U},
+    });
+    b.AddCf(
+        ControlFlowInstruction{.opcode = ControlFlowOpcode::kExec, .address = a_inst, .count = 1U});
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec, .address = f_vert, .count = 1U, .serialize = 0x1U});
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc, .alloc_type = AllocType::kPosition, .alloc_size = 0U});
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd, .address = a_out, .count = 1U});
+    EmitOptions rgb_opts{};
+    rgb_opts.use_rgb_texture_buffers_vfetch = true;
+    const CompiledShader res = CompileUcodeToMsl4(b.Build(), ShaderType::kVertex, rgb_opts);
+    REQUIRE(res.ok);
+    REQUIRE(res.ir_module.metadata.vertex_bindings.size() == 1U);
+    CHECK(res.ir_module.metadata.vertex_bindings[0].uses_computed_index);
+    REQUIRE(res.rgb_vfetch_bindings.size() == 1U);
+    CHECK(res.rgb_vfetch_bindings[0].uses_computed_index);
+    CHECK(res.msl_source.find("int(round(r[1].x))") != std::string::npos);
+  }
+
+  // 3. Textured PS emits post-sample tex_bias_mask for native BC kUnsignedBiased (DXN/BC5).
+  {
+    UcodeProgramBuilder b;
+    const std::uint32_t tf0 = b.AddTFetchSlot(TextureFetchInstruction{
+        .opcode = FetchOpcode::kTextureFetch,
+        .src_reg = 0U,
+        .src_swiz = 0x24U,
+        .dst_reg = 1U,
+        .dst_swiz = EncodeFetchDstSwizzle(
+            {SwizzleChannel::kX, SwizzleChannel::kY, SwizzleChannel::kZ, SwizzleChannel::kW}),
+        .const_index = 1U,
+        .dimension = TextureDimension::k2D,
+        .use_computed_lod = true,
+    });
+    const std::uint32_t a0 = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {1U, 1U, 0U},
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec, .address = tf0, .count = 1U, .serialize = 0x1U});
+    b.AddCf(ControlFlowInstruction{.opcode = ControlFlowOpcode::kAlloc,
+                                   .alloc_type = AllocType::kInterpolators,
+                                   .alloc_size = 0U});
+    b.AddCf(
+        ControlFlowInstruction{.opcode = ControlFlowOpcode::kExecEnd, .address = a0, .count = 1U});
+    const CompiledShader ps = CompileUcodeToMsl4(b.Build(), ShaderType::kPixel);
+    REQUIRE(ps.ok);
+    CHECK(ps.msl_source.find("tex_bias_mask = (fetch_consts.texture_fetch[1u].z >> 12u) & 0xFu;") !=
+          std::string::npos);
+    CHECK(ps.msl_source.find(".x * 2.0f - 1.0f;") != std::string::npos);
+  }
+}
+
+TEST_CASE("Sprint #11: tfetch signed 4.1 half-texel offsets and RGB-only color_exp_bias",
+          "[gpu][ucode]") {
+  // 1. 3D LUT tfetch3D with signed 4.1 fixed-point (+1, +1, +1) == (+0.5, +0.5, +0.5) texels:
+  //    MUST fold exact fractional half-texel offset into coordinates instead of truncating
+  //    (+1/2=0).
+  {
+    UcodeProgramBuilder b;
+    const std::uint32_t tf0 = b.AddTFetchSlot(TextureFetchInstruction{
+        .opcode = FetchOpcode::kTextureFetch,
+        .src_reg = 0U,
+        .src_swiz = 0x24U,  // .xyz
+        .dst_reg = 1U,
+        .dst_swiz = EncodeFetchDstSwizzle(
+            {SwizzleChannel::kX, SwizzleChannel::kY, SwizzleChannel::kZ, SwizzleChannel::kW}),
+        .const_index = 8U,
+        .dimension = TextureDimension::k3D,
+        .unnormalized_coords = false,
+        .use_computed_lod = false,
+        .offset_x = 1,
+        .offset_y = 1,
+        .offset_z = 1,
+    });
+    const std::uint32_t a0 = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {1U, 1U, 0U},
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec, .address = tf0, .count = 1U, .serialize = 0x1U});
+    b.AddCf(ControlFlowInstruction{.opcode = ControlFlowOpcode::kAlloc,
+                                   .alloc_type = AllocType::kInterpolators,
+                                   .alloc_size = 0U});
+    b.AddCf(
+        ControlFlowInstruction{.opcode = ControlFlowOpcode::kExecEnd, .address = a0, .count = 1U});
+
+    const auto ucode = b.Build();
+    const CompiledShader ps_tier_a = CompileUcodeToMsl4(ucode, ShaderType::kPixel);
+    REQUIRE(ps_tier_a.ok);
+    CHECK(ps_tier_a.msl_source.find("(0.5f / max(float(tex_8.get_width()), 1.0f))") !=
+          std::string::npos);
+    CHECK(ps_tier_a.msl_source.find("(0.5f / max(float(tex_8.get_height()), 1.0f))") !=
+          std::string::npos);
+    CHECK(ps_tier_a.msl_source.find("(0.5f / max(float(tex_8.get_depth()), 1.0f))") !=
+          std::string::npos);
+    CHECK(ps_tier_a.msl_source.find("int3(0, 0, 0)") == std::string::npos);
+
+    // 2. color_exp_bias MUST scale .rgb ONLY (never .a) in both Tier-A and Tier-B ROV!
+    CHECK(ps_tier_a.msl_source.find("out.color0.rgb = ldexp(out.color0.rgb, int3(rt_eb));") !=
+          std::string::npos);
+    CHECK(ps_tier_a.msl_source.find("out.color0 = ldexp(out.color0, int4(rt_eb));") ==
+          std::string::npos);
+
+    EmitOptions rov_opts{};
+    rov_opts.rov_edram_mode = true;
+    const CompiledShader ps_rov = CompileUcodeToMsl4(ucode, ShaderType::kPixel, rov_opts);
+    REQUIRE(ps_rov.ok);
+    CHECK(ps_rov.msl_source.find("ldexp(rt_colors[rt_eb_i].rgb, int3(rt_eb))") !=
+          std::string::npos);
+    CHECK(ps_rov.msl_source.find("ldexp(rt_colors[rt_eb_i], int4(rt_eb))") == std::string::npos);
+  }
+
+  // 3. 2D shadow PCF tfetch2D with (-1, -1) == (-0.5, -0.5) vs even (+2, -4) == int2(1, -2):
+  {
+    UcodeProgramBuilder b;
+    const std::uint32_t tf_half = b.AddTFetchSlot(TextureFetchInstruction{
+        .opcode = FetchOpcode::kTextureFetch,
+        .src_reg = 0U,
+        .src_swiz = 0x24U,
+        .dst_reg = 1U,
+        .dst_swiz = EncodeFetchDstSwizzle(
+            {SwizzleChannel::kX, SwizzleChannel::kY, SwizzleChannel::kZ, SwizzleChannel::kW}),
+        .const_index = 0U,
+        .dimension = TextureDimension::k2D,
+        .use_computed_lod = true,
+        .offset_x = -1,
+        .offset_y = -1,
+    });
+    const std::uint32_t tf_even = b.AddTFetchSlot(TextureFetchInstruction{
+        .opcode = FetchOpcode::kTextureFetch,
+        .src_reg = 0U,
+        .src_swiz = 0x24U,
+        .dst_reg = 2U,
+        .dst_swiz = EncodeFetchDstSwizzle(
+            {SwizzleChannel::kX, SwizzleChannel::kY, SwizzleChannel::kZ, SwizzleChannel::kW}),
+        .const_index = 1U,
+        .dimension = TextureDimension::k2D,
+        .use_computed_lod = true,
+        .offset_x = 2,
+        .offset_y = -4,
+    });
+    REQUIRE(tf_even == tf_half + 1U);
+    const std::uint32_t a0 = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {1U, 2U, 0U},
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec, .address = tf_half, .count = 2U, .serialize = 0x5U});
+    b.AddCf(ControlFlowInstruction{.opcode = ControlFlowOpcode::kAlloc,
+                                   .alloc_type = AllocType::kInterpolators,
+                                   .alloc_size = 0U});
+    b.AddCf(
+        ControlFlowInstruction{.opcode = ControlFlowOpcode::kExecEnd, .address = a0, .count = 1U});
+    const CompiledShader ps = CompileUcodeToMsl4(b.Build(), ShaderType::kPixel);
+    REQUIRE(ps.ok);
+    CHECK(ps.msl_source.find("(-0.5f / max(float(tex_0.get_width()), 1.0f))") != std::string::npos);
+    CHECK(ps.msl_source.find("(-0.5f / max(float(tex_0.get_height()), 1.0f))") !=
+          std::string::npos);
+    CHECK(ps.msl_source.find("int2(1, -2)") != std::string::npos);
   }
 }
 

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "xello/gpu/common/graphics_system.h"
 #include "xello/kernel/xboxkrnl.h"
 #include "xello/kernel/xobject.h"
 
@@ -46,6 +47,7 @@ struct CriticalSectionHostState {
   // GuestRtlCriticalSection structs:
   std::int32_t waiter_count = 0;
   bool released_for_waiter = false;
+  WaiterNode* handoff_waiter = nullptr;
   std::uint64_t generation = 0U;
 
   // Legacy locked fallback state used strictly when cs_ptr is unaligned or not backed by direct
@@ -53,6 +55,7 @@ struct CriticalSectionHostState {
   std::uint32_t fallback_owner_thread_id = 0U;
   std::int32_t fallback_recursion_count = 0;
   std::int32_t fallback_waiter_count = 0;
+  WaiterNode* fallback_handoff_waiter = nullptr;
 };
 
 struct RwLockHostState {
@@ -63,6 +66,7 @@ struct RwLockHostState {
   std::uint32_t exclusive_recursion = 0U;
   std::uint32_t total_shared_count = 0U;
   std::uint32_t exclusive_waiters = 0U;
+  WaiterNode* exclusive_handoff_waiter = nullptr;
   std::unordered_map<std::uint32_t, std::uint32_t> shared_owners;  // thread_id -> recursion
 };
 
@@ -121,6 +125,26 @@ struct ExportedKernelVariables {
   std::uint32_t vd_hsio_calibration_lock = 0U;
 };
 
+struct EncryptedAllocRecord {
+  std::uint32_t size = 0U;
+  std::uint32_t region_type = 0U;
+};
+
+struct UserModeFpuSnapshot {
+  std::uint32_t trap_iar = 0U;
+  std::uint32_t trap_sp = 0U;
+  std::uint32_t fpscr = 0U;
+  std::uint32_t vscr = 0U;
+  std::array<double, cpu::ppc::num_fprs> f{};
+  std::array<cpu::ppc::Vec128, cpu::ppc::num_vrs> v{};
+};
+
+struct TitleTerminateNotificationEntry {
+  std::uint32_t registration_ptr = 0U;
+  std::uint32_t routine = 0U;
+  std::uint32_t priority = 0U;
+};
+
 // Per-KernelState xboxkrnl HLE runtime state. Holds strictly lightweight plain-data records
 // (never retains ObjectRef<XObject> or owns threads) so repeated Initialize/Shutdown cycles leak
 // zero objects and zero handles.
@@ -129,14 +153,17 @@ struct XboxkrnlState {
 
   ExportedKernelVariables vars{};
 
-  // Memory pool, encrypted memory, and UserMode `sc` / page-table state.
+  // Memory pool, encrypted memory, and UserMode `sc` / page-table / FPU+VMX snapshot state.
   std::mutex memory_mutex;
   std::unordered_map<std::uint32_t, PoolAllocationRecord> pool_allocs;
-  std::unordered_map<std::uint32_t, std::uint32_t> encrypted_allocs;  // guest_addr -> size
+  std::unordered_map<std::uint32_t, EncryptedAllocRecord> encrypted_allocs;  // guest_addr -> record
   std::unordered_map<std::uint16_t, std::uint32_t> user_mode_sc_return_pcs;
   std::unordered_set<std::uint32_t> user_mode_scanned_modules;
   std::uint32_t user_mode_page_dir_va = 0U;
   std::vector<std::uint32_t> synced_user_mode_ptes;  // 0x8000 entries for 64 KiB pages < 0x80000000
+  // Bounded per-thread UserMode FPU+VMX trap history (up to 8 entries/thread) so
+  // KeContextFromKframes restores exact UserMode FPRs/VRs even across nested KeEnterUserMode calls.
+  std::unordered_map<std::uint32_t, std::deque<UserModeFpuSnapshot>> user_mode_fpu_snapshots;
 
   // Threading, critical sections, RW locks, host-thread TLS/IRQL fallback.
   std::mutex sync_mutex;
@@ -170,6 +197,7 @@ struct XboxkrnlState {
   std::vector<GraphicsNotificationEntry> graphics_notifications;
   bool fallback_xenos_mmio_registered = false;
   std::shared_ptr<FallbackXenosMmioRegs> fallback_xenos_mmio_regs;
+  gpu::DisplayMode fallback_display_mode{};
 
   // Audio & XMA state.
   std::mutex audio_mutex;
@@ -183,24 +211,33 @@ struct XboxkrnlState {
   std::uint16_t audio_ducker_hold_time_ms = 100U;
   std::array<XmaContextRecord, xma_context_count> xma_contexts{};
   std::unordered_map<std::uint32_t, std::uint32_t> xma_ptr_to_index;
+  std::uint32_t xma_context_table_va = 0U;
+  bool owns_xma_context_table = false;
   bool fallback_xma_mmio_registered = false;
   std::shared_ptr<FallbackXmaMmioRegs> fallback_xma_mmio_regs;
 
-  // IO completion packet queues keyed by event handle (pure POD, no ObjectRef retained).
+  // IO completion packet queues keyed by underlying XEvent* identity (pure POD, no ObjectRef
+  // retained — supports NtDuplicateObject sharing and cleans up on last NtClose).
   struct IoCompletionPacket {
     std::uint32_t key_context = 0U;
     std::uint32_t apc_context = 0U;
     std::uint32_t io_status = 0U;
     std::uint32_t io_information = 0U;
   };
+  struct IoCompletionPortState {
+    std::deque<IoCompletionPacket> packets;
+    std::uint32_t max_concurrency = 0U;
+    bool closed = false;
+  };
   std::mutex io_completion_mutex;
-  std::unordered_map<std::uint32_t, std::deque<IoCompletionPacket>> io_completions;
+  std::unordered_map<const void*, IoCompletionPortState> io_completions;
   std::uint32_t fsc_cache_element_count = 16U;
 
   // XConfig, module handles, notifications, cached XEX header fields.
   std::mutex misc_mutex;
   std::unordered_map<std::uint32_t, std::vector<std::uint8_t>> xconfig_settings;
-  std::vector<std::uint32_t> title_terminate_notifs;
+  std::vector<TitleTerminateNotificationEntry> title_terminate_notifs;
+  bool title_terminate_invoked = false;
   std::vector<std::uint32_t> thread_notifs;
   std::unordered_map<std::uint32_t, std::string> module_handle_to_name;
   std::unordered_map<std::string, std::uint32_t> module_name_to_handle;

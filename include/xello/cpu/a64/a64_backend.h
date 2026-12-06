@@ -13,6 +13,7 @@
 #include "xello/cpu/ppc/ppc_context.h"
 #include "xello/memory/memory.h"
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <csetjmp>
@@ -26,6 +27,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 namespace xello::cpu::a64 {
 
@@ -230,9 +232,21 @@ class A64Backend {
   void* guest_to_host_thunk_ = nullptr;
   void* resolve_function_thunk_ = nullptr;
 
+  struct ExternHandlerSlot {
+    ExternCallHandler handler;
+  };
+  static constexpr std::size_t k_extern_call_stripes = 16U;
+  struct alignas(128) ExternCallStripe {
+    std::atomic<std::uint64_t> count{0U};
+  };
+
   mutable std::mutex callback_mutex_;
   ResolveCallback resolve_callback_;
-  ExternCallHandler extern_call_handler_;
+  // Lock-free published active extern handler: DispatchExternTrampoline performs a single acquire
+  // load without locking callback_mutex_ or copying std::function on the hot HLE path. Retired
+  // slots remain alive until Shutdown() / ~A64Backend() so concurrent readers never UAF.
+  std::atomic<const ExternHandlerSlot*> active_extern_handler_{nullptr};
+  std::vector<std::unique_ptr<ExternHandlerSlot>> retired_extern_handlers_;
   TrapHandler trap_handler_;
   std::shared_ptr<SmcListenerRegistry> smc_listeners_;
 
@@ -245,7 +259,7 @@ class A64Backend {
   std::atomic<std::uint64_t> stat_total_host_bytes_{0U};
   std::atomic<std::uint64_t> stat_total_compile_time_ns_{0U};
   std::atomic<std::uint64_t> stat_smc_invalidations_{0U};
-  std::atomic<std::uint64_t> stat_extern_calls_{0U};
+  std::array<ExternCallStripe, k_extern_call_stripes> stat_extern_call_stripes_{};
   std::atomic<std::uint64_t> stat_lazy_resolutions_{0U};
   std::atomic<std::uint64_t> stat_mmio_reads_{0U};
   std::atomic<std::uint64_t> stat_mmio_writes_{0U};

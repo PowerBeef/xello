@@ -2519,4 +2519,666 @@ TEST_CASE("Sprint 10: Level-0 Packed Mip-Tail GPU Untile (16x16 & 128x8 DXT1, mi
   gpu.Shutdown();
 }
 
+TEST_CASE("Sprint 11: Live Metal 4.1 Long-Tail Xenos Formats (k_1_REVERSE, k_1, 1D/2D 4_4_4_4/"
+          "1_5_5_5/5_6_5, k_8_A/k_8_B, signed & unsigned-biased DXN/BC5, signed 10_11_11/11_11_10, "
+          "16_16_16_16_EXPAND)",
+          "[gpu][metal4][sprint11]") {
+  if (!RequireLiveMetal4Device()) {
+    SKIP("Metal GPU device unavailable in sandboxed environment.");
+  }
+
+  xello::memory::Memory memory;
+  REQUIRE(memory.Initialize());
+
+  constexpr std::uint32_t k_w = 64U;
+  constexpr std::uint32_t k_h = 64U;
+  Metal4GraphicsConfig cfg{};
+  cfg.default_width = k_w;
+  cfg.default_height = k_h;
+  cfg.enable_vblank_thread = false;
+  cfg.start_command_processor_thread = false;
+  cfg.enable_mmio_hooks = false;
+  cfg.enable_readback_capture = true;
+
+  Metal4GraphicsSystem gpu(cfg);
+  REQUIRE(gpu.Initialize(&memory));
+
+  const auto vs_ucode = BuildPosAttr4VsUcode();
+  const auto ps_2d_ucode = BuildTexturedPsUcode();
+
+  // 1D textured PS: tfetch1D slot 1 using r0.x -> r1, exports r1 -> oC0.
+  auto build_textured_ps_dim = [](ucode::TextureDimension dim,
+                                  bool remap_signed) -> std::vector<std::uint32_t> {
+    Phase5UcodeBuilder b;
+    const std::uint32_t tf0 = b.AddTFetch(ucode::TextureFetchInstruction{
+        .opcode = ucode::FetchOpcode::kTextureFetch,
+        .src_reg = 0U,
+        .src_swiz = 0x24U,
+        .dst_reg = 1U,
+        .dst_swiz = 0x688U,
+        .const_index = 1U,
+        .dimension = dim,
+        .use_computed_lod = (dim != ucode::TextureDimension::k1D),
+    });
+    std::uint32_t alu = 0U;
+    if (remap_signed) {
+      // oC0 = r1 * c0 + c1 (c0 = 0.5, c1 = 0.5 -> maps [-1, 1] -> [0, 1]).
+      alu = b.AddAlu(ucode::AluInstruction{
+          .vector_opc = ucode::AluVectorOpcode::kMulAdd,
+          .vector_dest = 0U,
+          .vector_write_mask = 0xFU,
+          .export_data = true,
+          .src_reg = {1U, 0U, 1U},
+          .src_is_const = {false, true, true},
+      });
+    } else {
+      alu = b.AddAlu(ucode::AluInstruction{
+          .vector_opc = ucode::AluVectorOpcode::kMax,
+          .vector_dest = 0U,
+          .vector_write_mask = 0xFU,
+          .export_data = true,
+          .src_reg = {1U, 1U, 0U},
+      });
+    }
+    (void)b.AddCf({.opcode = ucode::ControlFlowOpcode::kExec,
+                   .address = tf0,
+                   .count = 1U,
+                   .serialize = 0x1U});
+    (void)b.AddCf({.opcode = ucode::ControlFlowOpcode::kAlloc,
+                   .alloc_type = ucode::AllocType::kInterpolators,
+                   .alloc_size = 0U});
+    (void)b.AddCf({.opcode = ucode::ControlFlowOpcode::kExecEnd, .address = alu, .count = 1U});
+    return b.Build();
+  };
+  const auto ps_1d_ucode = build_textured_ps_dim(ucode::TextureDimension::k1D, false);
+  const auto ps_2d_signed_ucode = build_textured_ps_dim(ucode::TextureDimension::k2D, true);
+
+  gpu.OnShaderLoad(ShaderType::kVertex, 0x00130000U, vs_ucode);
+  gpu.OnShaderLoad(ShaderType::kPixel, 0x00131000U, ps_2d_ucode);
+
+  constexpr std::uint32_t k_vb_phys = 0x00210000U;
+  const std::array<VertexPosColor4, 6U> quad = {{
+      {-1.0F, -1.0F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+      {1.0F, -1.0F, 0.5F, 1.0F, 1.0F, 1.0F, 0.0F, 1.0F},
+      {1.0F, 1.0F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
+      {-1.0F, -1.0F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+      {1.0F, 1.0F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
+      {-1.0F, 1.0F, 0.5F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F},
+  }};
+  WriteBeVertices4(memory, k_vb_phys, quad);
+
+  auto& regs = gpu.command_processor()->register_file();
+  RbModeControl mc{};
+  mc.set_edram_mode(EdramMode::kColorDepth);
+  regs.Write(Register::kRbModeControl, mc.raw);
+  RbSurfaceInfo si{};
+  si.set_surface_pitch(k_w);
+  si.set_msaa_samples(MsaaSamples::k1X);
+  regs.Write(Register::kRbSurfaceInfo, si.raw);
+  RbColorInfo ci{};
+  ci.set_color_format(ColorRenderTargetFormat::k_8_8_8_8);
+  regs.Write(Register::kRbColorInfo, ci.raw);
+  regs.Write(Register::kRbClearColor, 0xFF000000U);
+  regs.Write(Register::kRbColorMask, 0xFU);
+  regs.SetFloat4Constant(256U + 0U, Float4{0.5F, 0.5F, 0.5F, 0.5F});
+  regs.SetFloat4Constant(256U + 1U, Float4{0.5F, 0.5F, 0.5F, 0.5F});
+  ConfigureVfc(regs, 0U, k_vb_phys, static_cast<std::uint32_t>(quad.size() * 8U), Endian::k8in32);
+
+  DrawCallInfo draw{};
+  draw.primitive_type = PrimitiveType::kTriangleList;
+  draw.index_source = IndexSource::kAutoIndex;
+  draw.index_count = 6U;
+
+  auto make_1d_tfc = [](std::uint32_t base_phys, std::uint32_t width, TextureFormat fmt,
+                        Endian endian, std::uint32_t swizzle = 0x688U) -> TextureFetchConstant {
+    TextureFetchConstant tfc{};
+    tfc.words[0] = 2U | (2U << 10U) | (2U << 13U) | (2U << 16U);
+    tfc.words[1] = static_cast<std::uint32_t>(fmt) | (static_cast<std::uint32_t>(endian) << 6U) |
+                   ((base_phys >> 12U) << 12U);
+    tfc.words[2] = (width - 1U) & 0x00FFFFFFU;
+    tfc.words[3] = PackTextureFetchSwizzle(swizzle) | (2U << 23U);
+    tfc.words[5] = static_cast<std::uint32_t>(TextureDimension::k1D) << 9U;
+    return tfc;
+  };
+  auto set_tfc_signs = [](TextureFetchConstant& tfc, TextureSign sx, TextureSign sy, TextureSign sz,
+                          TextureSign sw) {
+    const std::uint32_t packed =
+        (static_cast<std::uint32_t>(sx) << 2U) | (static_cast<std::uint32_t>(sy) << 4U) |
+        (static_cast<std::uint32_t>(sz) << 6U) | (static_cast<std::uint32_t>(sw) << 8U);
+    tfc.words[0] = (tfc.words[0] & ~(0xFFU << 2U)) | packed;
+  };
+
+  std::vector<std::uint8_t> rgba;
+  const std::size_t mid = (32U * k_w + 32U) * 4U;
+
+  // 1. k_1_REVERSE (0x00, MSB-first 8 texels/byte) & k_1 (0x01, LSB-first) in 2D tiled & 1D linear.
+  constexpr std::uint32_t k_1b_2d_phys = 0x00400000U;
+  constexpr std::uint32_t k_1b_1d_phys = 0x00404000U;
+  std::memset(memory.TranslatePhysical(k_1b_2d_phys), 0, 4096U);
+  std::memset(memory.TranslatePhysical(k_1b_1d_phys), 0, 256U);
+  constexpr std::uint8_t k_bit_pattern = 0xA6U;  // 0b10100110
+  for (std::uint32_t y = 0U; y < 8U; ++y) {
+    const std::uint32_t off = TiledOffset2D(0U, y, 32U, 1U);
+    memory.TranslatePhysical(k_1b_2d_phys)[off] = k_bit_pattern;
+  }
+  memory.TranslatePhysical(k_1b_1d_phys)[0] = k_bit_pattern;
+
+  regs.SetTextureFetchConstant(
+      1U, MakeTexFetchConst2D(k_1b_2d_phys, 8U, 8U, TextureFormat::k_1_REVERSE, Endian::kNone,
+                              /*tiled=*/true));
+  gpu.OnDraw(draw);
+  (void)gpu.Swap(0U, k_w, k_h);
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+  for (std::uint32_t bit_i = 0U; bit_i < 8U; ++bit_i) {
+    const std::uint32_t px_x = bit_i * 8U + 4U;
+    const std::size_t p = (32U * k_w + px_x) * 4U;
+    const bool expected_on = ((k_bit_pattern >> (7U - bit_i)) & 1U) != 0U;
+    CHECK((rgba[p + 0U] >= 245U) == expected_on);
+  }
+
+  // k_1 (LSB-first) on the same 2D tiled byte verifies exact opposite bit ordering.
+  regs.SetTextureFetchConstant(
+      1U, MakeTexFetchConst2D(k_1b_2d_phys, 8U, 8U, TextureFormat::k_1, Endian::kNone,
+                              /*tiled=*/true));
+  gpu.OnDraw(draw);
+  (void)gpu.Swap(0U, k_w, k_h);
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+  for (std::uint32_t bit_i = 0U; bit_i < 8U; ++bit_i) {
+    const std::uint32_t px_x = bit_i * 8U + 4U;
+    const std::size_t p = (32U * k_w + px_x) * 4U;
+    const bool expected_on = ((k_bit_pattern >> bit_i) & 1U) != 0U;
+    CHECK((rgba[p + 0U] >= 245U) == expected_on);
+  }
+
+  // 1D k_1_REVERSE + 1D k_4_4_4_4 + 1D k_1_5_5_5 + 1D k_5_6_5 (proves tex_untile_uncompressed_1d!).
+  gpu.OnShaderLoad(ShaderType::kPixel, 0x00132000U, ps_1d_ucode);
+  regs.SetTextureFetchConstant(
+      1U, make_1d_tfc(k_1b_1d_phys, 8U, TextureFormat::k_1_REVERSE, Endian::kNone));
+  gpu.OnDraw(draw);
+  (void)gpu.Swap(0U, k_w, k_h);
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+  for (std::uint32_t bit_i = 0U; bit_i < 8U; ++bit_i) {
+    const std::uint32_t px_x = bit_i * 8U + 4U;
+    const std::size_t p = (32U * k_w + px_x) * 4U;
+    const bool expected_on = ((k_bit_pattern >> (7U - bit_i)) & 1U) != 0U;
+    CHECK((rgba[p + 0U] >= 245U) == expected_on);
+  }
+
+  constexpr std::uint32_t k_16b_1d_phys = 0x00408000U;
+  auto* dst16 = reinterpret_cast<std::uint16_t*>(memory.TranslatePhysical(k_16b_1d_phys));
+  // k_4_4_4_4 (A=15, B=15, G=5, R=0 -> 0xFF50) in Endian::k8in16
+  for (std::uint32_t x = 0U; x < 16U; ++x) {
+    dst16[x] = GpuEndianSwap16(0xFF50U, Endian::k8in16);
+  }
+  regs.SetTextureFetchConstant(
+      1U, make_1d_tfc(k_16b_1d_phys, 16U, TextureFormat::k_4_4_4_4, Endian::k8in16));
+  gpu.OnDraw(draw);
+  (void)gpu.Swap(0U, k_w, k_h);
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+  CHECK(rgba[mid + 0U] <= 5U);
+  CHECK(std::abs(static_cast<int>(rgba[mid + 1U]) - 85) <= 4);
+  CHECK(rgba[mid + 2U] >= 250U);
+  CHECK(rgba[mid + 3U] >= 250U);
+
+  // k_1_5_5_5 (A=1, B=0, G=31, R=15 -> 0x83EF) in 1D
+  constexpr std::uint32_t k_1555_1d_phys = 0x00409000U;
+  auto* dst1555 = reinterpret_cast<std::uint16_t*>(memory.TranslatePhysical(k_1555_1d_phys));
+  for (std::uint32_t x = 0U; x < 16U; ++x) {
+    dst1555[x] = GpuEndianSwap16(0x83EFU, Endian::k8in16);
+  }
+  regs.SetTextureFetchConstant(
+      1U, make_1d_tfc(k_1555_1d_phys, 16U, TextureFormat::k_1_5_5_5, Endian::k8in16));
+  gpu.OnDraw(draw);
+  (void)gpu.Swap(0U, k_w, k_h);
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+  CHECK(std::abs(static_cast<int>(rgba[mid + 0U]) - 123) <= 4);
+  CHECK(rgba[mid + 1U] >= 250U);
+  CHECK(rgba[mid + 2U] <= 5U);
+  CHECK(rgba[mid + 3U] >= 250U);
+
+  // k_5_6_5 (B=31, G=32, R=0 -> 0xFC00) in 1D
+  constexpr std::uint32_t k_565_1d_phys = 0x0040A000U;
+  auto* dst565 = reinterpret_cast<std::uint16_t*>(memory.TranslatePhysical(k_565_1d_phys));
+  for (std::uint32_t x = 0U; x < 16U; ++x) {
+    dst565[x] = GpuEndianSwap16(0xFC00U, Endian::k8in16);
+  }
+  regs.SetTextureFetchConstant(
+      1U, make_1d_tfc(k_565_1d_phys, 16U, TextureFormat::k_5_6_5, Endian::k8in16));
+  gpu.OnDraw(draw);
+  (void)gpu.Swap(0U, k_w, k_h);
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+  CHECK(rgba[mid + 0U] <= 5U);
+  CHECK(std::abs(static_cast<int>(rgba[mid + 1U]) - 130) <= 4);
+  CHECK(rgba[mid + 2U] >= 250U);
+
+  // 1a. Live eDRAM resolve to ColorFormat::k_8_B (verifies kFmt8_B extracts blue channel c.b, not
+  //     c.r!): fill fullscreen quad with R=0.1, G=0.2, B=0.8, A=1.0 -> resolve k_8_B -> byte ~ 204!
+  {
+    gpu.OnShaderLoad(ShaderType::kPixel, 0x00134000U, BuildPassThroughPsUcode());
+    constexpr std::uint32_t k_vb_blue_phys = 0x0040B000U;
+    constexpr std::uint32_t k_res_8b_phys = 0x0040C000U;
+    const std::array<VertexPosColor4, 6U> blue_quad = {{
+        {-1.0F, -1.0F, 0.5F, 1.0F, 0.1F, 0.2F, 0.8F, 1.0F},
+        {1.0F, -1.0F, 0.5F, 1.0F, 0.1F, 0.2F, 0.8F, 1.0F},
+        {1.0F, 1.0F, 0.5F, 1.0F, 0.1F, 0.2F, 0.8F, 1.0F},
+        {-1.0F, -1.0F, 0.5F, 1.0F, 0.1F, 0.2F, 0.8F, 1.0F},
+        {1.0F, 1.0F, 0.5F, 1.0F, 0.1F, 0.2F, 0.8F, 1.0F},
+        {-1.0F, 1.0F, 0.5F, 1.0F, 0.1F, 0.2F, 0.8F, 1.0F},
+    }};
+    WriteBeVertices4(memory, k_vb_blue_phys, blue_quad);
+    std::memset(memory.TranslatePhysical(k_res_8b_phys), 0, 4096U);
+    ConfigureVfc(regs, 0U, k_vb_blue_phys, static_cast<std::uint32_t>(blue_quad.size() * 8U),
+                 Endian::k8in32);
+    gpu.OnDraw(draw);
+
+    RbCopyControl cc{};
+    cc.set_copy_src_select(0U);
+    cc.set_copy_command(CopyCommand::kRaw);
+    regs.Write(Register::kRbCopyControl, cc.raw);
+    regs.Write(Register::kRbCopyDestBase, k_res_8b_phys);
+    RbCopyDestPitch dp{};
+    dp.set_copy_dest_pitch(k_w);
+    dp.set_copy_dest_height(k_h);
+    regs.Write(Register::kRbCopyDestPitch, dp.raw);
+    RbCopyDestInfo cdi{};
+    cdi.set_copy_dest_endian(Endian::kNone);
+    cdi.set_copy_dest_format(ColorFormat::k_8_B);
+    cdi.set_copy_dest_array(0U);
+    regs.Write(Register::kRbCopyDestInfo, cdi.raw);
+    regs.Write(Register::kRbCopyDestPixelOffset, 0U);
+    ResolveInfo rinfo{};
+    rinfo.copy_control = cc;
+    rinfo.copy_dest_base_phys = k_res_8b_phys;
+    rinfo.copy_dest_pitch = dp;
+    rinfo.copy_dest_info = cdi;
+    rinfo.source_color_info = ci;
+    rinfo.window_scissor = ScissorRect{.left = 0U, .top = 0U, .right = k_w, .bottom = k_h};
+    gpu.OnResolve(rinfo);
+    gpu.OnFlushPendingWork();
+    const std::uint32_t off_8b = TiledOffset2D(32U, 32U, 64U, 1U);
+    const std::uint8_t resolved_b = memory.TranslatePhysical(k_res_8b_phys)[off_8b];
+    CHECK(std::abs(static_cast<int>(resolved_b) - 204) <= 5);
+    ConfigureVfc(regs, 0U, k_vb_phys, static_cast<std::uint32_t>(quad.size() * 8U), Endian::k8in32);
+  }
+
+  // 2. Signed 2D formats via ps_2d_signed_ucode (output = sample * 0.5 + 0.5):
+  gpu.OnShaderLoad(ShaderType::kPixel, 0x00133000U, ps_2d_signed_ucode);
+
+  // 2a. k_8_A with sign_w = kSigned (raw int8 -64 = 0xC0 -> ~-0.504 -> swizzle .wwww into RGB so
+  //     opaque Swap readback preserves the signed alpha channel ~63!) & k_8_B with sign_z = kSigned
+  //     (default swizzle 00r1 -> blue channel ~63).
+  constexpr std::uint32_t k_8ab_phys = 0x00410000U;
+  std::memset(memory.TranslatePhysical(k_8ab_phys), 0xC0, 4096U);
+  TextureFetchConstant tfc_8a =
+      MakeTexFetchConst2D(k_8ab_phys, 16U, 16U, TextureFormat::k_8_A, Endian::kNone, false, 0x6DBU);
+  set_tfc_signs(tfc_8a, TextureSign::kUnsigned, TextureSign::kUnsigned, TextureSign::kUnsigned,
+                TextureSign::kSigned);
+  regs.SetTextureFetchConstant(1U, tfc_8a);
+  gpu.OnDraw(draw);
+  (void)gpu.Swap(0U, k_w, k_h);
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+  CHECK(std::abs(static_cast<int>(rgba[mid + 0U]) - 63) <= 4);
+
+  TextureFetchConstant tfc_8b =
+      MakeTexFetchConst2D(k_8ab_phys, 16U, 16U, TextureFormat::k_8_B, Endian::kNone, false);
+  set_tfc_signs(tfc_8b, TextureSign::kUnsigned, TextureSign::kUnsigned, TextureSign::kSigned,
+                TextureSign::kUnsigned);
+  regs.SetTextureFetchConstant(1U, tfc_8b);
+  gpu.OnDraw(draw);
+  (void)gpu.Swap(0U, k_w, k_h);
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+  CHECK(std::abs(static_cast<int>(rgba[mid + 2U]) - 63) <= 4);
+
+  // 2b. Signed DXN/BC5 (BC5_RGSnorm: R=-64/127 ~ -0.5, G=+64/127 ~ +0.5 -> remapped ~63, ~192)
+  //     AND unsigned-biased DXN/BC5 (BC5_RGUnorm + post-sample 2*x-1: R=64/255 -> -0.498,
+  //     G=191/255 -> +0.498 -> remapped ~64, ~191).
+  constexpr std::uint32_t k_dxn_snorm_phys = 0x00414000U;
+  constexpr std::uint32_t k_dxn_bias_phys = 0x00418000U;
+  auto write_solid_dxn = [&](std::uint32_t phys, std::uint8_t x0, std::uint8_t y0) {
+    auto* base = memory.TranslatePhysical(phys);
+    std::memset(base, 0, 8192U);
+    // Two BC4 blocks: first 8B = X (endpoint0=endpoint1=x0, indices=0), next 8B = Y (y0).
+    // Stored in Endian::k8in16 guest order.
+    std::array<std::uint8_t, 16U> blk{};
+    const std::uint16_t hx =
+        static_cast<std::uint16_t>(x0) | (static_cast<std::uint16_t>(x0) << 8U);
+    const std::uint16_t hy =
+        static_cast<std::uint16_t>(y0) | (static_cast<std::uint16_t>(y0) << 8U);
+    const std::uint16_t sx = GpuEndianSwap16(hx, Endian::k8in16);
+    const std::uint16_t sy = GpuEndianSwap16(hy, Endian::k8in16);
+    std::memcpy(blk.data() + 0U, &sx, 2U);
+    std::memcpy(blk.data() + 8U, &sy, 2U);
+    for (std::uint32_t by = 0U; by < 4U; ++by) {
+      for (std::uint32_t bx = 0U; bx < 4U; ++bx) {
+        const std::uint32_t off = TiledOffset2D(bx, by, 32U, 16U);
+        std::memcpy(base + off, blk.data(), 16U);
+      }
+    }
+  };
+  write_solid_dxn(k_dxn_snorm_phys, static_cast<std::uint8_t>(static_cast<std::int8_t>(-64)), 64U);
+  TextureFetchConstant tfc_dxn_s =
+      MakeTexFetchConst2D(k_dxn_snorm_phys, 16U, 16U, TextureFormat::k_DXN, Endian::k8in16, true);
+  set_tfc_signs(tfc_dxn_s, TextureSign::kSigned, TextureSign::kSigned, TextureSign::kUnsigned,
+                TextureSign::kUnsigned);
+  regs.SetTextureFetchConstant(1U, tfc_dxn_s);
+  gpu.OnDraw(draw);
+  (void)gpu.Swap(0U, k_w, k_h);
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+  CHECK(std::abs(static_cast<int>(rgba[mid + 0U]) - 63) <= 5);
+  CHECK(std::abs(static_cast<int>(rgba[mid + 1U]) - 192) <= 5);
+
+  write_solid_dxn(k_dxn_bias_phys, 64U, 191U);
+  TextureFetchConstant tfc_dxn_b =
+      MakeTexFetchConst2D(k_dxn_bias_phys, 16U, 16U, TextureFormat::k_DXN, Endian::k8in16, true);
+  set_tfc_signs(tfc_dxn_b, TextureSign::kUnsignedBiased, TextureSign::kUnsignedBiased,
+                TextureSign::kUnsigned, TextureSign::kUnsigned);
+  regs.SetTextureFetchConstant(1U, tfc_dxn_b);
+  gpu.OnDraw(draw);
+  (void)gpu.Swap(0U, k_w, k_h);
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+  CHECK(std::abs(static_cast<int>(rgba[mid + 0U]) - 64) <= 5);
+  CHECK(std::abs(static_cast<int>(rgba[mid + 1U]) - 191) <= 5);
+
+  // 2c. Signed k_10_11_11 (X=-1024->-1.0, Y=+512/1023~+0.5, Z=-256/511~-0.5) &
+  //     Signed k_11_11_10 (X=-512->-1.0, Y=-512/1023~-0.5, Z=+1023/1023=+1.0).
+  constexpr std::uint32_t k_101111_phys = 0x00420000U;
+  constexpr std::uint32_t k_111110_phys = 0x00424000U;
+  const std::uint32_t word_101111 = (static_cast<std::uint32_t>(-1024) & 0x7FFU) |
+                                    ((static_cast<std::uint32_t>(512) & 0x7FFU) << 11U) |
+                                    ((static_cast<std::uint32_t>(-256) & 0x3FFU) << 22U);
+  const std::uint32_t word_111110 = (static_cast<std::uint32_t>(-512) & 0x3FFU) |
+                                    ((static_cast<std::uint32_t>(-512) & 0x7FFU) << 10U) |
+                                    ((static_cast<std::uint32_t>(1023) & 0x7FFU) << 21U);
+  auto fill_linear_u32_2d = [&](std::uint32_t phys, std::uint32_t w_val) {
+    auto* base = memory.TranslatePhysical(phys);
+    std::memset(base, 0, 8192U);
+    // 256-byte linear row pitch for 16x16 x 4B/texel.
+    const std::uint32_t be_w = GpuEndianSwap32(w_val, Endian::k8in32);
+    for (std::uint32_t y = 0U; y < 16U; ++y) {
+      auto* row = reinterpret_cast<std::uint32_t*>(base + (y * 256U));
+      for (std::uint32_t x = 0U; x < 16U; ++x) {
+        row[x] = be_w;
+      }
+    }
+  };
+  fill_linear_u32_2d(k_101111_phys, word_101111);
+  TextureFetchConstant tfc_101111 = MakeTexFetchConst2D(
+      k_101111_phys, 16U, 16U, TextureFormat::k_10_11_11, Endian::k8in32, false);
+  set_tfc_signs(tfc_101111, TextureSign::kSigned, TextureSign::kSigned, TextureSign::kSigned,
+                TextureSign::kUnsigned);
+  regs.SetTextureFetchConstant(1U, tfc_101111);
+  gpu.OnDraw(draw);
+  (void)gpu.Swap(0U, k_w, k_h);
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+  CHECK(rgba[mid + 0U] <= 4U);                                   // -1.0 * 0.5 + 0.5 = 0
+  CHECK(std::abs(static_cast<int>(rgba[mid + 1U]) - 191) <= 4);  // +0.5 * 0.5 + 0.5 = 0.75
+  CHECK(std::abs(static_cast<int>(rgba[mid + 2U]) - 64) <= 4);   // -0.5 * 0.5 + 0.5 = 0.25
+
+  fill_linear_u32_2d(k_111110_phys, word_111110);
+  TextureFetchConstant tfc_111110 = MakeTexFetchConst2D(
+      k_111110_phys, 16U, 16U, TextureFormat::k_11_11_10, Endian::k8in32, false);
+  set_tfc_signs(tfc_111110, TextureSign::kSigned, TextureSign::kSigned, TextureSign::kSigned,
+                TextureSign::kUnsigned);
+  regs.SetTextureFetchConstant(1U, tfc_111110);
+  gpu.OnDraw(draw);
+  (void)gpu.Swap(0U, k_w, k_h);
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+  CHECK(rgba[mid + 0U] <= 4U);                                  // -1.0 -> 0
+  CHECK(std::abs(static_cast<int>(rgba[mid + 1U]) - 64) <= 4);  // -0.5 -> 64
+  CHECK(rgba[mid + 2U] >= 251U);                                // +1.0 -> 255
+
+  // 3. k_16_16_16_16_EXPAND (IEEE FP16: 0.25, 0.5, 0.75, 1.0) via direct ps_2d_ucode.
+  gpu.OnShaderLoad(ShaderType::kPixel, 0x00131000U, ps_2d_ucode);
+  constexpr std::uint32_t k_exp16_phys = 0x00428000U;
+  auto* exp_base = memory.TranslatePhysical(k_exp16_phys);
+  std::memset(exp_base, 0, 8192U);
+  // IEEE FP16: 0.25=0x3400, 0.5=0x3800, 0.75=0x3A00, 1.0=0x3C00.
+  const std::uint32_t exp_w0 = GpuEndianSwap32(0x38003400U, Endian::k8in16);
+  const std::uint32_t exp_w1 = GpuEndianSwap32(0x3C003A00U, Endian::k8in16);
+  for (std::uint32_t y = 0U; y < 16U; ++y) {
+    auto* row = reinterpret_cast<std::uint32_t*>(exp_base + (y * 256U));
+    for (std::uint32_t x = 0U; x < 16U; ++x) {
+      row[x * 2U + 0U] = exp_w0;
+      row[x * 2U + 1U] = exp_w1;
+    }
+  }
+  regs.SetTextureFetchConstant(
+      1U, MakeTexFetchConst2D(k_exp16_phys, 16U, 16U, TextureFormat::k_16_16_16_16_EXPAND,
+                              Endian::k8in16, false));
+  gpu.OnDraw(draw);
+  (void)gpu.Swap(0U, k_w, k_h);
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+  CHECK(std::abs(static_cast<int>(rgba[mid + 0U]) - 64) <= 3);
+  CHECK(std::abs(static_cast<int>(rgba[mid + 1U]) - 128) <= 3);
+  CHECK(std::abs(static_cast<int>(rgba[mid + 2U]) - 191) <= 3);
+  CHECK(rgba[mid + 3U] >= 252U);
+
+  gpu.Shutdown();
+}
+
+TEST_CASE("Sprint 11: Live Metal 4.1 32-bit Index Endianness (kNone/k8in16/k8in32/k16in32) & "
+          "SetStreamSourceFreq Instancing (RGB32Float base_vertex > 0)",
+          "[gpu][metal4][sprint11]") {
+  if (!RequireLiveMetal4Device()) {
+    SKIP("Metal GPU device unavailable in sandboxed environment.");
+  }
+
+  xello::memory::Memory memory;
+  REQUIRE(memory.Initialize());
+
+  constexpr std::uint32_t k_w = 64U;
+  constexpr std::uint32_t k_h = 64U;
+  Metal4GraphicsConfig cfg{};
+  cfg.default_width = k_w;
+  cfg.default_height = k_h;
+  cfg.enable_vblank_thread = false;
+  cfg.start_command_processor_thread = false;
+  cfg.enable_mmio_hooks = false;
+  cfg.enable_readback_capture = true;
+
+  Metal4GraphicsSystem gpu(cfg);
+  REQUIRE(gpu.Initialize(&memory));
+
+  auto& regs = gpu.command_processor()->register_file();
+  RbModeControl mc{};
+  mc.set_edram_mode(EdramMode::kColorDepth);
+  regs.Write(Register::kRbModeControl, mc.raw);
+  RbSurfaceInfo si{};
+  si.set_surface_pitch(k_w);
+  si.set_msaa_samples(MsaaSamples::k1X);
+  regs.Write(Register::kRbSurfaceInfo, si.raw);
+  RbColorInfo ci{};
+  ci.set_color_format(ColorRenderTargetFormat::k_8_8_8_8);
+  regs.Write(Register::kRbColorInfo, ci.raw);
+  regs.Write(Register::kRbClearColor, 0xFF000000U);
+  regs.Write(Register::kRbColorMask, 0xFU);
+
+  const auto ps_pass = BuildPassThroughPsUcode();
+  gpu.OnShaderLoad(ShaderType::kPixel, 0x00141000U, ps_pass);
+
+  // Part 1: 32-bit DMA indexed draws across all 4 Endian modes (kNone/k8in16/k8in32/k16in32).
+  gpu.OnShaderLoad(ShaderType::kVertex, 0x00140000U, BuildPosAttr4VsUcode());
+  constexpr std::uint32_t k_vb_phys = 0x00500000U;
+  const std::array<VertexPosColor4, 4U> verts = {{
+      {-1.0F, -1.0F, 0.5F, 1.0F, 0.2F, 0.9F, 0.4F, 1.0F},
+      {1.0F, -1.0F, 0.5F, 1.0F, 0.2F, 0.9F, 0.4F, 1.0F},
+      {1.0F, 1.0F, 0.5F, 1.0F, 0.2F, 0.9F, 0.4F, 1.0F},
+      {-1.0F, 1.0F, 0.5F, 1.0F, 0.2F, 0.9F, 0.4F, 1.0F},
+  }};
+  WriteBeVertices4(memory, k_vb_phys, verts);
+  ConfigureVfc(regs, 0U, k_vb_phys, static_cast<std::uint32_t>(verts.size() * 8U), Endian::k8in32);
+
+  const std::array<std::uint32_t, 6U> quad_idx = {0U, 1U, 2U, 0U, 2U, 3U};
+  const std::array<Endian, 4U> endians = {Endian::kNone, Endian::k8in16, Endian::k8in32,
+                                          Endian::k16in32};
+  std::vector<std::uint8_t> rgba;
+  const std::size_t mid = (32U * k_w + 32U) * 4U;
+
+  for (std::uint32_t ei = 0U; ei < 4U; ++ei) {
+    const std::uint32_t ib_phys = 0x00510000U + (ei * 0x100U);
+    auto* ib_dst = reinterpret_cast<std::uint32_t*>(memory.TranslatePhysical(ib_phys));
+    for (std::size_t k = 0U; k < quad_idx.size(); ++k) {
+      ib_dst[k] = GpuEndianSwap32(quad_idx[k], endians[ei]);
+    }
+    DrawCallInfo draw{};
+    draw.primitive_type = PrimitiveType::kTriangleList;
+    draw.index_source = IndexSource::kDma;
+    draw.index_format = IndexFormat::kInt32;
+    draw.index_endian = endians[ei];
+    draw.index_buffer_phys_addr = ib_phys;
+    draw.index_buffer_size_words = 6U;
+    draw.index_count = 6U;
+    gpu.OnDraw(draw);
+    (void)gpu.Swap(0U, k_w, k_h);
+    REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+    CHECK(std::abs(static_cast<int>(rgba[mid + 0U]) - 51) <= 5);
+    CHECK(std::abs(static_cast<int>(rgba[mid + 1U]) - 230) <= 5);
+    CHECK(std::abs(static_cast<int>(rgba[mid + 2U]) - 102) <= 5);
+  }
+
+  // Part 2: SetStreamSourceFreq instancing with base_vertex > 0 on an endian-swapped RGB32Float
+  // stream (vf0, stride=3 dwords). Non-indexed draw starts at base_vertex=6 (2 instances x 3
+  // verts); VS computes inst = floor(r0.x * c0.x) (values 2, 3) and vert = r0.x - inst * c1.x
+  // (values 0, 1, 2 < base_vertex!). Before Sprint 11 uses_computed_index tracking, staging zeroed
+  // indices 0..5!
+  Phase5UcodeBuilder vs_inst;
+  // r1.x = floor(r0.x * c0.x)  (c0 = {1/3 + 1e-4, ...})
+  const std::uint32_t a0 = vs_inst.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kMul,
+      .vector_dest = 1U,
+      .vector_write_mask = 0x1U,
+      .src_reg = {0U, 0U, 0U},
+      .src_is_const = {false, true, false},
+  });
+  (void)vs_inst.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kFloor,
+      .vector_dest = 1U,
+      .vector_write_mask = 0x1U,
+      .src_reg = {1U, 0U, 0U},
+  });
+  // r2.x = -r1.x * c1.x + r0.x  (c1 = {3.0, ...} -> vert_idx in {0, 1, 2})
+  (void)vs_inst.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kMulAdd,
+      .vector_dest = 2U,
+      .vector_write_mask = 0x1U,
+      .src_reg = {1U, 1U, 0U},
+      .src_is_const = {false, true, false},
+      .src_negate = {true, false, false},
+  });
+  // vfetch vf0 (RGB32Float, stride=3) at r2.x -> r3.xyz1 (per-vertex local triangle pos)
+  const std::uint32_t f0 = vs_inst.AddVFetch(ucode::VertexFetchInstruction{
+      .opcode = ucode::FetchOpcode::kVertexFetch,
+      .src_reg = 2U,
+      .dst_reg = 3U,
+      .dst_swiz = 0xA88U,  // .xyz1 (0=x, 1=y, 2=z, 5=one -> 0 | 1<<3 | 2<<6 | 5<<9 = 0xA88)
+      .const_index = 0U,
+      .const_index_sel = 0U,
+      .format = ucode::VertexFormat::k32_32_32Float,
+      .is_index_rounded = true,
+      .stride = 3U,
+      .offset = 0,
+  });
+  // vfetch vf1 (float4, stride=4) at r1.x -> r4.xyzw (per-instance offset.xy + color.rg)
+  (void)vs_inst.AddVFetch(ucode::VertexFetchInstruction{
+      .opcode = ucode::FetchOpcode::kVertexFetch,
+      .src_reg = 1U,
+      .dst_reg = 4U,
+      .dst_swiz = 0x688U,
+      .const_index = 0U,
+      .const_index_sel = 1U,
+      .format = ucode::VertexFormat::k32_32_32_32Float,
+      .is_index_rounded = true,
+      .stride = 4U,
+      .offset = 0,
+  });
+  // r5.xy = r3.xy + r4.xy, r5.zw = (0.5, 1.0) via c2=(0, 0, 0.5, 1.0); oPos = r5; o0 = r4
+  const std::uint32_t a3 = vs_inst.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kAdd,
+      .vector_dest = 5U,
+      .vector_write_mask = 0x3U,
+      .src_reg = {3U, 4U, 0U},
+  });
+  (void)vs_inst.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kMax,
+      .vector_dest = 5U,
+      .vector_write_mask = 0xCU,
+      .src_reg = {2U, 2U, 0U},
+      .src_is_const = {true, true, false},
+  });
+  (void)vs_inst.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kMax,
+      .vector_dest = static_cast<std::uint8_t>(ucode::export_position),
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {5U, 5U, 0U},
+  });
+  (void)vs_inst.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kMax,
+      .vector_dest = 0U,
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {4U, 4U, 0U},
+  });
+  (void)vs_inst.AddCf({.opcode = ucode::ControlFlowOpcode::kExec, .address = a0, .count = 3U});
+  (void)vs_inst.AddCf(
+      {.opcode = ucode::ControlFlowOpcode::kExec, .address = f0, .count = 2U, .serialize = 0x5U});
+  (void)vs_inst.AddCf({.opcode = ucode::ControlFlowOpcode::kAlloc,
+                       .alloc_type = ucode::AllocType::kPosition,
+                       .alloc_size = 0U});
+  (void)vs_inst.AddCf({.opcode = ucode::ControlFlowOpcode::kAlloc,
+                       .alloc_type = ucode::AllocType::kInterpolators,
+                       .alloc_size = 0U});
+  (void)vs_inst.AddCf({.opcode = ucode::ControlFlowOpcode::kExecEnd, .address = a3, .count = 4U});
+  const auto vs_inst_ucode = vs_inst.Build();
+  gpu.OnShaderLoad(ShaderType::kVertex, 0x00142000U, vs_inst_ucode);
+
+  // Per-vertex stream vf0 (indices 0, 1, 2): triangle spanning [-0.45, +0.45]^2 around origin.
+  constexpr std::uint32_t k_inst_vb0 = 0x00520000U;
+  const std::array<float, 9U> local_tri = {
+      -0.45F, -0.45F, 0.5F, 0.45F, -0.45F, 0.5F, 0.0F, 0.45F, 0.5F,
+  };
+  auto* vb0_dst = reinterpret_cast<std::uint32_t*>(memory.TranslatePhysical(k_inst_vb0));
+  for (std::size_t i = 0U; i < local_tri.size(); ++i) {
+    vb0_dst[i] = GpuEndianSwap32(std::bit_cast<std::uint32_t>(local_tri[i]), Endian::k8in32);
+  }
+  // Per-instance stream vf1 (4 entries; draw uses instances 2 & 3 -> left=-0.5, right=+0.5):
+  //   inst 2: offset (-0.5, 0.0), blue=0.9, alpha=1.0
+  //   inst 3: offset (+0.5, 0.0), blue=0.2, alpha=1.0
+  constexpr std::uint32_t k_inst_vb1 = 0x00521000U;
+  const std::array<float, 16U> inst_data = {
+      0.0F,  0.0F, 0.0F, 1.0F,  // inst 0 (unused)
+      0.0F,  0.0F, 0.0F, 1.0F,  // inst 1 (unused)
+      -0.5F, 0.0F, 0.9F, 1.0F,  // inst 2: left half, strong B
+      0.5F,  0.0F, 0.2F, 1.0F,  // inst 3: right half, strong R (+0.5)
+  };
+  auto* vb1_dst = reinterpret_cast<std::uint32_t*>(memory.TranslatePhysical(k_inst_vb1));
+  for (std::size_t i = 0U; i < inst_data.size(); ++i) {
+    vb1_dst[i] = GpuEndianSwap32(std::bit_cast<std::uint32_t>(inst_data[i]), Endian::k8in32);
+  }
+  ConfigureVfc(regs, 0U, k_inst_vb0, 9U, Endian::k8in32);
+  ConfigureVfc(regs, 1U, k_inst_vb1, 16U, Endian::k8in32);
+  regs.SetFloat4Constant(0U, Float4{1.0F / 3.0F + 1e-4F, 0.0F, 0.0F, 0.0F});
+  regs.SetFloat4Constant(1U, Float4{3.0F, 0.0F, 0.0F, 0.0F});
+  regs.SetFloat4Constant(2U, Float4{0.0F, 0.0F, 0.5F, 1.0F});
+
+  DrawCallInfo inst_draw{};
+  inst_draw.primitive_type = PrimitiveType::kTriangleList;
+  inst_draw.index_source = IndexSource::kAutoIndex;
+  inst_draw.base_vertex = 6;  // starts at instance 2 (verts 6..11 -> local_idx 0,1,2 < 6!)
+  inst_draw.index_count = 6U;
+  gpu.OnDraw(inst_draw);
+  (void)gpu.Swap(0U, k_w, k_h);
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+
+  // Instance 2 center around NDC (-0.5, -0.1) -> pixel (16, 35): B ~ 230!
+  const std::size_t px_left = (35U * k_w + 16U) * 4U;
+  CHECK(rgba[px_left + 2U] >= 210U);
+  // Instance 3 center around NDC (+0.5, -0.1) -> pixel (48, 35): R ~ 128, B ~ 51!
+  const std::size_t px_right = (35U * k_w + 48U) * 4U;
+  CHECK(std::abs(static_cast<int>(rgba[px_right + 0U]) - 128) <= 8);
+  CHECK(std::abs(static_cast<int>(rgba[px_right + 2U]) - 51) <= 8);
+
+  gpu.Shutdown();
+}
+
 }  // namespace xello::gpu::metal4

@@ -591,8 +591,8 @@ TEST_CASE("Xenos 2D and 3D tiled addressing is 100% bijective across 1B/2B/4B/8B
                                               /*num_format=*/1U));
   CHECK_FALSE(TextureUsesPreappliedIntegerExpAdjust(/*is_block_compressed=*/false,
                                                     TextureDimension::k2D, /*num_format=*/0U));
-  CHECK_FALSE(TextureUsesPreappliedIntegerExpAdjust(/*is_block_compressed=*/false,
-                                                    TextureDimension::k1D, /*num_format=*/1U));
+  CHECK(TextureUsesPreappliedIntegerExpAdjust(/*is_block_compressed=*/false, TextureDimension::k1D,
+                                              /*num_format=*/1U));
   CHECK_FALSE(TextureUsesPreappliedIntegerExpAdjust(/*is_block_compressed=*/true,
                                                     TextureDimension::k2D, /*num_format=*/1U));
 }
@@ -883,7 +883,7 @@ TEST_CASE("TextureFormatInfo covers all 64 Xenos formats and TextureMipLayout co
   });
   CHECK(vol_layout.packed_mip_level == 1U);  // 32 -> level 1 is 16
   CHECK(vol_layout.levels[0].storage_width_blocks == 32U);
-  CHECK(vol_layout.levels[0].storage_height_blocks == 16U);
+  CHECK(vol_layout.levels[0].storage_height_blocks == 32U);
   CHECK(vol_layout.levels[0].storage_depth == 32U);
   CHECK(vol_layout.levels[1].is_packed_tail);
   CHECK(vol_layout.levels[1].packed_offset.z_slices == 16U);
@@ -1429,6 +1429,136 @@ TEST_CASE("S7-GPU-05: 3D packed mip-tail collision-free bijection & in-bounds st
     CHECK(seen_offsets.size() == total_packed_blocks);
     CHECK(total_packed_blocks > 0U);
   }
+}
+
+TEST_CASE("Sprint 11: Long-tail Xenos texture DecodeModes & 32-bit index endianness variants",
+          "[gpu][tiling][prim][sprint11]") {
+  // 1. 1-bit monochrome & 16-bit packed formats MUST use kComputeConvert (never broken raw byte
+  //    kDirectCopy into 4-byte/texel RGBA8Unorm).
+  const std::array<TextureFormat, 5U> convert_fmts = {
+      TextureFormat::k_1_REVERSE, TextureFormat::k_1,       TextureFormat::k_1_5_5_5,
+      TextureFormat::k_5_6_5,     TextureFormat::k_4_4_4_4,
+  };
+  for (const TextureFormat fmt : convert_fmts) {
+    CHECK(GetTextureFormatInfo(fmt).decode_mode == DecodeMode::kComputeConvert);
+  }
+  const TextureFormatInfo& fmt_1rev = GetTextureFormatInfo(TextureFormat::k_1_REVERSE);
+  CHECK(fmt_1rev.block_width == 8U);
+  CHECK(fmt_1rev.block_height == 1U);
+  CHECK(fmt_1rev.bytes_per_block == 1U);
+  const TextureMipLayout layout_1rev = CalculateTextureMipLayout(TextureLayoutDesc{
+      .format = TextureFormat::k_1_REVERSE,
+      .dimension = TextureDimension::k2D,
+      .width = 20U,
+      .height = 4U,
+      .depth = 1U,
+      .mip_levels = 1U,
+      .tiled = false,
+      .packed_mips = false,
+  });
+  CHECK(layout_1rev.levels[0].width_blocks == 3U);
+  CHECK(layout_1rev.levels[0].height_blocks == 4U);
+
+  // 2. FetchGuestIndex32 & ConvertPrimitiveIndices across all 4 VGT_DMA_SIZE 32-bit swap modes.
+  const std::array<std::uint32_t, 4U> logical_quad = {0x00010203U, 0x04050607U, 0x08090A0BU,
+                                                      0x0C0D0E0FU};
+  const std::array<Endian, 4U> endians = {Endian::kNone, Endian::k8in16, Endian::k8in32,
+                                          Endian::k16in32};
+  for (const Endian endian : endians) {
+    std::array<std::uint32_t, 4U> raw_words{};
+    for (std::size_t i = 0U; i < logical_quad.size(); ++i) {
+      raw_words[i] = GpuEndianSwap32(logical_quad[i], endian);
+    }
+    const auto raw_bytes = std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(raw_words.data()), raw_words.size() * 4U);
+
+    for (std::uint32_t i = 0U; i < 4U; ++i) {
+      CHECK(FetchGuestIndex32(raw_bytes.data(), raw_bytes.size(), 0U, i, endian) ==
+            logical_quad[i]);
+    }
+    // Out-of-bounds read safely returns 0 without UB.
+    CHECK(FetchGuestIndex32(raw_bytes.data(), raw_bytes.size(), 0U, 4U, endian) == 0U);
+    CHECK(FetchGuestIndex32(nullptr, 16U, 0U, 0U, endian) == 0U);
+
+    std::vector<std::uint32_t> out_idx;
+    PrimitiveType dst_type = PrimitiveType::kNone;
+    const PrimitiveConversionResult res = ConvertPrimitiveIndices(
+        PrimitiveType::kQuadList, IndexFormat::kInt32, endian, raw_bytes, 4U,
+        /*reset_enabled=*/false, /*reset_index=*/0xFFFFFFFFU, out_idx, &dst_type);
+    CHECK(dst_type == PrimitiveType::kTriangleList);
+    CHECK(res.output_index_count == 6U);
+    REQUIRE(out_idx.size() == 6U);
+    CHECK(out_idx[0] == logical_quad[0]);
+    CHECK(out_idx[1] == logical_quad[1]);
+    CHECK(out_idx[2] == logical_quad[2]);
+    CHECK(out_idx[3] == logical_quad[0]);
+    CHECK(out_idx[4] == logical_quad[2]);
+    CHECK(out_idx[5] == logical_quad[3]);
+  }
+}
+
+TEST_CASE("Sprint #11: 3D tiled 32-row storage alignment, packed mip offsets, and AS_16 FormatId",
+          "[gpu][tiling][edram]") {
+  // 1. Retail 16x16x16 RGBA8 3D color-grading LUT with packed_mips=1:
+  //    Xenos 3D macro-tiles pair two 32x16x4 halves per 32-row Y band -> storage height aligns to
+  //    32 blocks, and tiny packed mips (< 4 blocks) on non-Z-dominant volumes land at y = mip*4.
+  const TextureMipLayout lut = CalculateTextureMipLayout(TextureLayoutDesc{
+      .format = TextureFormat::k_8_8_8_8,
+      .dimension = TextureDimension::k3D,
+      .width = 16U,
+      .height = 16U,
+      .depth = 16U,
+      .mip_levels = 5U,
+      .tiled = true,
+      .packed_mips = true,
+  });
+  REQUIRE(lut.mip_count == 5U);
+  CHECK(lut.packed_mip_level == 0U);
+  CHECK(lut.levels[0].storage_width_blocks == 32U);
+  CHECK(lut.levels[0].storage_height_blocks == 32U);
+  CHECK(lut.levels[0].storage_depth == 16U);
+  CHECK(lut.levels[0].byte_size == 65536U);
+  CHECK(lut.levels[0].packed_offset == PackedMipBlockOffset{16U, 0U, 0U});
+  CHECK(lut.levels[1].packed_offset == PackedMipBlockOffset{8U, 0U, 0U});
+  CHECK(lut.levels[2].packed_offset == PackedMipBlockOffset{4U, 0U, 0U});
+  CHECK(lut.levels[3].packed_offset == PackedMipBlockOffset{0U, 8U, 0U});
+  CHECK(lut.levels[4].packed_offset == PackedMipBlockOffset{0U, 4U, 0U});
+
+  // Verify every voxel across all 5 levels maps bijectively inside the 64 KiB volume footprint.
+  std::unordered_set<std::uint32_t> offsets;
+  offsets.reserve(4680U);
+  for (std::uint32_t level = 0U; level < lut.mip_count; ++level) {
+    const auto& lv = lut.levels[level];
+    for (std::uint32_t z = 0U; z < lv.depth_slices; ++z) {
+      for (std::uint32_t y = 0U; y < lv.height_blocks; ++y) {
+        for (std::uint32_t x = 0U; x < lv.width_blocks; ++x) {
+          const std::uint32_t off = TiledOffset3D(
+              x + lv.packed_offset.x_blocks, y + lv.packed_offset.y_blocks,
+              z + lv.packed_offset.z_slices, lv.storage_width_blocks, lv.storage_height_blocks, 4U);
+          REQUIRE(off < 65536U);
+          REQUIRE((off & 3U) == 0U);
+          REQUIRE(offsets.insert(off).second);
+        }
+      }
+    }
+  }
+  CHECK(offsets.size() ==
+        (16U * 16U * 16U) + (8U * 8U * 8U) + (4U * 4U * 4U) + (2U * 2U * 2U) + 1U);
+
+  // 2. Canonical 32-bpp eDRAM FormatId(): k_2_10_10_10_AS_16 / k_2_10_10_10_FLOAT_AS_16 are
+  //    bit-identical in 10 MiB eDRAM to k_2_10_10_10 / k_2_10_10_10_FLOAT and must not spuriously
+  //    escalate EdramTileTracker on cross-pass reinterpretation.
+  const EdramSurfaceDesc s_10 =
+      MakeColorSurface(0U, 1280U, 720U, ColorRenderTargetFormat::k_2_10_10_10);
+  const EdramSurfaceDesc s_10_as16 =
+      MakeColorSurface(0U, 1280U, 720U, ColorRenderTargetFormat::k_2_10_10_10_AS_16_16_16_16);
+  const EdramSurfaceDesc s_7e3 =
+      MakeColorSurface(0U, 1280U, 720U, ColorRenderTargetFormat::k_2_10_10_10_FLOAT);
+  const EdramSurfaceDesc s_7e3_as16 =
+      MakeColorSurface(0U, 1280U, 720U, ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16);
+  CHECK(s_10.FormatId() == s_10_as16.FormatId());
+  CHECK(s_7e3.FormatId() == s_7e3_as16.FormatId());
+  CHECK(s_10.FormatId() != s_7e3.FormatId());
 }
 
 }  // namespace xello::gpu

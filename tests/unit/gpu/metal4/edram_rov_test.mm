@@ -2274,4 +2274,221 @@ TEST_CASE("Sprint 10 GPU VBlank QoS 60 Hz pacing & ZPD zero-draw sync skip",
   CHECK(stop_ms <= 50);
 }
 
+TEST_CASE(
+    "Sprint #11: resolve pitch clamp, cross-role pending depth clear stencil preservation, and "
+    "4x-MSAA 2x2 downsample",
+    "[gpu][metal4][rov][edram]") {
+  // 1. BuildColorResolveRequest & BuildDepthResolveRequest clamp rect_width to
+  //    dest_pitch_pixels - dest_offset_x so wide screen scissors never overflow destination pitch.
+  {
+    ResolveInfo rinfo{};
+    rinfo.surface_info.set_surface_pitch(1280U);
+    rinfo.surface_info.set_msaa_samples(MsaaSamples::k1X);
+    rinfo.copy_dest_base_phys = 0x00400000U;
+    rinfo.copy_dest_pitch.set_copy_dest_pitch(640U);
+    rinfo.copy_dest_pitch.set_copy_dest_height(360U);
+    rinfo.copy_dest_pixel_offset = (160U & 0x1FFFU);  // dest_offset_x = 160
+    rinfo.window_scissor = ScissorRect{.left = 0U, .top = 0U, .right = 1280U, .bottom = 360U};
+    rinfo.screen_scissor = ScissorRect{.left = 0U, .top = 0U, .right = 8192U, .bottom = 8192U};
+
+    const EdramColorResolveRequest creq =
+        EdramManager::BuildColorResolveRequest(rinfo, 1280U, 720U);
+    CHECK(creq.dest_offset_x == 160U);
+    CHECK(creq.rect_width == 480U);  // Clamped to 640 - 160!
+
+    const EdramDepthTransferRequest dreq =
+        EdramManager::BuildDepthResolveRequest(rinfo, 1280U, 720U);
+    CHECK(dreq.guest_offset_x == 160U);
+    CHECK(dreq.rect_width == 480U);
+  }
+
+  if (!RequireLiveMetal4Device()) {
+    return;
+  }
+
+  // 2. Live Apple M6 Metal 4.1 cross-role pending depth clear + color-aliased stencil pattern:
+  //    - Depth resolve-clear of d(b=0, depth=0.0, stencil=0) queues pending_depth_clears[0].
+  //    - Cross-role color draw binds c0(b=0, k_8_8_8_8, write_mask=1 [R = byte 0 = stencil!])
+  //      and writes R = 0x40/255 (= 64) across [0..80, 0..32] (leaving depth bytes = 0x000000).
+  //    - Subsequent geometry draw binds c0(b=64), d(a=1, b=0, stencil_func=EQUAL, ref=0x40):
+  //      MUST NOT let stale pending_depth_clears[0] wipe out the written stencil byte 0x40!
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+
+  Metal4GraphicsConfig cfg{};
+  cfg.default_width = 160U;
+  cfg.default_height = 64U;
+  cfg.enable_vblank_thread = false;
+  cfg.start_command_processor_thread = false;
+  cfg.enable_mmio_hooks = false;
+  cfg.enable_readback_capture = false;
+  cfg.enable_tier_b_rov = true;
+
+  auto& cvars = xello::base::CVarRegistry::Instance();
+  const std::string saved_mode = cvars.Get<std::string>("gpu.edram_mode").value_or("auto");
+  const auto restore_mode = [&]() {
+    (void)cvars.Set<std::string>("gpu.edram_mode", saved_mode,
+                                 xello::base::CVarSource::kRuntimeOverride);
+  };
+  REQUIRE(
+      cvars.Set<std::string>("gpu.edram_mode", "auto", xello::base::CVarSource::kRuntimeOverride));
+
+  Metal4GraphicsSystem gpu(cfg);
+  REQUIRE(gpu.Initialize(&mem));
+
+  // Raw XDK passthrough VS (fetches pos3 + col4 at vf0 stride=7) + PS (exports interp0 to oC0).
+  constexpr std::array<std::uint32_t, 27U> k_xdk_pos_col_vs = {
+      0x30052003U, 0x00001200U, 0xC4000000U, 0x00001005U, 0x00001200U, 0xC2000000U, 0x00001006U,
+      0x10071200U, 0x22000000U, 0x30081000U, 0x00393A88U, 0x00000007U, 0x00080000U, 0x40263688U,
+      0x00000300U, 0xC80F8000U, 0x00000000U, 0xE2000000U, 0xC80F803EU, 0x00000000U, 0xE2010100U,
+      0xC8000000U, 0x00000000U, 0xE2000000U, 0x00000000U, 0x00000000U, 0x00000000U,
+  };
+  constexpr std::array<std::uint32_t, 9U> k_xdk_passthrough_ps = {
+      0x00000000U, 0x1001C400U, 0x22000000U, 0xC80F8000U, 0x00000000U,
+      0xE2000000U, 0x00000000U, 0x00000000U, 0x00000000U,
+  };
+  gpu.OnShaderLoad(ShaderType::kVertex, 0x71000U, k_xdk_pos_col_vs);
+  gpu.OnShaderLoad(ShaderType::kPixel, 0x72000U, k_xdk_passthrough_ps);
+
+  struct V7 {
+    float x, y, z, r, g, b, a;
+  };
+  RegisterFile& regs = gpu.command_processor()->register_file();
+  regs.Reset();
+  gpu.NotifyEdramFullClear();
+
+  constexpr std::uint32_t k_w = 80U;
+  constexpr std::uint32_t k_h = 32U;
+  RbSurfaceInfo si{};
+  si.set_surface_pitch(k_w);
+  si.set_msaa_samples(MsaaSamples::k1X);
+  regs.Write(Register::kRbSurfaceInfo, si.raw);
+  regs.Write(Register::kRbModeControl, static_cast<std::uint32_t>(EdramMode::kColorDepth));
+  regs.Write(Register::kPaScWindowScissorTl, 0U);
+  regs.Write(Register::kPaScWindowScissorBr, (k_h << 16U) | k_w);
+  regs.Write(Register::kPaScScreenScissorTl, 0U);
+  regs.Write(Register::kPaScScreenScissorBr, (k_h << 16U) | k_w);
+  regs.Write(Register::kPaClVteCntl, 0x0000043FU);
+  regs.Write(Register::kPaClClipCntl, 0x00010000U);
+  regs.Write(Register::kPaSuScModeCntl, 0x00000000U);
+  regs.Write(Register::kPaClVportXScale, std::bit_cast<std::uint32_t>(40.0F));
+  regs.Write(Register::kPaClVportXOffset, std::bit_cast<std::uint32_t>(40.0F));
+  regs.Write(Register::kPaClVportYScale, std::bit_cast<std::uint32_t>(-16.0F));
+  regs.Write(Register::kPaClVportYOffset, std::bit_cast<std::uint32_t>(16.0F));
+  regs.Write(Register::kPaClVportZScale, std::bit_cast<std::uint32_t>(1.0F));
+  regs.Write(Register::kPaClVportZOffset, std::bit_cast<std::uint32_t>(0.0F));
+
+  RbColorInfo ci_alias{};
+  ci_alias.set_color_base(0U);
+  ci_alias.set_color_format(ColorRenderTargetFormat::k_8_8_8_8);
+  RbColorInfo ci_out{};
+  ci_out.set_color_base(64U);
+  ci_out.set_color_format(ColorRenderTargetFormat::k_8_8_8_8);
+  RbDepthInfo di0{};
+  di0.set_depth_base(0U);
+  di0.set_depth_format(DepthRenderTargetFormat::kD24S8);
+
+  // Step A: Queue deferred depth clear of b=0 (depth=0.0, stencil=0) and color clear of b=64.
+  ResolveInfo clr_d{};
+  clr_d.copy_control.set_copy_command(CopyCommand::kNull);
+  clr_d.copy_control.set_depth_clear_enable(true);
+  clr_d.copy_control.set_color_clear_enable(true);
+  clr_d.clear_color = 0xFF000000U;
+  clr_d.depth_clear_value.raw = 0x00000000U;  // Z=0.0, stencil=0
+  clr_d.surface_info = si;
+  clr_d.source_color_info = ci_out;
+  clr_d.source_depth_info = di0;
+  clr_d.window_scissor = ScissorRect{.left = 0U, .top = 0U, .right = k_w, .bottom = k_h};
+  gpu.OnResolve(clr_d);
+
+  // Build two fullscreen quads:
+  //   Quad 0 [0..5]: R = 64/255 (0x40 = stencil byte!), G=B=A=1.0 (masked out by wm=1!).
+  //   Quad 1 [6..11]: Bright GREEN (0, 1, 0, 1) at Z=0.5 (passes Z >= 0.0 AND stencil == 0x40!).
+  constexpr std::uint32_t k_vb_phys = 0x00460000U;
+  const float r_stencil = 64.0F / 255.0F;
+  const std::array<V7, 12U> verts = {{
+      {-1.0F, 1.0F, 0.5F, r_stencil, 1.0F, 1.0F, 1.0F},
+      {1.0F, 1.0F, 0.5F, r_stencil, 1.0F, 1.0F, 1.0F},
+      {-1.0F, -1.0F, 0.5F, r_stencil, 1.0F, 1.0F, 1.0F},
+      {1.0F, 1.0F, 0.5F, r_stencil, 1.0F, 1.0F, 1.0F},
+      {1.0F, -1.0F, 0.5F, r_stencil, 1.0F, 1.0F, 1.0F},
+      {-1.0F, -1.0F, 0.5F, r_stencil, 1.0F, 1.0F, 1.0F},
+      {-1.0F, 1.0F, 0.5F, 0.0F, 1.0F, 0.0F, 1.0F},
+      {1.0F, 1.0F, 0.5F, 0.0F, 1.0F, 0.0F, 1.0F},
+      {-1.0F, -1.0F, 0.5F, 0.0F, 1.0F, 0.0F, 1.0F},
+      {1.0F, 1.0F, 0.5F, 0.0F, 1.0F, 0.0F, 1.0F},
+      {1.0F, -1.0F, 0.5F, 0.0F, 1.0F, 0.0F, 1.0F},
+      {-1.0F, -1.0F, 0.5F, 0.0F, 1.0F, 0.0F, 1.0F},
+  }};
+  auto* v_dst = reinterpret_cast<std::uint32_t*>(mem.TranslatePhysical(k_vb_phys));
+  const auto* v_src = reinterpret_cast<const std::uint32_t*>(verts.data());
+  for (std::size_t i = 0U; i < verts.size() * 7U; ++i) {
+    v_dst[i] = GpuEndianSwap32(v_src[i], Endian::k8in32);
+  }
+  regs.Write(Register::kSqFetchConstBase, k_vb_phys | 3U);
+  regs.Write(static_cast<Register>(static_cast<std::uint32_t>(Register::kSqFetchConstBase) + 1U),
+             static_cast<std::uint32_t>(Endian::k8in32) |
+                 (static_cast<std::uint32_t>(verts.size() * 7U) << 2U));
+
+  // Step B: Cross-role color draw to c0(b=0, wm=1) writing stencil=0x40 into cleared depth b=0.
+  regs.Write(Register::kRbColorInfo, ci_alias.raw);
+  regs.Write(Register::kRbColorMask, 0x00000001U);  // R channel ONLY (= D24S8 stencil byte 0)
+  regs.Write(Register::kRbDepthControl, 0x00000000U);
+  DrawCallInfo d_stencil{.primitive_type = PrimitiveType::kTriangleList,
+                         .index_source = IndexSource::kAutoIndex,
+                         .index_count = 6U,
+                         .base_vertex = 0};
+  gpu.OnDraw(d_stencil);
+
+  // Step C: Geometry draw to c0(b=64) with d(a=1, b=0, z_func=GREATER, stencil_func=EQUAL 0x40).
+  regs.Write(Register::kRbColorInfo, ci_out.raw);
+  regs.Write(Register::kRbColorMask, 0x0000000FU);
+  regs.Write(Register::kRbDepthInfo, di0.raw);
+  RbDepthControl dc{};
+  dc.set_z_enable(true);
+  dc.set_z_write_enable(false);
+  dc.set_z_func(CompareFunction::kGreater);  // 0.5 > 0.0 -> passes ONLY if depth bytes stayed 0!
+  dc.set_stencil_enable(true);
+  dc.set_stencil_func(CompareFunction::kEqual);  // passes ONLY if stencil byte == 0x40 survived!
+  dc.set_stencil_fail(StencilOp::kKeep);
+  dc.set_stencil_zpass(StencilOp::kKeep);
+  dc.set_stencil_zfail(StencilOp::kKeep);
+  regs.Write(Register::kRbDepthControl, dc.raw);
+  RbStencilRefMask srm{};
+  srm.set_stencil_ref(0x40U);
+  srm.set_stencil_mask(0xFFU);
+  srm.set_stencil_write_mask(0x00U);
+  regs.Write(Register::kRbStencilRefMask, srm.raw);
+  DrawCallInfo d_geom = d_stencil;
+  d_geom.base_vertex = 6;
+  gpu.OnDraw(d_geom);
+
+  // Resolve c0(b=64) to guest RAM and verify GREEN (0, 255, 0, 255) rendered cleanly!
+  constexpr std::uint32_t k_res_phys = 0x00470000U;
+  std::memset(mem.TranslatePhysical(k_res_phys), 0, 0x8000U);
+  ResolveInfo res{};
+  res.copy_control.set_copy_src_select(0U);
+  res.copy_dest_base_phys = k_res_phys;
+  res.copy_dest_pitch.set_copy_dest_pitch(k_w);
+  res.copy_dest_pitch.set_copy_dest_height(k_h);
+  res.copy_dest_info.set_copy_dest_format(ColorFormat::k_8_8_8_8);
+  res.copy_dest_info.set_copy_dest_endian(Endian::kNone);
+  res.surface_info = si;
+  res.source_color_info = ci_out;
+  res.window_scissor = ScissorRect{.left = 0U, .top = 0U, .right = k_w, .bottom = k_h};
+  gpu.OnResolve(res);
+  gpu.FlushAndWaitForIdle();
+
+  const auto* out_u32 = reinterpret_cast<const std::uint32_t*>(mem.TranslatePhysical(k_res_phys));
+  const std::uint32_t off = TiledOffset2D(40U, 16U, xello::base::AlignUp(k_w, 32U), 4U);
+  const std::uint32_t px = out_u32[off >> 2U];
+  CHECK((px & 0xFFU) == 0U);
+  CHECK(((px >> 8U) & 0xFFU) == 255U);
+  CHECK(((px >> 16U) & 0xFFU) == 0U);
+  CHECK(((px >> 24U) & 0xFFU) == 255U);
+
+  gpu.Shutdown();
+  restore_mode();
+}
+
 }  // namespace xello::gpu::metal4

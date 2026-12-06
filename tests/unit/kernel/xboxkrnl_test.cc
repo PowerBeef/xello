@@ -4,6 +4,8 @@
 #include "xello/kernel/xboxkrnl.h"
 
 #include "xello/apu/audio_system.h"
+#include "xello/apu/auhal_audio_system.h"
+#include "xello/apu/xma_decoder.h"
 #include "xello/base/bit_ops.h"
 #include "xello/base/clock.h"
 #include "xello/base/endian.h"
@@ -473,10 +475,11 @@ TEST_CASE("xboxkrnl virtual, physical, encrypted, pool, and statistics memory or
   ctx = fx.MakeCtx({pool_big});
   ExFreePool(fx.ks, ctx);
 
-  ctx = fx.MakeCtx({0x7FEA0000U, 0x1000U, x_page_readwrite});
+  // Authentic Xbox 360 4-arg MmMapIoSpace(r3=type, r4=phys_addr, r5=num_bytes, r6=protect).
+  ctx = fx.MakeCtx({2U, 0x7FEA0000U, 0x1000U, x_page_readwrite});
   MmMapIoSpace(fx.ks, ctx);
   CHECK(static_cast<std::uint32_t>(ctx.r[3]) == 0x7FEA0000U);
-  ctx = fx.MakeCtx({0x00100000U, 0x1000U, x_page_readwrite});
+  ctx = fx.MakeCtx({2U, 0x00100000U, 0x1000U, x_page_readwrite});
   MmMapIoSpace(fx.ks, ctx);
   CHECK(static_cast<std::uint32_t>(ctx.r[3]) == 0xA0100000U);
   ctx = fx.MakeCtx({0xA0100000U, 0x1000U});
@@ -1133,6 +1136,26 @@ TEST_CASE("xboxkrnl video ordinals route cleanly through IGraphicsSystem and VBl
   // Xbox 360 VdInitializeEngines returns BOOL TRUE (1) on success.
   CHECK(static_cast<std::uint32_t>(ctx.r[3]) == 1U);
 
+  ctx = fx.MakeCtx({rptr_wb, 4U});
+  VdEnableRingBufferRPtrWriteBack(fx.ks, ctx);
+  CHECK(fx.gpu.read_pointer_writeback_ptr() == rptr_wb);
+
+  // Retail d3d9.lib passes raw 29-bit physical RAM addresses (< 512 MiB) from MmGetPhysicalAddress
+  // to VdEnableRingBufferRPtrWriteBack. Even when guest virtual heap is mapped at the same numeric
+  // address (e.g., 0x00A2103C), VdEnableRingBufferRPtrWriteBack must normalize it into the 64 KiB
+  // physical mirror (0xA0000000 | phys) so GPU CP_RB_RPTR writebacks target physical RAM instead
+  // of corrupting guest virtual heap.
+  constexpr std::uint32_t k_raw_phys_wb = 0x00A2103CU;
+  const std::uint32_t heap_page = k_raw_phys_wb & ~0xFFFFU;
+  REQUIRE(fx.mem.AllocateAt(heap_page, 0x10000U, xello::memory::PageAccess::kReadWrite));
+  fx.mem.Write<std::uint32_t>(k_raw_phys_wb, 0xCAFEBABEU);
+  ctx = fx.MakeCtx({k_raw_phys_wb, 6U});
+  VdEnableRingBufferRPtrWriteBack(fx.ks, ctx);
+  CHECK(fx.gpu.read_pointer_writeback_ptr() ==
+        (xello::memory::physical_mirror_64k_base | k_raw_phys_wb));
+  CHECK(fx.mem.Read<std::uint32_t>(k_raw_phys_wb) == 0xCAFEBABEU);
+
+  // Restore original writeback address for subsequent checks.
   ctx = fx.MakeCtx({rptr_wb, 4U});
   VdEnableRingBufferRPtrWriteBack(fx.ks, ctx);
   CHECK(fx.gpu.read_pointer_writeback_ptr() == rptr_wb);
@@ -1927,14 +1950,14 @@ TEST_CASE("xboxkrnl memory edge cases, protections, large pools, and kernel stac
   NtFreeEncryptedMemory(fx.ks, ctx);
   CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_parameter);
 
-  // MmMapIoSpace (null, MMIO range, RAM mirror) + MmCreateKernelStack / MmDeleteKernelStack.
-  ctx = fx.MakeCtx({0U, 0x1000U, 0U});
+  // Authentic Xbox 360 4-arg MmMapIoSpace (null, MMIO range, RAM mirror) + kernel stacks.
+  ctx = fx.MakeCtx({2U, 0U, 0x1000U, 0U});
   MmMapIoSpace(fx.ks, ctx);
   CHECK(ctx.r[3] == 0ULL);
-  ctx = fx.MakeCtx({0x7FC80000U, 0x1000U, 0U});
+  ctx = fx.MakeCtx({2U, 0x7FC80000U, 0x1000U, 0U});
   MmMapIoSpace(fx.ks, ctx);
   CHECK(static_cast<std::uint32_t>(ctx.r[3]) == 0x7FC80000U);
-  ctx = fx.MakeCtx({0x00100000U, 0x1000U, 0U});
+  ctx = fx.MakeCtx({2U, 0x00100000U, 0x1000U, 0U});
   MmMapIoSpace(fx.ks, ctx);
   CHECK(static_cast<std::uint32_t>(ctx.r[3]) == 0xA0100000U);
 
@@ -7357,4 +7380,1178 @@ TEST_CASE("Sprint10 6-thread contention stress across WaitAll/WaitAny relay, Sem
   }
 
   CHECK(fx.ks.object_table().ActiveHandleCount() == 0U);
+}
+
+TEST_CASE(
+    "Sprint 11: XeCrypt MD5, SHA-256/384/512, HMAC-MD5/SHA1, DES/3DES, and AES-CBC edge cases",
+    "[kernel][xboxkrnl][crypto][sprint11]") {
+  XboxkrnlFixture fx;
+
+  // Verify all 37 newly added Sprint #11 retail xboxkrnl.exe ordinals are registered.
+  constexpr std::pair<std::uint16_t, const char*> k_new_ordinals[] = {
+      {0x00E9U, "NtQueryIoCompletion"},  {0x0139U, "_scprintf"},
+      {0x013CU, "_scwprintf"},           {0x013EU, "swprintf"},
+      {0x014CU, "_vscprintf"},           {0x014FU, "_vscwprintf"},
+      {0x0150U, "_vsnwprintf"},          {0x0175U, "XeCryptDesKey"},
+      {0x0176U, "XeCryptDesEcb"},        {0x0177U, "XeCryptDesCbc"},
+      {0x0178U, "XeCryptDes3Key"},       {0x0179U, "XeCryptDes3Ecb"},
+      {0x017AU, "XeCryptDes3Cbc"},       {0x017BU, "XeCryptHmacMd5Init"},
+      {0x017CU, "XeCryptHmacMd5Update"}, {0x017DU, "XeCryptHmacMd5Final"},
+      {0x017EU, "XeCryptHmacMd5"},       {0x017FU, "XeCryptHmacShaInit"},
+      {0x0180U, "XeCryptHmacShaUpdate"}, {0x0181U, "XeCryptHmacShaFinal"},
+      {0x0183U, "XeCryptHmacShaVerify"}, {0x0184U, "XeCryptMd5Init"},
+      {0x0185U, "XeCryptMd5Update"},     {0x0186U, "XeCryptMd5Final"},
+      {0x0187U, "XeCryptMd5"},           {0x0310U, "XeCryptSha256Init"},
+      {0x0311U, "XeCryptSha256Update"},  {0x0312U, "XeCryptSha256Final"},
+      {0x0313U, "XeCryptSha256"},        {0x0314U, "XeCryptSha384Init"},
+      {0x0315U, "XeCryptSha384Update"},  {0x0318U, "XeCryptSha384Final"},
+      {0x031EU, "XeCryptSha384"},        {0x031FU, "XeCryptSha512Init"},
+      {0x0323U, "XeCryptSha512Update"},  {0x0324U, "XeCryptSha512Final"},
+      {0x0325U, "XeCryptSha512"},
+  };
+  for (const auto& [ord, name] : k_new_ordinals) {
+    const ExportEntry* exp = fx.ks.export_resolver().FindExport("xboxkrnl.exe", ord);
+    REQUIRE(exp != nullptr);
+    CHECK(exp->name == name);
+    CHECK(exp->implemented);
+    CHECK(exp->guest_address != 0U);
+  }
+
+  const auto hex_to_bytes = [](std::string_view hex) -> std::vector<std::uint8_t> {
+    std::vector<std::uint8_t> out;
+    out.reserve(hex.size() / 2U);
+    auto nibble = [](char ch) -> std::uint8_t {
+      if (ch >= '0' && ch <= '9') {
+        return static_cast<std::uint8_t>(ch - '0');
+      }
+      if (ch >= 'a' && ch <= 'f') {
+        return static_cast<std::uint8_t>(10 + (ch - 'a'));
+      }
+      return static_cast<std::uint8_t>(10 + (ch - 'A'));
+    };
+    for (std::size_t i = 0U; i + 1U < hex.size(); i += 2U) {
+      const auto hi = static_cast<std::uint32_t>(nibble(hex[i]));
+      const auto lo = static_cast<std::uint32_t>(nibble(hex[i + 1U]));
+      out.push_back(static_cast<std::uint8_t>((hi << 4U) | lo));
+    }
+    return out;
+  };
+  const auto read_guest_bytes = [&](std::uint32_t addr,
+                                    std::size_t len) -> std::vector<std::uint8_t> {
+    std::vector<std::uint8_t> out(len);
+    fx.mem.CopyFromGuest(out.data(), addr, len);
+    return out;
+  };
+  const auto write_stack_args89 = [&](xello::cpu::ppc::PPCContext& ctx, std::uint32_t arg8,
+                                      std::uint32_t arg9) {
+    const std::uint32_t sp = fx.scratch + 0xF000U;
+    ctx.r[1] = sp;
+    fx.mem.Write<std::uint64_t>(sp + 0x50U, static_cast<std::uint64_t>(arg8));
+    fx.mem.Write<std::uint64_t>(sp + 0x58U, static_cast<std::uint64_t>(arg9));
+  };
+
+  const std::uint32_t state_va = fx.scratch + 0x0000U;
+  const std::uint32_t inp_va = fx.scratch + 0x0400U;
+  const std::uint32_t out_va = fx.scratch + 0x0C00U;
+  const std::uint32_t key_va = fx.scratch + 0x1000U;
+  const std::uint32_t iv_va = fx.scratch + 0x1200U;
+
+  // 1. RFC 1321 §A.5 MD5 test vectors (incremental + one-shot 3-part).
+  struct HashVector {
+    std::string_view msg;
+    std::string_view hex;
+  };
+  constexpr HashVector k_md5_vectors[] = {
+      {.msg = "", .hex = "d41d8cd98f00b204e9800998ecf8427e"},
+      {.msg = "a", .hex = "0cc175b9c0f1b6a831c399e269772661"},
+      {.msg = "abc", .hex = "900150983cd24fb0d6963f7d28e17f72"},
+      {.msg = "message digest", .hex = "f96b697d7cb7938d525a2f31aaf161d0"},
+      {.msg = "abcdefghijklmnopqrstuvwxyz", .hex = "c3fcd3d76192e4007dfb496cca67e13b"},
+      {.msg = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+       .hex = "d174ab98d277d9f5a5611c2c9f419d9f"},
+      {.msg = "12345678901234567890123456789012345678901234567890123456789012345678901234567890",
+       .hex = "57edf4a22be3c955ac49da2e2107b67a"},
+  };
+  for (const auto& v : k_md5_vectors) {
+    if (!v.msg.empty()) {
+      fx.mem.CopyToGuest(inp_va, v.msg.data(), v.msg.size());
+    }
+    const auto expected = hex_to_bytes(v.hex);
+    auto ctx = fx.MakeCtx({state_va});
+    XeCryptMd5Init(fx.ks, ctx);
+    if (!v.msg.empty()) {
+      const auto mid = static_cast<std::uint32_t>(v.msg.size() / 2U);
+      ctx = fx.MakeCtx({state_va, inp_va, mid});
+      XeCryptMd5Update(fx.ks, ctx);
+      ctx = fx.MakeCtx({state_va, inp_va + mid, static_cast<std::uint32_t>(v.msg.size() - mid)});
+      XeCryptMd5Update(fx.ks, ctx);
+    }
+    ctx = fx.MakeCtx({state_va, out_va, 16U});
+    XeCryptMd5Final(fx.ks, ctx);
+    CHECK(read_guest_bytes(out_va, 16U) == expected);
+
+    fx.mem.ZeroGuest(out_va, 16U);
+    const auto split = static_cast<std::uint32_t>(v.msg.size() / 3U);
+    const auto rem = static_cast<std::uint32_t>(v.msg.size() - (2U * split));
+    ctx =
+        fx.MakeCtx({inp_va, split, inp_va + split, split, inp_va + (2U * split), rem, out_va, 16U});
+    XeCryptMd5(fx.ks, ctx);
+    CHECK(read_guest_bytes(out_va, 16U) == expected);
+  }
+
+  // 2. NIST FIPS 180-4 SHA-256 test vectors (incremental + one-shot + truncated output).
+  constexpr HashVector k_sha256_vectors[] = {
+      {.msg = "", .hex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
+      {.msg = "abc", .hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"},
+      {.msg = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+       .hex = "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"},
+  };
+  for (const auto& v : k_sha256_vectors) {
+    if (!v.msg.empty()) {
+      fx.mem.CopyToGuest(inp_va, v.msg.data(), v.msg.size());
+    }
+    const auto expected = hex_to_bytes(v.hex);
+    auto ctx = fx.MakeCtx({state_va});
+    XeCryptSha256Init(fx.ks, ctx);
+    if (!v.msg.empty()) {
+      ctx = fx.MakeCtx({state_va, inp_va, static_cast<std::uint32_t>(v.msg.size())});
+      XeCryptSha256Update(fx.ks, ctx);
+    }
+    ctx = fx.MakeCtx({state_va, out_va, 32U});
+    XeCryptSha256Final(fx.ks, ctx);
+    CHECK(read_guest_bytes(out_va, 32U) == expected);
+
+    fx.mem.ZeroGuest(out_va, 32U);
+    ctx =
+        fx.MakeCtx({inp_va, static_cast<std::uint32_t>(v.msg.size()), 0U, 0U, 0U, 0U, out_va, 32U});
+    XeCryptSha256(fx.ks, ctx);
+    CHECK(read_guest_bytes(out_va, 32U) == expected);
+  }
+
+  // 3. NIST FIPS 180-4 SHA-384 & SHA-512 test vectors.
+  constexpr std::string_view k_896bit_msg =
+      "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmno"
+      "ijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+  constexpr HashVector k_sha384_vectors[] = {
+      {.msg = "",
+       .hex = "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da"
+              "274edebfe76f65fbd51ad2f14898b95b"},
+      {.msg = "abc",
+       .hex = "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed"
+              "8086072ba1e7cc2358baeca134c825a7"},
+      {.msg = k_896bit_msg,
+       .hex = "09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712"
+              "fcc7c71a557e2db966c3e9fa91746039"},
+  };
+  for (const auto& v : k_sha384_vectors) {
+    if (!v.msg.empty()) {
+      fx.mem.CopyToGuest(inp_va, v.msg.data(), v.msg.size());
+    }
+    const auto expected = hex_to_bytes(v.hex);
+    auto ctx = fx.MakeCtx({state_va});
+    XeCryptSha384Init(fx.ks, ctx);
+    if (!v.msg.empty()) {
+      const auto mid = static_cast<std::uint32_t>(v.msg.size() / 2U);
+      ctx = fx.MakeCtx({state_va, inp_va, mid});
+      XeCryptSha384Update(fx.ks, ctx);
+      ctx = fx.MakeCtx({state_va, inp_va + mid, static_cast<std::uint32_t>(v.msg.size() - mid)});
+      XeCryptSha384Update(fx.ks, ctx);
+    }
+    ctx = fx.MakeCtx({state_va, out_va, 48U});
+    XeCryptSha384Final(fx.ks, ctx);
+    CHECK(read_guest_bytes(out_va, 48U) == expected);
+
+    fx.mem.ZeroGuest(out_va, 48U);
+    ctx =
+        fx.MakeCtx({inp_va, static_cast<std::uint32_t>(v.msg.size()), 0U, 0U, 0U, 0U, out_va, 48U});
+    XeCryptSha384(fx.ks, ctx);
+    CHECK(read_guest_bytes(out_va, 48U) == expected);
+  }
+
+  constexpr HashVector k_sha512_vectors[] = {
+      {.msg = "",
+       .hex = "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce"
+              "47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"},
+      {.msg = "abc",
+       .hex = "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a"
+              "2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"},
+      {.msg = k_896bit_msg,
+       .hex = "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018"
+              "501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909"},
+  };
+  for (const auto& v : k_sha512_vectors) {
+    if (!v.msg.empty()) {
+      fx.mem.CopyToGuest(inp_va, v.msg.data(), v.msg.size());
+    }
+    const auto expected = hex_to_bytes(v.hex);
+    auto ctx = fx.MakeCtx({state_va});
+    XeCryptSha512Init(fx.ks, ctx);
+    if (!v.msg.empty()) {
+      ctx = fx.MakeCtx({state_va, inp_va, static_cast<std::uint32_t>(v.msg.size())});
+      XeCryptSha512Update(fx.ks, ctx);
+    }
+    ctx = fx.MakeCtx({state_va, out_va, 64U});
+    XeCryptSha512Final(fx.ks, ctx);
+    CHECK(read_guest_bytes(out_va, 64U) == expected);
+
+    fx.mem.ZeroGuest(out_va, 64U);
+    ctx =
+        fx.MakeCtx({inp_va, static_cast<std::uint32_t>(v.msg.size()), 0U, 0U, 0U, 0U, out_va, 64U});
+    XeCryptSha512(fx.ks, ctx);
+    CHECK(read_guest_bytes(out_va, 64U) == expected);
+  }
+
+  // 4. RFC 2202 HMAC-MD5 & HMAC-SHA1 (Cases 2 & 6 including 80-byte key > 64B block size) + Verify.
+  {
+    constexpr std::string_view k_jefe = "Jefe";
+    constexpr std::string_view k_msg2 = "what do ya want for nothing?";
+    fx.mem.CopyToGuest(key_va, k_jefe.data(), k_jefe.size());
+    fx.mem.CopyToGuest(inp_va, k_msg2.data(), k_msg2.size());
+
+    const auto expect_hmac_md5_2 = hex_to_bytes("750c783e6ab0b503eaa86e310a5db738");
+    const auto expect_hmac_sha_2 = hex_to_bytes("effcdf6ae5eb2fa2d27416d5f184df9c259a7c79");
+
+    // Streaming HMAC-MD5.
+    auto ctx = fx.MakeCtx({state_va, key_va, static_cast<std::uint32_t>(k_jefe.size())});
+    XeCryptHmacMd5Init(fx.ks, ctx);
+    ctx = fx.MakeCtx({state_va, inp_va, 10U});
+    XeCryptHmacMd5Update(fx.ks, ctx);
+    ctx = fx.MakeCtx({state_va, inp_va + 10U, static_cast<std::uint32_t>(k_msg2.size() - 10U)});
+    XeCryptHmacMd5Update(fx.ks, ctx);
+    ctx = fx.MakeCtx({state_va, out_va, 16U});
+    XeCryptHmacMd5Final(fx.ks, ctx);
+    CHECK(read_guest_bytes(out_va, 16U) == expect_hmac_md5_2);
+
+    // One-shot HMAC-MD5.
+    fx.mem.ZeroGuest(out_va, 16U);
+    ctx = fx.MakeCtx({key_va, static_cast<std::uint32_t>(k_jefe.size()), inp_va,
+                      static_cast<std::uint32_t>(k_msg2.size()), 0U, 0U, 0U, 0U});
+    write_stack_args89(ctx, out_va, 16U);
+    XeCryptHmacMd5(fx.ks, ctx);
+    CHECK(read_guest_bytes(out_va, 16U) == expect_hmac_md5_2);
+
+    // Streaming HMAC-SHA1 + Verify (pass, truncated pass, single-bit tamper reject).
+    ctx = fx.MakeCtx({state_va, key_va, static_cast<std::uint32_t>(k_jefe.size())});
+    XeCryptHmacShaInit(fx.ks, ctx);
+    ctx = fx.MakeCtx({state_va, inp_va, 12U});
+    XeCryptHmacShaUpdate(fx.ks, ctx);
+    ctx = fx.MakeCtx({state_va, inp_va + 12U, static_cast<std::uint32_t>(k_msg2.size() - 12U)});
+    XeCryptHmacShaUpdate(fx.ks, ctx);
+    ctx = fx.MakeCtx({state_va, out_va, 20U});
+    XeCryptHmacShaFinal(fx.ks, ctx);
+    CHECK(read_guest_bytes(out_va, 20U) == expect_hmac_sha_2);
+
+    ctx = fx.MakeCtx({key_va, static_cast<std::uint32_t>(k_jefe.size()), inp_va,
+                      static_cast<std::uint32_t>(k_msg2.size()), 0U, 0U, 0U, 0U});
+    write_stack_args89(ctx, out_va, 20U);
+    XeCryptHmacShaVerify(fx.ks, ctx);
+    CHECK(ctx.r[3] == 1ULL);
+
+    ctx = fx.MakeCtx({key_va, static_cast<std::uint32_t>(k_jefe.size()), inp_va,
+                      static_cast<std::uint32_t>(k_msg2.size()), 0U, 0U, 0U, 0U});
+    write_stack_args89(ctx, out_va, 12U);
+    XeCryptHmacShaVerify(fx.ks, ctx);
+    CHECK(ctx.r[3] == 1ULL);
+
+    // Flip 1 bit and ensure constant-time verify fails.
+    fx.mem.Write<std::uint8_t>(
+        out_va + 19U, static_cast<std::uint8_t>(fx.mem.Read<std::uint8_t>(out_va + 19U) ^ 1U));
+    ctx = fx.MakeCtx({key_va, static_cast<std::uint32_t>(k_jefe.size()), inp_va,
+                      static_cast<std::uint32_t>(k_msg2.size()), 0U, 0U, 0U, 0U});
+    write_stack_args89(ctx, out_va, 20U);
+    XeCryptHmacShaVerify(fx.ks, ctx);
+    CHECK(ctx.r[3] == 0ULL);
+
+    // RFC 2202 Case 6: 80-byte key (0xAA * 80) > 64-byte hash block size.
+    const std::vector<std::uint8_t> key80(80U, 0xAAU);
+    constexpr std::string_view k_msg6 = "Test Using Larger Than Block-Size Key - Hash Key First";
+    fx.mem.CopyToGuest(key_va, key80.data(), key80.size());
+    fx.mem.CopyToGuest(inp_va, k_msg6.data(), k_msg6.size());
+
+    ctx = fx.MakeCtx({state_va, key_va, 80U});
+    XeCryptHmacMd5Init(fx.ks, ctx);
+    ctx = fx.MakeCtx({state_va, inp_va, static_cast<std::uint32_t>(k_msg6.size())});
+    XeCryptHmacMd5Update(fx.ks, ctx);
+    ctx = fx.MakeCtx({state_va, out_va, 16U});
+    XeCryptHmacMd5Final(fx.ks, ctx);
+    CHECK(read_guest_bytes(out_va, 16U) == hex_to_bytes("6b1ab7fe4bd7bf8f0b62e6ce61b9d0cd"));
+
+    ctx = fx.MakeCtx({state_va, key_va, 80U});
+    XeCryptHmacShaInit(fx.ks, ctx);
+    ctx = fx.MakeCtx({state_va, inp_va, static_cast<std::uint32_t>(k_msg6.size())});
+    XeCryptHmacShaUpdate(fx.ks, ctx);
+    ctx = fx.MakeCtx({state_va, out_va, 20U});
+    XeCryptHmacShaFinal(fx.ks, ctx);
+    CHECK(read_guest_bytes(out_va, 20U) ==
+          hex_to_bytes("aa4ae5e15272d00e95705637ce8a3b55ed402112"));
+  }
+
+  // 5. NIST FIPS 46-3 / FIPS 81 DES & SP 800-67 3DES (ECB, CBC, partial block, forward overlap).
+  {
+    // DES ECB: key=133457799BBCDFF1, pt=0123456789ABCDEF -> ct=85E813540F0AB405.
+    const auto des_key = hex_to_bytes("133457799BBCDFF1");
+    const auto des_pt = hex_to_bytes("0123456789ABCDEF");
+    const auto des_ct = hex_to_bytes("85E813540F0AB405");
+    fx.mem.CopyToGuest(key_va, des_key.data(), 8U);
+    fx.mem.CopyToGuest(inp_va, des_pt.data(), 8U);
+    auto ctx = fx.MakeCtx({state_va, key_va});
+    XeCryptDesKey(fx.ks, ctx);
+    ctx = fx.MakeCtx({state_va, inp_va, out_va, 1U});
+    XeCryptDesEcb(fx.ks, ctx);
+    CHECK(read_guest_bytes(out_va, 8U) == des_ct);
+    ctx = fx.MakeCtx({state_va, out_va, out_va, 0U});  // in-place decrypt
+    XeCryptDesEcb(fx.ks, ctx);
+    CHECK(read_guest_bytes(out_va, 8U) == des_pt);
+
+    // DES CBC (NIST FIPS 81): key=0123456789ABCDEF, iv=1234567890ABCDEF, "Now is the time for all
+    // ".
+    const auto fips81_key = hex_to_bytes("0123456789ABCDEF");
+    const auto fips81_iv = hex_to_bytes("1234567890ABCDEF");
+    constexpr std::string_view fips81_msg = "Now is the time for all ";
+    const auto fips81_ct = hex_to_bytes("E5C7CDDE872BF27C43E934008C389C0F683788499A7C05F6");
+    fx.mem.CopyToGuest(key_va, fips81_key.data(), 8U);
+    fx.mem.CopyToGuest(iv_va, fips81_iv.data(), 8U);
+    fx.mem.CopyToGuest(inp_va, fips81_msg.data(), 24U);
+    // Append 5 sentinel bytes and pass cbInp=29 to verify whole-block truncation.
+    const std::array<std::uint8_t, 5> tail_sentinel = {0xA1U, 0xB2U, 0xC3U, 0xD4U, 0xE5U};
+    fx.mem.CopyToGuest(out_va + 24U, tail_sentinel.data(), 5U);
+    ctx = fx.MakeCtx({state_va, key_va});
+    XeCryptDesKey(fx.ks, ctx);
+    ctx = fx.MakeCtx({state_va, inp_va, 29U, out_va, iv_va, 1U});
+    XeCryptDesCbc(fx.ks, ctx);
+    CHECK(read_guest_bytes(out_va, 24U) == fips81_ct);
+    CHECK(read_guest_bytes(out_va + 24U, 5U) ==
+          std::vector<std::uint8_t>(tail_sentinel.begin(), tail_sentinel.end()));
+    // IV updated to last 8 bytes of ciphertext.
+    CHECK(read_guest_bytes(iv_va, 8U) ==
+          std::vector<std::uint8_t>(fips81_ct.end() - 8, fips81_ct.end()));
+
+    // Decrypt back with original IV + forward-overlap test (`out = inp + 8`).
+    fx.mem.CopyToGuest(iv_va, fips81_iv.data(), 8U);
+    ctx = fx.MakeCtx({state_va, out_va, 24U, out_va + 8U, iv_va, 0U});
+    XeCryptDesCbc(fx.ks, ctx);
+    CHECK(read_guest_bytes(out_va + 8U, 24U) ==
+          std::vector<std::uint8_t>(fips81_msg.begin(), fips81_msg.end()));
+
+    // 3DES EDE ECB: NIST SP 800-67 Appendix B.1 vector.
+    const auto des3_key = hex_to_bytes("0123456789ABCDEF23456789ABCDEF01456789ABCDEF0123");
+    const auto des3_pt = hex_to_bytes("5468652071756663");
+    const auto des3_ct = hex_to_bytes("A826FD8CE53B855F");
+    fx.mem.CopyToGuest(key_va, des3_key.data(), 24U);
+    fx.mem.CopyToGuest(inp_va, des3_pt.data(), 8U);
+    ctx = fx.MakeCtx({state_va, key_va});
+    XeCryptDes3Key(fx.ks, ctx);
+    ctx = fx.MakeCtx({state_va, inp_va, out_va, 1U});
+    XeCryptDes3Ecb(fx.ks, ctx);
+    CHECK(read_guest_bytes(out_va, 8U) == des3_ct);
+    ctx = fx.MakeCtx({state_va, out_va, out_va, 0U});
+    XeCryptDes3Ecb(fx.ks, ctx);
+    CHECK(read_guest_bytes(out_va, 8U) == des3_pt);
+
+    // 3DES CBC round-trip with null IV (all-zero IV) and multi-block chaining.
+    std::array<std::uint8_t, 32> des3_cbc_pt{};
+    for (std::size_t i = 0U; i < des3_cbc_pt.size(); ++i) {
+      des3_cbc_pt[i] = static_cast<std::uint8_t>(0x30U + i);
+    }
+    fx.mem.CopyToGuest(inp_va, des3_cbc_pt.data(), des3_cbc_pt.size());
+    ctx = fx.MakeCtx({state_va, inp_va, 32U, out_va, 0U, 1U});
+    XeCryptDes3Cbc(fx.ks, ctx);
+    CHECK(read_guest_bytes(out_va, 32U) !=
+          std::vector<std::uint8_t>(des3_cbc_pt.begin(), des3_cbc_pt.end()));
+    ctx = fx.MakeCtx({state_va, out_va, 32U, out_va, 0U, 0U});
+    XeCryptDes3Cbc(fx.ks, ctx);
+    CHECK(read_guest_bytes(out_va, 32U) ==
+          std::vector<std::uint8_t>(des3_cbc_pt.begin(), des3_cbc_pt.end()));
+  }
+
+  // 6. XeCryptAesCbc edge cases: partial block truncation, <16B no-op, forward overlap, >64KiB.
+  {
+    const auto aes_key = hex_to_bytes("2b7e151628aed2a6abf7158809cf4f3c");
+    const auto aes_iv = hex_to_bytes("000102030405060708090a0b0c0d0e0f");
+    const auto aes_pt =
+        hex_to_bytes("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51");
+    const auto aes_ct_ref =
+        hex_to_bytes("7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2");
+
+    fx.mem.CopyToGuest(key_va, aes_key.data(), 16U);
+    auto ctx = fx.MakeCtx({state_va, key_va});
+    XeCryptAesKey(fx.ks, ctx);
+
+    // Partial non-16-aligned cbInp = 37 -> encrypts first 32 bytes, leaves bytes 32..36 untouched.
+    fx.mem.CopyToGuest(inp_va, aes_pt.data(), 32U);
+    fx.mem.CopyToGuest(iv_va, aes_iv.data(), 16U);
+    const std::array<std::uint8_t, 5> guard = {0x5AU, 0xA5U, 0x11U, 0x22U, 0x33U};
+    fx.mem.CopyToGuest(out_va + 32U, guard.data(), 5U);
+    ctx = fx.MakeCtx({state_va, inp_va, 37U, out_va, iv_va, 1U});
+    XeCryptAesCbc(fx.ks, ctx);
+    CHECK(read_guest_bytes(out_va, 32U) == aes_ct_ref);
+    CHECK(read_guest_bytes(out_va + 32U, 5U) ==
+          std::vector<std::uint8_t>(guard.begin(), guard.end()));
+
+    // Forward partial overlap (`out = inp + 16`) matches disjoint NIST reference bit-for-bit.
+    fx.mem.CopyToGuest(inp_va, aes_pt.data(), 32U);
+    fx.mem.CopyToGuest(iv_va, aes_iv.data(), 16U);
+    ctx = fx.MakeCtx({state_va, inp_va, 32U, inp_va + 16U, iv_va, 1U});
+    XeCryptAesCbc(fx.ks, ctx);
+    CHECK(read_guest_bytes(inp_va + 16U, 32U) == aes_ct_ref);
+
+    // >64 KiB (72 KiB = 73728 B) multi-chunk IV chaining round-trip.
+    constexpr std::uint32_t k_big_size = 73728U;
+    const std::uint32_t big_va =
+        fx.mem.AllocateVirtual(k_big_size, 0x10000U, xello::memory::PageAccess::kReadWrite);
+    REQUIRE(big_va != 0U);
+    std::vector<std::uint8_t> big_pt(k_big_size);
+    for (std::size_t i = 0U; i < big_pt.size(); ++i) {
+      big_pt[i] = static_cast<std::uint8_t>((i * 37U) ^ 0x5AU);
+    }
+    fx.mem.CopyToGuest(big_va, big_pt.data(), k_big_size);
+    fx.mem.CopyToGuest(iv_va, aes_iv.data(), 16U);
+    ctx = fx.MakeCtx({state_va, big_va, k_big_size, big_va, iv_va, 1U});
+    XeCryptAesCbc(fx.ks, ctx);
+    CHECK(read_guest_bytes(big_va, 32U) !=
+          std::vector<std::uint8_t>(big_pt.begin(), big_pt.begin() + 32));
+    fx.mem.CopyToGuest(iv_va, aes_iv.data(), 16U);
+    ctx = fx.MakeCtx({state_va, big_va, k_big_size, big_va, iv_va, 0U});
+    XeCryptAesCbc(fx.ks, ctx);
+    CHECK(read_guest_bytes(big_va, k_big_size) == big_pt);
+    REQUIRE(fx.mem.Deallocate(big_va));
+  }
+
+  CHECK(fx.ks.object_table().ActiveHandleCount() == 0U);
+}
+
+TEST_CASE(
+    "Sprint 11: Multi-thread IoCompletion ports, NtQueryIoCompletion, NtDuplicateObject, "
+    "alertable waits, and handle cleanup",
+    "[kernel][xboxkrnl][iocp][sprint11]") {
+  XboxkrnlFixture fx;
+
+  const std::uint32_t h_out = fx.scratch + 0x000U;
+  const std::uint32_t dup_out = fx.scratch + 0x004U;
+  const std::uint32_t ev_out = fx.scratch + 0x008U;
+  const std::uint32_t info_va = fx.scratch + 0x010U;
+  const std::uint32_t ret_len_va = fx.scratch + 0x018U;
+  const std::uint32_t key_out = fx.scratch + 0x020U;
+  const std::uint32_t apc_out = fx.scratch + 0x024U;
+  const std::uint32_t iosb_va = fx.scratch + 0x028U;
+  const std::uint32_t timeout_va = fx.scratch + 0x038U;
+
+  // 1. Create IOCP + non-IOCP XEvent type-mismatch guard + NtQueryIoCompletion parity.
+  auto ctx = fx.MakeCtx({h_out, 0x1F0003U, 0U, 4U});
+  NtCreateIoCompletion(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto iocp_h = fx.mem.Read<std::uint32_t>(h_out);
+
+  ctx = fx.MakeCtx({ev_out, 0U, 0U, 0U, 0U});
+  NtCreateEvent(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto regular_ev_h = fx.mem.Read<std::uint32_t>(ev_out);
+
+  // Regular XEvent handle must be rejected by IOCP syscalls with STATUS_OBJECT_TYPE_MISMATCH.
+  ctx = fx.MakeCtx({regular_ev_h, 0U, info_va, 4U, ret_len_va});
+  NtQueryIoCompletion(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_object_type_mismatch);
+  ctx = fx.MakeCtx({regular_ev_h, 1U, 2U, x_status_success, 3U});
+  NtSetIoCompletion(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_object_type_mismatch);
+  ctx = fx.MakeCtx({regular_ev_h, key_out, apc_out, iosb_va, 0U});
+  NtRemoveIoCompletion(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_object_type_mismatch);
+
+  // NtQueryIoCompletion error checks & live depth tracking.
+  ctx = fx.MakeCtx({iocp_h, 1U, info_va, 4U, ret_len_va});
+  NtQueryIoCompletion(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_info_class);
+  ctx = fx.MakeCtx({iocp_h, 0U, info_va, 2U, ret_len_va});
+  NtQueryIoCompletion(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_info_length_mismatch);
+
+  ctx = fx.MakeCtx({iocp_h, 0U, info_va, 4U, ret_len_va});
+  NtQueryIoCompletion(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(fx.mem.Read<std::uint32_t>(info_va) == 0U);
+  CHECK(fx.mem.Read<std::uint32_t>(ret_len_va) == 4U);
+
+  // Zero timeout poll on empty port returns STATUS_TIMEOUT immediately.
+  fx.mem.Write<std::uint64_t>(timeout_va, 0ULL);
+  ctx = fx.MakeCtx({iocp_h, key_out, apc_out, iosb_va, timeout_va});
+  NtRemoveIoCompletion(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_timeout);
+
+  // 2. NtDuplicateObject shares the underlying IOCP queue; closing original keeps duplicate alive.
+  ctx = fx.MakeCtx({iocp_h, dup_out, 0U});
+  NtDuplicateObject(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto dup_h = fx.mem.Read<std::uint32_t>(dup_out);
+
+  for (std::uint32_t seq = 1U; seq <= 3U; ++seq) {
+    ctx = fx.MakeCtx({iocp_h, 0x100U + seq, 0x200U + seq, x_status_success, seq * 16U});
+    NtSetIoCompletion(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  }
+  ctx = fx.MakeCtx({dup_h, 0U, info_va, 4U, ret_len_va});
+  NtQueryIoCompletion(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(fx.mem.Read<std::uint32_t>(info_va) == 3U);
+
+  // Close original handle while duplicate remains valid.
+  ctx = fx.MakeCtx({iocp_h});
+  NtClose(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  // Drain all 3 packets in exact FIFO order via duplicate handle.
+  for (std::uint32_t seq = 1U; seq <= 3U; ++seq) {
+    ctx = fx.MakeCtx({dup_h, key_out, apc_out, iosb_va, timeout_va});
+    NtRemoveIoCompletion(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    CHECK(fx.mem.Read<std::uint32_t>(key_out) == 0x100U + seq);
+    CHECK(fx.mem.Read<std::uint32_t>(apc_out) == 0x200U + seq);
+    CHECK(fx.mem.Read<std::uint32_t>(iosb_va + 4U) == seq * 16U);
+  }
+
+  // 3. Multi-thread FIFO producer/consumer stress (4 producers x 100 packets, 4 consumers).
+  constexpr std::uint32_t k_producers = 4U;
+  constexpr std::uint32_t k_per_prod = 100U;
+  constexpr std::uint32_t k_total_pkts = k_producers * k_per_prod;
+  std::atomic<std::uint32_t> consumed_total{0U};
+  std::mutex seen_mutex;
+  std::array<std::vector<std::uint32_t>, k_producers> per_prod_seqs{};
+  std::vector<std::thread> consumers;
+  consumers.reserve(4U);
+  for (std::uint32_t c = 0U; c < 4U; ++c) {
+    consumers.emplace_back([&, c]() {
+      const std::uint32_t slot = fx.scratch + 0x1000U + (c * 0x40U);
+      const std::uint32_t k_va = slot + 0x00U;
+      const std::uint32_t a_va = slot + 0x04U;
+      const std::uint32_t i_va = slot + 0x08U;
+      const std::uint32_t t_va = slot + 0x10U;
+      fx.mem.Write<std::uint64_t>(t_va, static_cast<std::uint64_t>(-20'000'000LL));  // 2s rel
+      while (consumed_total.load(std::memory_order_acquire) < k_total_pkts) {
+        auto rctx = fx.MakeCtx({dup_h, k_va, a_va, i_va, t_va});
+        NtRemoveIoCompletion(fx.ks, rctx);
+        const auto st = static_cast<std::uint32_t>(rctx.r[3]);
+        if (st != x_status_success) {
+          break;
+        }
+        const auto prod = fx.mem.Read<std::uint32_t>(k_va);
+        const auto seq = fx.mem.Read<std::uint32_t>(a_va);
+        if (prod < k_producers) {
+          std::scoped_lock lk(seen_mutex);
+          per_prod_seqs[prod].push_back(seq);
+        }
+        if (consumed_total.fetch_add(1U, std::memory_order_acq_rel) + 1U >= k_total_pkts) {
+          // Post sentinel wakeups so sibling consumers don't wait for the 2s timeout.
+          break;
+        }
+      }
+    });
+  }
+  std::vector<std::thread> producers;
+  producers.reserve(k_producers);
+  for (std::uint32_t p = 0U; p < k_producers; ++p) {
+    producers.emplace_back([&, p]() {
+      for (std::uint32_t s = 0U; s < k_per_prod; ++s) {
+        auto sctx = fx.MakeCtx({dup_h, p, s, x_status_success, s});
+        NtSetIoCompletion(fx.ks, sctx);
+      }
+    });
+  }
+  for (auto& pt : producers) {
+    pt.join();
+  }
+  // Wait for all 400 real packets to drain, then close dup_h to wake any remaining consumers
+  // cleanly.
+  while (consumed_total.load(std::memory_order_acquire) < k_total_pkts) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  ctx = fx.MakeCtx({dup_h});
+  NtClose(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  for (auto& ct : consumers) {
+    ct.join();
+  }
+  CHECK(consumed_total.load() == k_total_pkts);
+  for (std::uint32_t p = 0U; p < k_producers; ++p) {
+    REQUIRE(per_prod_seqs[p].size() == k_per_prod);
+    std::ranges::sort(per_prod_seqs[p]);
+    for (std::uint32_t s = 0U; s < k_per_prod; ++s) {
+      CHECK(per_prod_seqs[p][s] == s);
+    }
+  }
+
+  // 4. Alertable wait semantics: UserMode APC wakes thread blocked in NtRemoveIoCompletion.
+  ctx = fx.MakeCtx({h_out, 0x1F0003U, 0U, 1U});
+  NtCreateIoCompletion(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto alert_iocp_h = fx.mem.Read<std::uint32_t>(h_out);
+  std::atomic<bool> waiter_started{false};
+  std::atomic<std::uint32_t> alert_wait_status{0U};
+  std::atomic<int> apc_ran{0};
+  auto waiter_thr = MakeObject<XHostThread>(&fx.ks, "s11-iocp-alert", [&](XHostThread& /*self*/) {
+    const std::uint32_t slot = fx.scratch + 0x2000U;
+    fx.mem.Write<std::uint64_t>(slot + 0x10U, static_cast<std::uint64_t>(-20'000'000LL));
+    waiter_started.store(true, std::memory_order_release);
+    auto rctx = fx.MakeCtx({alert_iocp_h, slot, slot + 4U, slot + 8U, slot + 0x10U});
+    NtRemoveIoCompletion(fx.ks, rctx);
+    alert_wait_status.store(static_cast<std::uint32_t>(rctx.r[3]), std::memory_order_release);
+    return 0U;
+  });
+  REQUIRE(waiter_thr->Create(/*register_in_kernel=*/true));
+  while (!waiter_started.load(std::memory_order_acquire)) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  waiter_thr->EnqueueHostApc([&]() { apc_ran.fetch_add(1, std::memory_order_acq_rel); },
+                             /*apc_mode=*/1U);
+  waiter_thr->Join();
+  waiter_thr->MarkDetached();
+  CHECK(alert_wait_status.load() == x_status_user_apc);
+  CHECK(apc_ran.load() == 1);
+
+  ctx = fx.MakeCtx({alert_iocp_h});
+  NtClose(fx.ks, ctx);
+  ctx = fx.MakeCtx({regular_ev_h});
+  NtClose(fx.ks, ctx);
+  CHECK(fx.ks.object_table().ActiveHandleCount() == 0U);
+}
+
+TEST_CASE(
+    "Sprint 11: EncryptedMemory hardening, ExRegisterTitleTerminateNotification priority "
+    "lifecycle, and VdQueryVideoMode/Flags PAL-50/PAL-60/4:3/16:9",
+    "[kernel][xboxkrnl][sprint11]") {
+  XboxkrnlFixture fx;
+
+  // 1. EncryptedMemory hardening: alignment, zero-init, overflow reject, direct/indirect free,
+  //    double-free rejection.
+  const std::uint32_t enc_out = fx.scratch + 0x000U;
+  auto ctx = fx.MakeCtx({0U, 0xFFFFF000U, enc_out});  // overflow size
+  NtAllocateEncryptedMemory(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_parameter);
+
+  ctx = fx.MakeCtx({0U, 0x1000U, 0x00001000U});  // unmapped output pointer
+  NtAllocateEncryptedMemory(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_parameter);
+
+  ctx = fx.MakeCtx({1U, 0x3000U, enc_out});  // rounds up to 64 KiB
+  NtAllocateEncryptedMemory(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto enc_va = fx.mem.Read<std::uint32_t>(enc_out);
+  REQUIRE(enc_va != 0U);
+  CHECK((enc_va & 0xFFFFU) == 0U);
+  CHECK(fx.mem.Read<std::uint32_t>(enc_va) == 0U);
+  CHECK(fx.mem.Read<std::uint32_t>(enc_va + 0xFFF0U) == 0U);
+  fx.mem.Write<std::uint32_t>(enc_va, 0xDEADBEEFU);
+
+  // Direct base_addr free + double-free rejection.
+  ctx = fx.MakeCtx({1U, enc_va});
+  NtFreeEncryptedMemory(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  ctx = fx.MakeCtx({1U, enc_va});
+  NtFreeEncryptedMemory(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_parameter);
+
+  // Invalid unmapped address to NtFreeEncryptedMemory must return STATUS_INVALID_PARAMETER safely.
+  ctx = fx.MakeCtx({0U, 0x00002000U});
+  NtFreeEncryptedMemory(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_parameter);
+
+  // 2. VdQueryVideoMode & VdQueryVideoFlags across 16:9 720p, 1080p, 4:3 SD, PAL-50, PAL-60.
+  const std::uint32_t vm_va = fx.scratch + 0x100U;
+  GuestVideoMode vm{};
+
+  // Default 16:9 720p NTSC.
+  ctx = fx.MakeCtx({vm_va});
+  VdQueryVideoMode(fx.ks, ctx);
+  fx.mem.CopyFromGuest(&vm, vm_va, sizeof(vm));
+  CHECK(vm.display_width.Value() == 1280U);
+  CHECK(vm.display_height.Value() == 720U);
+  CHECK(vm.is_interlaced.Value() == 0U);
+  CHECK(vm.is_widescreen.Value() == 1U);
+  CHECK(vm.is_hi_def.Value() == 1U);
+  CHECK(vm.refresh_rate.Value() == 60.0F);
+  CHECK(vm.video_standard.Value() == 1U);
+  CHECK(vm.unknown_0x8a.Value() == 0x4AU);
+  CHECK(vm.unknown_0x01.Value() == 1U);
+  ctx = fx.MakeCtx({});
+  VdQueryVideoFlags(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == 0x3U);
+
+  // 16:9 1080p -> flags 0x7 (bit 0 widescreen | bit 1 HD | bit 2 1080p).
+  ctx = fx.MakeCtx({1920U, 1080U, std::bit_cast<std::uint32_t>(60.0F)});
+  VdSetDisplayModeOverride(fx.ks, ctx);
+  ctx = fx.MakeCtx({});
+  VdQueryVideoFlags(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == 0x7U);
+
+  // 4:3 SD (640x480 @ 60 Hz) -> flags 0x0.
+  ctx = fx.MakeCtx({640U, 480U, std::bit_cast<std::uint32_t>(60.0F)});
+  VdSetDisplayModeOverride(fx.ks, ctx);
+  ctx = fx.MakeCtx({vm_va});
+  VdQueryVideoMode(fx.ks, ctx);
+  fx.mem.CopyFromGuest(&vm, vm_va, sizeof(vm));
+  CHECK(vm.display_width.Value() == 640U);
+  CHECK(vm.display_height.Value() == 480U);
+  CHECK(vm.is_widescreen.Value() == 0U);
+  CHECK(vm.is_hi_def.Value() == 0U);
+  CHECK(vm.is_interlaced.Value() == 0U);
+  CHECK(vm.refresh_rate.Value() == 60.0F);
+  ctx = fx.MakeCtx({});
+  VdQueryVideoFlags(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == 0x0U);
+
+  // PAL-50 (720x576 @ 50.0 Hz) -> video_standard=3, is_interlaced=1, refresh=50.0F.
+  ctx = fx.MakeCtx({720U, 576U, std::bit_cast<std::uint32_t>(50.0F)});
+  VdSetDisplayModeOverride(fx.ks, ctx);
+  ctx = fx.MakeCtx({vm_va});
+  VdQueryVideoMode(fx.ks, ctx);
+  fx.mem.CopyFromGuest(&vm, vm_va, sizeof(vm));
+  CHECK(vm.display_width.Value() == 720U);
+  CHECK(vm.display_height.Value() == 576U);
+  CHECK(vm.is_interlaced.Value() == 1U);
+  CHECK(vm.is_widescreen.Value() == 0U);
+  CHECK(vm.is_hi_def.Value() == 0U);
+  CHECK(vm.refresh_rate.Value() == 50.0F);
+  CHECK(vm.video_standard.Value() == 3U);
+
+  // PAL-60 (720x576 @ 60.0 Hz) -> video_standard=3, is_interlaced=0, refresh=60.0F.
+  ctx = fx.MakeCtx({720U, 576U, std::bit_cast<std::uint32_t>(60.0F)});
+  VdSetDisplayModeOverride(fx.ks, ctx);
+  ctx = fx.MakeCtx({vm_va});
+  VdQueryVideoMode(fx.ks, ctx);
+  fx.mem.CopyFromGuest(&vm, vm_va, sizeof(vm));
+  CHECK(vm.refresh_rate.Value() == 60.0F);
+  CHECK(vm.video_standard.Value() == 3U);
+  CHECK(vm.is_interlaced.Value() == 0U);
+
+  // 3. ExRegisterTitleTerminateNotification: dedup, unregister, descending priority invocation,
+  //    idempotency on repeated termination, and clean teardown.
+  static std::vector<std::uint32_t> s_invoked_regs;
+  s_invoked_regs.clear();
+  const std::uint32_t cb_thunk = fx.ks.hle_dispatcher().RegisterHandler(
+      "test_term_cb.xex", 0x0001U, "TestTitleTerminateCallback",
+      [](KernelState& /*ks*/, xello::cpu::ppc::PPCContext& cb_ctx) {
+        s_invoked_regs.push_back(static_cast<std::uint32_t>(cb_ctx.r[3]));
+      });
+  REQUIRE(cb_thunk != 0U);
+
+  const std::uint32_t reg_a = fx.scratch + 0x200U;
+  const std::uint32_t reg_b = fx.scratch + 0x220U;
+  const std::uint32_t reg_c = fx.scratch + 0x240U;
+  auto write_reg = [&](std::uint32_t addr, std::uint32_t routine, std::uint32_t prio) {
+    GuestExTitleTerminateRegistration r{};
+    r.notification_routine = routine;
+    r.priority = prio;
+    fx.mem.CopyToGuest(addr, &r, sizeof(r));
+  };
+  write_reg(reg_a, cb_thunk, 10U);
+  write_reg(reg_b, cb_thunk, 50U);
+  write_reg(reg_c, cb_thunk, 25U);
+
+  ctx = fx.MakeCtx({reg_a, 1U});
+  ExRegisterTitleTerminateNotification(fx.ks, ctx);
+  ctx = fx.MakeCtx({reg_b, 1U});
+  ExRegisterTitleTerminateNotification(fx.ks, ctx);
+  ctx = fx.MakeCtx({reg_c, 1U});
+  ExRegisterTitleTerminateNotification(fx.ks, ctx);
+
+  // Deduplicate reg_a with updated higher priority (100) and unregister reg_c.
+  write_reg(reg_a, cb_thunk, 100U);
+  ctx = fx.MakeCtx({reg_a, 1U});
+  ExRegisterTitleTerminateNotification(fx.ks, ctx);
+  ctx = fx.MakeCtx({reg_c, 0U});
+  ExRegisterTitleTerminateNotification(fx.ks, ctx);
+
+  ctx = fx.MakeCtx({0x42U});
+  ExTerminateTitleProcess(fx.ks, ctx);
+  CHECK(fx.ks.IsTitleTerminationRequested());
+  CHECK(fx.ks.title_exit_code() == 0x42U);
+  REQUIRE(s_invoked_regs.size() == 2U);
+  CHECK(s_invoked_regs[0] == reg_a);  // prio 100 first
+  CHECK(s_invoked_regs[1] == reg_b);  // prio 50 second (reg_c unregistered)
+
+  // Guest list links cleared & repeated termination is idempotent.
+  CHECK(fx.mem.Read<std::uint32_t>(reg_a + 8U) == 0U);
+  CHECK(fx.mem.Read<std::uint32_t>(reg_b + 8U) == 0U);
+  ctx = fx.MakeCtx({0x99U});
+  HalReturnToFirmware(fx.ks, ctx);
+  CHECK(s_invoked_regs.size() == 2U);
+  s_invoked_regs.clear();
+
+  CHECK(fx.ks.object_table().ActiveHandleCount() == 0U);
+}
+
+TEST_CASE(
+    "Sprint 11: CRT printf/wprintf count & formatting parity (_scprintf/_vscprintf/"
+    "_scwprintf/_vscwprintf/_vsnwprintf/swprintf)",
+    "[kernel][xboxkrnl][sprint11]") {
+  XboxkrnlFixture fx;
+
+  const std::uint32_t fmt_a = fx.scratch + 0x000U;
+  const std::uint32_t fmt_w = fx.scratch + 0x100U;
+  const std::uint32_t arg_w = fx.scratch + 0x200U;
+  const std::uint32_t va_va = fx.scratch + 0x300U;
+  const std::uint32_t dst_w = fx.scratch + 0x400U;
+
+  const auto write_utf16 = [&](std::uint32_t addr, std::u16string_view text) {
+    for (std::size_t i = 0U; i < text.size(); ++i) {
+      fx.mem.Write<std::uint16_t>(addr + static_cast<std::uint32_t>(i * 2U),
+                                  static_cast<std::uint16_t>(text[i]));
+    }
+    fx.mem.Write<std::uint16_t>(addr + static_cast<std::uint32_t>(text.size() * 2U), 0U);
+  };
+  const auto read_utf16 = [&](std::uint32_t addr, std::size_t max_len) -> std::u16string {
+    std::u16string out;
+    for (std::size_t i = 0U; i < max_len; ++i) {
+      const auto ch = fx.mem.Read<std::uint16_t>(addr + static_cast<std::uint32_t>(i * 2U));
+      if (ch == 0U) {
+        break;
+      }
+      out.push_back(static_cast<char16_t>(ch));
+    }
+    return out;
+  };
+
+  // Narrow _scprintf & _vscprintf.
+  (void)WriteGuestString(fx.mem, fmt_a, "Score=%04d Hex=%X", 64U);
+  auto ctx = fx.MakeCtx({fmt_a, 42U, 0xABU});
+  RtlScprintf(fx.ks, ctx);
+  CHECK(static_cast<std::int32_t>(ctx.r[3]) == 17);  // "Score=0042 Hex=AB"
+
+  fx.mem.Write<std::uint64_t>(va_va + 0U, 42ULL);
+  fx.mem.Write<std::uint64_t>(va_va + 8U, 0xABULL);
+  ctx = fx.MakeCtx({fmt_a, va_va});
+  RtlVscprintf(fx.ks, ctx);
+  CHECK(static_cast<std::int32_t>(ctx.r[3]) == 17);
+
+  // Wide _scwprintf, _vscwprintf (Viva Pinata ordinal 0x014F!), swprintf, _vsnwprintf.
+  write_utf16(fmt_w, u"Pi\u00F1ata #%d: %s");
+  write_utf16(arg_w, u"Garden");
+  const std::u16string expected_w = u"Pi\u00F1ata #7: Garden";
+
+  ctx = fx.MakeCtx({fmt_w, 7U, arg_w});
+  RtlScwprintf(fx.ks, ctx);
+  CHECK(static_cast<std::int32_t>(ctx.r[3]) == static_cast<std::int32_t>(expected_w.size()));
+
+  fx.mem.Write<std::uint64_t>(va_va + 0U, 7ULL);
+  fx.mem.Write<std::uint64_t>(va_va + 8U, static_cast<std::uint64_t>(arg_w));
+  ctx = fx.MakeCtx({fmt_w, va_va});
+  RtlVscwprintf(fx.ks, ctx);
+  CHECK(static_cast<std::int32_t>(ctx.r[3]) == static_cast<std::int32_t>(expected_w.size()));
+
+  // swprintf (unbounded 2 fixed args + varargs).
+  fx.mem.ZeroGuest(dst_w, 128U);
+  ctx = fx.MakeCtx({dst_w, fmt_w, 7U, arg_w});
+  RtlSwprintf(fx.ks, ctx);
+  CHECK(static_cast<std::int32_t>(ctx.r[3]) == static_cast<std::int32_t>(expected_w.size()));
+  CHECK(read_utf16(dst_w, 64U) == expected_w);
+
+  // _vsnwprintf: exact fit succeeds; insufficient buffer returns -1 and NUL-terminates.
+  fx.mem.ZeroGuest(dst_w, 128U);
+  ctx = fx.MakeCtx({dst_w, static_cast<std::uint32_t>(expected_w.size() + 1U), fmt_w, va_va});
+  RtlVsnwprintf(fx.ks, ctx);
+  CHECK(static_cast<std::int32_t>(ctx.r[3]) == static_cast<std::int32_t>(expected_w.size()));
+  CHECK(read_utf16(dst_w, 64U) == expected_w);
+
+  fx.mem.ZeroGuest(dst_w, 128U);
+  ctx = fx.MakeCtx({dst_w, 7U, fmt_w, va_va});
+  RtlVsnwprintf(fx.ks, ctx);
+  CHECK(static_cast<std::int32_t>(ctx.r[3]) == -1);
+  CHECK(read_utf16(dst_w, 64U) == u"Pi\u00F1ata");
+
+  CHECK(fx.ks.object_table().ActiveHandleCount() == 0U);
+}
+
+TEST_CASE(
+    "Sprint 11: UserMode KeEnterUserMode/KeContextFromKframes FPR+VR preservation across "
+    "UM-SC & nested re-entry",
+    "[kernel][xboxkrnl][sprint11]") {
+  XboxkrnlFixture fx(/*init_backend=*/true);
+
+  const ExportEntry* exp_leave_um = fx.ks.export_resolver().FindExport("xboxkrnl.exe", 0x007EU);
+  REQUIRE(exp_leave_um != nullptr);
+  REQUIRE(exp_leave_um->guest_address != 0U);
+
+  const std::uint32_t pt_va =
+      fx.mem.AllocatePhysical(0x2000U, 0x2000U, xello::memory::PageAccess::kReadWrite);
+  const std::uint32_t um_code_phys_va =
+      fx.mem.AllocatePhysical(0x10000U, 0x10000U, xello::memory::PageAccess::kReadWrite);
+  const std::uint32_t um_data_phys_va =
+      fx.mem.AllocatePhysical(0x10000U, 0x10000U, xello::memory::PageAccess::kReadWrite);
+  REQUIRE(pt_va != 0U);
+  REQUIRE(um_code_phys_va != 0U);
+  REQUIRE(um_data_phys_va != 0U);
+
+  const std::uint32_t pt_phys = xello::memory::Memory::PhysicalMirrorToPhysical(pt_va);
+  const std::uint32_t code_phys = xello::memory::Memory::PhysicalMirrorToPhysical(um_code_phys_va);
+  const std::uint32_t data_phys = xello::memory::Memory::PhysicalMirrorToPhysical(um_data_phys_va);
+  fx.mem.ZeroGuest(pt_va, 0x2000U);
+  fx.mem.ZeroGuest(um_code_phys_va, 0x10000U);
+  fx.mem.ZeroGuest(um_data_phys_va, 0x10000U);
+
+  const std::uint32_t page_dir_va = fx.scratch + 0x1000U;
+  fx.mem.ZeroGuest(page_dir_va, 0x1000U);
+  fx.mem.Write<std::uint16_t>(page_dir_va + 0x800U + (4U * 2U),
+                              static_cast<std::uint16_t>(pt_phys >> 13U));
+  fx.mem.Write<std::uint32_t>(pt_va + 0U, (code_phys & 0x1FFF0000U) | 0x3U);
+  fx.mem.Write<std::uint32_t>(pt_va + 4U, (data_phys & 0x1FFF0000U) | 0x6U);
+
+  // UserMode program at 0x20000000:
+  //   0x20000000: lis r0, 0xDB; sc;              // trap #1 (outer, preserves f14/f1/v14)
+  //   0x20000008: lis r8, 0x2001; stfd f14, 0(r8); stfd f1, 8(r8);
+  //               li r9, 0x10; stvx v14, r9, r8; // store preserved f14, f1, v14 to data page
+  //               lis r0, -1; sc;                // exit trap
+  // Nested UserMode helper at 0x20000100:
+  //   0x20000100: lis r8, 0x2001; lfd f14, 0x80(r8); lfd f1, 0x88(r8); // clobber f14, f1
+  //               lis r0, -1; sc;                // exit nested run
+  constexpr std::uint32_t ppc_stfd_f14_0_r8 = (54U << 26U) | (14U << 21U) | (8U << 16U) | 0U;
+  constexpr std::uint32_t ppc_stfd_f1_8_r8 = (54U << 26U) | (1U << 21U) | (8U << 16U) | 8U;
+  constexpr std::uint32_t ppc_lfd_f14_80_r8 = (50U << 26U) | (14U << 21U) | (8U << 16U) | 0x80U;
+  constexpr std::uint32_t ppc_lfd_f1_88_r8 = (50U << 26U) | (1U << 21U) | (8U << 16U) | 0x88U;
+  // stvx v14, r9, r8 -> primary=31, vS=14, rA=9, rB=8, XO=231 (0xE7)
+  constexpr std::uint32_t ppc_stvx_v14_r9_r8 =
+      (31U << 26U) | (14U << 21U) | (9U << 16U) | (8U << 11U) | (231U << 1U);
+
+  const std::array<std::uint32_t, 10> um_outer = {
+      PpcAddis(0U, 0U, 0x00DB),
+      ppc_sc,
+      PpcAddis(8U, 0U, 0x2001),
+      ppc_stfd_f14_0_r8,
+      ppc_stfd_f1_8_r8,
+      PpcAddi(9U, 0U, 0x10),
+      ppc_stvx_v14_r9_r8,
+      0x3C00FFFFU,
+      ppc_sc,
+      ppc_blr,
+  };
+  WriteGuestWords(fx.mem, um_code_phys_va + 0x000U, um_outer);
+
+  const std::array<std::uint32_t, 6> um_nested = {
+      PpcAddis(8U, 0U, 0x2001), ppc_lfd_f14_80_r8, ppc_lfd_f1_88_r8, 0x3C00FFFFU, ppc_sc, ppc_blr,
+  };
+  WriteGuestWords(fx.mem, um_code_phys_va + 0x100U, um_nested);
+
+  // Poison floats for nested run to load into f14 / f1.
+  fx.mem.Write<std::uint64_t>(um_data_phys_va + 0x80U, std::bit_cast<std::uint64_t>(-999.5));
+  fx.mem.Write<std::uint64_t>(um_data_phys_va + 0x88U, std::bit_cast<std::uint64_t>(12345.25));
+
+  // TrapHandler saves the KTRAP_FRAME pointer into `trap_ptr_slot` and calls KeLeaveUserMode(1) on
+  // id=0xDB, or KeLeaveUserMode(0) on id=0xFFFF.
+  const std::uint32_t trap_copy_va = fx.scratch + 0x2000U;
+  const std::uint32_t trap_ptr_slot = fx.scratch + 0x2200U;
+  const std::uint32_t trap_va =
+      fx.mem.AllocateVirtual(0x1000U, 0x1000U, xello::memory::PageAccess::kExecuteReadWrite);
+  REQUIRE(trap_va != 0U);
+  constexpr std::uint32_t ppc_mflr_r0 = 0x7C0802A6U;
+  constexpr std::uint32_t ppc_mtctr_r12 = 0x7D8903A6U;
+  constexpr std::uint32_t ppc_bctrl = 0x4E800421U;
+  constexpr std::uint32_t ppc_stwu_r1_m64 = 0x9421FFC0U;
+  constexpr std::uint32_t ppc_cmpw_r5_r6 = 0x7C053000U;
+  const auto ppc_bne = [](std::int16_t disp) noexcept {
+    return (16U << 26U) | (4U << 21U) | (2U << 16U) | (static_cast<std::uint16_t>(disp) & 0xFFFCU);
+  };
+  const std::uint32_t fn_leave = exp_leave_um->guest_address;
+  const std::array<std::uint32_t, 18> trap_handler = {
+      ppc_mflr_r0,
+      PpcStw(0U, 1U, 8),
+      ppc_stwu_r1_m64,
+      PpcAddis(7U, 0U, static_cast<std::int16_t>(trap_ptr_slot >> 16U)),
+      PpcOri(7U, 7U, static_cast<std::uint16_t>(trap_ptr_slot & 0xFFFFU)),
+      PpcStw(4U, 7U, 0),         // *trap_ptr_slot = trap_frame_va
+      PpcLwz(5U, 4U, 0x54),      // low32 of KTRAP_FRAME.r[0]
+      PpcAddis(6U, 0U, 0x00DB),  // 0x00DB0000
+      ppc_cmpw_r5_r6,
+      PpcAddi(3U, 0U, 1),  // exit_status = 1 for id=0xDB
+      ppc_bne(8),          // if != 0xDB, skip next? Wait: if !=, set r3=0!
+      0x48000008U,         // b +8 (skip r3=0)
+      PpcAddi(3U, 0U, 0),  // exit_status = 0
+      PpcAddis(12U, 0U, static_cast<std::int16_t>(fn_leave >> 16U)),
+      PpcOri(12U, 12U, static_cast<std::uint16_t>(fn_leave & 0xFFFFU)),
+      ppc_mtctr_r12,
+      ppc_bctrl,
+      ppc_blr,
+  };
+  WriteGuestWords(fx.mem, trap_va, trap_handler);
+
+  // Prepare full 0xA40 CONTEXT with ContextFlags == 0 (matching XNA RuntimeHost!).
+  const std::uint32_t ctx_va = fx.scratch + 0x3000U;
+  const std::uint32_t nested_ctx_va = fx.scratch + 0x4000U;
+  fx.mem.ZeroGuest(ctx_va, 0xA40U);
+  fx.mem.Write<std::uint32_t>(ctx_va + 0x008U, 0x20000000U);                // Iar
+  fx.mem.Write<std::uint64_t>(ctx_va + 0x018U + (1U * 8U), 0x2001F000ULL);  // r1 (SP)
+  fx.mem.Write<std::uint64_t>(ctx_va + 0x128U + (14U * 8U),
+                              std::bit_cast<std::uint64_t>(1.0));  // f14 = 1.0
+  fx.mem.Write<std::uint64_t>(ctx_va + 0x128U + (1U * 8U),
+                              std::bit_cast<std::uint64_t>(0.75));  // f1 = 0.75
+  fx.mem.Write<std::uint32_t>(ctx_va + 0x240U + (14U * 16U) + 0U, 0x11223344U);
+  fx.mem.Write<std::uint32_t>(ctx_va + 0x240U + (14U * 16U) + 4U, 0x55667788U);
+  fx.mem.Write<std::uint32_t>(ctx_va + 0x240U + (14U * 16U) + 8U, 0x99AABBCCU);
+  fx.mem.Write<std::uint32_t>(ctx_va + 0x240U + (14U * 16U) + 12U, 0xDDEEFF00U);
+
+  fx.mem.ZeroGuest(nested_ctx_va, 0xA40U);
+  fx.mem.Write<std::uint32_t>(nested_ctx_va + 0x008U, 0x20000100U);                // Iar
+  fx.mem.Write<std::uint64_t>(nested_ctx_va + 0x018U + (1U * 8U), 0x2001E000ULL);  // distinct SP
+
+  double kernel_f14_after_leave = 0.0;
+  double live_f1_after_leave = 0.0;
+  std::uint32_t st1 = 0xFFFFFFFFU;
+  std::uint32_t st_nested = 0xFFFFFFFFU;
+  std::uint32_t st2 = 0xFFFFFFFFU;
+
+  auto thr = MakeObject<XHostThread>(&fx.ks, "s11-um-fpu-vr", [&](XHostThread& /*self*/) {
+    auto ctx = fx.MakeCtx({0U, page_dir_va});
+    KeCreateUserMode(fx.ks, ctx);
+    ctx = fx.MakeCtx({});
+    KeFlushUserModeCurrentTb(fx.ks, ctx);
+
+    // 1. Enter outer UserMode with ContextFlags == 0 and distinct kernel callee-saved f14.
+    ctx = fx.MakeCtx({ctx_va, trap_va, 0U, 0U});
+    ctx.f[14] = 42.25;
+    KeEnterUserMode(fx.ks, ctx);
+    st1 = static_cast<std::uint32_t>(ctx.r[3]);
+    kernel_f14_after_leave = ctx.f[14];
+    live_f1_after_leave = ctx.f[1];
+
+    // Copy outer KTRAP_FRAME onto local buffer (just like XNA RuntimeHost does!).
+    const auto tf_va = fx.mem.Read<std::uint32_t>(trap_ptr_slot);
+    std::array<std::uint8_t, 0x1C0U> tf_bytes{};
+    fx.mem.CopyFromGuest(tf_bytes.data(), tf_va, tf_bytes.size());
+    fx.mem.CopyToGuest(trap_copy_va, tf_bytes.data(), tf_bytes.size());
+
+    // 2. Execute nested UserMode call that clobbers f14 & f1 with poison values!
+    ctx = fx.MakeCtx({nested_ctx_va, trap_va, 0U, 0U});
+    KeEnterUserMode(fx.ks, ctx);
+    st_nested = static_cast<std::uint32_t>(ctx.r[3]);
+
+    // 3. Reconstruct outer CONTEXT via KeContextFromKframes(trap_copy_va, ctx_va) with
+    //    ContextFlags == 0 (after zeroing ctx_va first so nothing comes from stale memory!).
+    fx.mem.ZeroGuest(ctx_va, 0xA40U);
+    ctx = fx.MakeCtx({trap_copy_va, ctx_va});
+    KeContextFromKframes(fx.ks, ctx);
+
+    // 4. Resume outer UserMode with ContextFlags == 0: it stores f14, f1, v14 to data page.
+    ctx = fx.MakeCtx({ctx_va, trap_va, 0U, 0U});
+    KeEnterUserMode(fx.ks, ctx);
+    st2 = static_cast<std::uint32_t>(ctx.r[3]);
+
+    ctx = fx.MakeCtx({0U});
+    KeDeleteUserMode(fx.ks, ctx);
+    return 0U;
+  });
+  REQUIRE(thr->Create(/*register_in_kernel=*/true));
+  thr->Join();
+  thr->MarkDetached();
+
+  CHECK(st1 == 1U);
+  CHECK(st_nested == 0U);
+  CHECK(st2 == 0U);
+  CHECK(kernel_f14_after_leave == 42.25);
+  CHECK(live_f1_after_leave == 0.75);
+
+  // Verify resumed UserMode observed exact preserved f14 == 1.0, f1 == 0.75, and v14!
+  CHECK(std::bit_cast<double>(fx.mem.Read<std::uint64_t>(um_data_phys_va + 0x00U)) == 1.0);
+  CHECK(std::bit_cast<double>(fx.mem.Read<std::uint64_t>(um_data_phys_va + 0x08U)) == 0.75);
+  CHECK(fx.mem.Read<std::uint32_t>(um_data_phys_va + 0x10U) == 0x11223344U);
+  CHECK(fx.mem.Read<std::uint32_t>(um_data_phys_va + 0x14U) == 0x55667788U);
+  CHECK(fx.mem.Read<std::uint32_t>(um_data_phys_va + 0x18U) == 0x99AABBCCU);
+  CHECK(fx.mem.Read<std::uint32_t>(um_data_phys_va + 0x1CU) == 0xDDEEFF00U);
+
+  REQUIRE(fx.mem.Deallocate(trap_va));
+  REQUIRE(fx.mem.Deallocate(pt_va));
+  REQUIRE(fx.mem.Deallocate(um_code_phys_va));
+  REQUIRE(fx.mem.Deallocate(um_data_phys_va));
+  CHECK(fx.ks.object_table().ActiveHandleCount() == 0U);
+}
+
+TEST_CASE(
+    "Sprint11: XMACreateContext contiguous 320-slot physical table, 0x7FEA1800, and 4-arg "
+    "MmMapIoSpace",
+    "[kernel][xboxkrnl][audio][sprint11]") {
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize(xello::memory::MemoryConfig{.protect_zero = true}));
+
+  xello::apu::AuhalAudioConfig apu_cfg{};
+  apu_cfg.headless_mode = true;
+  apu_cfg.enable_pump_thread = false;
+  apu_cfg.enable_xma_worker = false;
+  apu_cfg.respect_cvars = false;
+  xello::apu::AuhalAudioSystem apu(apu_cfg);
+  REQUIRE(apu.Initialize(&mem));
+
+  xello::kernel::KernelState ks;
+  xello::kernel::KernelConfig kcfg{};
+  kcfg.memory = &mem;
+  kcfg.audio_system = &apu;
+  REQUIRE(ks.Initialize(kcfg));
+  xello::kernel::xboxkrnl::RegisterXboxkrnlExports(ks);
+
+  const std::uint32_t scratch =
+      mem.AllocateVirtual(0x10000U, 4096U, xello::memory::PageAccess::kReadWrite);
+  REQUIRE(scratch != 0U);
+
+  auto make_ctx = [](std::initializer_list<std::uint64_t> args) {
+    xello::cpu::ppc::PPCContext c{};
+    std::size_t idx = 3U;
+    for (const std::uint64_t v : args) {
+      c.r[idx++] = v;
+    }
+    return c;
+  };
+
+  // 1. XAudioRegisterRenderDriverClient eagerly allocates the contiguous 320x64B physical XMA
+  //    context table and exposes its 64 KiB-aligned 29-bit physical base via lwbrx(0x7FEA1800)
+  //    BEFORE XMACreateContext is ever called (matching retail Forza 4 / RE:Rev2 xaudio2.lib).
+  const std::uint32_t cb_struct = scratch + 0x000U;
+  const std::uint32_t out_client_idx = scratch + 0x020U;
+  mem.Write<std::uint32_t>(cb_struct + 0U, 0x82001000U);
+  mem.Write<std::uint32_t>(cb_struct + 4U, 0x82002000U);
+  auto ctx = make_ctx({cb_struct, out_client_idx});
+  xello::kernel::xboxkrnl::XAudioRegisterRenderDriverClient(ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto client_idx = mem.Read<std::uint32_t>(out_client_idx);
+
+  const std::uint32_t table_phys_le = mem.Read<std::uint32_t>(
+      xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_context_array_ptr);
+  const std::uint32_t table_phys = std::byteswap(table_phys_le);
+  REQUIRE(table_phys != 0U);
+  CHECK((table_phys & 0xFFFFU) == 0U);  // 64 KiB aligned
+  CHECK(table_phys < xello::memory::physical_ram_size);
+
+  // 2. XMACreateContext returns strictly contiguous 64-byte slots inside that physical table, and
+  //    authentic 4-arg MmMapIoSpace(r3=2, r4=phys, r5=0x40, r6=0x404) maps each physical slot back
+  //    to its exact 0xA0xxxxxx physical mirror address.
+  constexpr std::uint32_t slot_count = 6U;
+  std::array<std::uint32_t, slot_count> handles{};
+  const std::uint32_t out_handle_ptr = scratch + 0x040U;
+  for (std::uint32_t i = 0U; i < slot_count; ++i) {
+    ctx = make_ctx({out_handle_ptr});
+    xello::kernel::xboxkrnl::XMACreateContext(ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    handles[i] = mem.Read<std::uint32_t>(out_handle_ptr);
+    REQUIRE(handles[i] != 0U);
+
+    ctx = make_ctx({handles[i]});
+    xello::kernel::xboxkrnl::MmGetPhysicalAddress(ks, ctx);
+    const auto slot_phys = static_cast<std::uint32_t>(ctx.r[3]);
+    CHECK(slot_phys == table_phys + (i * 64U));
+
+    ctx = make_ctx({2U, slot_phys, 0x40U, 0x404U});
+    xello::kernel::xboxkrnl::MmMapIoSpace(ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == handles[i]);
+  }
+
+  for (const std::uint32_t h : handles) {
+    ctx = make_ctx({h});
+    xello::kernel::xboxkrnl::XMAReleaseContext(ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  }
+
+  ctx = make_ctx({client_idx});
+  xello::kernel::xboxkrnl::XAudioUnregisterRenderDriverClient(ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  xello::kernel::xboxkrnl::ShutdownXboxkrnlExports(ks);
+  ks.Shutdown();
+  apu.Shutdown();
+  REQUIRE(mem.Deallocate(scratch));
+  CHECK(ks.object_table().ActiveHandleCount() == 0U);
 }

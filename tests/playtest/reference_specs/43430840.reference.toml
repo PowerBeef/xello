@@ -66,6 +66,17 @@ local_reference_png = ".local-baselines/playtest/43430840/reference/title_screen
 visual_expectations = "Cold desaturated teal-and-charcoal abandoned prison island backdrop with faint floating dust/fog, sharp glowing red-and-white 'RESIDENT EVIL REVELATIONS 2' logo centered, pulsing crimson status bracelet motif, and clean white footer prompt."
 known_emulation_glitches_to_watch = "Startup freeze or threading stall before first VdSwap, crushed pure-black background hiding subtle prison silhouettes due to PWL/sRGB gamma error, XMA2 title music cutting out completely, or 80x16 eDRAM tile seams across dark fog gradients."
 
+  [[checkpoints.ui_rois]]
+  name = "title_logo_region"
+  x0 = 0.10
+  y0 = 0.15
+  x1 = 0.90
+  y1 = 0.88
+  min_non_black_ratio = 0.10
+  min_centroid_x = 0.25
+  max_centroid_x = 0.75
+  max_flat_occlusion_band_ratio = 0.08
+
 [[checkpoints]]
 id = "main_menu"
 expected_menu_inputs = "Press START/A -> confirm storage device (A) -> settle on Campaign / Raid Mode / Options menu"
@@ -86,6 +97,25 @@ expected_menu_inputs = "Exit cell (LS up) -> reunite with Moira -> pick up flash
 local_reference_png = ".local-baselines/playtest/43430840/reference/early_gameplay.png"
 visual_expectations = "Native 1280x720 30 fps Xbox 360 FXAA presentation (after launcher 43430840 -> 5841144C PIRS STFS handoff) with focused cone of warm-white volumetric flashlight light piercing the dark detention corridor, accurate soft deferred falloff and preserved sRGB 1..12 dark shadow toe, specular glint off wet stone floors and rusted metal doors, and glowing bracelet/HUD weapon indicator in lower-right."
 known_emulation_glitches_to_watch = "Flashlight cone failing to illuminate surfaces or rendering as a solid opaque white triangle (broken deferred kRectangleList light-volume quad), missing volumetric dust cone, blocky 80x16 eDRAM resolve seams or Tier-B ROV whiteout in near-black shadow gradients, or >100 ms warm-cache hitches on door streaming transitions."
+
+  [[checkpoints.ui_rois]]
+  name = "weapon_hud_lower_right"
+  x0 = 0.72
+  y0 = 0.74
+  x1 = 0.96
+  y1 = 0.96
+  min_non_black_ratio = 0.12
+  max_flat_occlusion_band_ratio = 0.08
+
+  [[checkpoints.ui_rois]]
+  name = "penal_colony_viewport"
+  x0 = 0.05
+  y0 = 0.05
+  x1 = 0.95
+  y1 = 0.95
+  min_non_black_ratio = 0.25
+  min_unique_colors_5bit = 32
+  max_flat_occlusion_band_ratio = 0.08
 
 [[checkpoints]]
 id = "heavy_lighting_stress"

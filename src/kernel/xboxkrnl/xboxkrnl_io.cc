@@ -273,13 +273,16 @@ void CompleteFileIoOperation(KernelState& ks, XboxkrnlState& krnl_state, XFile& 
   if (port_handle != 0U && !suppress_port) {
     if (ObjectRef<XEvent> port_ev = ks.object_table().LookupObject<XEvent>(port_handle); port_ev) {
       std::scoped_lock lock(krnl_state.io_completion_mutex);
-      krnl_state.io_completions[port_handle].push_back(XboxkrnlState::IoCompletionPacket{
-          .key_context = completion_key,
-          .apc_context = apc_context,
-          .io_status = status,
-          .io_information = bytes_transferred,
-      });
-      (void)port_ev->Set();
+      if (const auto it = krnl_state.io_completions.find(port_ev.Get());
+          it != krnl_state.io_completions.end() && !it->second.closed) {
+        it->second.packets.push_back(XboxkrnlState::IoCompletionPacket{
+            .key_context = completion_key,
+            .apc_context = apc_context,
+            .io_status = status,
+            .io_information = bytes_transferred,
+        });
+        (void)port_ev->Set();
+      }
     }
   }
 }
@@ -1543,9 +1546,19 @@ void NtSetInformationFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       GuestFileCompletionInfo comp_info{};
       mem->CopyFromGuest(&comp_info, file_info_ptr, sizeof(comp_info));
       const std::uint32_t port_handle = comp_info.port_handle.Value();
-      if (port_handle != 0U && !ks.object_table().LookupObject<XEvent>(port_handle)) {
-        status = x_status_invalid_handle;
-        break;
+      if (port_handle != 0U) {
+        ObjectRef<XEvent> port_ev = ks.object_table().LookupObject<XEvent>(port_handle);
+        if (!port_ev) {
+          status = x_status_invalid_handle;
+          break;
+        }
+        const auto krnl_state = GetXboxkrnlState(ks);
+        std::scoped_lock lock(krnl_state->io_completion_mutex);
+        const auto it = krnl_state->io_completions.find(port_ev.Get());
+        if (it == krnl_state->io_completions.end() || it->second.closed) {
+          status = x_status_object_type_mismatch;
+          break;
+        }
       }
       xfile->SetIoCompletion(port_handle, comp_info.key_context.Value());
       break;
@@ -1844,7 +1857,26 @@ void NtDeviceIoControlFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
 void NtClose(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t handle = ArgU32(ctx, 0U);
-  ReturnStatus(ctx, ks.object_table().RemoveHandle(handle));
+  ObjectRef<XEvent> closing_ev = ks.object_table().LookupObject<XEvent>(handle);
+  const std::uint32_t status = ks.object_table().RemoveHandle(handle);
+  if (status == x_status_success && closing_ev && closing_ev->handle_ref_count() == 0) {
+    const auto state = GetXboxkrnlState(ks);
+    bool wake_waiters = false;
+    {
+      std::scoped_lock lock(state->io_completion_mutex);
+      if (const auto it = state->io_completions.find(closing_ev.Get());
+          it != state->io_completions.end()) {
+        it->second.closed = true;
+        it->second.packets.clear();
+        state->io_completions.erase(it);
+        wake_waiters = true;
+      }
+    }
+    if (wake_waiters) {
+      (void)closing_ev->Set();
+    }
+  }
+  ReturnStatus(ctx, status);
 }
 
 void NtDuplicateObject(KernelState& ks, cpu::ppc::PPCContext& ctx) {
@@ -2240,24 +2272,122 @@ void IoSetShareAccess(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
 void NtCreateIoCompletion(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   memory::Memory* mem = ks.memory();
   const std::uint32_t handle_out = ArgGuestAddr(ctx, 0U);
-  if (mem == nullptr || !mem->IsInitialized() || handle_out == 0U) {
+  const std::uint32_t obj_attr_ptr = ArgGuestAddr(ctx, 2U);
+  const std::uint32_t max_concurrency = ArgU32(ctx, 3U);
+  if (mem == nullptr || !mem->IsInitialized() || handle_out == 0U ||
+      !IsGuestIoBufferMapped(*mem, handle_out, sizeof(std::uint32_t), /*require_write=*/true)) {
     ReturnStatus(ctx, x_status_invalid_parameter);
     return;
   }
+
+  const std::string name =
+      (obj_attr_ptr != 0U) ? ResolveObjectAttributesName(*mem, obj_attr_ptr) : std::string{};
+  if (!name.empty()) {
+    std::uint32_t existing_handle = x_invalid_handle_value;
+    if (ks.object_table().GetObjectByName(name, &existing_handle) == x_status_success) {
+      ObjectRef<XEvent> existing_ev = ks.object_table().LookupObject<XEvent>(existing_handle);
+      bool is_iocp = false;
+      if (existing_ev) {
+        const auto state = GetXboxkrnlState(ks);
+        std::scoped_lock lock(state->io_completion_mutex);
+        const auto it = state->io_completions.find(existing_ev.Get());
+        is_iocp = (it != state->io_completions.end() && !it->second.closed);
+      }
+      if (!is_iocp) {
+        ReturnStatus(ctx, x_status_object_type_mismatch);
+        return;
+      }
+      std::uint32_t dup_handle = x_invalid_handle_value;
+      const std::uint32_t dup_st = ks.object_table().DuplicateHandle(existing_handle, &dup_handle);
+      if (dup_st != x_status_success) {
+        ReturnStatus(ctx, dup_st);
+        return;
+      }
+      mem->Write<std::uint32_t>(handle_out, dup_handle);
+      ReturnStatus(ctx, x_status_object_name_exists);
+      return;
+    }
+  }
+
   auto ev = MakeObject<XEvent>(&ks);
   ev->Initialize(/*manual_reset=*/true, /*initial_state=*/false);
+  if (!name.empty()) {
+    ev->set_name(name);
+  }
   std::uint32_t handle = x_invalid_handle_value;
   const std::uint32_t st = ks.object_table().AddHandle(ev, &handle);
   if (st != x_status_success) {
     ReturnStatus(ctx, st);
     return;
   }
+  if (!name.empty()) {
+    (void)ks.object_table().AddNameMapping(name, handle);
+  }
   {
     const auto state = GetXboxkrnlState(ks);
     std::scoped_lock lock(state->io_completion_mutex);
-    state->io_completions[handle] = {};
+    state->io_completions[ev.Get()] = XboxkrnlState::IoCompletionPortState{
+        .packets = {},
+        .max_concurrency = max_concurrency,
+        .closed = false,
+    };
   }
   mem->Write<std::uint32_t>(handle_out, handle);
+  ReturnStatus(ctx, x_status_success);
+}
+
+void NtQueryIoCompletion(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  memory::Memory* mem = ks.memory();
+  const std::uint32_t handle = ArgU32(ctx, 0U);
+  const std::uint32_t info_class = ArgU32(ctx, 1U);
+  const std::uint32_t info_buf = ArgGuestAddr(ctx, 2U);
+  const std::uint32_t info_len = ArgU32(ctx, 3U);
+  const std::uint32_t return_len_ptr = ArgGuestAddr(ctx, 4U);
+
+  if (mem == nullptr || !mem->IsInitialized() || info_buf == 0U) {
+    ReturnStatus(ctx, x_status_invalid_parameter);
+    return;
+  }
+  if (info_class != 0U) {  // IoCompletionBasicInformation = 0
+    ReturnStatus(ctx, x_status_invalid_info_class);
+    return;
+  }
+  if (info_len < sizeof(GuestIoCompletionBasicInfo)) {
+    ReturnStatus(ctx, x_status_info_length_mismatch);
+    return;
+  }
+  if (!IsGuestIoBufferMapped(*mem, info_buf, sizeof(GuestIoCompletionBasicInfo),
+                             /*require_write=*/true) ||
+      (return_len_ptr != 0U && !IsGuestIoBufferMapped(*mem, return_len_ptr, sizeof(std::uint32_t),
+                                                      /*require_write=*/true))) {
+    ReturnStatus(ctx, x_status_access_violation);
+    return;
+  }
+
+  ObjectRef<XEvent> ev = ks.object_table().LookupObject<XEvent>(handle);
+  if (!ev) {
+    ReturnStatus(ctx, x_status_invalid_handle);
+    return;
+  }
+
+  std::int32_t depth = 0;
+  {
+    const auto state = GetXboxkrnlState(ks);
+    std::scoped_lock lock(state->io_completion_mutex);
+    const auto it = state->io_completions.find(ev.Get());
+    if (it == state->io_completions.end() || it->second.closed) {
+      ReturnStatus(ctx, x_status_object_type_mismatch);
+      return;
+    }
+    depth = static_cast<std::int32_t>(it->second.packets.size());
+  }
+
+  GuestIoCompletionBasicInfo info{};
+  info.depth = depth;
+  mem->CopyToGuest(info_buf, &info, sizeof(info));
+  if (return_len_ptr != 0U) {
+    mem->Write<std::uint32_t>(return_len_ptr, static_cast<std::uint32_t>(sizeof(info)));
+  }
   ReturnStatus(ctx, x_status_success);
 }
 
@@ -2276,7 +2406,16 @@ void NtSetIoCompletion(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   {
     const auto state = GetXboxkrnlState(ks);
     std::scoped_lock lock(state->io_completion_mutex);
-    state->io_completions[handle].push_back(XboxkrnlState::IoCompletionPacket{
+    const auto it = state->io_completions.find(ev.Get());
+    if (it == state->io_completions.end()) {
+      ReturnStatus(ctx, x_status_object_type_mismatch);
+      return;
+    }
+    if (it->second.closed) {
+      ReturnStatus(ctx, x_status_invalid_handle);
+      return;
+    }
+    it->second.packets.push_back(XboxkrnlState::IoCompletionPacket{
         .key_context = key_ctx,
         .apc_context = apc_ctx,
         .io_status = io_status,
@@ -2299,6 +2438,18 @@ void NtRemoveIoCompletion(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     ReturnStatus(ctx, x_status_invalid_parameter);
     return;
   }
+  if ((key_out != 0U &&
+       !IsGuestIoBufferMapped(*mem, key_out, sizeof(std::uint32_t), /*require_write=*/true)) ||
+      (apc_out != 0U &&
+       !IsGuestIoBufferMapped(*mem, apc_out, sizeof(std::uint32_t), /*require_write=*/true)) ||
+      (iosb_out != 0U && !IsGuestIoBufferMapped(*mem, iosb_out, sizeof(GuestIoStatusBlock),
+                                                /*require_write=*/true)) ||
+      (timeout_ptr != 0U &&
+       !IsGuestIoBufferMapped(*mem, timeout_ptr, sizeof(std::uint64_t), /*require_write=*/false))) {
+    ReturnStatus(ctx, x_status_access_violation);
+    return;
+  }
+
   ObjectRef<XEvent> ev = ks.object_table().LookupObject<XEvent>(handle);
   if (!ev) {
     ReturnStatus(ctx, x_status_invalid_handle);
@@ -2306,53 +2457,84 @@ void NtRemoveIoCompletion(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   }
 
   const auto state = GetXboxkrnlState(ks);
-  const auto try_pop = [&](XboxkrnlState::IoCompletionPacket* out_pkt) -> bool {
+  {
     std::scoped_lock lock(state->io_completion_mutex);
-    const auto it = state->io_completions.find(handle);
-    if (it == state->io_completions.end() || it->second.empty()) {
+    if (!state->io_completions.contains(ev.Get())) {
+      ReturnStatus(ctx, x_status_object_type_mismatch);
+      return;
+    }
+  }
+
+  const auto try_pop = [&](XboxkrnlState::IoCompletionPacket* out_pkt, bool* out_closed) -> bool {
+    *out_closed = false;
+    std::scoped_lock lock(state->io_completion_mutex);
+    const auto it = state->io_completions.find(ev.Get());
+    if (it == state->io_completions.end() || it->second.closed) {
+      *out_closed = true;
+      return false;
+    }
+    if (it->second.packets.empty()) {
       (void)ev->Reset();
       return false;
     }
-    *out_pkt = it->second.front();
-    it->second.pop_front();
-    if (it->second.empty()) {
+    *out_pkt = it->second.packets.front();
+    it->second.packets.pop_front();
+    if (it->second.packets.empty()) {
       (void)ev->Reset();
     }
     return true;
   };
 
   XboxkrnlState::IoCompletionPacket pkt{};
+  bool port_closed = false;
   const std::optional<std::uint64_t> initial_timeout_ns = ReadNtTimeoutNs(*mem, timeout_ptr);
   const auto start_tp = std::chrono::steady_clock::now();
-  while (!try_pop(&pkt)) {
-    std::optional<std::uint64_t> remaining_ns = initial_timeout_ns;
-    if (initial_timeout_ns.has_value()) {
-      const auto elapsed_ns =
-          static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                         std::chrono::steady_clock::now() - start_tp)
-                                         .count());
-      if (elapsed_ns >= *initial_timeout_ns) {
-        if (*initial_timeout_ns == 0ULL && elapsed_ns == 0ULL) {
-          remaining_ns = 0ULL;
-        } else {
-          ReturnStatus(ctx, x_status_timeout);
-          return;
-        }
-      } else {
-        remaining_ns = *initial_timeout_ns - elapsed_ns;
-      }
-    }
-    const std::uint32_t wst = ev->Wait(remaining_ns, false);
-    if (wst != x_status_success) {
-      ReturnStatus(ctx, wst);
+
+  if (!try_pop(&pkt, &port_closed)) {
+    if (port_closed) {
+      ReturnStatus(ctx, x_status_cancelled);
       return;
     }
     if (initial_timeout_ns.has_value() && *initial_timeout_ns == 0ULL) {
-      if (!try_pop(&pkt)) {
-        ReturnStatus(ctx, x_status_timeout);
+      ReturnStatus(ctx, x_status_timeout);
+      return;
+    }
+    for (;;) {
+      std::optional<std::uint64_t> remaining_ns = initial_timeout_ns;
+      if (initial_timeout_ns.has_value()) {
+        const auto elapsed_ns =
+            static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                           std::chrono::steady_clock::now() - start_tp)
+                                           .count());
+        if (elapsed_ns >= *initial_timeout_ns) {
+          if (try_pop(&pkt, &port_closed)) {
+            break;
+          }
+          ReturnStatus(ctx, port_closed ? x_status_cancelled : x_status_timeout);
+          return;
+        }
+        remaining_ns = *initial_timeout_ns - elapsed_ns;
+      }
+
+      const std::uint32_t wst = ev->Wait(remaining_ns, /*alertable=*/true, /*wait_mode=*/1U);
+      if (wst == x_status_timeout) {
+        if (try_pop(&pkt, &port_closed)) {
+          break;
+        }
+        ReturnStatus(ctx, port_closed ? x_status_cancelled : x_status_timeout);
         return;
       }
-      break;
+      if (wst != x_status_success) {
+        ReturnStatus(ctx, wst);
+        return;
+      }
+      if (try_pop(&pkt, &port_closed)) {
+        break;
+      }
+      if (port_closed) {
+        ReturnStatus(ctx, x_status_cancelled);
+        return;
+      }
     }
   }
 

@@ -526,6 +526,8 @@ constexpr auto opcode_meta_table = std::to_array<OpcodeMeta>({
     {PpcOpcode::kVmrglw128, "vmrglw128", PpcOpcodeCategory::kVmx128},
     {PpcOpcode::kVupkhsb128, "vupkhsb128", PpcOpcodeCategory::kVmx128},
     {PpcOpcode::kVupklsb128, "vupklsb128", PpcOpcodeCategory::kVmx128},
+    {PpcOpcode::kVupkhsh128, "vupkhsh128", PpcOpcodeCategory::kVmx128},
+    {PpcOpcode::kVupklsh128, "vupklsh128", PpcOpcodeCategory::kVmx128},
     {PpcOpcode::kVrlw128, "vrlw128", PpcOpcodeCategory::kVmx128},
     {PpcOpcode::kVslw128, "vslw128", PpcOpcodeCategory::kVmx128},
     {PpcOpcode::kVsraw128, "vsraw128", PpcOpcodeCategory::kVmx128},
@@ -1240,6 +1242,25 @@ void DecodePrimary6(std::uint32_t raw, DecodedInstr& out) noexcept {
   // 1. VX128 (bit 4 == 0): compares, min/max, merge, unpack.
   if ((raw & 0x010U) == 0U) {
     const std::uint32_t slot = (raw >> 6U) & 0xFU;
+    if (slot == 14U || slot == 15U) {
+      // Unary unpacks (no VA operand; raw[20:16] == 0). Xenon differentiates byte vs. halfword
+      // unpacks via bits 10 and 5 (raw & 0x420):
+      //   0x380 (896)  / 0x3C0 (960)  -> vupkhsb128 / vupklsb128 (signed bytes -> halfwords)
+      //   0x7A0 (1952) / 0x7E0 (2016) -> vupkhsh128 / vupklsh128 (signed halfwords -> words)
+      const std::uint32_t variant = raw & 0x420U;
+      PpcOpcode op = PpcOpcode::kUnknown;
+      if (variant == 0x000U) {
+        op = (slot == 14U) ? PpcOpcode::kVupkhsb128 : PpcOpcode::kVupklsb128;
+      } else if (variant == 0x420U) {
+        op = (slot == 14U) ? PpcOpcode::kVupkhsh128 : PpcOpcode::kVupklsh128;
+      } else {
+        return;
+      }
+      out.opcode = op;
+      out.vd = ExtractVd128(raw);
+      out.vb = ExtractVb128(raw);
+      return;
+    }
     const PpcOpcode op = table_6_vx[slot];
     out.opcode = op;
     out.vd = ExtractVd128(raw);

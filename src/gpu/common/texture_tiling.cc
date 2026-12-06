@@ -87,8 +87,9 @@ constexpr std::array<TextureFormatInfo, 64> texture_format_table = {{
                swiz_r001),
     MakeFormat(TextureFormat::k_1, "1", 8U, 1U, 1U, DecodeMode::kComputeConvert, swiz_r001),
     MakeFormat(TextureFormat::k_8, "8", 1U, 1U, 1U, DecodeMode::kDirectCopy, swiz_r001),
-    MakeFormat(TextureFormat::k_1_5_5_5, "1_5_5_5", 1U, 1U, 2U, DecodeMode::kDirectCopy, swiz_rgba),
-    MakeFormat(TextureFormat::k_5_6_5, "5_6_5", 1U, 1U, 2U, DecodeMode::kDirectCopy, swiz_rgb1),
+    MakeFormat(TextureFormat::k_1_5_5_5, "1_5_5_5", 1U, 1U, 2U, DecodeMode::kComputeConvert,
+               swiz_rgba),
+    MakeFormat(TextureFormat::k_5_6_5, "5_6_5", 1U, 1U, 2U, DecodeMode::kComputeConvert, swiz_rgb1),
     MakeFormat(TextureFormat::k_6_5_5, "6_5_5", 1U, 1U, 2U, DecodeMode::kComputeConvert, swiz_rgb1),
     MakeFormat(TextureFormat::k_8_8_8_8, "8_8_8_8", 1U, 1U, 4U, DecodeMode::kDirectCopy, swiz_rgba),
     MakeFormat(TextureFormat::k_2_10_10_10, "2_10_10_10", 1U, 1U, 4U, DecodeMode::kDirectCopy,
@@ -105,7 +106,8 @@ constexpr std::array<TextureFormatInfo, 64> texture_format_table = {{
                swiz_rg01),
     MakeFormat(TextureFormat::k_8_8_8_8_A, "8_8_8_8_A", 1U, 1U, 4U, DecodeMode::kDirectCopy,
                swiz_rgba),
-    MakeFormat(TextureFormat::k_4_4_4_4, "4_4_4_4", 1U, 1U, 2U, DecodeMode::kDirectCopy, swiz_rgba),
+    MakeFormat(TextureFormat::k_4_4_4_4, "4_4_4_4", 1U, 1U, 2U, DecodeMode::kComputeConvert,
+               swiz_rgba),
     // 0x10..0x17
     MakeFormat(TextureFormat::k_10_11_11, "10_11_11", 1U, 1U, 4U, DecodeMode::kComputeConvert,
                swiz_rgb1),
@@ -227,8 +229,10 @@ void ComputeLevelStorage(TextureMipLevelLayout& level_out, const TextureFormatIn
 
   if (hw_tiled) {
     if (dim == TextureDimension::k3D) {
+      // Xenos R500 aligns tiled 3D volume storage to 32x32x4 blocks (two stacked 32x16x4 macro-
+      // tiles per 32-row Y band, matching XGGetVolumeTextureLayout & retail 16x16x16 3D LUTs).
       storage_w_blocks = xello::base::AlignUp(storage_w_blocks, texture_3d_macro_tile_width);
-      storage_h_blocks = xello::base::AlignUp(storage_h_blocks, texture_3d_macro_tile_height);
+      storage_h_blocks = xello::base::AlignUp(storage_h_blocks, texture_macro_tile_height);
       storage_d = xello::base::AlignUp(storage_d, texture_3d_macro_tile_depth);
     } else {
       storage_w_blocks = xello::base::AlignUp(storage_w_blocks, texture_macro_tile_width);
@@ -300,8 +304,12 @@ PackedMipBlockOffset GetPackedMipOffset(std::uint32_t width, std::uint32_t heigh
     }
     const bool wide_or_square = width >= height;
     const std::uint32_t block_major = wide_or_square ? bw : bh;
+    const std::uint32_t block_minor = wide_or_square ? bh : bw;
     const std::uint32_t major_blocks = (mip_major >= 4U) ? CeilDiv(mip_major, block_major) : 0U;
-    const std::uint32_t minor_blocks = (mip_major < 4U) ? mip_major : 0U;
+    // Retail Xenos 3D packed mip tails (verified 4,680/4,680 exact against 16x16x16 RGBA8 3D LUT):
+    // mip_major in {2, 1} pack along the perpendicular axis at `mip_major * 4` texels (y=8, y=4
+    // for uncompressed 16x16x16; y=2, y=1 blocks for 4x4 BC).
+    const std::uint32_t minor_blocks = (mip_major < 4U) ? CeilDiv(mip_major * 4U, block_minor) : 0U;
     return wide_or_square ? PackedMipBlockOffset{.x_blocks = major_blocks,
                                                  .y_blocks = minor_blocks,
                                                  .z_slices = 0U}
@@ -426,9 +434,7 @@ TextureMipLayout CalculateTextureMipLayout(const TextureLayoutDesc& desc) noexce
         // S7-GPU-05: Compute the exact bounding box across every packed mip level so 2D/Cube/3D
         // packed tails allocate enough blocks/slices with zero out-of-bounds reads or collisions.
         std::uint32_t max_tail_x_blocks = texture_macro_tile_width;
-        std::uint32_t max_tail_y_blocks = (desc.dimension == TextureDimension::k3D)
-                                              ? texture_3d_macro_tile_height
-                                              : texture_macro_tile_height;
+        std::uint32_t max_tail_y_blocks = texture_macro_tile_height;
         std::uint32_t max_tail_z =
             (desc.dimension == TextureDimension::k3D) ? texture_3d_macro_tile_depth : base_d;
         for (std::uint32_t p = level; p < mip_count; ++p) {

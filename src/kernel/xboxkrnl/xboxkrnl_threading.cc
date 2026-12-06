@@ -638,6 +638,7 @@ void ExTerminateThread(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
 
 void ExTerminateTitleProcess(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t exit_code = ArgU32(ctx, 0U);
+  InvokeTitleTerminateNotifications(ks);
   ks.RequestTitleTermination(exit_code);
   ReturnStatus(ctx, x_status_success);
 }
@@ -1959,10 +1960,12 @@ void RtlInitializeCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
           (existing->waiter_count > 0) || (existing->fallback_waiter_count > 0);
       existing->waiter_count = 0;
       existing->released_for_waiter = false;
+      existing->handoff_waiter = nullptr;
       ++existing->generation;
       existing->fallback_owner_thread_id = 0U;
       existing->fallback_recursion_count = 0;
       existing->fallback_waiter_count = 0;
+      existing->fallback_handoff_waiter = nullptr;
       write_init_fields(mem);
       if (had_waiters) {
         (void)coord.WakeKeyLocked(existing.get(), std::numeric_limits<std::uint32_t>::max(),
@@ -2085,7 +2088,7 @@ void RtlEnterCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
         return;
       }
 
-      if (host_cs->released_for_waiter) {
+      if (host_cs->released_for_waiter && host_cs->handoff_waiter == nullptr) {
         host_cs->released_for_waiter = false;
         view.RecursionCount().store(k_be_one, std::memory_order_relaxed);
         view.OwningThread().store(caller_be, std::memory_order_release);
@@ -2097,7 +2100,7 @@ void RtlEnterCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       // exited without releasing the lock (`[S7-KRN-04]`).
       const std::uint32_t owner_id =
           base::ByteSwap(view.OwningThread().load(std::memory_order_acquire));
-      if (owner_id != 0U && owner_id != caller_id) {
+      if (host_cs->handoff_waiter == nullptr && owner_id != 0U && owner_id != caller_id) {
         if (ObjectRef<XThread> owner_thr = ks.object_table().LookupByGuestPtr<XThread>(owner_id);
             owner_thr && owner_thr->is_terminated()) {
           view.LockCount().store(EncodeBeI32(host_cs->waiter_count), std::memory_order_release);
@@ -2112,41 +2115,46 @@ void RtlEnterCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       const std::uint64_t my_gen = host_cs->generation;
       {
         ScopedKeyedWaiter waiter(coord, host_cs.get(), XThread::GetCurrentThread());
-        while (!host_cs->released_for_waiter && host_cs->generation == my_gen &&
+        while (host_cs->handoff_waiter != &waiter.node && host_cs->generation == my_gen &&
                !IsWaitStopping(ks)) {
           coord.ParkLocked(lock, &waiter.node, /*has_timeout=*/false, {});
         }
+        const bool was_handoff_target = (host_cs->handoff_waiter == &waiter.node);
         waiter.EndLocked();
-      }
 
-      if (host_cs->generation != my_gen) {
+        if (host_cs->generation != my_gen) {
+          if (IsWaitStopping(ks)) {
+            ReturnStatus(ctx, x_status_cancelled);
+            return;
+          }
+          continue;
+        }
+
         if (IsWaitStopping(ks)) {
+          --host_cs->waiter_count;
+          (void)AtomicAddBeI32(view.LockCount(), -1, std::memory_order_acq_rel);
+          if (was_handoff_target) {
+            host_cs->handoff_waiter = nullptr;
+            if (host_cs->waiter_count == 0) {
+              host_cs->released_for_waiter = false;
+            } else {
+              host_cs->handoff_waiter =
+                  coord.SelectAndWakeOneKeyedWaiterLocked(host_cs.get(), &relay_batch);
+              host_cs->released_for_waiter = (host_cs->handoff_waiter != nullptr);
+            }
+          }
           ReturnStatus(ctx, x_status_cancelled);
           return;
         }
-        continue;
-      }
 
-      if (IsWaitStopping(ks)) {
+        host_cs->handoff_waiter = nullptr;
+        host_cs->released_for_waiter = false;
         --host_cs->waiter_count;
-        (void)AtomicAddBeI32(view.LockCount(), -1, std::memory_order_acq_rel);
-        if (host_cs->released_for_waiter) {
-          if (host_cs->waiter_count == 0) {
-            host_cs->released_for_waiter = false;
-          } else {
-            (void)coord.WakeKeyLocked(host_cs.get(), 1U, &relay_batch);
-          }
-        }
-        ReturnStatus(ctx, x_status_cancelled);
+        view.RecursionCount().store(k_be_one, std::memory_order_relaxed);
+        view.OwningThread().store(caller_be, std::memory_order_release);
+        ReturnStatus(ctx, x_status_success);
         return;
       }
-
-      host_cs->released_for_waiter = false;
-      --host_cs->waiter_count;
-      view.RecursionCount().store(k_be_one, std::memory_order_relaxed);
-      view.OwningThread().store(caller_be, std::memory_order_release);
-      ReturnStatus(ctx, x_status_success);
-      return;
     }
   }
 
@@ -2163,24 +2171,36 @@ void RtlEnterCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
 
-  if (host_cs->fallback_owner_thread_id != 0U) {
+  if (host_cs->fallback_owner_thread_id != 0U || host_cs->fallback_handoff_waiter != nullptr) {
     ++host_cs->fallback_waiter_count;
+    const std::uint64_t my_gen = host_cs->generation;
     SyncGuestCriticalSectionFallbackFields(ks.memory(), cs_ptr, *host_cs);
     {
       ScopedKeyedWaiter waiter(coord, host_cs.get(), XThread::GetCurrentThread());
-      while (host_cs->fallback_owner_thread_id != 0U && !IsWaitStopping(ks)) {
+      while (host_cs->fallback_handoff_waiter != &waiter.node &&
+             (host_cs->fallback_handoff_waiter != nullptr ||
+              host_cs->fallback_owner_thread_id != 0U) &&
+             !IsWaitStopping(ks)) {
         coord.ParkLocked(lock, &waiter.node, /*has_timeout=*/false, {});
       }
+      const bool was_handoff = (host_cs->fallback_handoff_waiter == &waiter.node);
       waiter.EndLocked();
-    }
-    --host_cs->fallback_waiter_count;
-    if (IsWaitStopping(ks)) {
-      if (host_cs->fallback_owner_thread_id == 0U && host_cs->fallback_waiter_count > 0) {
-        (void)coord.WakeKeyLocked(host_cs.get(), 1U, &relay_batch);
+      if (host_cs->generation == my_gen && host_cs->fallback_waiter_count > 0) {
+        --host_cs->fallback_waiter_count;
       }
-      SyncGuestCriticalSectionFallbackFields(ks.memory(), cs_ptr, *host_cs);
-      ReturnStatus(ctx, x_status_cancelled);
-      return;
+      if (was_handoff) {
+        host_cs->fallback_handoff_waiter = nullptr;
+      }
+      if (IsWaitStopping(ks)) {
+        if (was_handoff && host_cs->fallback_owner_thread_id == 0U &&
+            host_cs->fallback_waiter_count > 0) {
+          host_cs->fallback_handoff_waiter =
+              coord.SelectAndWakeOneKeyedWaiterLocked(host_cs.get(), &relay_batch);
+        }
+        SyncGuestCriticalSectionFallbackFields(ks.memory(), cs_ptr, *host_cs);
+        ReturnStatus(ctx, x_status_cancelled);
+        return;
+      }
     }
   }
 
@@ -2265,7 +2285,7 @@ void RtlTryEnterCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   WaitCoordinator& coord = ks.wait_coordinator();
 
   std::scoped_lock lock(coord.mutex());
-  if (host_cs->fallback_owner_thread_id == 0U) {
+  if (host_cs->fallback_owner_thread_id == 0U && host_cs->fallback_handoff_waiter == nullptr) {
     host_cs->fallback_owner_thread_id = caller_id;
     host_cs->fallback_recursion_count = 1;
     SyncGuestCriticalSectionFallbackFields(ks.memory(), cs_ptr, *host_cs);
@@ -2288,19 +2308,22 @@ void RtlLeaveCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
 
-  const std::uint32_t caller_id = CurrentCriticalSectionOwnerId();
+  // Authentic Xbox 360 / NT RtlLeaveCriticalSection semantics: decrement RecursionCount and release
+  // the critical section regardless of whether the calling thread matches OwningThread (used by
+  // worker-pool group locks where one worker enters on 0->1 and a different worker leaves on 1->0).
+  // Still guard against leaving an already-unlocked critical section (OwningThread == 0 / rec <=
+  // 0).
   if (FastGuestCsView view{}; TryGetFastGuestCs(ks.memory(), cs_ptr, &view)) {
-    const std::uint32_t caller_be = EncodeBeU32(caller_id);
-    if (view.OwningThread().load(std::memory_order_relaxed) != caller_be) {
+    if (view.OwningThread().load(std::memory_order_acquire) == 0U) {
       ReturnStatus(ctx, x_status_success);
       return;
     }
 
-    const std::int32_t rec = DecodeBeI32(view.RecursionCount().load(std::memory_order_relaxed));
+    const std::int32_t rec = DecodeBeI32(view.RecursionCount().load(std::memory_order_acquire));
     if (rec > 1) {
-      // Lock-free recursive leave: caller still owns the critical section (0 mutexes).
-      view.RecursionCount().store(EncodeBeI32(rec - 1), std::memory_order_relaxed);
-      (void)AtomicAddBeI32(view.LockCount(), -1, std::memory_order_relaxed);
+      // Lock-free recursive leave: critical section remains held (0 mutexes).
+      view.RecursionCount().store(EncodeBeI32(rec - 1), std::memory_order_release);
+      (void)AtomicAddBeI32(view.LockCount(), -1, std::memory_order_acq_rel);
       ReturnStatus(ctx, x_status_success);
       return;
     }
@@ -2321,7 +2344,8 @@ void RtlLeaveCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       return;
     }
 
-    // Contended final leave: decrement lock_count and wake strictly 1 waiter on THIS CS.
+    // Contended final leave: decrement lock_count and directly hand off ownership to the head
+    // FIFO waiter on THIS critical section so tight re-enter loops cannot starve blocked waiters.
     const auto host_cs = GetOrCreateCriticalSection(ks, cs_ptr);
     WaitCoordinator& coord = ks.wait_coordinator();
     {
@@ -2329,8 +2353,9 @@ void RtlLeaveCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       std::scoped_lock lock(coord.mutex());
       (void)AtomicAddBeI32(view.LockCount(), -1, std::memory_order_acq_rel);
       if (host_cs->waiter_count > 0) {
-        host_cs->released_for_waiter = true;
-        (void)coord.WakeKeyLocked(host_cs.get(), 1U, &wake_batch);
+        host_cs->handoff_waiter =
+            coord.SelectAndWakeOneKeyedWaiterLocked(host_cs.get(), &wake_batch);
+        host_cs->released_for_waiter = (host_cs->handoff_waiter != nullptr);
       }
     }
     ReturnStatus(ctx, x_status_success);
@@ -2344,12 +2369,13 @@ void RtlLeaveCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   {
     WaitCoordinator::WakeBatch wake_batch;
     std::scoped_lock lock(coord.mutex());
-    if (host_cs->fallback_owner_thread_id == caller_id && host_cs->fallback_recursion_count > 0) {
+    if (host_cs->fallback_owner_thread_id != 0U && host_cs->fallback_recursion_count > 0) {
       --host_cs->fallback_recursion_count;
       if (host_cs->fallback_recursion_count == 0) {
         host_cs->fallback_owner_thread_id = 0U;
         if (host_cs->fallback_waiter_count > 0) {
-          (void)coord.WakeKeyLocked(host_cs.get(), 1U, &wake_batch);
+          host_cs->fallback_handoff_waiter =
+              coord.SelectAndWakeOneKeyedWaiterLocked(host_cs.get(), &wake_batch);
         }
       }
       SyncGuestCriticalSectionFallbackFields(ks.memory(), cs_ptr, *host_cs);
@@ -2402,8 +2428,9 @@ void AbandonCriticalSectionsOwnedBy(KernelState& ks, std::uint32_t kthread_guest
         view.OwningThread().store(0U, std::memory_order_release);
         if (host_cs->waiter_count > 0) {
           view.LockCount().store(EncodeBeI32(host_cs->waiter_count - 1), std::memory_order_release);
-          host_cs->released_for_waiter = true;
-          (void)coord.WakeKeyLocked(host_cs.get(), 1U, &wake_batch);
+          host_cs->handoff_waiter =
+              coord.SelectAndWakeOneKeyedWaiterLocked(host_cs.get(), &wake_batch);
+          host_cs->released_for_waiter = (host_cs->handoff_waiter != nullptr);
         } else {
           view.LockCount().store(k_be_unlocked_lock_count, std::memory_order_release);
         }
@@ -2414,7 +2441,8 @@ void AbandonCriticalSectionsOwnedBy(KernelState& ks, std::uint32_t kthread_guest
       host_cs->fallback_recursion_count = 0;
       SyncGuestCriticalSectionFallbackFields(ks.memory(), cs_ptr, *host_cs);
       if (host_cs->fallback_waiter_count > 0) {
-        (void)coord.WakeKeyLocked(host_cs.get(), 1U, &wake_batch);
+        host_cs->fallback_handoff_waiter =
+            coord.SelectAndWakeOneKeyedWaiterLocked(host_cs.get(), &wake_batch);
       }
     }
   }
@@ -2493,6 +2521,7 @@ void ExInitializeReadWriteLock(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       rw->exclusive_recursion = 0U;
       rw->total_shared_count = 0U;
       rw->exclusive_waiters = 0U;
+      rw->exclusive_handoff_waiter = nullptr;
       rw->shared_owners.clear();
       (void)coord.WakeKeyLocked(RwExclusiveWaitKey(rw.get()),
                                 std::numeric_limits<std::uint32_t>::max(), &wake_batch);
@@ -2522,28 +2551,38 @@ void ExAcquireReadWriteLockExclusive(KernelState& ks, cpu::ppc::PPCContext& ctx)
       return;
     }
 
-    if (rw->exclusive_owner_thread_id != 0U || rw->total_shared_count > 0U) {
+    if (rw->exclusive_owner_thread_id != 0U || rw->total_shared_count > 0U ||
+        rw->exclusive_handoff_waiter != nullptr) {
       ++rw->exclusive_waiters;
       {
         ScopedKeyedWaiter waiter(coord, RwExclusiveWaitKey(rw.get()), XThread::GetCurrentThread());
-        while ((rw->exclusive_owner_thread_id != 0U || rw->total_shared_count > 0U) &&
+        while (rw->exclusive_handoff_waiter != &waiter.node &&
+               (rw->exclusive_handoff_waiter != nullptr || rw->exclusive_owner_thread_id != 0U ||
+                rw->total_shared_count != 0U) &&
                !IsWaitStopping(ks)) {
           coord.ParkLocked(lock, &waiter.node, /*has_timeout=*/false, {});
         }
+        const bool was_handoff = (rw->exclusive_handoff_waiter == &waiter.node);
         waiter.EndLocked();
-      }
-      --rw->exclusive_waiters;
-      if (IsWaitStopping(ks)) {
-        if (rw->exclusive_owner_thread_id == 0U) {
-          if (rw->exclusive_waiters > 0U && rw->total_shared_count == 0U) {
-            (void)coord.WakeKeyLocked(RwExclusiveWaitKey(rw.get()), 1U, &relay_batch);
-          } else if (rw->exclusive_waiters == 0U) {
-            (void)coord.WakeKeyLocked(RwSharedWaitKey(rw.get()),
-                                      std::numeric_limits<std::uint32_t>::max(), &relay_batch);
-          }
+        if (rw->exclusive_waiters > 0U) {
+          --rw->exclusive_waiters;
         }
-        ReturnU32(ctx, 0U);
-        return;
+        if (was_handoff) {
+          rw->exclusive_handoff_waiter = nullptr;
+        }
+        if (IsWaitStopping(ks)) {
+          if (rw->exclusive_owner_thread_id == 0U && rw->exclusive_handoff_waiter == nullptr) {
+            if (rw->exclusive_waiters > 0U && rw->total_shared_count == 0U) {
+              rw->exclusive_handoff_waiter = coord.SelectAndWakeOneKeyedWaiterLocked(
+                  RwExclusiveWaitKey(rw.get()), &relay_batch);
+            } else if (rw->exclusive_waiters == 0U) {
+              (void)coord.WakeKeyLocked(RwSharedWaitKey(rw.get()),
+                                        std::numeric_limits<std::uint32_t>::max(), &relay_batch);
+            }
+          }
+          ReturnU32(ctx, 0U);
+          return;
+        }
       }
     }
 
@@ -2570,9 +2609,10 @@ void ExAcquireReadWriteLockShared(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     }
 
     const bool already_shared = rw->shared_owners.contains(caller_id);
-    if (rw->exclusive_owner_thread_id != 0U || (!already_shared && rw->exclusive_waiters > 0U)) {
+    if (rw->exclusive_owner_thread_id != 0U || rw->exclusive_handoff_waiter != nullptr ||
+        (!already_shared && rw->exclusive_waiters > 0U)) {
       ScopedKeyedWaiter waiter(coord, RwSharedWaitKey(rw.get()), XThread::GetCurrentThread());
-      while ((rw->exclusive_owner_thread_id != 0U ||
+      while ((rw->exclusive_owner_thread_id != 0U || rw->exclusive_handoff_waiter != nullptr ||
               (!already_shared && rw->exclusive_waiters > 0U)) &&
              !IsWaitStopping(ks)) {
         coord.ParkLocked(lock, &waiter.node, /*has_timeout=*/false, {});
@@ -2605,7 +2645,8 @@ void ExReleaseReadWriteLock(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       if (rw->exclusive_recursion == 0U) {
         rw->exclusive_owner_thread_id = 0U;
         if (rw->exclusive_waiters > 0U) {
-          (void)coord.WakeKeyLocked(RwExclusiveWaitKey(rw.get()), 1U, &wake_batch);
+          rw->exclusive_handoff_waiter =
+              coord.SelectAndWakeOneKeyedWaiterLocked(RwExclusiveWaitKey(rw.get()), &wake_batch);
         } else {
           (void)coord.WakeKeyLocked(RwSharedWaitKey(rw.get()),
                                     std::numeric_limits<std::uint32_t>::max(), &wake_batch);
@@ -2621,8 +2662,10 @@ void ExReleaseReadWriteLock(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       if (rw->total_shared_count > 0U) {
         --rw->total_shared_count;
       }
-      if (rw->total_shared_count == 0U && rw->exclusive_waiters > 0U) {
-        (void)coord.WakeKeyLocked(RwExclusiveWaitKey(rw.get()), 1U, &wake_batch);
+      if (rw->total_shared_count == 0U && rw->exclusive_waiters > 0U &&
+          rw->exclusive_owner_thread_id == 0U && rw->exclusive_handoff_waiter == nullptr) {
+        rw->exclusive_handoff_waiter =
+            coord.SelectAndWakeOneKeyedWaiterLocked(RwExclusiveWaitKey(rw.get()), &wake_batch);
       }
       SyncGuestRwLockWord(ks.memory(), lock_ptr, *rw);
     }

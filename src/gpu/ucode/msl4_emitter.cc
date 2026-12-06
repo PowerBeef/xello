@@ -1001,8 +1001,8 @@ void EmitRovEdramOmCommitInline(std::ostringstream& out, const std::string& pad)
       << "        const int rt_eb = int((sys.rt_color_exp_bias_packed >> (rt_eb_i * 8u)) << 24u) "
          ">> 24;\n";
   out << pad
-      << "        if (rt_eb != 0) { rt_colors[rt_eb_i] = ldexp(rt_colors[rt_eb_i], int4(rt_eb)); "
-         "}\n";
+      << "        if (rt_eb != 0) { rt_colors[rt_eb_i].rgb = ldexp(rt_colors[rt_eb_i].rgb, "
+         "int3(rt_eb)); }\n";
   out << pad << "      }\n";
   out << pad << "    }\n";
   // AGX G18G dispatches [[raster_order_group(0)]] fragment functions at sample frequency when
@@ -1593,6 +1593,7 @@ struct EmitterContext {
   bool compute_mode = false;
   bool void_vs_mode = false;
   bool mesh_vs_mode = false;
+  bool tess_mesh_mode = false;
   bool emit_alpha_test = false;
   bool dual_source_hw = false;
   bool dual_source_prog = false;
@@ -2500,11 +2501,20 @@ void EmitTFetchStmt(const IrTFetchStmt& tf, EmitterContext& ctx, std::ostringstr
         extra_args = std::format(", bias(xenos_sampler_lod_bias(fetch_consts, {}u))", tex_slot_idx);
       }
 
-      // Apply integer texel offset when non-zero (Metal supports int2/int3 offsets for 2D/3D).
-      if (tf.offset_x != 0 || tf.offset_y != 0 || tf.offset_z != 0) {
-        const int ox = std::clamp(static_cast<int>(tf.offset_x) / 2, -8, 7);
-        const int oy = std::clamp(static_cast<int>(tf.offset_y) / 2, -8, 7);
-        const int oz = std::clamp(static_cast<int>(tf.offset_z) / 2, -8, 7);
+      // Xenos R500 tfetch offset_{x,y,z} is signed 4.1 fixed-point in HALF-TEXELS (e.g. +1 = +0.5
+      // texels for 3D LUT centering or shadow PCF). Use Metal's native int2/int3 texel offset
+      // fast-path when all axes are even integers inside [-8, 7]; otherwise fold exact fractional
+      // half-texel offsets directly into the sample coordinate below.
+      const bool has_offset = (tf.offset_x != 0 || tf.offset_y != 0 || tf.offset_z != 0);
+      const bool native_int_offset_ok =
+          (eff_dim == TextureDimension::k2D || eff_dim == TextureDimension::k3D) &&
+          ((tf.offset_x % 2) == 0) && ((tf.offset_y % 2) == 0) && ((tf.offset_z % 2) == 0) &&
+          tf.offset_x >= -16 && tf.offset_x <= 14 && tf.offset_y >= -16 && tf.offset_y <= 14 &&
+          tf.offset_z >= -16 && tf.offset_z <= 14;
+      if (has_offset && native_int_offset_ok) {
+        const int ox = static_cast<int>(tf.offset_x) / 2;
+        const int oy = static_cast<int>(tf.offset_y) / 2;
+        const int oz = static_cast<int>(tf.offset_z) / 2;
         if (eff_dim == TextureDimension::k2D) {
           extra_args += std::format(", int2({}, {})", ox, oy);
         } else if (eff_dim == TextureDimension::k3D) {
@@ -2513,29 +2523,75 @@ void EmitTFetchStmt(const IrTFetchStmt& tf, EmitterContext& ctx, std::ostringstr
       }
     }
 
+    const bool has_any_offset = (tf.offset_x != 0 || tf.offset_y != 0 || tf.offset_z != 0);
+    const bool use_native_int_off =
+        (eff_dim == TextureDimension::k2D || eff_dim == TextureDimension::k3D) &&
+        ((tf.offset_x % 2) == 0) && ((tf.offset_y % 2) == 0) && ((tf.offset_z % 2) == 0) &&
+        tf.offset_x >= -16 && tf.offset_x <= 14 && tf.offset_y >= -16 && tf.offset_y <= 14 &&
+        tf.offset_z >= -16 && tf.offset_z <= 14;
+    const bool fold_frac_offset = has_any_offset && !use_native_int_off;
+    auto apply_axis_offset = [&](const std::string& coord, std::int8_t half_texels,
+                                 const char* dim_getter) -> std::string {
+      if (!fold_frac_offset || half_texels == 0) {
+        return coord;
+      }
+      const float texel_off = static_cast<float>(half_texels) * 0.5F;
+      if (tf.unnormalized_coords) {
+        return std::format("({} + {})", coord, FormatFloat(texel_off));
+      }
+      return std::format("({} + ({} / max(float({}.{}()), 1.0f)))", coord, FormatFloat(texel_off),
+                         tex, dim_getter);
+    };
+
+    const std::string eff_cx = apply_axis_offset(cx, tf.offset_x, "get_width");
+    const std::string eff_cy = apply_axis_offset(cy, tf.offset_y, "get_height");
+    const std::string eff_cz = apply_axis_offset(cz, tf.offset_z, "get_depth");
+
     std::string sample_coord = coord_expr;
     const bool force_xy_point =
         (tf.mag_filter == TextureFilter::kPoint && tf.min_filter == TextureFilter::kPoint);
-    if (!tf.unnormalized_coords) {
-      if (eff_dim == TextureDimension::k2D && force_xy_point) {
-        sample_coord = std::format(
-            "float2(xenos_snap_axis_point({0}, {2}.get_width()), "
-            "xenos_snap_axis_point({1}, {2}.get_height()))",
-            cx, cy, tex);
+    if (tf.unnormalized_coords) {
+      if (fold_frac_offset) {
+        if (eff_dim == TextureDimension::k1D) {
+          sample_coord = std::format("({}) / max(float({}.get_width()), 1.0f)", eff_cx, tex);
+        } else if (eff_dim == TextureDimension::k2D) {
+          sample_coord = std::format(
+              "(float2({0}, {1})) / max(float2(float({2}.get_width()), float({2}.get_height())), "
+              "float2(1.0f))",
+              eff_cx, eff_cy, tex);
+        } else if (eff_dim == TextureDimension::k3D) {
+          sample_coord = std::format(
+              "(float3({0}, {1}, {2})) / max(float3(float({3}.get_width()), "
+              "float({3}.get_height()), float({3}.get_depth())), float3(1.0f))",
+              eff_cx, eff_cy, eff_cz, tex);
+        }
+      }
+    } else {
+      if (eff_dim == TextureDimension::k1D && fold_frac_offset) {
+        sample_coord = eff_cx;
+      } else if (eff_dim == TextureDimension::k2D && (force_xy_point || fold_frac_offset)) {
+        const std::string sx =
+            force_xy_point ? std::format("xenos_snap_axis_point({}, {}.get_width())", eff_cx, tex)
+                           : eff_cx;
+        const std::string sy =
+            force_xy_point ? std::format("xenos_snap_axis_point({}, {}.get_height())", eff_cy, tex)
+                           : eff_cy;
+        sample_coord = std::format("float2({}, {})", sx, sy);
       } else if (eff_dim == TextureDimension::k3D) {
         const std::string sx =
-            force_xy_point ? std::format("xenos_snap_axis_point({}, {}.get_width())", cx, tex) : cx;
+            force_xy_point ? std::format("xenos_snap_axis_point({}, {}.get_width())", eff_cx, tex)
+                           : eff_cx;
         const std::string sy =
-            force_xy_point ? std::format("xenos_snap_axis_point({}, {}.get_height())", cy, tex)
-                           : cy;
-        std::string sz = cz;
+            force_xy_point ? std::format("xenos_snap_axis_point({}, {}.get_height())", eff_cy, tex)
+                           : eff_cy;
+        std::string sz = eff_cz;
         if (tf.vol_mag_filter == TextureFilter::kPoint &&
             tf.vol_min_filter == TextureFilter::kPoint) {
-          sz = std::format("xenos_snap_axis_point({}, {}.get_depth())", cz, tex);
+          sz = std::format("xenos_snap_axis_point({}, {}.get_depth())", eff_cz, tex);
         } else if (tf.vol_mag_filter == TextureFilter::kUseFetchConst &&
                    tf.vol_min_filter == TextureFilter::kUseFetchConst) {
           sz = std::format("xenos_vol_z_coord(fetch_consts, {}u, {}, {}.get_depth())", tex_slot_idx,
-                           cz, tex);
+                           eff_cz, tex);
         }
         sample_coord = std::format("float3({}, {}, {})", sx, sy, sz);
       }
@@ -2544,6 +2600,26 @@ void EmitTFetchStmt(const IrTFetchStmt& tf, EmitterContext& ctx, std::ostringstr
     out << ip
         << std::format("float4 {} = {}.sample({}, {}{});\n", var, tex, smp, sample_coord,
                        extra_args);
+    out << ip << "{\n";
+    out << ip
+        << std::format(
+               "  const uint tex_bias_mask = (fetch_consts.texture_fetch[{}u].z >> 12u) & 0xFu;\n",
+               tex_slot_idx);
+    out << ip << "  if (tex_bias_mask != 0u) {\n";
+    out << ip
+        << std::format("    if ((tex_bias_mask & 1u) != 0u) {{ {0}.x = {0}.x * 2.0f - 1.0f; }}\n",
+                       var);
+    out << ip
+        << std::format("    if ((tex_bias_mask & 2u) != 0u) {{ {0}.y = {0}.y * 2.0f - 1.0f; }}\n",
+                       var);
+    out << ip
+        << std::format("    if ((tex_bias_mask & 4u) != 0u) {{ {0}.z = {0}.z * 2.0f - 1.0f; }}\n",
+                       var);
+    out << ip
+        << std::format("    if ((tex_bias_mask & 8u) != 0u) {{ {0}.w = {0}.w * 2.0f - 1.0f; }}\n",
+                       var);
+    out << ip << "  }\n";
+    out << ip << "}\n";
     out << ip
         << std::format(
                "if ((((sys.texture_pwl_gamma_mask >> {0}u) & 1u) != 0u) || "
@@ -2580,35 +2656,40 @@ void EmitShaderEpilogue(const EmitterContext& ctx, std::ostringstream& out, std:
            "memexport_written_mask);\n";
   }
 
-  if (ctx.compute_mode || ctx.void_vs_mode) {
+  if ((ctx.compute_mode && !ctx.domain_mode) || ctx.void_vs_mode) {
     if (emit_void_return) {
       out << pad << "return;\n";
     }
   } else if (ctx.domain_mode || ctx.mesh_vs_mode || ctx.module.shader_type == ShaderType::kVertex) {
-    out << pad
-        << "// D3D9 / Xenos PA_CL_VTE_CNTL & folded signed viewport / half-pixel / clip Z.\n";
-    out << pad << "if ((sys.d3d9_state_flags & 0x80u) != 0u) {\n";
-    out << pad << "  out.position.w = (out.position.w != 0.0f) ? (1.0f / out.position.w) : 1.0f;\n";
-    out << pad << "}\n";
-    out << pad << "if ((sys.d3d9_state_flags & 0x20u) != 0u) {\n";
-    out << pad << "  out.position.xy *= out.position.w;\n";
-    out << pad << "}\n";
-    out << pad << "if ((sys.d3d9_state_flags & 0x40u) != 0u) {\n";
-    out << pad << "  out.position.z *= out.position.w;\n";
-    out << pad << "}\n";
-    if (!ctx.domain_mode && ctx.options.emit_user_clip_planes) {
-      out << pad << "// D3D9-GAP-10: Xenos PA_CL_UCP_0..5 user clip planes in guest clip space.\n";
-      out << pad << "for (uint ucp_i = 0u; ucp_i < 6u; ++ucp_i) {\n";
-      out << pad << "  out.clip_dist[ucp_i] = ((sys.user_clip_plane_mask & (1u << ucp_i)) != 0u)\n";
-      out << pad << "      ? dot(out.position, sys.user_clip_planes[ucp_i]) : 1.0f;\n";
+    if (!ctx.compute_mode) {
+      out << pad
+          << "// D3D9 / Xenos PA_CL_VTE_CNTL & folded signed viewport / half-pixel / clip Z.\n";
+      out << pad << "if ((sys.d3d9_state_flags & 0x80u) != 0u) {\n";
+      out << pad
+          << "  out.position.w = (out.position.w != 0.0f) ? (1.0f / out.position.w) : 1.0f;\n";
       out << pad << "}\n";
+      out << pad << "if ((sys.d3d9_state_flags & 0x20u) != 0u) {\n";
+      out << pad << "  out.position.xy *= out.position.w;\n";
+      out << pad << "}\n";
+      out << pad << "if ((sys.d3d9_state_flags & 0x40u) != 0u) {\n";
+      out << pad << "  out.position.z *= out.position.w;\n";
+      out << pad << "}\n";
+      if ((!ctx.domain_mode || ctx.tess_mesh_mode) && ctx.options.emit_user_clip_planes) {
+        out << pad
+            << "// D3D9-GAP-10: Xenos PA_CL_UCP_0..5 user clip planes in guest clip space.\n";
+        out << pad << "for (uint ucp_i = 0u; ucp_i < 6u; ++ucp_i) {\n";
+        out << pad
+            << "  out.clip_dist[ucp_i] = ((sys.user_clip_plane_mask & (1u << ucp_i)) != 0u)\n";
+        out << pad << "      ? dot(out.position, sys.user_clip_planes[ucp_i]) : 1.0f;\n";
+        out << pad << "}\n";
+      }
+      out << pad
+          << "out.position.xy = out.position.xy * sys.ndc_xy_scale + sys.ndc_xy_offset * "
+             "out.position.w;\n";
+      out << pad
+          << "out.position.z = out.position.z * sys.ndc_z_scale + out.position.w * "
+             "sys.ndc_z_offset;\n";
     }
-    out << pad
-        << "out.position.xy = out.position.xy * sys.ndc_xy_scale + sys.ndc_xy_offset * "
-           "out.position.w;\n";
-    out << pad
-        << "out.position.z = out.position.z * sys.ndc_z_scale + out.position.w * "
-           "sys.ndc_z_offset;\n";
     out << pad << "return out;\n";
   } else if (ctx.rov_mode) {
     out << pad << "if (!out.killed) {\n";
@@ -2676,7 +2757,8 @@ void EmitShaderEpilogue(const EmitterContext& ctx, std::ostringstream& out, std:
                    i * 8U);
         out << pad
             << std::format(
-                   "    if (rt_eb != 0) {{ out.color{0} = ldexp(out.color{0}, int4(rt_eb)); }}\n",
+                   "    if (rt_eb != 0) {{ out.color{0}.rgb = ldexp(out.color{0}.rgb, "
+                   "int3(rt_eb)); }}\n",
                    i);
         out << pad << "  }\n";
       }
@@ -3521,15 +3603,230 @@ void EmitMeshCallableHelpers(std::ostringstream& out, bool emit_ucp) {
   out << "}\n\n";
 }
 
+void EmitTessDomainHelpers(std::ostringstream& out, bool emit_mesh_harness, bool emit_ucp) {
+  out << "constant uint kXenosTessTileSize = 4u;\n";
+  out << "constant uint kXenosTessMaxLevel = 16u;\n";
+  out << "constant uint kXenosTessTopoTriangle = 0u;\n";
+  out << "constant uint kXenosTessTopoQuad = 1u;\n";
+  out << "constant uint kXenosTessModeDiscrete = 0u;\n";
+  out << "constant uint kXenosTessModeAdaptive = 2u;\n";
+  out << "constant uint kXenosTessFlagIndex32 = 1u << 1u;\n";
+  out << "constant uint kXenosTessFlagAdaptiveGuestFactors = 1u << 2u;\n";
+  out << "constant uint kXenosTessFlagImmediateData = 1u << 3u;\n";
+  out << "constant uint kXenosTessFlagPatchIndexFromIb = 1u << 4u;\n\n";
+
+  out << "struct alignas(16) XelloTessDrawParams {\n";
+  out << "  uint patch_topology;\n";
+  out << "  uint tess_mode;\n";
+  out << "  uint patch_count;\n";
+  out << "  uint flags;\n";
+  out << "  uint index_base_bytes;\n";
+  out << "  uint index_endian;\n";
+  out << "  uint index_count;\n";
+  out << "  int base_vertex;\n";
+  out << "  float min_tess_level;\n";
+  out << "  float max_tess_level;\n";
+  out << "  float uniform_tess_level;\n";
+  out << "  uint adaptive_factors_stride_floats;\n";
+  out << "  float4 edge_factors;\n";
+  out << "  float inside_factor_u;\n";
+  out << "  float inside_factor_v;\n";
+  out << "  uint adaptive_factors_base_bytes;\n";
+  out << "  uint adaptive_factors_endian;\n";
+  out << "};\n\n";
+
+  if (emit_mesh_harness) {
+    out << "struct alignas(16) XelloTessObjectPayload {\n";
+    out << "  uint patch_index;\n";
+    out << "  uint patch_topology;\n";
+    out << "  uint tess_mode;\n";
+    out << "  uint is_adaptive_mismatched;\n";
+    out << "  uint4 edge_segs;\n";
+    out << "  uint inside_seg_u;\n";
+    out << "  uint inside_seg_v;\n";
+    out << "  uint tiles_u;\n";
+    out << "  uint tiles_v;\n";
+    out << "  float4 clamped_edge_factors;\n";
+    out << "  float clamped_inside_u;\n";
+    out << "  float clamped_inside_v;\n";
+    out << "  uint interior_tg_count;\n";
+    out << "  uint total_mesh_tgs;\n";
+    out << "};\n\n";
+  }
+
+  out << "inline uint xenos_tess_swap_u32(uint v, uint endian) {\n";
+  out << "  const uint e = endian & 3u;\n";
+  out << "  if (e == 2u) {\n";
+  out << "    return ((v & 0x000000FFu) << 24u) | ((v & 0x0000FF00u) << 8u) |\n";
+  out << "           ((v & 0x00FF0000u) >> 8u) | ((v & 0xFF000000u) >> 24u);\n";
+  out << "  }\n";
+  out << "  if (e == 1u) {\n";
+  out << "    return ((v & 0x00FF00FFu) << 8u) | ((v & 0xFF00FF00u) >> 8u);\n";
+  out << "  }\n";
+  out << "  if (e == 3u) {\n";
+  out << "    return (v << 16u) | (v >> 16u);\n";
+  out << "  }\n";
+  out << "  return v;\n";
+  out << "}\n\n";
+
+  out << "inline uint xenos_tess_read_u32(device const uint* ram,\n";
+  out << "                                device const uint* imm,\n";
+  out << "                                bool use_imm, uint byte_off, uint endian) {\n";
+  out << "  device const uint* src = use_imm ? imm : ram;\n";
+  out << "  const uint masked = use_imm ? byte_off : (byte_off & 0x1FFFFFFFu);\n";
+  out << "  const uint word_idx = use_imm ? (masked >> 2u) : ((masked >> 2u) & 0x07FFFFFFu);\n";
+  out << "  return xenos_tess_swap_u32(src[word_idx], endian);\n";
+  out << "}\n\n";
+
+  out << "inline uint xenos_tess_fetch_index(device const uint* ram,\n";
+  out << "                                   device const uint* imm,\n";
+  out << "                                   constant XelloTessDrawParams& tp,\n";
+  out << "                                   uint elem_idx) {\n";
+  out << "  const bool use_imm = (tp.flags & kXenosTessFlagImmediateData) != 0u;\n";
+  out << "  if (tp.index_count != 0u && elem_idx >= tp.index_count) {\n";
+  out << "    return 0u;\n";
+  out << "  }\n";
+  out << "  if ((tp.flags & kXenosTessFlagIndex32) != 0u) {\n";
+  out << "    return xenos_tess_read_u32(ram, imm, use_imm,\n";
+  out << "                               tp.index_base_bytes + elem_idx * 4u, tp.index_endian);\n";
+  out << "  }\n";
+  out << "  device const uint* src = use_imm ? imm : ram;\n";
+  out << "  const uint raw_off = tp.index_base_bytes + elem_idx * 2u;\n";
+  out << "  const uint masked_off = use_imm ? raw_off : (raw_off & 0x1FFFFFFFu);\n";
+  out << "  const uint e = tp.index_endian & 3u;\n";
+  out << "  const uint byte_off = (e == 2u || e == 3u) ? (masked_off ^ 2u) : masked_off;\n";
+  out << "  const uint word_idx = use_imm ? (byte_off >> 2u) : ((byte_off >> 2u) & 0x07FFFFFFu);\n";
+  out << "  const uint raw_word = src[word_idx];\n";
+  out << "  const uint shift = ((byte_off & 2u) != 0u) ? 16u : 0u;\n";
+  out << "  const uint v16 = (raw_word >> shift) & 0xFFFFu;\n";
+  out << "  if (e == 1u || e == 2u) {\n";
+  out << "    return ((v16 >> 8u) | ((v16 & 0xFFu) << 8u)) & 0xFFFFu;\n";
+  out << "  }\n";
+  out << "  return v16;\n";
+  out << "}\n\n";
+
+  out << "inline float xenos_tess_clamp_factor(float raw_f, float min_lvl, float max_lvl) {\n";
+  out << "  const float lo = clamp(min_lvl, 1.0f, float(kXenosTessMaxLevel));\n";
+  out << "  const float hi = clamp(max_lvl, lo, float(kXenosTessMaxLevel));\n";
+  out << "  if (isnan(raw_f) || isinf(raw_f)) {\n";
+  out << "    return lo;\n";
+  out << "  }\n";
+  out << "  return clamp(raw_f, lo, hi);\n";
+  out << "}\n\n";
+
+  out << "inline uint xenos_tess_factor_to_segments(float clamped_f, uint tess_mode) {\n";
+  out << "  if (tess_mode == kXenosTessModeDiscrete) {\n";
+  out << "    return clamp(uint(floor(clamped_f)), 1u, kXenosTessMaxLevel);\n";
+  out << "  }\n";
+  out << "  if (clamped_f <= 1.0f) {\n";
+  out << "    return 1u;\n";
+  out << "  }\n";
+  out << "  const uint half_n = max(1u, uint(ceil(clamped_f * 0.5f)));\n";
+  out << "  return clamp(half_n * 2u, 2u, kXenosTessMaxLevel);\n";
+  out << "}\n\n";
+
+  out << "inline float xenos_tess_eval_coord(uint idx, uint segs, float clamped_f,\n";
+  out << "                                   uint tess_mode) {\n";
+  out << "  if (segs <= 1u) {\n";
+  out << "    return (idx == 0u) ? 0.0f : 1.0f;\n";
+  out << "  }\n";
+  out << "  if (idx == 0u) {\n";
+  out << "    return 0.0f;\n";
+  out << "  }\n";
+  out << "  if (idx >= segs) {\n";
+  out << "    return 1.0f;\n";
+  out << "  }\n";
+  out << "  if (tess_mode == kXenosTessModeDiscrete || clamped_f >= float(segs)) {\n";
+  out << "    return float(idx) / float(segs);\n";
+  out << "  }\n";
+  out << "  const uint half_n = segs >> 1u;\n";
+  out << "  if (idx == half_n) {\n";
+  out << "    return 0.5f;\n";
+  out << "  }\n";
+  out << "  if (idx < half_n) {\n";
+  out << "    return min(0.5f, float(idx) / max(clamped_f, 1.0f));\n";
+  out << "  }\n";
+  out << "  const uint mirror = segs - idx;\n";
+  out << "  return 1.0f - min(0.5f, float(mirror) / max(clamped_f, 1.0f));\n";
+  out << "}\n\n";
+
+  out << "inline void xenos_tess_read_adaptive_factors(device const uint* ram,\n";
+  out << "                                             device const uint* imm,\n";
+  out << "                                             constant XelloTessDrawParams& tp,\n";
+  out << "                                             uint patch_id,\n";
+  out << "                                             thread float4& out_edges,\n";
+  out << "                                             thread float& out_in_u,\n";
+  out << "                                             thread float& out_in_v) {\n";
+  out << "  const bool use_imm = (tp.flags & kXenosTessFlagImmediateData) != 0u;\n";
+  out << "  const uint stride = max(tp.adaptive_factors_stride_floats, 1u);\n";
+  out << "  const uint fbase = tp.adaptive_factors_base_bytes + patch_id * stride * 4u;\n";
+  out << "  const uint e = tp.adaptive_factors_endian;\n";
+  out << "  const float f0 = as_type<float>(xenos_tess_read_u32(ram, imm, use_imm, fbase + 0u, "
+         "e));\n";
+  out << "  if (stride == 1u) {\n";
+  out << "    out_edges = float4(f0);\n";
+  out << "    out_in_u = f0;\n";
+  out << "    out_in_v = f0;\n";
+  out << "    return;\n";
+  out << "  }\n";
+  out << "  const float f1 = as_type<float>(xenos_tess_read_u32(ram, imm, use_imm, fbase + 4u, "
+         "e));\n";
+  out << "  if (stride == 2u) {\n";
+  out << "    out_edges = float4(f0, f1, f0, f1);\n";
+  out << "    out_in_u = f0;\n";
+  out << "    out_in_v = f1;\n";
+  out << "    return;\n";
+  out << "  }\n";
+  out << "  const float f2 = as_type<float>(xenos_tess_read_u32(ram, imm, use_imm, fbase + 8u, "
+         "e));\n";
+  out << "  if (stride == 3u) {\n";
+  out << "    out_edges = float4(f0, f1, f2, 1.0f);\n";
+  out << "    const float avg = (f0 + f1 + f2) * (1.0f / 3.0f);\n";
+  out << "    out_in_u = avg;\n";
+  out << "    out_in_v = avg;\n";
+  out << "    return;\n";
+  out << "  }\n";
+  out << "  const float f3 = as_type<float>(xenos_tess_read_u32(ram, imm, use_imm, fbase + 12u, "
+         "e));\n";
+  out << "  out_edges = float4(f0, f1, f2, f3);\n";
+  out << "  if (stride >= 6u) {\n";
+  out << "    out_in_u = as_type<float>(xenos_tess_read_u32(ram, imm, use_imm, fbase + 16u, e));\n";
+  out << "    out_in_v = as_type<float>(xenos_tess_read_u32(ram, imm, use_imm, fbase + 20u, e));\n";
+  out << "  } else {\n";
+  out << "    out_in_u = 0.5f * (f0 + f2);\n";
+  out << "    out_in_v = 0.5f * (f1 + f3);\n";
+  out << "  }\n";
+  out << "}\n\n";
+
+  if (emit_mesh_harness) {
+    out << "inline StageInOut xenos_tess_to_stage_out(XelloDomainVertexOut v) {\n";
+    out << "  StageInOut s;\n";
+    out << "  s.position = v.position;\n";
+    for (std::uint32_t i = 0U; i < max_interpolators; ++i) {
+      out << std::format("  s.interp{0} = v.interp{0};\n", i);
+    }
+    if (emit_ucp) {
+      out << "  for (uint ci = 0u; ci < 6u; ++ci) {\n";
+      out << "    s.clip_dist[ci] = v.clip_dist[ci];\n";
+      out << "  }\n";
+    }
+    out << "  return s;\n";
+    out << "}\n\n";
+  }
+}
+
 void EmitStageStructs(const ShaderModule& module, const EmitOptions& options, bool dual_source_hw,
                       bool dual_source_prog, std::ostringstream& out) {
   const auto& meta = module.metadata;
-  const bool domain_mode =
-      options.tessellation_domain_mode && module.shader_type == ShaderType::kVertex;
+  const bool tess_mesh_mode =
+      options.emit_tess_mesh_vs && module.shader_type == ShaderType::kVertex;
+  const bool domain_mode = (options.tessellation_domain_mode || tess_mesh_mode) &&
+                           module.shader_type == ShaderType::kVertex;
   const bool mesh_vs_mode =
       options.emit_mesh_callable_vs && module.shader_type == ShaderType::kVertex;
   const std::uint16_t interp_mask =
-      (options.emit_all_interpolators || mesh_vs_mode) ? 0xFFFFU : meta.interpolator_mask;
+      (options.emit_all_interpolators || mesh_vs_mode || tess_mesh_mode) ? 0xFFFFU
+                                                                         : meta.interpolator_mask;
   const bool compute_only =
       options.compute_memexport_mode && !domain_mode && module.shader_type == ShaderType::kVertex;
   const bool void_vs_mode = options.rasterization_disabled_memexport && !domain_mode &&
@@ -3537,8 +3834,8 @@ void EmitStageStructs(const ShaderModule& module, const EmitOptions& options, bo
                             module.shader_type == ShaderType::kVertex;
   const bool rov_mode = options.rov_edram_mode && module.shader_type == ShaderType::kPixel;
   const bool emit_ucp = options.emit_user_clip_planes &&
-                        module.shader_type == ShaderType::kVertex && !domain_mode &&
-                        !compute_only && !void_vs_mode;
+                        module.shader_type == ShaderType::kVertex &&
+                        (!domain_mode || tess_mesh_mode) && !compute_only && !void_vs_mode;
 
   if (domain_mode) {
     out << "struct XelloDomainVertexOut {\n";
@@ -3551,7 +3848,33 @@ void EmitStageStructs(const ShaderModule& module, const EmitOptions& options, bo
         out << std::format("  float4 interp{};\n", i);
       }
     }
+    if (tess_mesh_mode && emit_ucp) {
+      out << "  float clip_dist[6];\n";
+    }
     out << "};\n\n";
+
+    if (tess_mesh_mode) {
+      out << "struct StageInOut {\n";
+      if (options.enable_invariant_position) {
+        out << "  float4 position [[position, invariant]];\n";
+      } else {
+        out << "  float4 position [[position]];\n";
+      }
+      if (emit_ucp) {
+        out << "  float clip_dist [[clip_distance]][6];\n";
+      }
+      for (std::uint32_t i = 0U; i < max_interpolators; ++i) {
+        out << std::format("  float4 interp{0} [[user(interp{0})]];\n", i);
+      }
+      out << "};\n\n";
+      out << "using XelloTessTriMeshOutput = metal::mesh<StageInOut, void, 36, 36, "
+             "metal::topology::triangle>;\n";
+      out << "using XelloTessLineMeshOutput = metal::mesh<StageInOut, void, 20, 20, "
+             "metal::topology::line>;\n\n";
+      EmitTessDomainHelpers(out, /*emit_mesh_harness=*/true, emit_ucp);
+    } else if (options.compute_memexport_mode) {
+      EmitTessDomainHelpers(out, /*emit_mesh_harness=*/false, /*emit_ucp=*/false);
+    }
     return;
   }
 
@@ -3677,15 +4000,26 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
     return result;
   }
   if (options.emit_mesh_callable_vs &&
-      (options.tessellation_domain_mode || options.compute_memexport_mode ||
-       options.rasterization_disabled_memexport)) {
+      (options.tessellation_domain_mode || options.emit_tess_mesh_vs ||
+       options.compute_memexport_mode || options.rasterization_disabled_memexport)) {
     result.error =
-        "emit_mesh_callable_vs cannot be combined with domain/compute/void memexport modes.";
+        "emit_mesh_callable_vs cannot be combined with domain/tess/compute/void memexport modes.";
+    return result;
+  }
+  if (options.emit_tess_mesh_vs && module.shader_type != ShaderType::kVertex) {
+    result.error = "emit_tess_mesh_vs is only valid for vertex shaders.";
+    return result;
+  }
+  if (options.emit_tess_mesh_vs &&
+      (options.compute_memexport_mode || options.rasterization_disabled_memexport)) {
+    result.error = "emit_tess_mesh_vs cannot be combined with compute/void memexport modes.";
     return result;
   }
 
-  const bool domain_mode =
-      options.tessellation_domain_mode && module.shader_type == ShaderType::kVertex;
+  const bool tess_mesh_mode =
+      options.emit_tess_mesh_vs && module.shader_type == ShaderType::kVertex;
+  const bool domain_mode = (options.tessellation_domain_mode || tess_mesh_mode) &&
+                           module.shader_type == ShaderType::kVertex;
   const bool compute_mode =
       options.compute_memexport_mode && module.shader_type == ShaderType::kVertex;
   const bool void_vs_mode = options.rasterization_disabled_memexport && !domain_mode &&
@@ -3700,8 +4034,12 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
       options.emit_alpha_test && module.shader_type == ShaderType::kPixel && !rov_mode;
 
   std::string default_entry;
-  if (domain_mode && !compute_mode) {
+  if (tess_mesh_mode) {
+    default_entry = std::string(tess_tri_mesh_entry_point_name);
+  } else if (domain_mode && !compute_mode) {
     default_entry = "xenos_domain_eval";
+  } else if (domain_mode && compute_mode) {
+    default_entry = std::string(tess_compute_entry_point_name);
   } else if (mesh_vs_mode) {
     default_entry = std::string(mesh_vs_entry_point_name);
   } else if (compute_mode) {
@@ -3721,6 +4059,7 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
   result.is_compute_memexport = compute_mode;
   result.is_rasterization_disabled_memexport = void_vs_mode;
   result.is_mesh_callable_vs = mesh_vs_mode;
+  result.is_tess_mesh_vs = tess_mesh_mode;
   result.uses_param_gen = param_gen_active;
   if (memexport_active) {
     result.memexport_info.active = true;
@@ -3759,6 +4098,7 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
       .compute_mode = compute_mode,
       .void_vs_mode = void_vs_mode,
       .mesh_vs_mode = mesh_vs_mode,
+      .tess_mesh_mode = tess_mesh_mode,
       .emit_alpha_test = tier_a_alpha_test,
       .dual_source_hw = false,
       .dual_source_prog = false,
@@ -3788,12 +4128,14 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
               .offset_dwords = vb.offset,
               .is_signed = vb.is_signed,
               .is_normalized = vb.is_normalized,
+              .uses_computed_index = vb.uses_computed_index,
           });
         } else {
           for (auto& existing : result.rgb_vfetch_bindings) {
             if (existing.fetch_slot == vb.fetch_slot) {
               existing.stride_dwords = std::max(existing.stride_dwords, vb.stride);
               existing.offset_dwords = std::max(existing.offset_dwords, vb.offset);
+              existing.uses_computed_index = existing.uses_computed_index || vb.uses_computed_index;
               break;
             }
           }
@@ -3958,7 +4300,7 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
 
   // Entry point signature with canonical Metal 4.1 bindless argument-table bindings.
   const std::string domain_fn_name =
-      (domain_mode && compute_mode) ? std::string("xenos_domain_eval") : entry;
+      (domain_mode && (compute_mode || tess_mesh_mode)) ? std::string("xenos_domain_eval") : entry;
   const bool helper_callable_sig = domain_mode || mesh_vs_mode;
   if (domain_mode) {
     out << std::format("inline XelloDomainVertexOut {}(\n", domain_fn_name);
@@ -4429,19 +4771,572 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
     out << "}\n";
   }
 
-  if (domain_mode && compute_mode) {
+  if (tess_mesh_mode) {
+    std::vector<std::string> tm_decls;
+    std::string tm_args = "payload.patch_index, dom, sys, float_consts, fetch_consts, guest_ram";
+    for (const auto& tb : meta.texture_bindings) {
+      tm_decls.push_back(std::format("    {} tex_{} [[texture({})]]", TextureTypeMsl(tb.dimension),
+                                     tb.fetch_slot, texture_binding_base + tb.fetch_slot));
+      tm_args += std::format(", tex_{}", tb.fetch_slot);
+    }
+    for (const std::uint32_t vf_slot : ctx.used_rgb_vfetch_slots) {
+      tm_decls.push_back(
+          std::format("    texture_buffer<float, access::read> vfetch_rgb_{} [[texture({})]]",
+                      vf_slot, vfetch_texture_buffer_base + vf_slot));
+      tm_args += std::format(", vfetch_rgb_{}", vf_slot);
+    }
+    for (const std::uint32_t smp_slot : ctx.used_samplers) {
+      tm_decls.push_back(std::format("    sampler smp_{} [[sampler({})]]", smp_slot,
+                                     sampler_binding_base + smp_slot));
+      tm_args += std::format(", smp_{}", smp_slot);
+    }
+
+    // 1. Object Shader: resolve patch_index & discrete/continuous/adaptive tess factors -> payload.
     out << '\n';
-    out << std::format("kernel void {}(\n", entry);
-    out << "    uint patch_index [[thread_position_in_grid]],\n";
+    out << std::format("[[object]] void {}(\n", tess_object_entry_point_name);
+    out << std::format("    device const uint* guest_ram [[buffer({})]],\n",
+                       guest_ram_buffer_index);
+    out << std::format("    constant XelloTessDrawParams& tess_params [[buffer({})]],\n",
+                       tess_draw_params_buffer_index);
+    out << std::format("    device const uint* tess_immediate_data [[buffer({})]],\n",
+                       tess_immediate_buffer_index);
+    out << "    object_data XelloTessObjectPayload& payload [[payload]],\n";
+    out << "    mesh_grid_properties out_grid,\n";
+    out << "    uint patch_id [[threadgroup_position_in_grid]],\n";
+    out << "    uint tid [[thread_position_in_threadgroup]]) {\n";
+    out << "  if (tid != 0u) {\n";
+    out << "    return;\n";
+    out << "  }\n";
+    out << "  if (patch_id >= tess_params.patch_count) {\n";
+    out << "    payload.total_mesh_tgs = 0u;\n";
+    out << "    out_grid.set_threadgroups_per_grid(uint3(0u, 1u, 1u));\n";
+    out << "    return;\n";
+    out << "  }\n";
+    out << "  uint resolved_patch_idx = uint(max(0, int(patch_id) + tess_params.base_vertex));\n";
+    out << "  if ((tess_params.flags & kXenosTessFlagPatchIndexFromIb) != 0u) {\n";
+    out << "    const uint raw_idx = xenos_tess_fetch_index(guest_ram, tess_immediate_data, "
+           "tess_params, patch_id);\n";
+    out << "    resolved_patch_idx = uint(max(0, int(raw_idx) + tess_params.base_vertex));\n";
+    out << "  }\n";
+    out << "  float4 raw_edges = float4(tess_params.uniform_tess_level);\n";
+    out << "  float raw_in_u = tess_params.uniform_tess_level;\n";
+    out << "  float raw_in_v = tess_params.uniform_tess_level;\n";
+    out << "  if (tess_params.tess_mode == kXenosTessModeAdaptive) {\n";
+    out << "    if ((tess_params.flags & kXenosTessFlagAdaptiveGuestFactors) != 0u) {\n";
+    out << "      xenos_tess_read_adaptive_factors(guest_ram, tess_immediate_data, tess_params,\n";
+    out << "                                       patch_id, raw_edges, raw_in_u, raw_in_v);\n";
+    out << "    } else {\n";
+    out << "      raw_edges = tess_params.edge_factors;\n";
+    out << "      raw_in_u = tess_params.inside_factor_u;\n";
+    out << "      raw_in_v = tess_params.inside_factor_v;\n";
+    out << "    }\n";
+    out << "  }\n";
+    out << "  const float4 ce = float4(\n";
+    out << "      xenos_tess_clamp_factor(raw_edges.x, tess_params.min_tess_level, "
+           "tess_params.max_tess_level),\n";
+    out << "      xenos_tess_clamp_factor(raw_edges.y, tess_params.min_tess_level, "
+           "tess_params.max_tess_level),\n";
+    out << "      xenos_tess_clamp_factor(raw_edges.z, tess_params.min_tess_level, "
+           "tess_params.max_tess_level),\n";
+    out << "      xenos_tess_clamp_factor(raw_edges.w, tess_params.min_tess_level, "
+           "tess_params.max_tess_level));\n";
+    out << "  const float ci_u = xenos_tess_clamp_factor(raw_in_u, tess_params.min_tess_level, "
+           "tess_params.max_tess_level);\n";
+    out << "  const float ci_v = xenos_tess_clamp_factor(raw_in_v, tess_params.min_tess_level, "
+           "tess_params.max_tess_level);\n";
+    out << "  const uint4 es = uint4(\n";
+    out << "      xenos_tess_factor_to_segments(ce.x, tess_params.tess_mode),\n";
+    out << "      xenos_tess_factor_to_segments(ce.y, tess_params.tess_mode),\n";
+    out << "      xenos_tess_factor_to_segments(ce.z, tess_params.tess_mode),\n";
+    out << "      xenos_tess_factor_to_segments(ce.w, tess_params.tess_mode));\n";
+    out << "  const uint in_u = xenos_tess_factor_to_segments(ci_u, tess_params.tess_mode);\n";
+    out << "  const uint in_v = xenos_tess_factor_to_segments(ci_v, tess_params.tess_mode);\n";
+    out << "  uint mismatched = 0u;\n";
+    out << "  uint tiles_u = 1u;\n";
+    out << "  uint tiles_v = 1u;\n";
+    out << "  uint interior_tgs = 0u;\n";
+    out << "  uint total_tgs = 1u;\n";
+    out << "  if (tess_params.patch_topology == kXenosTessTopoQuad) {\n";
+    out << "    const bool uniform_quad = (es.x == es.z) && (es.y == es.w) && (in_u == es.x) && "
+           "(in_v == es.y);\n";
+    out << "    if (uniform_quad) {\n";
+    out << "      mismatched = 0u;\n";
+    out << "      tiles_u = (in_u + kXenosTessTileSize - 1u) / kXenosTessTileSize;\n";
+    out << "      tiles_v = (in_v + kXenosTessTileSize - 1u) / kXenosTessTileSize;\n";
+    out << "      interior_tgs = tiles_u * tiles_v;\n";
+    out << "      total_tgs = interior_tgs;\n";
+    out << "    } else {\n";
+    out << "      mismatched = 1u;\n";
+    out << "      if (in_u <= 1u || in_v <= 1u) {\n";
+    out << "        tiles_u = 0u;\n";
+    out << "        tiles_v = 0u;\n";
+    out << "        interior_tgs = 0u;\n";
+    out << "        total_tgs = 4u;\n";
+    out << "      } else {\n";
+    out << "        const uint inner_u = (in_u > 2u) ? (in_u - 2u) : 0u;\n";
+    out << "        const uint inner_v = (in_v > 2u) ? (in_v - 2u) : 0u;\n";
+    out << "        tiles_u = (inner_u > 0u) ? ((inner_u + kXenosTessTileSize - 1u) / "
+           "kXenosTessTileSize) : 0u;\n";
+    out << "        tiles_v = (inner_v > 0u) ? ((inner_v + kXenosTessTileSize - 1u) / "
+           "kXenosTessTileSize) : 0u;\n";
+    out << "        interior_tgs = tiles_u * tiles_v;\n";
+    out << "        total_tgs = interior_tgs + 4u;\n";
+    out << "      }\n";
+    out << "    }\n";
+    out << "  } else if (tess_params.patch_topology == kXenosTessTopoTriangle) {\n";
+    out << "    const bool uniform_tri = (es.x == es.y) && (es.y == es.z) && (in_u == es.x);\n";
+    out << "    if (uniform_tri) {\n";
+    out << "      mismatched = 0u;\n";
+    out << "      tiles_u = in_u;\n";
+    out << "      tiles_v = 1u;\n";
+    out << "      interior_tgs = in_u;\n";
+    out << "      total_tgs = in_u;\n";
+    out << "    } else {\n";
+    out << "      mismatched = 1u;\n";
+    out << "      if (in_u <= 2u) {\n";
+    out << "        tiles_u = 0u;\n";
+    out << "        tiles_v = 0u;\n";
+    out << "        interior_tgs = 0u;\n";
+    out << "        total_tgs = 3u;\n";
+    out << "      } else {\n";
+    out << "        const uint m = in_u - 3u;\n";
+    out << "        tiles_u = m;\n";
+    out << "        tiles_v = 1u;\n";
+    out << "        interior_tgs = m;\n";
+    out << "        total_tgs = interior_tgs + 3u;\n";
+    out << "      }\n";
+    out << "    }\n";
+    out << "  } else {\n";
+    out << "    mismatched = 0u;\n";
+    out << "    tiles_u = 1u;\n";
+    out << "    tiles_v = 1u;\n";
+    out << "    interior_tgs = 1u;\n";
+    out << "    total_tgs = 1u;\n";
+    out << "  }\n";
+    out << "  payload.patch_index = resolved_patch_idx;\n";
+    out << "  payload.patch_topology = tess_params.patch_topology;\n";
+    out << "  payload.tess_mode = tess_params.tess_mode;\n";
+    out << "  payload.is_adaptive_mismatched = mismatched;\n";
+    out << "  payload.edge_segs = es;\n";
+    out << "  payload.inside_seg_u = in_u;\n";
+    out << "  payload.inside_seg_v = in_v;\n";
+    out << "  payload.tiles_u = tiles_u;\n";
+    out << "  payload.tiles_v = tiles_v;\n";
+    out << "  payload.clamped_edge_factors = ce;\n";
+    out << "  payload.clamped_inside_u = ci_u;\n";
+    out << "  payload.clamped_inside_v = ci_v;\n";
+    out << "  payload.interior_tg_count = interior_tgs;\n";
+    out << "  payload.total_mesh_tgs = total_tgs;\n";
+    out << "  out_grid.set_threadgroups_per_grid(uint3(total_tgs, 1u, 1u));\n";
+    out << "}\n\n";
+
+    // 2. Mesh Shader (Triangles & Quads): evaluates guest xenos_domain_eval() -> all 16 interps.
+    out << std::format("[[mesh]] void {}(\n", entry);
+    out << "    XelloTessTriMeshOutput out_mesh,\n";
+    out << "    const object_data XelloTessObjectPayload& payload [[payload]],\n";
+    out << "    uint mesh_tg_id [[threadgroup_position_in_grid]],\n";
+    out << "    uint tid [[thread_position_in_threadgroup]],\n";
     out << std::format("    constant XelloSystemConstants& sys [[buffer({})]],\n",
                        system_constants_buffer_index);
     out << std::format("    constant float4* float_consts [[buffer({})]],\n",
                        float_constants_buffer_index);
     out << std::format("    constant XelloFetchConstants& fetch_consts [[buffer({})]],\n",
                        fetch_constants_buffer_index);
+    out << std::format("    device {}uint* guest_ram [[buffer({})]]{}\n",
+                       memexport_active ? "" : "const ", guest_ram_buffer_index,
+                       !tm_decls.empty() ? "," : ") {");
+    for (std::size_t i = 0U; i < tm_decls.size(); ++i) {
+      out << tm_decls[i] << ((i + 1U < tm_decls.size()) ? ",\n" : ") {\n");
+    }
+    out << "  if (mesh_tg_id >= payload.total_mesh_tgs) {\n";
+    out << "    if (tid == 0u) { out_mesh.set_primitive_count(0u); }\n";
+    out << "    return;\n";
+    out << "  }\n";
+    out << "  if (payload.patch_topology == kXenosTessTopoQuad) {\n";
+    out << "    if (payload.is_adaptive_mismatched == 0u) {\n";
+    out << "      const uint tile_x = mesh_tg_id % payload.tiles_u;\n";
+    out << "      const uint tile_y = mesh_tg_id / payload.tiles_u;\n";
+    out << "      const uint u0 = tile_x * kXenosTessTileSize;\n";
+    out << "      const uint v0 = tile_y * kXenosTessTileSize;\n";
+    out << "      const uint q_u = min(kXenosTessTileSize, payload.inside_seg_u - u0);\n";
+    out << "      const uint q_v = min(kXenosTessTileSize, payload.inside_seg_v - v0);\n";
+    out << "      const uint v_w = q_u + 1u;\n";
+    out << "      const uint v_h = q_v + 1u;\n";
+    out << "      const uint v_count = v_w * v_h;\n";
+    out << "      const uint p_count = q_u * q_v * 2u;\n";
+    out << "      if (tid == 0u) { out_mesh.set_primitive_count(p_count); }\n";
+    out << "      for (uint vi = tid; vi < v_count; vi += 32u) {\n";
+    out << "        const uint lu = vi % v_w;\n";
+    out << "        const uint lv = vi / v_w;\n";
+    out << "        const float u = xenos_tess_eval_coord(u0 + lu, payload.inside_seg_u, "
+           "payload.clamped_inside_u, payload.tess_mode);\n";
+    out << "        const float v = xenos_tess_eval_coord(v0 + lv, payload.inside_seg_v, "
+           "payload.clamped_inside_v, payload.tess_mode);\n";
+    out << "        const float3 dom = float3(u, v, 0.0f);\n";
+    out << std::format("        out_mesh.set_vertex(vi, xenos_tess_to_stage_out({}({})));\n",
+                       domain_fn_name, tm_args);
+    out << "      }\n";
+    out << "      for (uint qi = tid; qi < q_u * q_v; qi += 32u) {\n";
+    out << "        const uint lu = qi % q_u;\n";
+    out << "        const uint lv = qi / q_u;\n";
+    out << "        const uint i00 = lv * v_w + lu;\n";
+    out << "        const uint i10 = i00 + 1u;\n";
+    out << "        const uint i01 = i00 + v_w;\n";
+    out << "        const uint i11 = i01 + 1u;\n";
+    out << "        const uint base_i = qi * 6u;\n";
+    out << "        out_mesh.set_index(base_i + 0u, i00);\n";
+    out << "        out_mesh.set_index(base_i + 1u, i10);\n";
+    out << "        out_mesh.set_index(base_i + 2u, i11);\n";
+    out << "        out_mesh.set_index(base_i + 3u, i00);\n";
+    out << "        out_mesh.set_index(base_i + 4u, i11);\n";
+    out << "        out_mesh.set_index(base_i + 5u, i01);\n";
+    out << "      }\n";
+    out << "      return;\n";
+    out << "    }\n";
+    // Adaptive Quad: Center-fan split into 4 Mesh TGs (1 per side, <=18 verts, <=16 tris)
+    out << "    if (payload.inside_seg_u <= 1u || payload.inside_seg_v <= 1u) {\n";
+    out << "      const uint side = mesh_tg_id & 3u;\n";
+    out << "      const uint n_edge = payload.edge_segs[side];\n";
+    out << "      const float f_edge = payload.clamped_edge_factors[side];\n";
+    out << "      const uint v_count = n_edge + 2u;\n";
+    out << "      if (tid == 0u) { out_mesh.set_primitive_count(n_edge); }\n";
+    out << "      for (uint vi = tid; vi < v_count; vi += 32u) {\n";
+    out << "        float2 uv = float2(0.5f, 0.5f);\n";
+    out << "        if (vi > 0u) {\n";
+    out << "          const float t = xenos_tess_eval_coord(vi - 1u, n_edge, f_edge, "
+           "payload.tess_mode);\n";
+    out << "          if (side == 0u) { uv = float2(t, 0.0f); }\n";
+    out << "          else if (side == 1u) { uv = float2(1.0f, t); }\n";
+    out << "          else if (side == 2u) { uv = float2(1.0f - t, 1.0f); }\n";
+    out << "          else { uv = float2(0.0f, 1.0f - t); }\n";
+    out << "        }\n";
+    out << "        const float3 dom = float3(uv.x, uv.y, 0.0f);\n";
+    out << std::format("        out_mesh.set_vertex(vi, xenos_tess_to_stage_out({}({})));\n",
+                       domain_fn_name, tm_args);
+    out << "      }\n";
+    out << "      for (uint pi = tid; pi < n_edge; pi += 32u) {\n";
+    out << "        out_mesh.set_index(pi * 3u + 0u, 0u);\n";
+    out << "        out_mesh.set_index(pi * 3u + 1u, 1u + pi);\n";
+    out << "        out_mesh.set_index(pi * 3u + 2u, 2u + pi);\n";
+    out << "      }\n";
+    out << "      return;\n";
+    out << "    }\n";
+    // Adaptive Quad: Interior 4x4 tiles
+    out << "    if (mesh_tg_id < payload.interior_tg_count) {\n";
+    out << "      const uint tile_x = mesh_tg_id % payload.tiles_u;\n";
+    out << "      const uint tile_y = mesh_tg_id / payload.tiles_u;\n";
+    out << "      const uint inner_u = payload.inside_seg_u - 2u;\n";
+    out << "      const uint inner_v = payload.inside_seg_v - 2u;\n";
+    out << "      const uint u0 = tile_x * kXenosTessTileSize;\n";
+    out << "      const uint v0 = tile_y * kXenosTessTileSize;\n";
+    out << "      const uint q_u = min(kXenosTessTileSize, inner_u - u0);\n";
+    out << "      const uint q_v = min(kXenosTessTileSize, inner_v - v0);\n";
+    out << "      const uint v_w = q_u + 1u;\n";
+    out << "      const uint v_h = q_v + 1u;\n";
+    out << "      const uint v_count = v_w * v_h;\n";
+    out << "      const uint p_count = q_u * q_v * 2u;\n";
+    out << "      if (tid == 0u) { out_mesh.set_primitive_count(p_count); }\n";
+    out << "      for (uint vi = tid; vi < v_count; vi += 32u) {\n";
+    out << "        const uint lu = vi % v_w;\n";
+    out << "        const uint lv = vi / v_w;\n";
+    out << "        const float u = xenos_tess_eval_coord(1u + u0 + lu, payload.inside_seg_u, "
+           "payload.clamped_inside_u, payload.tess_mode);\n";
+    out << "        const float v = xenos_tess_eval_coord(1u + v0 + lv, payload.inside_seg_v, "
+           "payload.clamped_inside_v, payload.tess_mode);\n";
+    out << "        const float3 dom = float3(u, v, 0.0f);\n";
+    out << std::format("        out_mesh.set_vertex(vi, xenos_tess_to_stage_out({}({})));\n",
+                       domain_fn_name, tm_args);
+    out << "      }\n";
+    out << "      for (uint qi = tid; qi < q_u * q_v; qi += 32u) {\n";
+    out << "        const uint lu = qi % q_u;\n";
+    out << "        const uint lv = qi / q_u;\n";
+    out << "        const uint i00 = lv * v_w + lu;\n";
+    out << "        const uint i10 = i00 + 1u;\n";
+    out << "        const uint i01 = i00 + v_w;\n";
+    out << "        const uint i11 = i01 + 1u;\n";
+    out << "        const uint base_i = qi * 6u;\n";
+    out << "        out_mesh.set_index(base_i + 0u, i00);\n";
+    out << "        out_mesh.set_index(base_i + 1u, i10);\n";
+    out << "        out_mesh.set_index(base_i + 2u, i11);\n";
+    out << "        out_mesh.set_index(base_i + 3u, i00);\n";
+    out << "        out_mesh.set_index(base_i + 4u, i11);\n";
+    out << "        out_mesh.set_index(base_i + 5u, i01);\n";
+    out << "      }\n";
+    out << "      return;\n";
+    out << "    }\n";
+    // Adaptive Quad: 4 watertight border zippers
+    out << "    const uint side = mesh_tg_id - payload.interior_tg_count;\n";
+    out << "    const uint n_outer = payload.edge_segs[side];\n";
+    out << "    const float f_outer = payload.clamped_edge_factors[side];\n";
+    out << "    const uint m_inner = ((side & 1u) == 0u) ? (payload.inside_seg_u - 2u) : "
+           "(payload.inside_seg_v - 2u);\n";
+    out << "    const uint v_count = (n_outer + 1u) + (m_inner + 1u);\n";
+    out << "    const uint p_count = n_outer + m_inner;\n";
+    out << "    if (tid == 0u) { out_mesh.set_primitive_count(p_count); }\n";
+    out << "    const float u_in_lo = xenos_tess_eval_coord(1u, payload.inside_seg_u, "
+           "payload.clamped_inside_u, payload.tess_mode);\n";
+    out << "    const float u_in_hi = xenos_tess_eval_coord(payload.inside_seg_u - 1u, "
+           "payload.inside_seg_u, payload.clamped_inside_u, payload.tess_mode);\n";
+    out << "    const float v_in_lo = xenos_tess_eval_coord(1u, payload.inside_seg_v, "
+           "payload.clamped_inside_v, payload.tess_mode);\n";
+    out << "    const float v_in_hi = xenos_tess_eval_coord(payload.inside_seg_v - 1u, "
+           "payload.inside_seg_v, payload.clamped_inside_v, payload.tess_mode);\n";
+    out << "    for (uint vi = tid; vi < v_count; vi += 32u) {\n";
+    out << "      float2 uv = float2(0.0f);\n";
+    out << "      if (vi <= n_outer) {\n";
+    out << "        const float t = xenos_tess_eval_coord(vi, n_outer, f_outer, "
+           "payload.tess_mode);\n";
+    out << "        if (side == 0u) { uv = float2(t, 0.0f); }\n";
+    out << "        else if (side == 1u) { uv = float2(1.0f, t); }\n";
+    out << "        else if (side == 2u) { uv = float2(1.0f - t, 1.0f); }\n";
+    out << "        else { uv = float2(0.0f, 1.0f - t); }\n";
+    out << "      } else {\n";
+    out << "        const uint k = vi - (n_outer + 1u);\n";
+    out << "        if (side == 0u) {\n";
+    out << "          uv = float2(xenos_tess_eval_coord(1u + k, payload.inside_seg_u, "
+           "payload.clamped_inside_u, payload.tess_mode), v_in_lo);\n";
+    out << "        } else if (side == 1u) {\n";
+    out << "          uv = float2(u_in_hi, xenos_tess_eval_coord(1u + k, payload.inside_seg_v, "
+           "payload.clamped_inside_v, payload.tess_mode));\n";
+    out << "        } else if (side == 2u) {\n";
+    out << "          uv = float2(xenos_tess_eval_coord(payload.inside_seg_u - 1u - k, "
+           "payload.inside_seg_u, payload.clamped_inside_u, payload.tess_mode), v_in_hi);\n";
+    out << "        } else {\n";
+    out << "          uv = float2(u_in_lo, xenos_tess_eval_coord(payload.inside_seg_v - 1u - k, "
+           "payload.inside_seg_v, payload.clamped_inside_v, payload.tess_mode));\n";
+    out << "        }\n";
+    out << "      }\n";
+    out << "      const float3 dom = float3(uv.x, uv.y, 0.0f);\n";
+    out << std::format("      out_mesh.set_vertex(vi, xenos_tess_to_stage_out({}({})));\n",
+                       domain_fn_name, tm_args);
+    out << "    }\n";
+    out << "    if (tid == 0u) {\n";
+    out << "      const uint inner_base = n_outer + 1u;\n";
+    out << "      uint oi = 0u;\n";
+    out << "      uint ii = 0u;\n";
+    out << "      uint pi = 0u;\n";
+    out << "      while (oi < n_outer || ii < m_inner) {\n";
+    out << "        const bool step_outer = (ii >= m_inner) ||\n";
+    out << "            (oi < n_outer && ((oi + 1u) * (m_inner + 1u) <= (ii + 1u) * (n_outer + "
+           "1u)));\n";
+    out << "        if (step_outer) {\n";
+    out << "          out_mesh.set_index(pi * 3u + 0u, oi);\n";
+    out << "          out_mesh.set_index(pi * 3u + 1u, oi + 1u);\n";
+    out << "          out_mesh.set_index(pi * 3u + 2u, inner_base + ii);\n";
+    out << "          ++oi;\n";
+    out << "        } else {\n";
+    out << "          out_mesh.set_index(pi * 3u + 0u, oi);\n";
+    out << "          out_mesh.set_index(pi * 3u + 1u, inner_base + ii + 1u);\n";
+    out << "          out_mesh.set_index(pi * 3u + 2u, inner_base + ii);\n";
+    out << "          ++ii;\n";
+    out << "        }\n";
+    out << "        ++pi;\n";
+    out << "      }\n";
+    out << "    }\n";
+    out << "    return;\n";
+    out << "  }\n";
+    // Case 2: Triangle Patch (1-row uniform/inner bands, 3-TG adaptive center-fan, or 3 zippers)
+    out << "  const bool emit_tri_band = (payload.is_adaptive_mismatched == 0u) ||\n";
+    out << "      (payload.inside_seg_u >= 3u && mesh_tg_id < payload.interior_tg_count);\n";
+    out << "  if (emit_tri_band) {\n";
+    out << "    const bool is_uniform = (payload.is_adaptive_mismatched == 0u);\n";
+    out << "    const uint n_order = is_uniform ? payload.inside_seg_u : (payload.inside_seg_u - "
+           "3u);\n";
+    out << "    const float band_factor = is_uniform ? payload.clamped_inside_u : "
+           "float(n_order);\n";
+    out << "    const uint band_mode = is_uniform ? payload.tess_mode : kXenosTessModeDiscrete;\n";
+    out << "    const float inv_ni = 1.0f / float(max(payload.inside_seg_u, 1u));\n";
+    out << "    const float major = 1.0f - 2.0f * inv_ni;\n";
+    out << "    const float3 corner_a = is_uniform ? float3(1.0f, 0.0f, 0.0f) : float3(major, "
+           "inv_ni, inv_ni);\n";
+    out << "    const float3 corner_b = is_uniform ? float3(0.0f, 1.0f, 0.0f) : float3(inv_ni, "
+           "major, inv_ni);\n";
+    out << "    const float3 corner_c = is_uniform ? float3(0.0f, 0.0f, 1.0f) : float3(inv_ni, "
+           "inv_ni, major);\n";
+    out << "    const uint r0 = mesh_tg_id;\n";
+    out << "    const uint k = n_order - r0;\n";
+    out << "    const uint v_total = 2u * k + 1u;\n";
+    out << "    const uint p_total = 2u * k - 1u;\n";
+    out << "    if (tid == 0u) { out_mesh.set_primitive_count(p_total); }\n";
+    out << "    for (uint vi = tid; vi < v_total; vi += 32u) {\n";
+    out << "      const bool is_next = (vi >= (k + 1u));\n";
+    out << "      const uint r = is_next ? (r0 + 1u) : r0;\n";
+    out << "      const uint c = is_next ? (vi - (k + 1u)) : vi;\n";
+    out << "      const uint a_idx = (n_order >= (r + c)) ? (n_order - r - c) : 0u;\n";
+    out << "      const float w_raw = xenos_tess_eval_coord(r, n_order, band_factor, band_mode);\n";
+    out << "      const float v_raw = xenos_tess_eval_coord(c, n_order, band_factor, band_mode);\n";
+    out << "      const float u_raw = xenos_tess_eval_coord(a_idx, n_order, band_factor, "
+           "band_mode);\n";
+    out << "      const float sum = max(u_raw + v_raw + w_raw, 1e-6f);\n";
+    out << "      const float3 dom = (u_raw / sum) * corner_a + (v_raw / sum) * corner_b + (w_raw "
+           "/ "
+           "sum) * corner_c;\n";
+    out << std::format("      out_mesh.set_vertex(vi, xenos_tess_to_stage_out({}({})));\n",
+                       domain_fn_name, tm_args);
+    out << "    }\n";
+    out << "    const uint nxt_row = k + 1u;\n";
+    out << "    for (uint c = tid; c < k; c += 32u) {\n";
+    out << "      const uint p0 = c * 2u;\n";
+    out << "      out_mesh.set_index(p0 * 3u + 0u, c);\n";
+    out << "      out_mesh.set_index(p0 * 3u + 1u, c + 1u);\n";
+    out << "      out_mesh.set_index(p0 * 3u + 2u, nxt_row + c);\n";
+    out << "      if (c + 1u < k) {\n";
+    out << "        const uint p1 = p0 + 1u;\n";
+    out << "        out_mesh.set_index(p1 * 3u + 0u, c + 1u);\n";
+    out << "        out_mesh.set_index(p1 * 3u + 1u, nxt_row + c + 1u);\n";
+    out << "        out_mesh.set_index(p1 * 3u + 2u, nxt_row + c);\n";
+    out << "      }\n";
+    out << "    }\n";
+    out << "    return;\n";
+    out << "  }\n";
+    // Adaptive Triangle: Center-fan split into 3 Mesh TGs (1 per side, <=18 verts, <=16 tris)
+    out << "  if (payload.inside_seg_u <= 2u) {\n";
+    out << "    const uint side = mesh_tg_id;\n";
+    out << "    const uint n_edge = payload.edge_segs[side];\n";
+    out << "    const float f_edge = payload.clamped_edge_factors[side];\n";
+    out << "    const uint v_count = n_edge + 2u;\n";
+    out << "    if (tid == 0u) { out_mesh.set_primitive_count(n_edge); }\n";
+    out << "    for (uint vi = tid; vi < v_count; vi += 32u) {\n";
+    out << "      float3 dom = float3(1.0f / 3.0f);\n";
+    out << "      if (vi > 0u) {\n";
+    out << "        const float t = xenos_tess_eval_coord(vi - 1u, n_edge, f_edge, "
+           "payload.tess_mode);\n";
+    out << "        if (side == 0u) { dom = float3(1.0f - t, t, 0.0f); }\n";
+    out << "        else if (side == 1u) { dom = float3(0.0f, 1.0f - t, t); }\n";
+    out << "        else { dom = float3(t, 0.0f, 1.0f - t); }\n";
+    out << "      }\n";
+    out << std::format("      out_mesh.set_vertex(vi, xenos_tess_to_stage_out({}({})));\n",
+                       domain_fn_name, tm_args);
+    out << "    }\n";
+    out << "    for (uint pi = tid; pi < n_edge; pi += 32u) {\n";
+    out << "      out_mesh.set_index(pi * 3u + 0u, 0u);\n";
+    out << "      out_mesh.set_index(pi * 3u + 1u, 1u + pi);\n";
+    out << "      out_mesh.set_index(pi * 3u + 2u, 2u + pi);\n";
+    out << "    }\n";
+    out << "    return;\n";
+    out << "  }\n";
+    // Adaptive Triangle: 3 watertight border zippers
+    out << "  const float inv_ni = 1.0f / float(payload.inside_seg_u);\n";
+    out << "  const float major = 1.0f - 2.0f * inv_ni;\n";
+    out << "  const float3 in_a = float3(major, inv_ni, inv_ni);\n";
+    out << "  const float3 in_b = float3(inv_ni, major, inv_ni);\n";
+    out << "  const float3 in_c = float3(inv_ni, inv_ni, major);\n";
+    out << "  const uint m_inner = payload.inside_seg_u - 3u;\n";
+    out << "  const uint side = mesh_tg_id - payload.interior_tg_count;\n";
+    out << "  const uint n_outer = payload.edge_segs[side];\n";
+    out << "  const float f_outer = payload.clamped_edge_factors[side];\n";
+    out << "  const uint v_count = (n_outer + 1u) + (m_inner + 1u);\n";
+    out << "  const uint p_count = n_outer + m_inner;\n";
+    out << "  if (tid == 0u) { out_mesh.set_primitive_count(p_count); }\n";
+    out << "  float3 out_s = float3(1.0f, 0.0f, 0.0f);\n";
+    out << "  float3 out_e = float3(0.0f, 1.0f, 0.0f);\n";
+    out << "  float3 in_s = in_a;\n";
+    out << "  float3 in_e = in_b;\n";
+    out << "  if (side == 1u) {\n";
+    out << "    out_s = float3(0.0f, 1.0f, 0.0f);\n";
+    out << "    out_e = float3(0.0f, 0.0f, 1.0f);\n";
+    out << "    in_s = in_b;\n";
+    out << "    in_e = in_c;\n";
+    out << "  } else if (side == 2u) {\n";
+    out << "    out_s = float3(0.0f, 0.0f, 1.0f);\n";
+    out << "    out_e = float3(1.0f, 0.0f, 0.0f);\n";
+    out << "    in_s = in_c;\n";
+    out << "    in_e = in_a;\n";
+    out << "  }\n";
+    out << "  for (uint vi = tid; vi < v_count; vi += 32u) {\n";
+    out << "    float3 dom;\n";
+    out << "    if (vi <= n_outer) {\n";
+    out << "      const float t = xenos_tess_eval_coord(vi, n_outer, f_outer, "
+           "payload.tess_mode);\n";
+    out << "      dom = mix(out_s, out_e, t);\n";
+    out << "    } else {\n";
+    out << "      const uint k = vi - (n_outer + 1u);\n";
+    out << "      const float t = (m_inner > 0u) ? (float(k) / float(m_inner)) : 0.0f;\n";
+    out << "      dom = mix(in_s, in_e, t);\n";
+    out << "    }\n";
+    out << std::format("    out_mesh.set_vertex(vi, xenos_tess_to_stage_out({}({})));\n",
+                       domain_fn_name, tm_args);
+    out << "  }\n";
+    out << "  if (tid == 0u) {\n";
+    out << "    const uint inner_base = n_outer + 1u;\n";
+    out << "    uint oi = 0u;\n";
+    out << "    uint ii = 0u;\n";
+    out << "    uint pi = 0u;\n";
+    out << "    while (oi < n_outer || ii < m_inner) {\n";
+    out << "      const bool step_outer = (ii >= m_inner) ||\n";
+    out << "          (oi < n_outer && ((oi + 1u) * (m_inner + 1u) <= (ii + 1u) * (n_outer + "
+           "1u)));\n";
+    out << "      if (step_outer) {\n";
+    out << "        out_mesh.set_index(pi * 3u + 0u, oi);\n";
+    out << "        out_mesh.set_index(pi * 3u + 1u, oi + 1u);\n";
+    out << "        out_mesh.set_index(pi * 3u + 2u, inner_base + ii);\n";
+    out << "        ++oi;\n";
+    out << "      } else {\n";
+    out << "        out_mesh.set_index(pi * 3u + 0u, oi);\n";
+    out << "        out_mesh.set_index(pi * 3u + 1u, inner_base + ii + 1u);\n";
+    out << "        out_mesh.set_index(pi * 3u + 2u, inner_base + ii);\n";
+    out << "        ++ii;\n";
+    out << "      }\n";
+    out << "      ++pi;\n";
+    out << "    }\n";
+    out << "  }\n";
+    out << "}\n\n";
+
+    // 3. Mesh Shader (Lines): kLinePatch tessellation calling guest xenos_domain_eval().
+    out << std::format("[[mesh]] void {}(\n", tess_line_mesh_entry_point_name);
+    out << "    XelloTessLineMeshOutput out_mesh,\n";
+    out << "    const object_data XelloTessObjectPayload& payload [[payload]],\n";
+    out << "    uint mesh_tg_id [[threadgroup_position_in_grid]],\n";
+    out << "    uint tid [[thread_position_in_threadgroup]],\n";
+    out << std::format("    constant XelloSystemConstants& sys [[buffer({})]],\n",
+                       system_constants_buffer_index);
+    out << std::format("    constant float4* float_consts [[buffer({})]],\n",
+                       float_constants_buffer_index);
+    out << std::format("    constant XelloFetchConstants& fetch_consts [[buffer({})]],\n",
+                       fetch_constants_buffer_index);
+    out << std::format("    device {}uint* guest_ram [[buffer({})]]{}\n",
+                       memexport_active ? "" : "const ", guest_ram_buffer_index,
+                       !tm_decls.empty() ? "," : ") {");
+    for (std::size_t i = 0U; i < tm_decls.size(); ++i) {
+      out << tm_decls[i] << ((i + 1U < tm_decls.size()) ? ",\n" : ") {\n");
+    }
+    out << "  if (mesh_tg_id >= payload.total_mesh_tgs) {\n";
+    out << "    if (tid == 0u) { out_mesh.set_primitive_count(0u); }\n";
+    out << "    return;\n";
+    out << "  }\n";
+    out << "  const uint segs = clamp(payload.edge_segs.x, 1u, kXenosTessMaxLevel);\n";
+    out << "  const uint v_count = segs + 1u;\n";
+    out << "  if (tid == 0u) { out_mesh.set_primitive_count(segs); }\n";
+    out << "  for (uint vi = tid; vi < v_count; vi += 32u) {\n";
+    out << "    const float u = xenos_tess_eval_coord(vi, segs, payload.clamped_edge_factors.x, "
+           "payload.tess_mode);\n";
+    out << "    const float3 dom = float3(u, 0.0f, 0.0f);\n";
+    out << std::format("    out_mesh.set_vertex(vi, xenos_tess_to_stage_out({}({})));\n",
+                       domain_fn_name, tm_args);
+    out << "  }\n";
+    out << "  for (uint si = tid; si < segs; si += 32u) {\n";
+    out << "    out_mesh.set_index(si * 2u + 0u, si);\n";
+    out << "    out_mesh.set_index(si * 2u + 1u, si + 1u);\n";
+    out << "  }\n";
+    out << "}\n";
+  }
+
+  if (domain_mode && compute_mode) {
+    out << '\n';
+    out << std::format("kernel void {}(\n", entry);
+    out << "    uint2 gid [[thread_position_in_grid]],\n";
+    out << std::format("    constant XelloSystemConstants& sys [[buffer({})]],\n",
+                       system_constants_buffer_index);
+    out << std::format("    constant float4* float_consts [[buffer({})]],\n",
+                       float_constants_buffer_index);
+    out << std::format("    constant XelloFetchConstants& fetch_consts [[buffer({})]],\n",
+                       fetch_constants_buffer_index);
+    out << std::format("    device {}uint* guest_ram [[buffer({})]],\n",
+                       memexport_active ? "" : "const ", guest_ram_buffer_index);
+    out << std::format("    constant XelloTessDrawParams& tess_params [[buffer({})]],\n",
+                       tess_draw_params_buffer_index);
     std::vector<std::string> k_decls;
-    std::string k_args =
-        "patch_index, float3(0.0f, 0.0f, 1.0f), sys, float_consts, fetch_consts, guest_ram";
+    std::string k_args = "patch_index, dom, sys, float_consts, fetch_consts, guest_ram";
     for (const auto& tb : meta.texture_bindings) {
       k_decls.push_back(std::format("    {} tex_{} [[texture({})]]", TextureTypeMsl(tb.dimension),
                                     tb.fetch_slot, texture_binding_base + tb.fetch_slot));
@@ -4458,12 +5353,75 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
                                     sampler_binding_base + smp_slot));
       k_args += std::format(", smp_{}", smp_slot);
     }
-    out << std::format("    device {}uint* guest_ram [[buffer({})]]{}\n",
-                       memexport_active ? "" : "const ", guest_ram_buffer_index,
-                       !k_decls.empty() ? "," : ") {");
+    out << std::format("    device const uint* tess_immediate_data [[buffer({})]]{}\n",
+                       tess_immediate_buffer_index, !k_decls.empty() ? "," : ") {");
     for (std::size_t i = 0U; i < k_decls.size(); ++i) {
       out << k_decls[i] << ((i + 1U < k_decls.size()) ? ",\n" : ") {\n");
     }
+    out << "  const uint local_vtx = gid.x;\n";
+    out << "  const uint patch_id = gid.y;\n";
+    out << "  if (patch_id >= tess_params.patch_count) {\n";
+    out << "    return;\n";
+    out << "  }\n";
+    out << "  float4 raw_edges = float4(tess_params.uniform_tess_level);\n";
+    out << "  float raw_u = tess_params.uniform_tess_level;\n";
+    out << "  float raw_v = tess_params.uniform_tess_level;\n";
+    out << "  if (tess_params.tess_mode == kXenosTessModeAdaptive) {\n";
+    out << "    if ((tess_params.flags & kXenosTessFlagAdaptiveGuestFactors) != 0u) {\n";
+    out << "      xenos_tess_read_adaptive_factors(guest_ram, tess_immediate_data, tess_params,\n";
+    out << "                                       patch_id, raw_edges, raw_u, raw_v);\n";
+    out << "    } else {\n";
+    out << "      raw_edges = tess_params.edge_factors;\n";
+    out << "      raw_u = tess_params.inside_factor_u;\n";
+    out << "      raw_v = tess_params.inside_factor_v;\n";
+    out << "    }\n";
+    out << "  }\n";
+    out << "  const float cu = xenos_tess_clamp_factor(\n";
+    out << "      (tess_params.patch_topology == 2u && tess_params.tess_mode == "
+           "kXenosTessModeAdaptive)\n";
+    out << "          ? raw_edges.x : raw_u,\n";
+    out << "      tess_params.min_tess_level, tess_params.max_tess_level);\n";
+    out << "  const float cv = xenos_tess_clamp_factor(raw_v, tess_params.min_tess_level,\n";
+    out << "                                           tess_params.max_tess_level);\n";
+    out << "  const uint nu = xenos_tess_factor_to_segments(cu, tess_params.tess_mode);\n";
+    out << "  const uint nv = xenos_tess_factor_to_segments(cv, tess_params.tess_mode);\n";
+    out << "  float3 dom = float3(0.0f);\n";
+    out << "  if (tess_params.patch_topology == kXenosTessTopoTriangle) {\n";
+    out << "    const uint verts_per_patch = ((nu + 1u) * (nu + 2u)) / 2u;\n";
+    out << "    if (local_vtx >= verts_per_patch) { return; }\n";
+    out << "    uint row = 0u;\n";
+    out << "    uint rem = local_vtx;\n";
+    out << "    while (row <= nu && rem >= (nu - row + 1u)) {\n";
+    out << "      rem -= (nu - row + 1u);\n";
+    out << "      ++row;\n";
+    out << "    }\n";
+    out << "    const uint col = rem;\n";
+    out << "    const uint a_idx = (nu >= (row + col)) ? (nu - row - col) : 0u;\n";
+    out << "    const float w_raw = xenos_tess_eval_coord(row, nu, cu, tess_params.tess_mode);\n";
+    out << "    const float v_raw = xenos_tess_eval_coord(col, nu, cu, tess_params.tess_mode);\n";
+    out << "    const float u_raw = xenos_tess_eval_coord(a_idx, nu, cu, tess_params.tess_mode);\n";
+    out << "    const float sum = max(u_raw + v_raw + w_raw, 1e-6f);\n";
+    out << "    dom = float3(u_raw / sum, v_raw / sum, w_raw / sum);\n";
+    out << "  } else if (tess_params.patch_topology == kXenosTessTopoQuad) {\n";
+    out << "    const uint verts_per_patch = (nu + 1u) * (nv + 1u);\n";
+    out << "    if (local_vtx >= verts_per_patch) { return; }\n";
+    out << "    const uint iu = local_vtx % (nu + 1u);\n";
+    out << "    const uint iv = local_vtx / (nu + 1u);\n";
+    out << "    dom = float3(xenos_tess_eval_coord(iu, nu, cu, tess_params.tess_mode),\n";
+    out << "                 xenos_tess_eval_coord(iv, nv, cv, tess_params.tess_mode), 0.0f);\n";
+    out << "  } else {\n";
+    out << "    const uint verts_per_patch = nu + 1u;\n";
+    out << "    if (local_vtx >= verts_per_patch) { return; }\n";
+    out << "    dom = float3(xenos_tess_eval_coord(local_vtx, nu, cu, tess_params.tess_mode), "
+           "0.0f, "
+           "0.0f);\n";
+    out << "  }\n";
+    out << "  uint patch_index = uint(max(0, int(patch_id) + tess_params.base_vertex));\n";
+    out << "  if ((tess_params.flags & kXenosTessFlagPatchIndexFromIb) != 0u) {\n";
+    out << "    const uint raw_idx = xenos_tess_fetch_index(guest_ram, tess_immediate_data, "
+           "tess_params, patch_id);\n";
+    out << "    patch_index = uint(max(0, int(raw_idx) + tess_params.base_vertex));\n";
+    out << "  }\n";
     out << std::format("  (void){}({});\n", domain_fn_name, k_args);
     out << "}\n";
   }
@@ -4573,6 +5531,7 @@ CompiledShader CompileUcodeToMsl4(std::span<const std::uint32_t> dwords, ShaderT
   compiled.is_compute_memexport = emitted.is_compute_memexport;
   compiled.is_rasterization_disabled_memexport = emitted.is_rasterization_disabled_memexport;
   compiled.is_mesh_callable_vs = emitted.is_mesh_callable_vs;
+  compiled.is_tess_mesh_vs = emitted.is_tess_mesh_vs;
   compiled.uses_param_gen = emitted.uses_param_gen;
   compiled.warnings.insert(compiled.warnings.end(), emitted.warnings.begin(),
                            emitted.warnings.end());

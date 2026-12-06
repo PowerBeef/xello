@@ -694,6 +694,8 @@ std::string Disassemble(const DecodedInstr& instr) {
     case PpcOpcode::kVrfiz128:
     case PpcOpcode::kVupkhsb128:
     case PpcOpcode::kVupklsb128:
+    case PpcOpcode::kVupkhsh128:
+    case PpcOpcode::kVupklsh128:
       return std::string(base_name) + " " + RegVr(instr.vd) + ", " + RegVr(instr.vb);
 
     // ---- Default: 3-Operand Vector Instructions (vD, vA, vB) with optional Rc dot ----

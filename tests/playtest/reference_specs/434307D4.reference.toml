@@ -66,6 +66,17 @@ local_reference_png = ".local-baselines/playtest/434307D4/reference/title_screen
 visual_expectations = "Deep crimson-black atmospheric Kijuju background with backlit silhouette/dust motes, iconic distressed white-and-blood-red 'RESIDENT EVIL 5' emblem centered, crisp 'PRESS START BUTTON' prompt, and smooth gradient falloff without dark-band posterization."
 known_emulation_glitches_to_watch = "Washed-out grey blacks or over-saturated red channel from incorrect PWL/sRGB gamma conversion, missing background dust/heat-haze post-process quad (kRectangleList bug), 80x16 eDRAM tile seams across dark red vignette, or XMA2 title ambience silence."
 
+  [[checkpoints.ui_rois]]
+  name = "title_emblem_centered"
+  x0 = 0.12
+  y0 = 0.18
+  x1 = 0.88
+  y1 = 0.86
+  min_non_black_ratio = 0.05
+  min_centroid_x = 0.25
+  max_centroid_x = 0.75
+  max_flat_occlusion_band_ratio = 0.08
+
 [[checkpoints]]
 id = "main_menu"
 expected_menu_inputs = "Press START -> confirm storage device (A) -> settle on Play Game / Bonus Features / Options menu"
@@ -86,6 +97,26 @@ expected_menu_inputs = "Walk forward (LS up) through Civilian Checkpoint market 
 local_reference_png = ".local-baselines/playtest/434307D4/reference/early_gameplay.png"
 visual_expectations = "Native 1280x720 Xbox 360 over-the-shoulder third-person framing with warm Kijuju 3D-LUT grading, red laser sight beam projecting cleanly onto geometry, bottom-right translucent curved green health ring + partner Sheva bar + ammo readout, sharp dynamic 4x/2x MSAA character silhouettes, and accurate UMA fast-readback interior-to-exterior doorway exposure."
 known_emulation_glitches_to_watch = "Missing or clipped red laser sight beam (depth-buffer readback or line-primitive bug), severe doorway HDR whiteout/blackout when stepping from dim interior to sunlit alley (7e3 exposure / readback_mode bug), broken 11+11+10-bit SQ_TEX_2 3D color LUT shifting hues, broken alpha transparency on HUD health arc, or erratic shadow flickering on Chris/Sheva."
+
+  [[checkpoints.ui_rois]]
+  name = "health_ring_bottom_right"
+  x0 = 0.76
+  y0 = 0.70
+  x1 = 0.96
+  y1 = 0.95
+  min_non_black_ratio = 0.20
+  min_edge_energy = 0.002
+  max_flat_occlusion_band_ratio = 0.08
+
+  [[checkpoints.ui_rois]]
+  name = "kijuju_viewport_integrity"
+  x0 = 0.05
+  y0 = 0.05
+  x1 = 0.95
+  y1 = 0.95
+  min_non_black_ratio = 0.45
+  min_unique_colors_5bit = 48
+  max_flat_occlusion_band_ratio = 0.08
 
 [[checkpoints]]
 id = "heavy_lighting_stress"

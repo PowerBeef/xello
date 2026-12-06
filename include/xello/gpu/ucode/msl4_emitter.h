@@ -37,7 +37,8 @@ namespace xello::gpu::ucode {
 //   [[buffer(5)]] device uint32_t* edram_rov_buffer [[raster_order_group(0)]]
 //                                                        (Tier-B ROV 10 MiB raw eDRAM buffer)
 //   [[buffer(6)]] constant XelloMeshDrawParams& mesh_params (GAP-07 mesh VS entry only, 64 B)
-//   [[buffer(7)]] device const uint32_t* mesh_immediate_indices (GAP-07 mesh VS immediate indices)
+//                 OR constant XelloTessDrawParams& tess_params (guest tessellation Object/CS, 80 B)
+//   [[buffer(7)]] device const uint32_t* mesh_immediate_indices / tess_immediate_data
 //
 // Texture & Sampler bindings in MTL4ArgumentTable / MTLTextureViewPool:
 //   [[texture(0..31)]]   texture1d / texture2d / texture3d / texturecube
@@ -100,6 +101,7 @@ struct RgbVFetchBinding {
   std::int32_t offset_dwords = 0;
   bool is_signed = false;
   bool is_normalized = true;
+  bool uses_computed_index = false;
 
   [[nodiscard]] constexpr bool operator==(const RgbVFetchBinding&) const noexcept = default;
 };
@@ -285,6 +287,87 @@ struct alignas(16) XelloMeshDrawParamsLayout {
 
 static_assert(sizeof(XelloMeshDrawParamsLayout) == 64U,
               "XelloMeshDrawParamsLayout size must match MSL struct layout (64 bytes).");
+
+// =============================================================================
+// Guest Domain-Shader Hardware Tessellation Contract ([[buffer(6)]] XelloTessDrawParams)
+// =============================================================================
+// EmitOptions::emit_tess_mesh_vs emits `inline XelloDomainVertexOut xenos_domain_eval(...)` plus
+// an Object shader (`xenos_tess_object_main`) and Mesh shaders (`xenos_tess_tri_mesh_main` /
+// `xenos_tess_line_mesh_main`) driving MTL4MeshRenderPipelineDescriptor directly with the guest's
+// translated PS (all 16 StageInOut interpolators + optional clip_dist[6], Tier-A and Tier-B ROV).
+// Combined `tessellation_domain_mode && compute_memexport_mode` emits `xenos_domain_eval(...)`
+// plus a 2D compute kernel (`gid = (local_vtx, patch_id)`) reading XelloTessDrawParams (including
+// per-patch adaptive factors from guest RAM) for rasterization-disabled tessellation + memexport.
+inline constexpr std::uint32_t tess_draw_params_buffer_index = 6U;
+inline constexpr std::uint32_t tess_immediate_buffer_index = 7U;
+inline constexpr std::uint32_t tess_object_threads_per_threadgroup = 1U;
+inline constexpr std::uint32_t tess_mesh_threads_per_threadgroup = 32U;
+inline constexpr std::uint32_t tess_max_mesh_grid_tgs = 64U;
+
+inline constexpr std::uint32_t tess_topo_triangle = 0U;
+inline constexpr std::uint32_t tess_topo_quad = 1U;
+inline constexpr std::uint32_t tess_topo_line = 2U;
+
+inline constexpr std::uint32_t tess_mode_discrete = 0U;
+inline constexpr std::uint32_t tess_mode_continuous = 1U;
+inline constexpr std::uint32_t tess_mode_adaptive = 2U;
+
+inline constexpr std::uint32_t tess_flag_indexed = 1U << 0U;
+inline constexpr std::uint32_t tess_flag_index32 = 1U << 1U;
+inline constexpr std::uint32_t tess_flag_adaptive_guest_factors = 1U << 2U;
+inline constexpr std::uint32_t tess_flag_immediate_data = 1U << 3U;
+inline constexpr std::uint32_t tess_flag_patch_index_from_ib = 1U << 4U;
+
+struct alignas(16) XelloTessDrawParamsLayout {
+  std::uint32_t patch_topology = tess_topo_triangle;  // tess_topo_*
+  std::uint32_t tess_mode = tess_mode_discrete;       // VGT_HOS_CNTL[1:0]
+  std::uint32_t patch_count = 0U;
+  std::uint32_t flags = 0U;  // tess_flag_*
+
+  std::uint32_t index_base_bytes = 0U;  // Guest physical byte offset of index buffer
+  std::uint32_t index_endian = 0U;      // Endian (0..3) of index buffer
+  std::uint32_t index_count = 0U;       // Valid element count in index/adaptive buffer
+  std::int32_t base_vertex = 0;         // VGT_INDX_OFFSET
+
+  float min_tess_level = 1.0F;                        // VGT_HOS_MIN_TESS_LEVEL
+  float max_tess_level = 16.0F;                       // VGT_HOS_MAX_TESS_LEVEL
+  float uniform_tess_level = 1.0F;                    // Discrete/Continuous uniform factor
+  std::uint32_t adaptive_factors_stride_floats = 6U;  // 1, 2, 3, 4, or 6 floats per patch
+
+  std::array<float, 4U> edge_factors = {1.0F, 1.0F, 1.0F, 1.0F};
+
+  float inside_factor_u = 1.0F;
+  float inside_factor_v = 1.0F;
+  std::uint32_t adaptive_factors_base_bytes = 0U;  // Guest physical byte offset of factor buffer
+  std::uint32_t adaptive_factors_endian = 0U;      // Endian (0..3) of factor buffer
+};
+
+static_assert(sizeof(XelloTessDrawParamsLayout) == 80U,
+              "XelloTessDrawParamsLayout size must match MSL struct layout (80 bytes).");
+
+struct alignas(16) XelloTessObjectPayloadLayout {
+  std::uint32_t patch_index = 0U;
+  std::uint32_t patch_topology = tess_topo_triangle;
+  std::uint32_t tess_mode = tess_mode_discrete;
+  std::uint32_t is_adaptive_mismatched = 0U;
+
+  std::array<std::uint32_t, 4U> edge_segs = {1U, 1U, 1U, 1U};
+
+  std::uint32_t inside_seg_u = 1U;
+  std::uint32_t inside_seg_v = 1U;
+  std::uint32_t tiles_u = 1U;
+  std::uint32_t tiles_v = 1U;
+
+  std::array<float, 4U> clamped_edge_factors = {1.0F, 1.0F, 1.0F, 1.0F};
+
+  float clamped_inside_u = 1.0F;
+  float clamped_inside_v = 1.0F;
+  std::uint32_t interior_tg_count = 1U;
+  std::uint32_t total_mesh_tgs = 1U;
+};
+
+static_assert(sizeof(XelloTessObjectPayloadLayout) == 80U,
+              "XelloTessObjectPayloadLayout size must match MSL struct layout (80 bytes).");
 
 // 6-bit Xenos memexport element formats (matching Xenos ColorFormat / VertexFormat codes).
 enum class MemExportFormat : std::uint8_t {
@@ -513,7 +596,8 @@ static_assert(offsetof(XelloRovOmParamsLayout, blend_constant) == 112U);
 // Each texture fetch entry is a uint4 (offset 768, 512 bytes):
 //   x: width | (height << 16)
 //   y: depth | (mip_levels << 16)
-//   z: format_flags | (endian << 8) | (vol_point_override ? texture_fetch_z_vol_point_bit : 0)
+//   z: format_flags | (endian << 8) | PackTextureFetchZBiasMask(post_sample_bias_mask4)
+//      | (vol_point_override ? texture_fetch_z_vol_point_bit : 0)
 //      | PackTextureFetchZExpAdjust(shader_exp_adjust) (bits [22:17] = signed 6-bit exp_adjust)
 //   w: PackTextureFetchMetaWord(swizzle12, lod_bias_raw_10bit, clamp_x, clamp_y, clamp_z,
 //                               post_sample_pwl_gamma):
@@ -524,9 +608,14 @@ static_assert(offsetof(XelloRovOmParamsLayout, blend_constant) == 112U);
 //        bits [30:28] = clamp_z (SQ_TEX_0 [18:16])
 //        bit  [31]    = post-sample Xenos 4-segment PWL gamma-to-linear decode flag (OR'd with
 //                       XelloSystemConstantsLayout::texture_pwl_gamma_mask bit slot)
+inline constexpr std::uint32_t texture_fetch_z_bias_mask_shift = 12U;
 inline constexpr std::uint32_t texture_fetch_z_vol_point_bit = 1U << 16U;
 inline constexpr std::uint32_t texture_fetch_z_exp_adjust_shift = 17U;
 inline constexpr std::uint32_t texture_fetch_meta_pwl_gamma_bit = 1U << 31U;
+
+[[nodiscard]] constexpr std::uint32_t PackTextureFetchZBiasMask(std::uint32_t mask4) noexcept {
+  return (mask4 & 0xFU) << texture_fetch_z_bias_mask_shift;
+}
 
 [[nodiscard]] constexpr std::uint32_t PackTextureFetchZExpAdjust(std::int32_t exp_adjust) noexcept {
   return (static_cast<std::uint32_t>(exp_adjust) & 0x3FU) << texture_fetch_z_exp_adjust_shift;
@@ -631,6 +720,14 @@ struct EmitOptions {
   // Implies emit_all_interpolators for the mesh vertex output.
   bool emit_mesh_callable_vs = false;
 
+  // Sprint #11: For vertex shaders, emit the guest domain VS (`inline XelloDomainVertexOut
+  // xenos_domain_eval(...)`) together with an Object shader (`xenos_tess_object_main`) and Mesh
+  // shaders (`xenos_tess_tri_mesh_main` + `xenos_tess_line_mesh_main`) driving Metal 4.1
+  // MTL4MeshRenderPipelineDescriptor across all 16 StageInOut interpolators and linking directly
+  // with the guest's translated PS (Tier-A and Tier-B ROV). Implies tessellation_domain_mode and
+  // emit_all_interpolators.
+  bool emit_tess_mesh_vs = false;
+
   // D3D9-GAP-03: Pixel shader VPOS/VFACE generation (SQ_PROGRAM_CNTL::param_gen). When true,
   // the PS prologue writes r[param_gen_pos] (SQ_CONTEXT_MISC::param_gen_pos) =
   //   x = |VPOS.x| with the sign bit set for back faces (VFACE), y = VPOS.y,
@@ -686,6 +783,10 @@ using Msl4EmitOptions = EmitOptions;
 
 inline constexpr std::string_view mesh_vs_entry_point_name = "xenos_vs_mesh_main";
 inline constexpr std::string_view mesh_vs_eval_function_name = "xenos_vs_eval_vertex";
+inline constexpr std::string_view tess_object_entry_point_name = "xenos_tess_object_main";
+inline constexpr std::string_view tess_tri_mesh_entry_point_name = "xenos_tess_tri_mesh_main";
+inline constexpr std::string_view tess_line_mesh_entry_point_name = "xenos_tess_line_mesh_main";
+inline constexpr std::string_view tess_compute_entry_point_name = "xenos_tess_memexport_main";
 
 struct EmitResult {
   bool ok = false;
@@ -699,6 +800,7 @@ struct EmitResult {
   bool is_compute_memexport = false;
   bool is_rasterization_disabled_memexport = false;
   bool is_mesh_callable_vs = false;  // entry_point_name == xenos_vs_mesh_main (or override)
+  bool is_tess_mesh_vs = false;      // emits xenos_tess_object_main + tri/line mesh shaders
   bool uses_param_gen = false;
   std::vector<std::string> warnings;
   std::string error;
@@ -718,6 +820,7 @@ struct CompiledShader {
   bool is_compute_memexport = false;
   bool is_rasterization_disabled_memexport = false;
   bool is_mesh_callable_vs = false;
+  bool is_tess_mesh_vs = false;
   bool uses_param_gen = false;
   std::vector<std::string> warnings;
   std::string error;

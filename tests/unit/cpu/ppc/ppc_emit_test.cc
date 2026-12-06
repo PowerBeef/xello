@@ -210,10 +210,15 @@ TEST_CASE("PPC frontend achieves 100% PpcOpcode coverage with valid raw and opti
   }
 
   // Primary 6: VX128 compares/minmax/merge/unpack, word shifts, vpermwi128/vpkd3d128/vrlimi128,
-  // VX128_3.
-  for (std::uint32_t slot = 0U; slot < 16U; ++slot) {
+  // VX128_3. Slots 14 & 15 distinguish byte unpacks (0x380/0x3C0: vupkhsb128/vupklsb128) from
+  // halfword unpacks (0x7A0/0x7E0: vupkhsh128/vupklsh128) via bits 10 and 5 (0x420).
+  for (std::uint32_t slot = 0U; slot < 14U; ++slot) {
     record((6U << 26U) | EncVd128(100U) | EncVa128(101U) | EncVb128(102U) | (slot << 6U));
   }
+  record((6U << 26U) | EncVd128(100U) | EncVb128(102U) | 0x380U);  // vupkhsb128
+  record((6U << 26U) | EncVd128(100U) | EncVb128(102U) | 0x3C0U);  // vupklsb128
+  record((6U << 26U) | EncVd128(100U) | EncVb128(102U) | 0x7A0U);  // vupkhsh128
+  record((6U << 26U) | EncVd128(100U) | EncVb128(102U) | 0x7E0U);  // vupklsh128
   for (const std::uint32_t xop : {80U, 208U, 336U, 464U}) {
     record(EncVx128(6U, 105U, 106U, 107U, xop));
   }

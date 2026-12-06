@@ -196,8 +196,18 @@ inline std::size_t WriteGuestUtf16BeString(memory::Memory& memory, std::uint32_t
 // (`app_id`), `+0x04` (`open_message`), `+0x0C` (`user_index`), `+0x10` (`items_per_enumerate`),
 // and pass `+0x18` (`extra_data`) to `XMsgInProcessCall`, then release via `ObDereferenceObject`.
 inline constexpr std::uint32_t xam_app_id_xam = 0x000000FEU;
+inline constexpr std::uint32_t xam_msg_content_enumerate = 0x00020005U;
+inline constexpr std::uint32_t xam_msg_content_close = 0x00020006U;
+inline constexpr std::uint32_t xam_msg_device_enumerate = 0x0002000BU;
+inline constexpr std::uint32_t xam_msg_device_close = 0x0002000CU;
 inline constexpr std::uint32_t xam_msg_content_aggregate_enumerate = 0x0002000EU;
 inline constexpr std::uint32_t xam_msg_content_aggregate_close = 0x0002000FU;
+inline constexpr std::uint32_t xam_msg_achievement_enumerate = 0x000B0001U;
+inline constexpr std::uint32_t xam_msg_achievement_close = 0x000B0002U;
+inline constexpr std::uint32_t xam_msg_friends_enumerate = 0x00050002U;
+inline constexpr std::uint32_t xam_msg_friends_close = 0x00050003U;
+inline constexpr std::uint32_t xam_msg_avatar_enumerate = 0x000F0001U;
+inline constexpr std::uint32_t xam_msg_avatar_close = 0x000F0002U;
 
 struct GuestXamEnumeratorHeader {
   base::be<std::uint32_t> app_id{0U};               // +0x00
@@ -221,6 +231,8 @@ class XEnumerator : public XObject {
     kDevice = 2U,
     kAchievement = 3U,
     kStats = 4U,
+    kFriends = 5U,
+    kAvatarAssets = 6U,
   };
 
   XEnumerator(KernelState* ks, Kind kind, std::uint32_t items_per_enumerate,

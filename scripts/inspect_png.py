@@ -192,6 +192,8 @@ def detect_flat_occlusion_band(
     step_thresh = 0.075
 
     # Horizontal edge scan (catches bottom/top hard-cut occlusion bands & scissor height cuts).
+    # Require both near (±2px) and wide (±4px) steps to share sign so 1-2px UI hairline frames
+    # (e.g., Safe Area white outlines) do not trigger false positives.
     for ry in range(4, rh - 4):
         for sign in (-1, 1):
             # sign == -1: bright above -> darker below (evaluate band below ry)
@@ -202,8 +204,13 @@ def detect_flat_occlusion_band(
             cur_sx = 0
             gap = 0
             for rx in range(rw):
-                d = luma_at(rx, min(rh - 1, ry + 2)) - luma_at(rx, max(0, ry - 2))
-                ok = (d <= -step_thresh) if sign < 0 else (d >= step_thresh)
+                d_near = luma_at(rx, min(rh - 1, ry + 2)) - luma_at(rx, max(0, ry - 2))
+                d_wide = luma_at(rx, min(rh - 1, ry + 4)) - luma_at(rx, max(0, ry - 4))
+                ok = (
+                    (d_near <= -step_thresh and d_wide <= -step_thresh)
+                    if sign < 0
+                    else (d_near >= step_thresh and d_wide >= step_thresh)
+                )
                 if ok:
                     if cur_len == 0:
                         cur_sx = rx
@@ -257,7 +264,7 @@ def detect_flat_occlusion_band(
             if smooth_ratio >= 0.80 and b_std <= 0.085 and b_mean < 0.96:
                 area_ratio = ((bx1 - bx0) * bh) / float(rw * rh)
                 run_ratio = (bx1 - bx0) / float(rw)
-                if area_ratio > best_ratio:
+                if area_ratio <= 0.75 and area_ratio > best_ratio:
                     best_ratio = area_ratio
                     best_run_ratio = run_ratio
                     best_orient = "horizontal"
@@ -279,8 +286,13 @@ def detect_flat_occlusion_band(
             cur_sy = 0
             gap = 0
             for ry in range(rh):
-                d = luma_at(min(rw - 1, rx + 2), ry) - luma_at(max(0, rx - 2), ry)
-                ok = (d <= -step_thresh) if sign < 0 else (d >= step_thresh)
+                d_near = luma_at(min(rw - 1, rx + 2), ry) - luma_at(max(0, rx - 2), ry)
+                d_wide = luma_at(min(rw - 1, rx + 4), ry) - luma_at(max(0, rx - 4), ry)
+                ok = (
+                    (d_near <= -step_thresh and d_wide <= -step_thresh)
+                    if sign < 0
+                    else (d_near >= step_thresh and d_wide >= step_thresh)
+                )
                 if ok:
                     if cur_len == 0:
                         cur_sy = ry
@@ -333,7 +345,7 @@ def detect_flat_occlusion_band(
             if smooth_ratio >= 0.80 and b_std <= 0.085 and b_mean < 0.96:
                 area_ratio = (bw * (by1 - by0)) / float(rw * rh)
                 run_ratio = (by1 - by0) / float(rh)
-                if area_ratio > best_ratio:
+                if area_ratio <= 0.75 and area_ratio > best_ratio:
                     best_ratio = area_ratio
                     best_run_ratio = run_ratio
                     best_orient = "vertical"

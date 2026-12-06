@@ -1010,7 +1010,7 @@ inline float4 xenos_rov_apply_rt_blend_and_mask(float4 src0, float4 src1, float4
                                                 float4 blend_constant) {
   float4 s = src0;
   if (rt.exp_bias != 0) {
-    s = ldexp(s, int4(rt.exp_bias));
+    s.rgb = ldexp(s.rgb, int3(rt.exp_bias));
   }
 
   float4 out = s;
@@ -1479,7 +1479,7 @@ inline float4 xenos_rov_apply_rt0_blend_and_mask_spec(float4 src0, float4 src1, 
   float4 s = src0;
   if ((kSpecFeatureFlags & kSpecFeatRt0ExpBias) != 0u) {
     if (params.rt[0].exp_bias != 0) {
-      s = ldexp(s, int4(params.rt[0].exp_bias));
+      s.rgb = ldexp(s.rgb, int3(params.rt[0].exp_bias));
     }
   }
 
@@ -2193,7 +2193,8 @@ inline void xenos_rov_store_resolved_color(float4 color, uint dest_x, uint dest_
     case kFmt8:
     case kFmt8_A:
     case kFmt8_B: {
-      const float ch = (params.dest_format == kFmt8_A) ? c.a : c.r;
+      const float ch =
+          (params.dest_format == kFmt8_A) ? c.a : ((params.dest_format == kFmt8_B) ? c.b : c.r);
       const uchar b =
           uchar(xenos_rov_pack_channel(ch, 255u, -128, 127, 0xFFu, is_signed, is_integer));
       xenos_rov_store_u8(guest_ram, byte_off, b, params.endian);
@@ -2374,72 +2375,80 @@ kernel void edram_rov_resolve_color_compute(uint2 gid [[thread_position_in_grid]
   const uint py = params.rect_y + gid.y;
   const uint dest_x = params.dest_offset_x + gid.x;
   const uint dest_y = params.dest_offset_y + gid.y;
+  const bool dest_in_bounds = (dest_x < params.dest_pitch_pixels);
   const bool is_64bpp = xenos_rov_is_64bpp_rt(params.src_rt_format);
   const uint num_samples = xenos_rov_msaa_sample_count(params.msaa_samples);
   const uint max_s = num_samples - 1u;
 
-  if ((params.flags & kResolveFlagRawCopy) != 0u) {
-    const uint s_idx = (params.sample_select <= 3u) ? min(params.sample_select, max_s) : 0u;
-    const uint idx = xenos_rov_sample_word_index(
-        params.edram_base, params.edram_pitch_tiles, px + params.subtile_offset_x,
-        py + params.subtile_offset_y, s_idx, params.msaa_samples, is_64bpp, false);
-    const bool tiled = (params.flags & kResolveFlagDestTiled) != 0u;
-    const uint log2_bpp = is_64bpp ? 3u : 2u;
-    const uint byte_off =
-        params.dest_base_bytes +
-        xenos_rov_surface_byte_offset(dest_x, dest_y, params.dest_pitch_pixels, log2_bpp, tiled);
-    if (is_64bpp) {
-      xenos_rov_store_u64(guest_ram, byte_off, uint2(edram_buf[idx], edram_buf[idx + 1u]),
-                          params.endian);
+  if (dest_in_bounds) {
+    if ((params.flags & kResolveFlagRawCopy) != 0u) {
+      const uint s_idx = (params.sample_select <= 3u) ? min(params.sample_select, max_s) : 0u;
+      const uint idx = xenos_rov_sample_word_index(
+          params.edram_base, params.edram_pitch_tiles, px + params.subtile_offset_x,
+          py + params.subtile_offset_y, s_idx, params.msaa_samples, is_64bpp, false);
+      const bool tiled = (params.flags & kResolveFlagDestTiled) != 0u;
+      const uint log2_bpp = is_64bpp ? 3u : 2u;
+      const uint byte_off =
+          params.dest_base_bytes +
+          xenos_rov_surface_byte_offset(dest_x, dest_y, params.dest_pitch_pixels, log2_bpp, tiled);
+      if (is_64bpp) {
+        xenos_rov_store_u64(guest_ram, byte_off, uint2(edram_buf[idx], edram_buf[idx + 1u]),
+                            params.endian);
+      } else {
+        xenos_rov_store_u32(guest_ram, byte_off, edram_buf[idx], params.endian);
+      }
     } else {
-      xenos_rov_store_u32(guest_ram, byte_off, edram_buf[idx], params.endian);
-    }
-  } else {
-    float4 resolved = float4(0.0f);
-    switch (params.sample_select & 7u) {
-      case 0u:
-      case 1u:
-      case 2u:
-      case 3u: {
-        const uint s_idx = min(params.sample_select & 3u, max_s);
-        resolved = xenos_rov_resolve_read_sample(edram_buf, params, px, py, s_idx, is_64bpp);
-        break;
-      }
-      case 4u: {
-        const float4 s0 = xenos_rov_resolve_read_sample(edram_buf, params, px, py, 0u, is_64bpp);
-        if (num_samples >= 2u) {
-          const float4 s1 = xenos_rov_resolve_read_sample(edram_buf, params, px, py, 1u, is_64bpp);
-          resolved = 0.5f * (s0 + s1);
-        } else {
-          resolved = s0;
+      float4 resolved = float4(0.0f);
+      switch (params.sample_select & 7u) {
+        case 0u:
+        case 1u:
+        case 2u:
+        case 3u: {
+          const uint s_idx = min(params.sample_select & 3u, max_s);
+          resolved = xenos_rov_resolve_read_sample(edram_buf, params, px, py, s_idx, is_64bpp);
+          break;
         }
-        break;
-      }
-      case 5u: {
-        if (num_samples >= 4u) {
-          const float4 s2 = xenos_rov_resolve_read_sample(edram_buf, params, px, py, 2u, is_64bpp);
-          const float4 s3 = xenos_rov_resolve_read_sample(edram_buf, params, px, py, 3u, is_64bpp);
-          resolved = 0.5f * (s2 + s3);
-        } else if (num_samples >= 2u) {
+        case 4u: {
           const float4 s0 = xenos_rov_resolve_read_sample(edram_buf, params, px, py, 0u, is_64bpp);
-          const float4 s1 = xenos_rov_resolve_read_sample(edram_buf, params, px, py, 1u, is_64bpp);
-          resolved = 0.5f * (s0 + s1);
-        } else {
-          resolved = xenos_rov_resolve_read_sample(edram_buf, params, px, py, 0u, is_64bpp);
+          if (num_samples >= 2u) {
+            const float4 s1 =
+                xenos_rov_resolve_read_sample(edram_buf, params, px, py, 1u, is_64bpp);
+            resolved = 0.5f * (s0 + s1);
+          } else {
+            resolved = s0;
+          }
+          break;
         }
-        break;
-      }
-      case 6u:
-      default: {
-        float4 accum = float4(0.0f);
-        for (uint s = 0u; s < num_samples; ++s) {
-          accum += xenos_rov_resolve_read_sample(edram_buf, params, px, py, s, is_64bpp);
+        case 5u: {
+          if (num_samples >= 4u) {
+            const float4 s2 =
+                xenos_rov_resolve_read_sample(edram_buf, params, px, py, 2u, is_64bpp);
+            const float4 s3 =
+                xenos_rov_resolve_read_sample(edram_buf, params, px, py, 3u, is_64bpp);
+            resolved = 0.5f * (s2 + s3);
+          } else if (num_samples >= 2u) {
+            const float4 s0 =
+                xenos_rov_resolve_read_sample(edram_buf, params, px, py, 0u, is_64bpp);
+            const float4 s1 =
+                xenos_rov_resolve_read_sample(edram_buf, params, px, py, 1u, is_64bpp);
+            resolved = 0.5f * (s0 + s1);
+          } else {
+            resolved = xenos_rov_resolve_read_sample(edram_buf, params, px, py, 0u, is_64bpp);
+          }
+          break;
         }
-        resolved = accum / float(num_samples);
-        break;
+        case 6u:
+        default: {
+          float4 accum = float4(0.0f);
+          for (uint s = 0u; s < num_samples; ++s) {
+            accum += xenos_rov_resolve_read_sample(edram_buf, params, px, py, s, is_64bpp);
+          }
+          resolved = accum / float(num_samples);
+          break;
+        }
       }
+      xenos_rov_store_resolved_color(resolved, dest_x, dest_y, params, guest_ram);
     }
-    xenos_rov_store_resolved_color(resolved, dest_x, dest_y, params, guest_ram);
   }
 
   // Optional in-place eDRAM clear after resolve (RB_COPY_CONTROL::color_clear_enable).
@@ -2498,12 +2507,15 @@ kernel void edram_rov_resolve_depth_compute(uint2 gid [[thread_position_in_grid]
     word &= 0xFFFFFF00u;
   }
 
-  const bool tiled = (params.flags & kDepthXferFlagGuestTiled) != 0u;
-  const uint byte_off =
-      params.guest_base_bytes + xenos_rov_surface_byte_offset(params.guest_offset_x + gid.x,
-                                                              params.guest_offset_y + gid.y,
-                                                              params.guest_pitch_pixels, 2u, tiled);
-  xenos_rov_store_u32(guest_ram, byte_off, word, params.endian);
+  const uint guest_x = params.guest_offset_x + gid.x;
+  const uint guest_y = params.guest_offset_y + gid.y;
+  if (guest_x < params.guest_pitch_pixels) {
+    const bool tiled = (params.flags & kDepthXferFlagGuestTiled) != 0u;
+    const uint byte_off =
+        params.guest_base_bytes +
+        xenos_rov_surface_byte_offset(guest_x, guest_y, params.guest_pitch_pixels, 2u, tiled);
+    xenos_rov_store_u32(guest_ram, byte_off, word, params.endian);
+  }
 
   if ((params.flags & kDepthXferFlagClearAfterResolve) != 0u) {
     for (uint s = 0u; s < num_samples; ++s) {
@@ -2564,8 +2576,13 @@ inline float4 xenos_rov_load_guest_color(device const uint* guest_ram,
     case kFmt8_B: {
       const uint b = uint(xenos_rov_load_u8(guest_ram, byte_off, params.endian));
       const float v = is_signed ? xenos_rov_unpack_snorm(b, 8u, 127.0f) : (float(b) / 255.0f);
-      return (params.src_format == kFmt8_A) ? float4(0.0f, 0.0f, 0.0f, v)
-                                            : float4(v, 0.0f, 0.0f, 1.0f);
+      if (params.src_format == kFmt8_A) {
+        return float4(0.0f, 0.0f, 0.0f, v);
+      }
+      if (params.src_format == kFmt8_B) {
+        return float4(0.0f, 0.0f, v, 1.0f);
+      }
+      return float4(v, 0.0f, 0.0f, 1.0f);
     }
     case kFmt16: {
       const uint h = uint(xenos_rov_load_u16(guest_ram, byte_off, params.endian));

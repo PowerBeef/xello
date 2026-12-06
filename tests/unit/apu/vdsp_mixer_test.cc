@@ -748,3 +748,204 @@ TEST_CASE(
     CHECK(allocs == 0U);
   }
 }
+
+TEST_CASE(
+    "Sprint11: Full 5-rate (22.05/24/32/44.1/48 kHz) vDSP resampling SNR, asymmetric boundary "
+    "continuity, C0 downsampling handoff, and zero-alloc verification",
+    "[apu][vdsp][multirate][rt][sprint11]") {
+  using xello::apu::MultiRateConfig;
+  using xello::apu::MultiRateResampler;
+
+  constexpr std::array<std::uint32_t, 5> xbox_rates = {22050U, 24000U, 32000U, 44100U, 48000U};
+  constexpr double target_rate = 48000.0;
+  constexpr double amp = 0.72;
+
+  SECTION(
+      "All 5 Xbox 360 rates via strided PCM16 and asymmetric chunks have >65 dB SNR & 0 clicks") {
+    constexpr std::array<std::uint32_t, 4> in_chunk_sizes = {37U, 128U, 193U, 256U};
+    constexpr std::array<std::uint32_t, 3> out_chunk_sizes = {128U, 256U, 333U};
+
+    for (const std::uint32_t src_rate : xbox_rates) {
+      for (const std::uint32_t ch : {1U, 2U}) {
+        MultiRateConfig cfg{};
+        cfg.source_rate_hz = src_rate;
+        cfg.target_rate_hz = xello::apu::xaudio_sample_rate_hz;
+        cfg.channels = ch;
+        MultiRateResampler rs(cfg);
+
+        const double freq_hz = (src_rate <= 24000U) ? 1000.0 : 2500.0;
+        const double step = static_cast<double>(src_rate) / target_rate;
+
+        std::vector<float> out_l;
+        std::vector<float> out_r;
+        std::vector<std::size_t> boundary_indices;
+        std::array<std::int16_t, 256U * 2U> pcm_in{};
+        std::array<float, 333U> blk_l{};
+        std::array<float, 333U> blk_r{};
+
+        std::uint64_t src_cursor = 0U;
+        for (std::size_t iter = 0U; iter < 40U; ++iter) {
+          const std::uint32_t in_n = in_chunk_sizes[iter % in_chunk_sizes.size()];
+          const std::uint32_t out_want = out_chunk_sizes[iter % out_chunk_sizes.size()];
+
+          for (std::uint32_t s = 0U; s < in_n; ++s) {
+            const double t = static_cast<double>(src_cursor + s) / static_cast<double>(src_rate);
+            const auto sl = static_cast<std::int16_t>(
+                std::lrintf(static_cast<float>(amp * 32767.0 * std::sin(two_pi * freq_hz * t))));
+            const auto sr = static_cast<std::int16_t>(
+                std::lrintf(static_cast<float>(amp * 32767.0 * std::cos(two_pi * freq_hz * t))));
+            if (ch == 2U) {
+              pcm_in[s * 2U] = sl;
+              pcm_in[(s * 2U) + 1U] = sr;
+            } else {
+              pcm_in[s] = sl;
+            }
+          }
+          src_cursor += in_n;
+          REQUIRE(rs.PushInterleavedPcm16(pcm_in.data(), ch, in_n) == in_n);
+
+          std::array<float*, 2> out_ptrs = {blk_l.data(), blk_r.data()};
+          const std::uint32_t got = rs.ProcessPlanar(out_ptrs.data(), ch, out_want);
+          if (got > 0U && !out_l.empty()) {
+            boundary_indices.push_back(out_l.size());
+          }
+          out_l.insert(out_l.end(), blk_l.begin(),
+                       blk_l.begin() + static_cast<std::ptrdiff_t>(got));
+          if (ch == 2U) {
+            out_r.insert(out_r.end(), blk_r.begin(),
+                         blk_r.begin() + static_cast<std::ptrdiff_t>(got));
+          }
+        }
+
+        REQUIRE(out_l.size() > 2048U);
+        constexpr std::size_t skip = 24U;
+        const std::size_t n = out_l.size() - skip - 24U;
+
+        double sig_pow = 0.0;
+        double err_pow = 0.0;
+        for (std::size_t k = 0U; k < n; ++k) {
+          const std::size_t idx = skip + k;
+          const double src_pos = static_cast<double>(idx) * step;
+          const double ref_l =
+              amp * std::sin(two_pi * freq_hz * src_pos / static_cast<double>(src_rate));
+          const double dl = static_cast<double>(out_l[idx]) - ref_l;
+          sig_pow += ref_l * ref_l;
+          err_pow += dl * dl;
+          if (ch == 2U) {
+            const double ref_r =
+                amp * std::cos(two_pi * freq_hz * src_pos / static_cast<double>(src_rate));
+            const double dr = static_cast<double>(out_r[idx]) - ref_r;
+            sig_pow += ref_r * ref_r;
+            err_pow += dr * dr;
+          }
+        }
+        const double snr_db = 10.0 * std::log10(sig_pow / std::max(err_pow, 1e-18));
+        INFO("PCM16 strided rate=" << src_rate << " ch=" << ch << " SNR=" << snr_db << " dB");
+        CHECK(snr_db > 65.0);
+
+        // Verify zero phase clicks across EVERY asymmetric chunk boundary.
+        const double max_natural_step = amp * (two_pi * freq_hz / target_rate);
+        for (const std::size_t b_idx : boundary_indices) {
+          if (b_idx >= skip && b_idx < out_l.size()) {
+            const double delta = std::abs(static_cast<double>(out_l[b_idx]) -
+                                          static_cast<double>(out_l[b_idx - 1U]));
+            CHECK(delta <= max_natural_step + 0.015);
+          }
+        }
+      }
+    }
+  }
+
+  SECTION("C0 smoothness across 1.005 fast-path handoff & mid-stream mono->stereo zero-bleed") {
+    MultiRateConfig cfg{};
+    cfg.source_rate_hz = 48000U;
+    cfg.target_rate_hz = 48000U;
+    cfg.channels = 1U;
+    cfg.pitch_ratio = 1.0;
+    MultiRateResampler rs(cfg);
+
+    std::array<float, 256U> in_l{};
+    std::array<float, 256U> out_l{};
+    std::array<float, 256U> out_r{};
+    std::vector<float> trace_l;
+
+    std::uint64_t src_cursor = 0U;
+    for (int block = 0; block < 16; ++block) {
+      // Sweep pitch smoothly across 1.000 -> 1.005 -> 1.050 -> 1.600 (crossing band 0 -> band 1!).
+      rs.SetPitchRatio(1.0 + (0.04 * static_cast<double>(block)));
+      for (std::uint32_t s = 0U; s < 256U; ++s) {
+        const double t = static_cast<double>(src_cursor + s) / target_rate;
+        in_l[s] = static_cast<float>(amp * std::sin(two_pi * 1000.0 * t));
+      }
+      src_cursor += 256U;
+      const float* in_ptr = in_l.data();
+      REQUIRE(rs.PushPlanar(&in_ptr, 1U, 256U) == 256U);
+
+      float* out_ptr = out_l.data();
+      const std::uint32_t got = rs.ProcessPlanar(&out_ptr, 1U, 256U);
+      trace_l.insert(trace_l.end(), out_l.begin(),
+                     out_l.begin() + static_cast<std::ptrdiff_t>(got));
+    }
+    REQUIRE(trace_l.size() > 1024U);
+    double max_delta = 0.0;
+    for (std::size_t i = 8U; i < trace_l.size(); ++i) {
+      const double d =
+          std::abs(static_cast<double>(trace_l[i]) - static_cast<double>(trace_l[i - 1U]));
+      max_delta = std::max(max_delta, d);
+    }
+    CHECK(max_delta < 0.20);
+
+    // Mid-stream mono -> stereo Configure() must zero newly added channel history cleanly.
+    cfg.channels = 2U;
+    rs.Configure(cfg);
+    std::array<float, 256U> zero_ch{};
+    const std::array<const float*, 2> st_in = {in_l.data(), zero_ch.data()};
+    REQUIRE(rs.PushPlanar(st_in.data(), 2U, 256U) == 256U);
+    const std::array<float*, 2> st_out = {out_l.data(), out_r.data()};
+    const std::uint32_t got_st = rs.ProcessPlanar(st_out.data(), 2U, 256U);
+    REQUIRE(got_st > 0U);
+    for (std::uint32_t i = 0U; i < got_st; ++i) {
+      CHECK(std::abs(out_r[i]) < 1e-5F);
+    }
+  }
+
+  SECTION("All 5 rates + strided PCM16 + MixIntoFrame perform strictly ZERO heap allocations") {
+    std::array<std::int16_t, 128U * 2U> pcm{};
+    std::array<float, 256U> in_l{};
+    std::array<float, 256U> in_r{};
+    std::array<float, 256U> out_l{};
+    std::array<float, 256U> out_r{};
+    pcm.fill(8192);
+    in_l.fill(0.25F);
+    in_r.fill(-0.25F);
+    const std::array<const float*, 2> in_ptrs = {in_l.data(), in_r.data()};
+    const std::array<float*, 2> out_ptrs = {out_l.data(), out_r.data()};
+    AudioFrame mix_frame{};
+
+    // Pre-instantiate one resampler per rate off the RT path.
+    std::array<MultiRateResampler, 5> resamplers;
+    for (std::size_t i = 0U; i < xbox_rates.size(); ++i) {
+      resamplers[i].Configure(MultiRateConfig{
+          .source_rate_hz = xbox_rates[i],
+          .target_rate_hz = xello::apu::xaudio_sample_rate_hz,
+          .channels = 2U,
+      });
+    }
+
+    std::uint64_t total_allocs = 0U;
+    {
+      AllocationTrapScope trap;
+      for (std::size_t i = 0U; i < xbox_rates.size(); ++i) {
+        for (int iter = 0; iter < 8; ++iter) {
+          (void)resamplers[i].PushInterleavedPcm16(pcm.data(), 2U, 128U);
+          (void)resamplers[i].PushPlanar(in_ptrs.data(), 2U, 128U);
+          (void)resamplers[i].ProcessPlanar(out_ptrs.data(), 2U, 128U);
+          (void)resamplers[i].MixIntoFrame(&mix_frame, 0.2F, xello::apu::xaudio_frame_samples,
+                                           true);
+        }
+      }
+      total_allocs = trap.allocations();
+    }
+    CHECK(total_allocs == 0U);
+  }
+}

@@ -82,6 +82,29 @@ local_reference_png = ".local-baselines/playtest/4D53082D/reference/title_screen
 visual_expectations = "High-contrast desaturated slate/ash backdrop with crimson COG Crimson Omen emblem, crisp weathered white-and-red 'GEARS OF WAR 2' logotype, clean centered 'PRESS START' prompt, pure black letterbox/vignette floor without grey PWL pedestal wash, and smooth Bink-to-3D transition."
 known_emulation_glitches_to_watch = "Diagonal chroma shear on 720p Bink intro movies (256 B linear k_8 pitch mismatch), milky grey blacks from PWL gamma pedestal error, missing crimson omen emblem from kRectangleList/alpha-blend mismatch, 80x16 eDRAM tile seams, or XMA2 title theme crackle."
 
+  [[checkpoints.ui_rois]]
+  name = "title_logo_and_crimson_omen"
+  x0 = 0.15
+  y0 = 0.22
+  x1 = 0.85
+  y1 = 0.72
+  min_non_black_ratio = 0.25
+  min_edge_energy = 0.003
+  max_flat_occlusion_band_ratio = 0.08
+  min_centroid_x = 0.25
+  max_centroid_x = 0.75
+
+  [[checkpoints.ui_rois]]
+  name = "press_start_prompt_footer"
+  x0 = 0.25
+  y0 = 0.78
+  x1 = 0.75
+  y1 = 0.96
+  min_non_black_ratio = 0.03
+  min_centroid_x = 0.30
+  max_centroid_x = 0.70
+  max_flat_occlusion_band_ratio = 0.08
+
 [[checkpoints]]
 id = "main_menu"
 expected_menu_inputs = "Press START -> dismiss storage device prompt (A) if shown -> settle on Campaign / Multiplayer / Horde / Training Grounds / War Journal / Options main menu"
@@ -102,6 +125,26 @@ expected_menu_inputs = "Move forward (LS up) through Jacinto Medical Center -> t
 local_reference_png = ".local-baselines/playtest/4D53082D/reference/early_gameplay.png"
 visual_expectations = "Native 1280x720 Xbox 360 over-the-shoulder third-person framing with top-right Lancer weapon silhouette, ammo counter, and active-reload timing bar cleanly aligned; selective 2x MSAA Predicated Tiling cover edges; grounded soft character/weapon shadows; clean shell casings and stone-chip debris; and steady ~30 fps pacing."
 known_emulation_glitches_to_watch = "Missing or offset active-reload HUD bar and targeting reticle (PA_SC_WINDOW_OFFSET Predicated Tiling or kRectangleList mismatch), inverted Z-culling hiding Marcus's Lancer behind cover, flickering shadow cascades across hospital floors, missing bullet-impact decals/smoke (memexport), or XMA2 gunfire/dialogue dropout."
+
+  [[checkpoints.ui_rois]]
+  name = "weapon_ammo_hud_top_right"
+  x0 = 0.72
+  y0 = 0.04
+  x1 = 0.96
+  y1 = 0.22
+  min_non_black_ratio = 0.20
+  min_edge_energy = 0.002
+  max_flat_occlusion_band_ratio = 0.08
+
+  [[checkpoints.ui_rois]]
+  name = "gameplay_viewport_integrity"
+  x0 = 0.05
+  y0 = 0.05
+  x1 = 0.95
+  y1 = 0.95
+  min_non_black_ratio = 0.45
+  min_unique_colors_5bit = 48
+  max_flat_occlusion_band_ratio = 0.08
 
 [[checkpoints]]
 id = "heavy_lighting_stress"

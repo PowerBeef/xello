@@ -1468,7 +1468,7 @@ class A64HirInstructionLowerer : public A64LowererBase {
     const std::size_t hir_instr_count = module.InstructionCount();
     const std::size_t raw_est_bytes = (hir_instr_count + 32U) * 128U;
     std::size_t est_bytes = std::min<std::size_t>(
-        max_scratch_bytes, std::max<std::size_t>(min_scratch_bytes, (hir_instr_count + 32U) * 48U));
+        max_scratch_bytes, std::max<std::size_t>(min_scratch_bytes, raw_est_bytes));
     use_long_branches_ = raw_est_bytes >= long_branch_threshold_bytes;
     use_long_tbz_branches_ =
         use_long_branches_ || (raw_est_bytes >= long_tbz_branch_threshold_bytes);

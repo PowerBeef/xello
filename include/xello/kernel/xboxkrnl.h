@@ -154,6 +154,22 @@ struct GuestFileCompletionInfo {
 static_assert(sizeof(GuestFileCompletionInfo) == 8U);
 static_assert(std::is_trivially_copyable_v<GuestFileCompletionInfo>);
 
+struct GuestIoCompletionBasicInfo {
+  base::be<std::int32_t> depth;
+};
+static_assert(sizeof(GuestIoCompletionBasicInfo) == 4U);
+static_assert(std::is_trivially_copyable_v<GuestIoCompletionBasicInfo>);
+
+// Authentic Xbox 360 EX_TITLE_TERMINATE_REGISTRATION layout (16 bytes, big-endian).
+struct GuestExTitleTerminateRegistration {
+  base::be<std::uint32_t> notification_routine;  // +0x00
+  base::be<std::uint32_t> priority;              // +0x04
+  base::be<std::uint32_t> list_flink;            // +0x08
+  base::be<std::uint32_t> list_blink;            // +0x0C
+};
+static_assert(sizeof(GuestExTitleTerminateRegistration) == 16U);
+static_assert(std::is_trivially_copyable_v<GuestExTitleTerminateRegistration>);
+
 // Authentic Xbox 360 FILE_RENAME_INFORMATION layout (16 bytes, big-endian).
 // Verified against retail XDK MoveFileA/MoveFileExA call sites:
 //   +0x00: BOOLEAN ReplaceIfExists
@@ -279,6 +295,10 @@ void RefreshKeTimeStampBundle(KernelState& ks) noexcept;
 void AbandonCriticalSectionsOwnedBy(KernelState& ks, std::uint32_t kthread_guest_addr,
                                     std::uint32_t thread_id);
 
+// Invokes and drains registered ExRegisterTitleTerminateNotification callbacks in descending
+// priority order (safe & idempotent; never recurses on re-entrant termination requests).
+void InvokeTitleTerminateNotifications(KernelState& ks);
+
 struct GuestRtlCriticalSection {
   GuestDispatcherHeader header;
   base::be<std::int32_t> lock_count;
@@ -394,6 +414,42 @@ struct GuestXeCryptShaState {
 static_assert(sizeof(GuestXeCryptShaState) == 88U);
 static_assert(std::is_trivially_copyable_v<GuestXeCryptShaState>);
 
+struct GuestXeCryptMd5State {
+  base::be<std::uint32_t> count;
+  base::be<std::uint32_t> state[4];
+  std::uint8_t buffer[64];
+};
+static_assert(sizeof(GuestXeCryptMd5State) == 84U);
+static_assert(std::is_trivially_copyable_v<GuestXeCryptMd5State>);
+
+struct GuestXeCryptSha256State {
+  base::be<std::uint32_t> count;
+  base::be<std::uint32_t> state[8];
+  std::uint8_t buffer[64];
+};
+static_assert(sizeof(GuestXeCryptSha256State) == 100U);
+static_assert(std::is_trivially_copyable_v<GuestXeCryptSha256State>);
+
+struct GuestXeCryptSha512State {
+  base::be<std::uint64_t> count;
+  base::be<std::uint64_t> state[8];
+  std::uint8_t buffer[128];
+};
+static_assert(sizeof(GuestXeCryptSha512State) == 200U);
+static_assert(std::is_trivially_copyable_v<GuestXeCryptSha512State>);
+
+struct GuestXeCryptHmacShaState {
+  GuestXeCryptShaState sha_state[2];  // [0] = inner hash state, [1] = outer hash state
+};
+static_assert(sizeof(GuestXeCryptHmacShaState) == 176U);
+static_assert(std::is_trivially_copyable_v<GuestXeCryptHmacShaState>);
+
+struct GuestXeCryptHmacMd5State {
+  GuestXeCryptMd5State md5_state[2];  // [0] = inner hash state, [1] = outer hash state
+};
+static_assert(sizeof(GuestXeCryptHmacMd5State) == 168U);
+static_assert(std::is_trivially_copyable_v<GuestXeCryptHmacMd5State>);
+
 struct GuestXeCryptRc4State {
   std::uint8_t s[256];
   std::uint8_t i;
@@ -408,6 +464,19 @@ struct GuestXeCryptAesState {
 };
 static_assert(sizeof(GuestXeCryptAesState) == 176U);
 static_assert(std::is_trivially_copyable_v<GuestXeCryptAesState>);
+
+struct GuestXeCryptDesState {
+  std::uint8_t key[8];
+  std::uint8_t reserved[120];
+};
+static_assert(sizeof(GuestXeCryptDesState) == 128U);
+static_assert(std::is_trivially_copyable_v<GuestXeCryptDesState>);
+
+struct GuestXeCryptDes3State {
+  GuestXeCryptDesState des_state[3];
+};
+static_assert(sizeof(GuestXeCryptDes3State) == 384U);
+static_assert(std::is_trivially_copyable_v<GuestXeCryptDes3State>);
 
 struct GuestFileDirectoryInfo {
   base::be<std::uint32_t> next_entry_offset;
@@ -637,6 +706,7 @@ void IoInvalidDeviceRequest(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void IoRemoveShareAccess(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void IoSetShareAccess(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void NtCreateIoCompletion(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void NtQueryIoCompletion(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void NtRemoveIoCompletion(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void NtSetIoCompletion(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void StfsCreateDevice(KernelState& ks, cpu::ppc::PPCContext& ctx);
@@ -751,11 +821,17 @@ void RtlMultiByteToUnicodeN(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void RtlUnicodeToMultiByteN(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void RtlImageXexHeaderField(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void RtlNtStatusToDosError(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void RtlScprintf(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void RtlSnprintf(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void RtlSprintf(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void RtlScwprintf(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void RtlSnwprintf(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void RtlSwprintf(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void RtlVscprintf(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void RtlVsnprintf(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void RtlVsprintf(KernelState& ks, cpu::ppc::PPCContext& ctx);
-void RtlSnwprintf(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void RtlVscwprintf(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void RtlVsnwprintf(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void RtlVswprintf(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void RtlTimeToTimeFields(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void RtlTimeFieldsToTime(KernelState& ks, cpu::ppc::PPCContext& ctx);
@@ -764,14 +840,44 @@ void XeCryptShaInit(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XeCryptShaUpdate(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XeCryptShaFinal(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XeCryptSha(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptSha256Init(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptSha256Update(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptSha256Final(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptSha256(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptSha384Init(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptSha384Update(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptSha384Final(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptSha384(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptSha512Init(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptSha512Update(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptSha512Final(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptSha512(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptMd5Init(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptMd5Update(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptMd5Final(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptMd5(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptHmacMd5Init(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptHmacMd5Update(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptHmacMd5Final(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptHmacMd5(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptHmacShaInit(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptHmacShaUpdate(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptHmacShaFinal(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptHmacSha(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptHmacShaVerify(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XeCryptAesKey(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XeCryptAesEcb(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XeCryptAesCbc(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptDesKey(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptDesEcb(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptDesCbc(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptDes3Key(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptDes3Ecb(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptDes3Cbc(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XeCryptRc4Key(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XeCryptRc4Ecb(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XeCryptRc4(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XeCryptRandom(KernelState& ks, cpu::ppc::PPCContext& ctx);
-void XeCryptHmacSha(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XeCryptRotSumSha(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XeCryptBnDwLePkcs1Format(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XeCryptBnDwLePkcs1Verify(KernelState& ks, cpu::ppc::PPCContext& ctx);

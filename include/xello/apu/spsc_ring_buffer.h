@@ -141,6 +141,17 @@ class SpscAudioRingBuffer {
       return true;
     }
 
+    FadeOutToSilence(out_frame);
+    return false;
+  }
+
+  // Consumer API (RT-safe, 0 allocs): smoothly ramp any residual non-zero output sample down to
+  // pure silence without incrementing underrun counters (used when all audio clients intentionally
+  // disconnect / idle rather than starving an active stream).
+  void FadeOutToSilence(AudioFrame* out_frame) noexcept {
+    if (out_frame == nullptr) {
+      return;
+    }
     out_frame->Clear();
     if (fade_pending_) {
       constexpr float inv_fade = 1.0F / static_cast<float>(underrun_fade_samples);
@@ -158,7 +169,6 @@ class SpscAudioRingBuffer {
       }
       fade_pending_ = false;
     }
-    return false;
   }
 
   [[nodiscard]] std::uint32_t QueuedFrames() const noexcept {

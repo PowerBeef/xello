@@ -8,6 +8,7 @@
 #include "xello/kernel/profile_manager.h"
 #include "xello/kernel/xobject.h"
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -245,6 +246,18 @@ enum class UiDialogKind : std::uint8_t {
   kGamerCard = 4U,
   kAchievements = 5U,
   kDirtyDiscError = 6U,
+  kFriends = 7U,
+  kFriendRequest = 8U,
+  kPlayers = 9U,
+  kPlayerReview = 10U,
+  kMarketplace = 11U,
+  kMarketplaceDownload = 12U,
+  kMessageCompose = 13U,
+  kMessages = 14U,
+  kParty = 15U,
+  kCommunitySessions = 16U,
+  kLiveUpsell = 17U,
+  kForcedNameChange = 18U,
 };
 
 struct UiDialogRequest {
@@ -259,6 +272,8 @@ struct UiDialogRequest {
   std::vector<std::string> buttons;
   std::uint32_t content_type = 0U;
   std::uint64_t total_requested = 0U;
+  std::uint32_t entry_point = 0U;
+  std::uint64_t offer_id = 0U;
 };
 
 struct UiDialogResponse {
@@ -443,6 +458,29 @@ class XamState {
   [[nodiscard]] bool ReleaseVoiceContext(std::uint32_t guest_ptr);
   [[nodiscard]] bool HasVoiceContext(std::uint32_t guest_ptr) const;
 
+  // Clean-room per-KernelState Xbox 360 Avatar runtime state (1000-byte XAVATAR_METADATA slots).
+  static constexpr std::size_t avatar_metadata_bytes = 0x3E8U;
+  struct AvatarRuntimeState {
+    bool initialized = false;
+    std::uint32_t coordinate_system = 0U;
+    std::uint32_t init_flags = 0U;
+    std::array<std::array<std::uint8_t, avatar_metadata_bytes>, max_user_slots> user_manifests{};
+    std::array<bool, max_user_slots> has_custom_manifest{};
+    std::uint32_t custom_asset_count = 0U;
+    std::uint32_t random_counter = 0U;
+  };
+
+  void InitializeAvatar(std::uint32_t coordinate_system, std::uint32_t flags) noexcept;
+  void ShutdownAvatar() noexcept;
+  [[nodiscard]] bool IsAvatarInitialized() const noexcept;
+  void SetAvatarManifest(std::uint32_t user_index,
+                         const std::array<std::uint8_t, avatar_metadata_bytes>& manifest) noexcept;
+  [[nodiscard]] bool TryGetAvatarManifest(
+      std::uint32_t user_index,
+      std::array<std::uint8_t, avatar_metadata_bytes>* out_manifest) const noexcept;
+  std::uint32_t IncrementAvatarCustomAssetCount() noexcept;
+  [[nodiscard]] std::uint32_t NextAvatarRandomSequence() noexcept;
+
   // Deferred XN_SYS_UI / XOVERLAPPED pacing controls & announcement deduplication (P2-4).
   [[nodiscard]] bool force_async_ui_completion() const noexcept {
     return force_async_ui_completion_.load(std::memory_order_acquire);
@@ -474,6 +512,7 @@ class XamState {
   LaunchTitleRequest launch_title_request_{};
   OptionalSystemAssetsResult optional_system_assets_{};
   std::vector<std::uint32_t> voice_contexts_;
+  AvatarRuntimeState avatar_state_{};
   std::shared_ptr<AsyncUiHub> async_ui_hub_;
   bool has_announced_signin_mask_ = false;
   std::uint32_t announced_signin_mask_ = 0U;
@@ -532,5 +571,6 @@ std::size_t RegisterXamUserExports(KernelState& ks);
 std::size_t RegisterXamContentExports(KernelState& ks);
 std::size_t RegisterXamMiscExports(KernelState& ks);
 std::size_t RegisterXamNetExports(KernelState& ks);
+std::size_t RegisterXamAvatarExports(KernelState& ks);
 
 }  // namespace xello::kernel::xam

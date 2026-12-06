@@ -109,8 +109,10 @@ class XAudioBridge {
   AudioFrame client_staging_frame_{};
   AudioFrame mix_accum_frame_{};
   std::uint32_t mix_submitted_mask_ = 0U;
+  bool mix_has_samples_ = false;
   std::uint32_t pump_quantum_depth_ = 0U;
 
+  std::atomic<bool> pump_stop_atomic_{false};
   mutable std::mutex pump_mutex_;
   std::condition_variable pump_cv_;
   bool pump_stop_requested_ = false;

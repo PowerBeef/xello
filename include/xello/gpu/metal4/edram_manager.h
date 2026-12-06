@@ -80,6 +80,7 @@ struct EdramRenderPassRequest {
   bool enable_depth_stencil = true;
   bool enable_multisample_resolve_target = false;
   bool force_tier_a = false;  // True -> force Tier-A TBDR (e.g. mesh/tess passes)
+  bool force_tier_b = false;  // True -> force Tier-B ROV (e.g. cross-role pending clear aliasing)
 };
 
 // Resolved metadata for the active prepared render pass.

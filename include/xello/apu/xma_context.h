@@ -35,9 +35,12 @@ inline constexpr std::uint32_t xma_packet_payload_bits =
 inline constexpr std::uint32_t xma_samples_per_frame = 512U;
 inline constexpr std::uint32_t xma_samples_per_subframe = 128U;
 inline constexpr std::uint32_t xma_subframes_per_frame = 4U;
+inline constexpr std::uint32_t xma_output_block_bytes =
+    256U;  // 128 int16 samples (128 mono / 64 stereo)
 inline constexpr std::uint32_t xma_frame_length_prefix_bits = 15U;
 inline constexpr std::uint32_t xma_end_of_stream_sentinel = 0x7FFFU;
 inline constexpr std::uint8_t xma_packet_skip_eos = 0xFFU;
+inline constexpr std::uint16_t xma1_packet_skip_eos = 0x7FFU;
 inline constexpr std::uint8_t xma_infinite_loop_count = 255U;
 
 // Error status codes reported in XmaContextData::error_status.
@@ -77,6 +80,34 @@ struct XmaPacketHeader {
          static_cast<std::uint32_t>(hdr.packet_skip_count);
 }
 
+// Decoded 32-bit big-endian legacy XMA1 packet header (bits [31:0] MSB-first):
+//   [31:28] sequence_number (4 bits — rolling 0..15 packet sequence counter)
+//   [27:26] unknown         (2 bits — typically 2 on Xbox 360 XMA1)
+//   [25:11] bit_offset      (15 bits — bits of previous frame continuing at start of packet)
+//   [10:0]  skip_count      (11 bits — packets to skip; 0x7FF = end of stream)
+struct Xma1PacketHeader {
+  std::uint8_t sequence_number = 0U;
+  std::uint8_t unknown = 0U;
+  std::uint16_t bit_offset = 0U;
+  std::uint16_t skip_count = 0U;
+};
+
+[[nodiscard]] constexpr Xma1PacketHeader ParseXma1PacketHeader(std::uint32_t word) noexcept {
+  return Xma1PacketHeader{
+      .sequence_number = static_cast<std::uint8_t>((word >> 28U) & 0x0FU),
+      .unknown = static_cast<std::uint8_t>((word >> 26U) & 0x03U),
+      .bit_offset = static_cast<std::uint16_t>((word >> 11U) & 0x7FFFU),
+      .skip_count = static_cast<std::uint16_t>(word & 0x07FFU),
+  };
+}
+
+[[nodiscard]] constexpr std::uint32_t PackXma1PacketHeader(const Xma1PacketHeader& hdr) noexcept {
+  return (static_cast<std::uint32_t>(hdr.sequence_number & 0x0FU) << 28U) |
+         (static_cast<std::uint32_t>(hdr.unknown & 0x03U) << 26U) |
+         (static_cast<std::uint32_t>(hdr.bit_offset & 0x7FFFU) << 11U) |
+         static_cast<std::uint32_t>(hdr.skip_count & 0x07FFU);
+}
+
 [[nodiscard]] constexpr std::uint32_t XmaSampleRateHzFromCode(std::uint8_t code) noexcept {
   switch (code & 0x03U) {
     case 0U:
@@ -91,47 +122,49 @@ struct XmaPacketHeader {
   }
 }
 
-// Logical representation of the Xbox 360 64-byte (16 x uint32_t) hardware XMA context block in
-// guest RAM. Packs/unpacks deterministically using explicit masks & shifts (zero ABI bitfield UB).
+// Logical representation of the authentic Xbox 360 64-byte (16 x uint32_t) hardware XMA context
+// block in guest RAM. Packs/unpacks deterministically using explicit masks & shifts (zero ABI
+// bitfield UB), matching Microsoft XDK `XMAPlayback*` bit layouts verbatim.
 struct XmaContextData {
-  // Word 0
+  // Word 0 (+0x00)
   std::uint16_t input_buffer_0_packet_count = 0U;  // 12 bits [11:0]
   std::uint8_t loop_count = 0U;                    // 8 bits  [19:12] (255 = infinite)
   bool input_buffer_0_valid = false;               // 1 bit   [20]
   bool input_buffer_1_valid = false;               // 1 bit   [21]
-  std::uint8_t output_buffer_block_count = 0U;     // 5 bits  [26:22] (128-sample blocks)
-  std::uint8_t output_buffer_write_offset = 0U;    // 5 bits  [31:27]
+  std::uint8_t output_buffer_block_count = 0U;     // 5 bits  [26:22] (256-byte hardware blocks)
+  std::uint8_t output_buffer_write_offset = 0U;    // 5 bits  [31:27] (256-byte hardware blocks)
 
-  // Word 1
+  // Word 1 (+0x04)
   std::uint16_t input_buffer_1_packet_count = 0U;  // 12 bits [11:0]
   std::uint8_t loop_subframe_end = 0U;             // 2 bits  [13:12] (0..3)
-  std::uint8_t loop_subframe_start = 0U;           // 3 bits  [16:14] (0..4, subframes skipped)
-  std::uint8_t subframe_decode_count = 0U;         // 4 bits  [20:17]
-  std::uint8_t subframe_skip_count = 0U;           // 3 bits  [23:21]
-  std::uint8_t sample_rate = 3U;                   // 2 bits  [25:24] (3 = 48 kHz)
-  bool is_stereo = false;                          // 1 bit   [26]
-  bool is_xma1 = false;                            // 1 bit   [27] (0 = XMA2, 1 = XMA1)
-  bool output_buffer_valid = false;                // 1 bit   [28]
+  std::uint8_t loop_subframe_start = 0U;           // 3 bits  [19:17] (0..4, loop_subframe_skip)
+  std::uint8_t subframe_decode_count = 0U;         // 4 bits  [23:20]
+  std::uint8_t subframe_skip_count = 0U;           // 3 bits  [26:24]
+  std::uint8_t sample_rate = 3U;                   // 2 bits  [28:27] (3 = 48 kHz)
+  bool is_stereo = false;                          // 1 bit   [29]
+  bool is_xma1 = false;                            // 1 bit   [30] (0 = XMA2, 1 = XMA1)
+  bool output_buffer_valid = false;                // 1 bit   [31]
 
-  // Words 2-3
-  std::uint32_t input_buffer_0_ptr = 0U;
-  std::uint32_t input_buffer_1_ptr = 0U;
-
-  // Words 4-6 (26-bit bit offsets)
-  std::uint32_t loop_start = 0U;                // 26 bits [25:0]
-  std::uint32_t loop_end = 0U;                  // 26 bits [25:0]
+  // Word 2 (+0x08)
   std::uint32_t input_buffer_read_offset = 0U;  // 26 bits [25:0]
 
-  // Word 7
-  std::uint32_t output_buffer_ptr = 0U;
+  // Word 3 (+0x0C)
+  std::uint32_t loop_start = 0U;  // 26 bits [25:0]
 
-  // Word 8
-  std::uint8_t output_buffer_read_offset = 0U;  // 5 bits [4:0]
+  // Word 4 (+0x10)
+  std::uint32_t loop_end = 0U;       // 26 bits [25:0]
+  std::uint8_t current_buffer = 0U;  // 1 bit   [31] (0 or 1)
 
-  // Word 9
-  std::uint8_t current_buffer = 0U;  // 1 bit  [0] (0 or 1)
-  std::uint8_t error_status = 0U;    // 5 bits [9:5]
-  std::uint8_t error_set = 0U;       // 5 bits [14:10]
+  // Words 5-8 (+0x14..+0x20): raw 29-bit physical RAM DMA addresses (or physical mirror VAs).
+  std::uint32_t input_buffer_0_ptr = 0U;  // Word 5 (+0x14)
+  std::uint32_t input_buffer_1_ptr = 0U;  // Word 6 (+0x18)
+  std::uint32_t output_buffer_ptr = 0U;   // Word 7 (+0x1C)
+  std::uint32_t work_buffer_ptr = 0U;     // Word 8 (+0x20, guest-owned)
+
+  // Word 9 (+0x24)
+  std::uint8_t output_buffer_read_offset = 0U;  // 5 bits [4:0] (256-byte hardware blocks)
+  std::uint8_t error_status = 0U;               // 5 bits [9:5]
+  std::uint8_t error_set = 0U;                  // 5 bits [14:10]
 
   [[nodiscard]] std::uint32_t SampleRateHz() const noexcept {
     return XmaSampleRateHzFromCode(sample_rate);
@@ -194,15 +227,24 @@ class alignas(128) XmaContext {
   [[nodiscard]] bool TryLock() noexcept;
   void Unlock() noexcept;
 
-  // Pre-opens libavcodec context off the decode worker thread when format is known.
+  // Pre-opens libavcodec context off the decode worker thread when format is known or changed.
+  // Lock-free fast path returns immediately when codec is already open with matching format.
   void PrepareCodec() noexcept;
+  // Fused codec preparation + context enable under a single per-context mutex acquisition.
+  void PrepareAndEnable() noexcept;
   [[nodiscard]] bool is_codec_ready_atomic() const noexcept {
     return codec_ready_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] bool is_xma1_codec_active() const noexcept {
+    const std::uint32_t key = codec_format_key_.load(std::memory_order_acquire);
+    return (key != 0U) && (((key >> 3U) & 1U) != 0U);
   }
 
   // Execute one decode step on this context (atomically writes back only decoder-owned fields).
   // When `non_blocking` is true (RT worker thread), skips if the context mutex is contended.
-  [[nodiscard]] XmaWorkResult Work(bool non_blocking = false);
+  // Optional `max_frames_override` caps frames decoded in one pass (0 = default 64-frame cap).
+  [[nodiscard]] XmaWorkResult Work(bool non_blocking = false,
+                                   std::uint32_t max_frames_override = 0U);
 
   [[nodiscard]] std::uint32_t id() const noexcept { return id_; }
   [[nodiscard]] std::uint32_t guest_ptr() const noexcept;
@@ -223,6 +265,8 @@ class alignas(128) XmaContext {
   [[nodiscard]] std::uint64_t total_frames_decoded() const noexcept;
   [[nodiscard]] std::uint64_t total_subframes_written() const noexcept;
   [[nodiscard]] std::uint64_t total_loops_taken() const noexcept;
+  [[nodiscard]] std::size_t pending_subframe_count() const noexcept;
+  [[nodiscard]] std::size_t pending_frame_window_count() const noexcept;
 
   // Exposed bit-extraction helper for deterministic unit verification of packet-straddling frames.
   struct ExtractedFrame {
@@ -242,9 +286,11 @@ class alignas(128) XmaContext {
       std::optional<std::uint8_t>* active_loop_buffer = nullptr);
 
  private:
+  // Single 256-byte hardware XMA output ring block (128 mono int16 samples OR 64 stereo L/R pairs).
   struct DecodedSubframe {
-    std::array<std::int16_t, xma_samples_per_subframe * 2U> samples{};
+    std::array<std::int16_t, xma_samples_per_subframe> samples{};
     bool is_stereo = false;
+    bool ends_subframe = true;
   };
 
   struct FrameSubframeWindow {
@@ -252,7 +298,7 @@ class alignas(128) XmaContext {
     std::uint8_t end_subframe = static_cast<std::uint8_t>(xma_subframes_per_frame);
   };
 
-  static constexpr std::size_t max_pending_subframes = 128U;
+  static constexpr std::size_t max_pending_subframes = 256U;
   static constexpr std::size_t max_pending_frame_windows = 128U;
   static constexpr std::size_t max_partial_pcm_samples = xma_samples_per_subframe * 2U;
 
@@ -338,20 +384,25 @@ class alignas(128) XmaContext {
   void FlushCodecLocked(const XmaContextData& data) noexcept;
   void AppendDecodedAvFrameLocked(const AVFrame* av_frame, bool is_stereo) noexcept;
   std::uint32_t DrainPendingSubframesToGuestLocked(XmaContextData* data,
-                                                   std::uint32_t max_subframes_to_write) noexcept;
+                                                   std::uint32_t max_blocks_to_write,
+                                                   std::uint32_t* out_blocks_written) noexcept;
   void CommitDecoderStateToGuestLocked(const XmaContextData& snapshot,
                                        const XmaContextData& updated) noexcept;
 
   std::uint32_t id_ = 0U;
   xello::memory::Memory* memory_ = nullptr;
+  std::atomic<xello::memory::Memory*> memory_atomic_{nullptr};
 
   mutable std::mutex mutex_;
   std::uint32_t guest_ptr_ = 0U;
+  std::atomic<std::uint32_t> guest_ptr_atomic_{0U};
   std::atomic<bool> allocated_{false};
   std::atomic<bool> enabled_{false};
   std::atomic<bool> muted_error_{false};
   std::atomic<bool> guest_locked_{false};
   std::atomic<bool> codec_ready_{false};
+  std::atomic<bool> scratch_ready_{false};
+  std::atomic<std::uint32_t> codec_format_key_{0U};
 
   // Pre-allocated FFmpeg XMA1/XMA2 decoder handles (av_frame_/av_packet_ allocated at Initialize,
   // av_ctx_ pre-opened off the decode worker thread on Initialize/EnableContext/UnlockContext).
@@ -363,16 +414,17 @@ class alignas(128) XmaContext {
   bool codec_is_xma1_ = false;
   std::uint32_t frames_sent_since_flush_ = 0U;
   std::uint8_t xma1_seq_num_ = 0U;
+  std::uint32_t last_output_buffer_ptr_ = 0U;
 
   // Fixed-capacity pre-allocated scratch buffers (allocated once in Initialize off the RT thread).
   std::unique_ptr<ScratchStorage> scratch_;
   std::uint32_t subframe_skip_remaining_ = 0U;
   std::optional<std::uint8_t> loop_start_buffer_;
 
-  std::uint64_t total_packets_decoded_ = 0U;
-  std::uint64_t total_frames_decoded_ = 0U;
-  std::uint64_t total_subframes_written_ = 0U;
-  std::uint64_t total_loops_taken_ = 0U;
+  std::atomic<std::uint64_t> total_packets_decoded_{0U};
+  std::atomic<std::uint64_t> total_frames_decoded_{0U};
+  std::atomic<std::uint64_t> total_subframes_written_{0U};
+  std::atomic<std::uint64_t> total_loops_taken_{0U};
 };
 
 }  // namespace xello::apu

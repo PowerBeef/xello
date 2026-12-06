@@ -272,6 +272,8 @@ struct CachedTextureEntry {
           case TextureFormat::k_16_16_16_16:
           case TextureFormat::k_16_16_16_16_EXPAND:
             return MTLPixelFormatRGBA32Float;
+          case TextureFormat::k_1_REVERSE:
+          case TextureFormat::k_1:
           case TextureFormat::k_8:
           case TextureFormat::k_8_A:
           case TextureFormat::k_8_B:
@@ -291,15 +293,25 @@ struct CachedTextureEntry {
         case TextureFormat::k_24_8_FLOAT:
           // Preserve full 24-bit depth (R) and 8-bit stencil (G) without 8-bit truncation.
           return MTLPixelFormatRG32Float;
+        case TextureFormat::k_1_REVERSE:
+        case TextureFormat::k_1:
         case TextureFormat::k_8:
         case TextureFormat::k_8_A:
         case TextureFormat::k_8_B:
         case TextureFormat::k_8_INTERLACED: {
-          const TextureSign sx = ChannelSignAt(sign_bits, 0U);
-          if (sx == TextureSign::kSigned) {
+          TextureSign eff_sign = ChannelSignAt(sign_bits, 0U);
+          if (fmt == TextureFormat::k_8_A &&
+              ChannelSignAt(sign_bits, 3U) != TextureSign::kUnsigned) {
+            eff_sign = ChannelSignAt(sign_bits, 3U);
+          } else if (fmt == TextureFormat::k_8_B &&
+                     ChannelSignAt(sign_bits, 2U) != TextureSign::kUnsigned) {
+            eff_sign = ChannelSignAt(sign_bits, 2U);
+          }
+          if (eff_sign == TextureSign::kSigned) {
             return MTLPixelFormatR8Snorm;
           }
-          return (sx == TextureSign::kUnsigned) ? MTLPixelFormatR8Unorm : MTLPixelFormatR16Float;
+          return (eff_sign == TextureSign::kUnsigned) ? MTLPixelFormatR8Unorm
+                                                      : MTLPixelFormatR16Float;
         }
         case TextureFormat::k_8_8:
           if (AllChannelsHaveSign(sign_bits, 2U, TextureSign::kUnsigned)) {
@@ -498,7 +510,8 @@ struct CachedTextureEntry {
       break;
   }
 
-  const std::uint32_t req_mips = std::max(1U, tfc.mip_max_level() + 1U);
+  const std::uint32_t req_mips =
+      (key.dimension == TextureDimension::k1D) ? 1U : std::max(1U, tfc.mip_max_level() + 1U);
   key.mip_levels =
       static_cast<std::uint8_t>(std::min<std::uint32_t>(req_mips, texture_max_mip_levels));
   return key;
@@ -545,6 +558,7 @@ struct TextureCache::Impl {
   id<MTLLibrary> decode_library = nil;
 
   id<MTLComputePipelineState> untile_blocks_pso = nil;
+  id<MTLComputePipelineState> untile_1d_pso = nil;
   id<MTLComputePipelineState> untile_2d_pso = nil;
   id<MTLComputePipelineState> untile_3d_pso = nil;
   id<MTLComputePipelineState> decode_ctx1_pso = nil;
@@ -1015,8 +1029,7 @@ struct TextureCache::Impl {
     const bool is_3d = (entry.key.dimension == TextureDimension::k3D);
     const bool is_1d = (entry.key.dimension == TextureDimension::k1D);
     const bool use_bc_staging = (fmt_info.decode_mode == DecodeMode::kNativeBC &&
-                                 context->Capabilities().supports_bc_compression) ||
-                                is_1d;
+                                 context->Capabilities().supports_bc_compression);
 
     id<MTL4ArgumentTable> comp_tbl = context->impl()->compute_argument_table;
     id<MTLTextureViewPool> pool = context->impl()->texture_view_pool;
@@ -1044,10 +1057,12 @@ struct TextureCache::Impl {
     const bool is_default_mtl_swizzle =
         (def_swz.red == MTLTextureSwizzleRed && def_swz.green == MTLTextureSwizzleGreen &&
          def_swz.blue == MTLTextureSwizzleBlue && def_swz.alpha == MTLTextureSwizzleAlpha);
+    const MTLTextureType write_view_type =
+        is_1d ? MTLTextureType1D : (is_3d ? MTLTextureType3D : MTLTextureType2D);
     const bool can_write_via_default_view =
-        (entry.host_type == (is_3d ? MTLTextureType3D : MTLTextureType2D)) &&
-        (entry.layout.mip_count == 1U) && (slice_count == 1U) && (entry.default_min_lod == 0.0F) &&
-        is_default_mtl_swizzle && (entry.default_view_id._impl != 0U);
+        (entry.host_type == write_view_type) && (entry.layout.mip_count == 1U) &&
+        (slice_count == 1U) && (entry.default_min_lod == 0.0F) && is_default_mtl_swizzle &&
+        (entry.default_view_id._impl != 0U);
 
     bool used_blit = false;
     bool staging_queue_war_emitted = false;
@@ -1225,7 +1240,7 @@ struct TextureCache::Impl {
               threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
           ++stats.compute_untile_dispatches;
         } else {
-          // Direct uncompressed 2D / 3D / Cube compute untile & format conversion.
+          // Direct uncompressed 1D / 2D / 3D / Cube compute untile & format conversion.
           const std::uint32_t depth_count = is_3d ? lv.depth_slices : 1U;
           const std::uint32_t bpb = std::max<std::uint32_t>(1U, fmt_info.bytes_per_block);
           const bool linear_row_bytes = (!entry.key.tiled) && ((lv.row_pitch_bytes % bpb) != 0U);
@@ -1278,7 +1293,7 @@ struct TextureCache::Impl {
               return false;
             }
             reusable_view_desc.pixelFormat = entry.host_format;
-            reusable_view_desc.textureType = is_3d ? MTLTextureType3D : MTLTextureType2D;
+            reusable_view_desc.textureType = write_view_type;
             reusable_view_desc.levelRange = NSMakeRange(level, 1);
             reusable_view_desc.sliceRange = NSMakeRange(slice, 1);
             reusable_view_desc.swizzle = MTLTextureSwizzleChannelsDefault;
@@ -1293,9 +1308,15 @@ struct TextureCache::Impl {
           [comp_tbl setTexture:write_id atIndex:0];
 
           [comp_enc setArgumentTable:comp_tbl];
-          [comp_enc setComputePipelineState:is_3d ? untile_3d_pso : untile_2d_pso];
-          [comp_enc dispatchThreads:MTLSizeMake(lv.width_blocks, lv.height_blocks, depth_count)
-              threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+          if (is_1d) {
+            [comp_enc setComputePipelineState:untile_1d_pso];
+            [comp_enc dispatchThreads:MTLSizeMake(lv.width_blocks, 1U, 1U)
+                threadsPerThreadgroup:MTLSizeMake(64U, 1U, 1U)];
+          } else {
+            [comp_enc setComputePipelineState:is_3d ? untile_3d_pso : untile_2d_pso];
+            [comp_enc dispatchThreads:MTLSizeMake(lv.width_blocks, lv.height_blocks, depth_count)
+                threadsPerThreadgroup:MTLSizeMake(8U, 8U, 1U)];
+          }
           ++stats.compute_untile_dispatches;
         }
       }
@@ -1344,7 +1365,6 @@ struct TextureCache::Impl {
         key.format, key.sign_bits, key.is_integer, key.int_exp_adjust, supports_bc);
     const MTLTextureType host_type = MapHostTextureType(key.dimension, key.is_2d_array);
     const bool is_bc = (fmt_info.decode_mode == DecodeMode::kNativeBC && supports_bc);
-    const bool is_1d = (key.dimension == TextureDimension::k1D);
 
     // Ensure space within the effective resident GPU texture cache LRU budget before allocating.
     EvictToBudgetInternal(EffectiveMaxCacheBytes(), nullptr, /*reserve_one_slot=*/true);
@@ -1374,8 +1394,8 @@ struct TextureCache::Impl {
       return nullptr;
     }
 
-    return CreateCachedEntryWithSlot(key, layout, fmt_info, host_fmt, host_type, is_bc || is_1d,
-                                     view_slot, swizzle_word, min_lod);
+    return CreateCachedEntryWithSlot(key, layout, fmt_info, host_fmt, host_type, is_bc, view_slot,
+                                     swizzle_word, min_lod);
   }
 
   CachedTextureEntry* CreateCachedEntryWithSlot(const TextureCacheKey& key,
@@ -1598,6 +1618,7 @@ bool TextureCache::Initialize(Metal4Context* context, xello::memory::Memory* mem
         LoadBuiltinMetalLibrary(device, impl_->compiler, "texture/tex_untile.metal",
                                 @[
                                   @"tex_untile_blocks_to_buffer",
+                                  @"tex_untile_uncompressed_1d",
                                   @"tex_untile_uncompressed_2d",
                                   @"tex_untile_uncompressed_3d",
                                 ],
@@ -1628,6 +1649,8 @@ bool TextureCache::Initialize(Metal4Context* context, xello::memory::Memory* mem
 
     impl_->untile_blocks_pso = impl_->BuildPso(
         impl_->untile_library, @"tex_untile_blocks_to_buffer", @"Xello-TexUntileBlocks");
+    impl_->untile_1d_pso =
+        impl_->BuildPso(impl_->untile_library, @"tex_untile_uncompressed_1d", @"Xello-TexUntile1D");
     impl_->untile_2d_pso =
         impl_->BuildPso(impl_->untile_library, @"tex_untile_uncompressed_2d", @"Xello-TexUntile2D");
     impl_->untile_3d_pso =
@@ -1643,10 +1666,11 @@ bool TextureCache::Initialize(Metal4Context* context, xello::memory::Memory* mem
     impl_->decode_dxt3a_3d_pso =
         impl_->BuildPso(impl_->decode_library, @"tex_decode_dxt3a_3d", @"Xello-TexDecodeDXT3A-3D");
 
-    if (impl_->untile_blocks_pso == nil || impl_->untile_2d_pso == nil ||
-        impl_->untile_3d_pso == nil || impl_->decode_ctx1_pso == nil ||
-        impl_->decode_ctx1_3d_pso == nil || impl_->decode_dxt3a_pso == nil ||
-        impl_->decode_dxt3a_1111_pso == nil || impl_->decode_dxt3a_3d_pso == nil) {
+    if (impl_->untile_blocks_pso == nil || impl_->untile_1d_pso == nil ||
+        impl_->untile_2d_pso == nil || impl_->untile_3d_pso == nil ||
+        impl_->decode_ctx1_pso == nil || impl_->decode_ctx1_3d_pso == nil ||
+        impl_->decode_dxt3a_pso == nil || impl_->decode_dxt3a_1111_pso == nil ||
+        impl_->decode_dxt3a_3d_pso == nil) {
       Shutdown();
       return false;
     }
@@ -1692,6 +1716,7 @@ void TextureCache::Shutdown() {
     impl_->reusable_view_desc = nil;
     impl_->resident_bytes = 0U;
     impl_->untile_blocks_pso = nil;
+    impl_->untile_1d_pso = nil;
     impl_->untile_2d_pso = nil;
     impl_->untile_3d_pso = nil;
     impl_->decode_ctx1_pso = nil;

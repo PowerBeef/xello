@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
@@ -513,23 +514,27 @@ TEST_CASE(
   REQUIRE(decoder.BindContextGuestPtr(0U, ctx_guest));
   REQUIRE(decoder.EnableContext(0U));
 
-  // Hardware lock via MMIO 0x7FEA1960 prevents Work()/TickOnce() from decoding.
-  mem.Write<std::uint32_t>(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_lock_context, 0U);
+  // Hardware lock via retail LE MMIO 0x7FEA1A40 (Context0Lock) prevents Work()/TickOnce().
+  mem.Write<std::uint32_t>(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_lock_mask_base,
+                           std::byteswap(1U << 0U));
   CHECK(decoder.context(0U)->is_locked());
-  CHECK(mem.Read<std::uint32_t>(xello::apu::xma_mmio_base_addr +
-                                xello::apu::xma_mmio_lock_context) == 1U);
+  CHECK_FALSE(decoder.context(0U)->is_enabled());
+  const std::uint32_t cur_ctx_le = std::byteswap(mem.Read<std::uint32_t>(
+      xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_current_context));
+  CHECK((cur_ctx_le & 0x200U) == 0U);
   CHECK_FALSE(decoder.ProcessContext(0U).did_work);
   CHECK(decoder.TickOnce() == 0U);
 
-  // Unlock via MMIO 0x7FEA1964 resumes decoding cleanly.
-  mem.Write<std::uint32_t>(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_unlock_context,
-                           0U);
+  // Unlock & kick via retail LE MMIO 0x7FEA1940 (Context0Kick) resumes decoding cleanly.
+  mem.Write<std::uint32_t>(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_kick_mask_base,
+                           std::byteswap(1U << 0U));
   CHECK_FALSE(decoder.context(0U)->is_locked());
+  CHECK(decoder.context(0U)->is_enabled());
   const auto res = decoder.ProcessContext(0U);
   CHECK(res.did_work);
   CHECK(res.frames_decoded == 1U);
 
-  // Words 10..15 and guest-owned output_buffer_read_offset (Word 8) must remain untouched.
+  // Words 10..15 and guest-owned output_buffer_read_offset (Word 9) must remain untouched.
   for (std::uint32_t w = 10U; w < xello::apu::xma_context_word_count; ++w) {
     CHECK(mem.Read<std::uint32_t>(ctx_guest + (w * 4U)) == (0xCAFE0000U | w));
   }
@@ -736,5 +741,180 @@ TEST_CASE("XmaContext handles cross-buffer loop wrap and restarts in loop_start 
     CHECK(d.current_buffer == 0U);
     CHECK(d.input_buffer_0_valid);
     CHECK(d.input_buffer_read_offset == xello::apu::xma_packet_header_bits);
+  }
+}
+
+TEST_CASE(
+    "Sprint11: XAudioBridge bounded queue depth (apu.max_queued_frames) under rapid cutscene "
+    "start/stop churn and mid-quantum slot reuse",
+    "[apu][hardening][sprint11]") {
+  Memory mem;
+  REQUIRE(mem.Initialize(MemoryConfig{.protect_zero = true}));
+  const std::uint32_t buf_a = mem.AllocatePhysical(0x10000U, 4096U, PageAccess::kReadWrite);
+  const std::uint32_t buf_b = mem.AllocatePhysical(0x10000U, 4096U, PageAccess::kReadWrite);
+  REQUIRE(buf_a != 0U);
+  REQUIRE(buf_b != 0U);
+  StoreGuestPlanarFrame(mem, buf_a, 0.25F);
+  StoreGuestPlanarFrame(mem, buf_b, 0.35F);
+
+  // 1. Mid-quantum UnregisterClient -> immediate RegisterClient reusing the exact same slot 0
+  //    MUST mix cleanly without premature double-flush or lost samples.
+  {
+    AuhalAudioConfig cfg{};
+    cfg.headless_mode = true;
+    cfg.enable_pump_thread = false;
+    cfg.enable_xma_worker = false;
+    cfg.respect_cvars = false;
+    cfg.max_queued_frames = 4U;
+
+    AuhalAudioSystem apu(cfg);
+    REQUIRE(apu.Initialize(&mem));
+
+    std::uint32_t c0 = 0xFFU;
+    std::uint32_t c1 = 0xFFU;
+    std::uint32_t replacement = 0xFFU;
+    REQUIRE(apu.RegisterClient(
+        [&](std::uint32_t) {
+          REQUIRE(apu.SubmitFrame(c0, buf_a));
+          // Cutscene stops old client 0 and immediately registers replacement into slot 0 inside
+          // the active PumpOnce quantum!
+          REQUIRE(apu.UnregisterClient(c0));
+          REQUIRE(apu.RegisterClient({}, 0U, &replacement));
+          CHECK(replacement == 0U);
+          REQUIRE(apu.SubmitFrame(replacement, buf_b));
+        },
+        0U, &c0));
+    REQUIRE(
+        apu.RegisterClient([&](std::uint32_t) { REQUIRE(apu.SubmitFrame(c1, buf_a)); }, 0U, &c1));
+
+    apu.PumpOnce();
+    // All submissions inside one PumpOnce quantum must coalesce into EXACTLY 1 mixed frame!
+    CHECK(apu.ring_buffer().QueuedFrames() == 1U);
+    CHECK(apu.ring_buffer().overruns() == 0U);
+
+    AudioFrame popped{};
+    REQUIRE(apu.ring_buffer().TryPop(&popped));
+    // 0.25 (old c0) + 0.35 (replacement c0) + 0.25 (c1) = 0.85F!
+    CHECK(popped.ChannelData(0U)[0U] == Catch::Approx(0.85F).margin(1e-4F));
+    apu.Shutdown();
+  }
+
+  // 2. Strict apu.max_queued_frames cap enforcement across 2 / 4 / 8 caps + dynamic resize +
+  //    concurrent cutscene register/unregister/submit churn racing a live pump thread!
+  for (const std::uint32_t cap : {2U, 4U, 8U}) {
+    AuhalAudioConfig cfg{};
+    cfg.headless_mode = true;
+    cfg.enable_pump_thread = false;
+    cfg.enable_xma_worker = false;
+    cfg.respect_cvars = false;
+    cfg.max_queued_frames = cap;
+
+    AuhalAudioSystem apu(cfg);
+    REQUIRE(apu.Initialize(&mem));
+    REQUIRE(apu.ring_buffer().max_queued_frames() == cap);
+
+    std::uint32_t c = 0xFFU;
+    REQUIRE(apu.RegisterClient([&](std::uint32_t) { (void)apu.SubmitFrame(c, buf_a); }, 0U, &c));
+
+    // Burst-submit 3x cap frames without draining -> QueuedFrames MUST NEVER exceed cap!
+    for (std::uint32_t i = 0U; i < cap * 3U; ++i) {
+      apu.PumpOnce();
+      CHECK(apu.ring_buffer().QueuedFrames() <= cap);
+    }
+    CHECK(apu.ring_buffer().QueuedFrames() == cap);
+    CHECK(apu.ring_buffer().overruns() == cap * 2U);
+
+    // Dynamically lower max_queued_frames below current queued count -> extra pushes stay blocked
+    // cleanly until consumer drains below the new cap.
+    const std::uint32_t lower_cap = 1U;
+    apu.SetMaxQueuedFrames(lower_cap);
+    const std::uint64_t overruns_before = apu.ring_buffer().overruns();
+    apu.PumpOnce();
+    CHECK(apu.ring_buffer().overruns() == overruns_before + 1U);
+    CHECK(apu.ring_buffer().QueuedFrames() == cap);
+
+    AudioFrame tmp{};
+    while (apu.ring_buffer().TryPop(&tmp)) {
+    }
+    CHECK(apu.ring_buffer().QueuedFrames() == 0U);
+    apu.PumpOnce();
+    apu.PumpOnce();
+    CHECK(apu.ring_buffer().QueuedFrames() == lower_cap);
+
+    apu.Shutdown();
+  }
+
+  // 3. Multi-threaded cutscene churn with live pump thread + RT consumer under strict cap = 4.
+  {
+    AuhalAudioConfig cfg{};
+    cfg.headless_mode = true;
+    cfg.force_stereo = true;
+    cfg.enable_pump_thread = true;
+    cfg.enable_xma_worker = false;
+    cfg.frame_interval_us = 1000U;
+    cfg.respect_cvars = false;
+    cfg.max_queued_frames = 4U;
+
+    AuhalAudioSystem apu(cfg);
+    REQUIRE(apu.Initialize(&mem));
+    REQUIRE(apu.driver().output_channels() == 2U);
+
+    std::atomic<bool> stop_churn{false};
+    std::atomic<bool> cap_violated{false};
+    std::atomic<std::uint32_t> slot0_idx{0xFFU};
+    std::atomic<std::uint32_t> slot1_idx{0xFFU};
+    std::thread churn_thread([&]() {
+      for (int iter = 0; iter < 60 && !stop_churn.load(std::memory_order_acquire); ++iter) {
+        std::uint32_t idx0 = 0xFFU;
+        std::uint32_t idx1 = 0xFFU;
+        if (apu.RegisterClient(
+                [&apu, &slot0_idx, buf_a](std::uint32_t) {
+                  const std::uint32_t id = slot0_idx.load(std::memory_order_acquire);
+                  if (id < xello::apu::max_audio_clients) {
+                    (void)apu.SubmitFrame(id, buf_a);
+                  }
+                },
+                0U, &idx0)) {
+          slot0_idx.store(idx0, std::memory_order_release);
+          (void)apu.SubmitFrame(idx0, buf_a);
+        }
+        if (apu.RegisterClient(
+                [&apu, &slot1_idx, buf_b](std::uint32_t) {
+                  const std::uint32_t id = slot1_idx.load(std::memory_order_acquire);
+                  if (id < xello::apu::max_audio_clients) {
+                    (void)apu.SubmitFrame(id, buf_b);
+                  }
+                },
+                0U, &idx1)) {
+          slot1_idx.store(idx1, std::memory_order_release);
+          (void)apu.SubmitFrame(idx1, buf_b);
+        }
+        if (apu.ring_buffer().QueuedFrames() > 4U) {
+          cap_violated.store(true, std::memory_order_release);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (idx0 != 0xFFU) {
+          slot0_idx.store(0xFFU, std::memory_order_release);
+          (void)apu.UnregisterClient(idx0);
+        }
+        if (idx1 != 0xFFU) {
+          slot1_idx.store(0xFFU, std::memory_order_release);
+          (void)apu.UnregisterClient(idx1);
+        }
+      }
+    });
+
+    std::array<float, xello::apu::xaudio_frame_samples * 2U> rt_out{};
+    for (int i = 0; i < 40; ++i) {
+      CHECK(apu.ring_buffer().QueuedFrames() <= 4U);
+      apu.driver().RenderForTest(rt_out.data(), xello::apu::xaudio_frame_samples);
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    stop_churn.store(true, std::memory_order_release);
+    churn_thread.join();
+    CHECK_FALSE(cap_violated.load(std::memory_order_acquire));
+    CHECK(apu.ring_buffer().QueuedFrames() <= 4U);
+    apu.Shutdown();
   }
 }

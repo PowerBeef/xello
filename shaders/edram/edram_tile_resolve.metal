@@ -415,7 +415,8 @@ inline void xenos_pack_and_store_color(float4 color, uint dest_x, uint dest_y,
     case kFmt8:
     case kFmt8_A:
     case kFmt8_B: {
-      const float ch = (params.dest_format == kFmt8_A) ? c.a : c.r;
+      const float ch =
+          (params.dest_format == kFmt8_A) ? c.a : ((params.dest_format == kFmt8_B) ? c.b : c.r);
       const uchar b = uchar(xenos_pack_channel(ch, 255u, -128, 127, 0xFFu, is_signed, is_integer));
       xenos_store_u8(guest_ram, byte_off, b, params.endian);
       break;
@@ -692,9 +693,11 @@ inline void xenos_tile_resolve_impl(imageblock<TileColorT, imageblock_layout_imp
     return;
   }
 
-  const float4 resolved = xenos_read_tile_msaa_sample(img_blk, tid, params.sample_select);
-  xenos_pack_and_store_color(resolved, params.dest_offset_x + rel_x, params.dest_offset_y + rel_y,
-                             params, guest_ram);
+  const uint dest_x = params.dest_offset_x + rel_x;
+  if (dest_x < params.dest_pitch_pixels) {
+    const float4 resolved = xenos_read_tile_msaa_sample(img_blk, tid, params.sample_select);
+    xenos_pack_and_store_color(resolved, dest_x, params.dest_offset_y + rel_y, params, guest_ram);
+  }
 
   if ((params.flags & kEdramResolveFlagClearEdram) != 0u) {
     xenos_clear_tile_attachment(img_blk, tid, params.clear_color, params.clear_write_mask);

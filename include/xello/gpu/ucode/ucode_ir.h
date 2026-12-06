@@ -320,6 +320,9 @@ struct VertexBinding {
   bool is_signed = false;
   bool is_normalized = true;
   bool signed_rf_mode = false;
+  // True when vfetch indexes by a shader-computed value (e.g. SetStreamSourceFreq instancing
+  // computing vert/instance indices via ALU, non-r0.x src, or stride == 0).
+  bool uses_computed_index = false;
 
   [[nodiscard]] constexpr bool operator==(const VertexBinding&) const noexcept = default;
 };

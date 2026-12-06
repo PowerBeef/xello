@@ -273,6 +273,14 @@ struct EdramSurfaceDesc {
     if (is_depth) {
       return static_cast<std::uint16_t>(0x100U | static_cast<std::uint32_t>(depth_format));
     }
+    // Xenos *_AS_16_16_16_16 render-target formats share bit-identical 32-bpp eDRAM tile layouts
+    // with their base 2_10_10_10 / 7e3 formats (differing only in shader export precision).
+    if (color_format == ColorRenderTargetFormat::k_2_10_10_10_AS_16_16_16_16) {
+      return static_cast<std::uint16_t>(ColorRenderTargetFormat::k_2_10_10_10);
+    }
+    if (color_format == ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16) {
+      return static_cast<std::uint16_t>(ColorRenderTargetFormat::k_2_10_10_10_FLOAT);
+    }
     return static_cast<std::uint16_t>(color_format);
   }
 

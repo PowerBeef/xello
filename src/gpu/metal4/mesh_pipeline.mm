@@ -2106,10 +2106,28 @@ kernel void tess_memexport_kernel(constant TessPatchParams& params [[buffer(0)]]
     return;
   }
 
-  const float raw_u =
+  float raw_u =
       (params.tess_mode == kTessModeAdaptive) ? params.inside_factor_u : params.uniform_tess_level;
-  const float raw_v =
+  float raw_v =
       (params.tess_mode == kTessModeAdaptive) ? params.inside_factor_v : params.uniform_tess_level;
+  if (params.tess_mode == kTessModeAdaptive) {
+    if ((params.flags & kTessFlagAdaptiveGuestFactors) != 0u) {
+      const uint fbase = params.adaptive_factors_base_bytes + patch_id * 24u;
+      if (params.patch_topology == kTessTopoLine) {
+        raw_u =
+            as_type<float>(read_guest_u32_rw(guest_ram, fbase + 0u, params.adaptive_factors_endian));
+        raw_v = raw_u;
+      } else {
+        raw_u = as_type<float>(
+            read_guest_u32_rw(guest_ram, fbase + 16u, params.adaptive_factors_endian));
+        raw_v = as_type<float>(
+            read_guest_u32_rw(guest_ram, fbase + 20u, params.adaptive_factors_endian));
+      }
+    } else if (params.patch_topology == kTessTopoLine) {
+      raw_u = params.edge_factors.x;
+      raw_v = raw_u;
+    }
+  }
   const float cu = clamp_tess_factor(raw_u, params.min_tess_level, params.max_tess_level);
   const float cv = clamp_tess_factor(raw_v, params.min_tess_level, params.max_tess_level);
   const uint nu = factor_to_segments(cu, params.tess_mode);
@@ -3357,12 +3375,19 @@ bool MeshPipelineManager::EncodeTessMemexportCompute(const TessMemexportComputeR
     return true;
   }
 
-  const float raw_u = (request.patch.tess_mode == TessellationMode::kAdaptive)
-                          ? request.patch.inside_factors[0]
-                          : request.patch.uniform_tess_level;
-  const float raw_v = (request.patch.tess_mode == TessellationMode::kAdaptive)
-                          ? request.patch.inside_factors[1]
-                          : request.patch.uniform_tess_level;
+  const bool adaptive_guest = (request.patch.tess_mode == TessellationMode::kAdaptive) &&
+                              request.patch.adaptive_factors_from_guest;
+  const float raw_u = adaptive_guest
+                          ? request.patch.max_tess_level
+                          : ((request.patch.tess_mode == TessellationMode::kAdaptive)
+                                 ? ((request.patch.patch_type == PrimitiveType::kLinePatch)
+                                        ? request.patch.edge_factors[0]
+                                        : request.patch.inside_factors[0])
+                                 : request.patch.uniform_tess_level);
+  const float raw_v = adaptive_guest ? request.patch.max_tess_level
+                                     : ((request.patch.tess_mode == TessellationMode::kAdaptive)
+                                            ? request.patch.inside_factors[1]
+                                            : request.patch.uniform_tess_level);
   const std::uint32_t nu =
       ComputeTessFactor(raw_u, request.patch.tess_mode, request.patch.min_tess_level,
                         request.patch.max_tess_level)
@@ -3395,6 +3420,9 @@ bool MeshPipelineManager::EncodeTessMemexportCompute(const TessMemexportComputeR
   }
   if (request.patch.index_format == IndexFormat::kInt32) {
     flags |= shaders::k_tess_flag_index_32;
+  }
+  if (request.patch.adaptive_factors_from_guest) {
+    flags |= shaders::k_tess_flag_adaptive_guest_factors;
   }
   if (request.patch.has_normal_attr) {
     flags |= shaders::k_tess_flag_has_normal_attr;
@@ -3430,6 +3458,10 @@ bool MeshPipelineManager::EncodeTessMemexportCompute(const TessMemexportComputeR
   params.edge_factors = request.patch.edge_factors;
   params.inside_factor_u = request.patch.inside_factors[0];
   params.inside_factor_v = request.patch.inside_factors[1];
+  params.adaptive_factors_base_bytes =
+      request.patch.adaptive_factors_base_bytes & shaders::k_prim_guest_ram_byte_mask;
+  params.adaptive_factors_endian =
+      static_cast<std::uint32_t>(request.patch.adaptive_factors_endian);
   params.memexport_base_bytes = request.memexport_base_bytes & shaders::k_prim_guest_ram_byte_mask;
   params.memexport_stride_bytes = std::max<std::uint32_t>(request.memexport_stride_bytes, 16U);
   params.memexport_endian = static_cast<std::uint32_t>(request.memexport_endian);

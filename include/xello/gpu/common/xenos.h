@@ -409,6 +409,25 @@ enum class FillMode : std::uint8_t {
   return GpuEndianSwap16(raw, endian);
 }
 
+// Exact Xenos GPU 32-bit guest RAM index fetch (bounds-checked, supporting all 4 VGT_DMA_SIZE
+// SWAP_MODE endianness variants: kNone, k8in16, k8in32, k16in32).
+[[nodiscard]] inline std::uint32_t FetchGuestIndex32(const std::uint8_t* guest_ram_base,
+                                                     std::size_t guest_ram_size,
+                                                     std::uint32_t base_phys_addr,
+                                                     std::uint32_t index, Endian endian) noexcept {
+  if (guest_ram_base == nullptr) {
+    return 0U;
+  }
+  const std::size_t byte_off =
+      static_cast<std::size_t>(base_phys_addr) + (static_cast<std::size_t>(index) * 4U);
+  if (byte_off + sizeof(std::uint32_t) > guest_ram_size) {
+    return 0U;
+  }
+  std::uint32_t raw = 0U;
+  std::memcpy(&raw, guest_ram_base + byte_off, sizeof(raw));
+  return GpuEndianSwap32(raw, endian);
+}
+
 // Exact Xenos GPU 16-bit index fetch from a byte span (starting at a 4-byte-aligned base when
 // `base_byte_offset != 0`, e.g., `base_byte_offset = phys_addr & 3U`).
 [[nodiscard]] inline std::uint16_t FetchIndex16FromBytes(

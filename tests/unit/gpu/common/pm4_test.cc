@@ -3410,4 +3410,197 @@ TEST_CASE(
   CHECK(((end_a + end_b) - (start_a + start_b)) == 1U);
 }
 
+TEST_CASE(
+    "Sprint 11: PM4_REG_TO_MEM 64-bit/loop/accum/deferred ordering & VGT_DMA_BASE/SIZE endian "
+    "variants",
+    "[gpu][pm4][sprint11]") {
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+
+  struct DeferredRecord {
+    std::uint32_t phys_addr = 0U;
+    std::vector<std::uint32_t> words;
+    Endian endian = Endian::kNone;
+  };
+  class DeferredOrderingBackend final : public ICommandBackend {
+   public:
+    explicit DeferredOrderingBackend(xello::memory::Memory* m) : mem_(m) {}
+
+    void OnShaderLoad(ShaderType /*type*/, std::uint32_t /*guest_addr*/,
+                      std::span<const std::uint32_t> /*ucode_words*/) override {}
+    void OnDraw(const DrawCallInfo& info) override { draws_.push_back(info); }
+    void OnResolve(const ResolveInfo& /*info*/) override {}
+    void OnMemoryWrite(std::uint32_t /*physical_addr*/, std::uint64_t /*value*/, bool /*is_64bit*/,
+                       Endian /*endian*/) override {}
+    void OnEventWrite(std::uint32_t /*event_type*/) override {}
+    void OnSwap(std::uint32_t /*frontbuffer_ptr*/, std::uint32_t /*width*/,
+                std::uint32_t /*height*/) override {}
+
+    bool OnDeferredMemoryWrite(std::uint32_t physical_addr, std::span<const std::uint32_t> words,
+                               Endian endian) override {
+      deferred_.push_back(DeferredRecord{
+          .phys_addr = physical_addr,
+          .words = std::vector<std::uint32_t>(words.begin(), words.end()),
+          .endian = endian,
+      });
+      return true;
+    }
+
+    void OnFlushPendingWork() override {
+      ++flush_count_;
+      // Commit every queued deferred write in exact GPU-timeline FIFO order.
+      for (const auto& rec : deferred_) {
+        for (std::size_t i = 0U; i < rec.words.size(); ++i) {
+          const std::uint32_t off = rec.phys_addr + static_cast<std::uint32_t>(i * 4U);
+          const std::uint32_t swapped = GpuEndianSwap32(rec.words[i], rec.endian);
+          std::memcpy(mem_->TranslatePhysical(off), &swapped, sizeof(swapped));
+        }
+      }
+      deferred_.clear();
+    }
+
+    std::vector<DeferredRecord> deferred_;
+    std::vector<DrawCallInfo> draws_;
+    std::uint32_t flush_count_ = 0U;
+
+   private:
+    xello::memory::Memory* mem_ = nullptr;
+  };
+
+  DeferredOrderingBackend backend(&mem);
+  CommandProcessor cp(&mem, &backend);
+
+  const std::uint32_t ib_addr =
+      mem.AllocatePhysical(0x4000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+  const std::uint32_t dst_addr =
+      mem.AllocatePhysical(0x4000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+  REQUIRE(ib_addr != 0U);
+  REQUIRE(dst_addr != 0U);
+  const std::uint32_t dst_phys = dst_addr & xello::memory::physical_address_mask;
+
+  std::vector<std::uint32_t> cmds;
+  auto push = [&](std::initializer_list<std::uint32_t> words) {
+    cmds.insert(cmds.end(), words.begin(), words.end());
+  };
+
+  // Seed Scratch0..Scratch3 = 0xFFFFFFFC, 0x00000001, 0x00000005, 0x00000002.
+  push({Pm4MakeType0Header(RegIndex(Register::kScratchReg0), 4U), 0xFFFFFFFCU, 0x00000001U,
+        0x00000005U, 0x00000002U});
+
+  // 1. Non-accum 4-dword loop PM4_REG_TO_MEM (loop_count=4 in bits [29:16]) -> deferred FIFO!
+  push({Pm4MakeType3Header(Pm4Opcode::kRegToMem, 2U),
+        RegIndex(Register::kScratchReg0) | (4U << 16U),
+        (dst_phys + 0x00U) | static_cast<std::uint32_t>(Endian::k8in32)});
+
+  // 2. Non-accum 64-bit PM4_REG_TO_MEM (bit 30 = 1, loop_count = 0 -> 1 pair = 2 dwords) -> FIFO!
+  push({Pm4MakeType3Header(Pm4Opcode::kRegToMem, 2U),
+        RegIndex(Register::kScratchReg0) | (1U << 30U),
+        (dst_phys + 0x20U) | static_cast<std::uint32_t>(Endian::k8in32)});
+
+  // 3. 32-bit accum PM4_REG_TO_MEM (bit 31 = 1) onto dst_phys + 0x00 (must flush deferred first!).
+  //    Before accum: dst[0] = 0xFFFFFFFC; add Scratch2 (5) -> wraps to 0x00000001!
+  push({Pm4MakeType3Header(Pm4Opcode::kRegToMem, 2U),
+        RegIndex(Register::kScratchReg2) | (1U << 31U),
+        (dst_phys + 0x00U) | static_cast<std::uint32_t>(Endian::k8in32)});
+
+  // 4. 64-bit accum PM4_REG_TO_MEM (bits 31|30) onto dst_phys + 0x20:
+  //    Before accum: (lo=0xFFFFFFFC, hi=1); add (Scratch2=5, Scratch3=2) -> (lo=1, hi=4) with
+  //    carry!
+  push({Pm4MakeType3Header(Pm4Opcode::kRegToMem, 2U),
+        RegIndex(Register::kScratchReg2) | (1U << 31U) | (1U << 30U),
+        (dst_phys + 0x20U) | static_cast<std::uint32_t>(Endian::k8in32)});
+
+  // 5. Register-driven VGT_DMA_BASE/SIZE + PM4_DRAW_INDX_2 across all 4 Endian swap modes.
+  const std::array<Endian, 4U> endians = {Endian::kNone, Endian::k8in16, Endian::k8in32,
+                                          Endian::k16in32};
+  for (std::uint32_t i = 0U; i < 4U; ++i) {
+    VgtDmaSize dma_sz{};
+    dma_sz.set_num_words(6U + i);
+    dma_sz.set_swap_mode(endians[i]);
+    VgtDrawInitiator init{};
+    init.set_prim_type(PrimitiveType::kTriangleList);
+    init.set_source_select(IndexSource::kDma);
+    init.set_index_size(IndexFormat::kInt32);
+    init.set_num_indices(6U + i);
+    push({Pm4MakeType0Header(RegIndex(Register::kVgtDmaBase), 2U), dst_phys + 0x100U + (i * 0x40U),
+          dma_sz.raw});
+    push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 1U), init.raw});
+  }
+
+  WriteBufferWords(mem, ib_addr, cmds);
+  REQUIRE(cp.ExecuteIndirectBuffer(ib_addr, static_cast<std::uint32_t>(cmds.size())));
+
+  CHECK(backend.flush_count_ >= 2U);
+  // Check 4-dword loop + 32-bit accum at +0x00..+0x0C.
+  CHECK(mem.Read<std::uint32_t>(dst_addr + 0x00U) == 0x00000001U);
+  CHECK(mem.Read<std::uint32_t>(dst_addr + 0x04U) == 0x00000001U);
+  CHECK(mem.Read<std::uint32_t>(dst_addr + 0x08U) == 0x00000005U);
+  CHECK(mem.Read<std::uint32_t>(dst_addr + 0x0CU) == 0x00000002U);
+  // Check 64-bit pair + 64-bit accum with carry at +0x20..+0x24.
+  CHECK(mem.Read<std::uint32_t>(dst_addr + 0x20U) == 0x00000001U);
+  CHECK(mem.Read<std::uint32_t>(dst_addr + 0x24U) == 0x00000004U);
+
+  // Verify all 4 VGT_DMA_SIZE endian swap modes reached OnDraw cleanly.
+  REQUIRE(backend.draws_.size() == 4U);
+  for (std::uint32_t i = 0U; i < 4U; ++i) {
+    CHECK(backend.draws_[i].index_source == IndexSource::kDma);
+    CHECK(backend.draws_[i].index_format == IndexFormat::kInt32);
+    CHECK(backend.draws_[i].index_endian == endians[i]);
+    CHECK(backend.draws_[i].index_buffer_phys_addr == dst_phys + 0x100U + (i * 0x40U));
+    CHECK(backend.draws_[i].index_buffer_size_words == 6U + i);
+  }
+}
+
+TEST_CASE(
+    "Sprint #11: 2-word PM4_EVENT_WRITE_EXT SCREEN_EXTENT_REPORT writes 8B extents and preserves "
+    "trailing D3D9 patch pointer",
+    "[gpu][pm4]") {
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+  RecordingCommandBackend backend;
+  CommandProcessor cp(&mem, &backend);
+
+  const std::uint32_t ib_addr =
+      mem.AllocatePhysical(0x2000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+  const std::uint32_t report_va =
+      mem.AllocatePhysical(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+  REQUIRE(ib_addr != 0U);
+  REQUIRE(report_va != 0U);
+  const std::uint32_t report_phys = report_va & xello::memory::physical_address_mask;
+
+  // Seed guest D3D9 predicated-tiling extent report struct:
+  //   +0x00..+0x07: sentinel extents (overwritten by GPU SCREEN_EXTENT_REPORT event 0x1A)
+  //   +0x08..+0x0F: D3D9 command-buffer patch metadata & pointer (MUST remain untouched!)
+  mem.Write<std::uint32_t>(report_va + 0x00U, 0xDEADBEEFU);
+  mem.Write<std::uint32_t>(report_va + 0x04U, 0xCAFEBABEU);
+  mem.Write<std::uint32_t>(report_va + 0x08U, 0x11223344U);
+  mem.Write<std::uint32_t>(report_va + 0x0CU, 0x80ABCDEFU);
+
+  std::vector<std::uint32_t> cmds;
+  auto push = [&](std::initializer_list<std::uint32_t> words) {
+    cmds.insert(cmds.end(), words.begin(), words.end());
+  };
+
+  // Set 1280x720 viewport and issue authentic 2-word PM4_EVENT_WRITE_EXT (0x5A)
+  // with VGT_EVENT_INITIATOR=0x1A (SCREEN_EXTENT_REPORT) and Endian::k8in16.
+  push({Pm4MakeType0Header(RegIndex(Register::kPaClVportXScale), 4U),
+        std::bit_cast<std::uint32_t>(640.0F), std::bit_cast<std::uint32_t>(640.0F),
+        std::bit_cast<std::uint32_t>(-360.0F), std::bit_cast<std::uint32_t>(360.0F)});
+  push({Pm4MakeType3Header(Pm4Opcode::kEventWriteExt, 2U), 0x1AU,
+        report_phys | static_cast<std::uint32_t>(Endian::k8in16)});
+
+  WriteBufferWords(mem, ib_addr, cmds);
+  REQUIRE(cp.ExecuteIndirectBuffer(ib_addr, static_cast<std::uint32_t>(cmds.size())));
+
+  // Verify big-endian 16-bit [min_x=0, max_x=1280, min_y=0, max_y=720] at +0x00..+0x07.
+  CHECK(mem.Read<std::uint16_t>(report_va + 0x00U) == 0U);
+  CHECK(mem.Read<std::uint16_t>(report_va + 0x02U) == 1280U);
+  CHECK(mem.Read<std::uint16_t>(report_va + 0x04U) == 0U);
+  CHECK(mem.Read<std::uint16_t>(report_va + 0x06U) == 720U);
+
+  // Verify trailing D3D9 patch pointer at +0x08..+0x0F was NOT clobbered.
+  CHECK(mem.Read<std::uint32_t>(report_va + 0x08U) == 0x11223344U);
+  CHECK(mem.Read<std::uint32_t>(report_va + 0x0CU) == 0x80ABCDEFU);
+}
+
 }  // namespace xello::gpu
