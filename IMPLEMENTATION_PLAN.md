@@ -1347,10 +1347,16 @@ Systematically broaden Xello from its 7 anchor engines to **`≥ 40 / 50` (`≥ 
 
 ---
 
-### Sprint #12 (v1.0 Public Release Gate — Triggered ONLY at ≥ 80% Playable): Apple M5/M6 Neural Motion Vectors, Final Certification & Notarized `Xello.dmg`
+### Sprint #12: Apple M5/M6 Neural Motion Vectors, Release UX Polish & Certification — **WAVE 1–2 COMPLETE (`b49ed6c`); TRACK 4 v1.0 PUBLIC RELEASE GATED AT ≥ 80% PLAYABLE**
+
+> **Sprint #12 Wave 1–2 Complete & Certified on Live Apple M6 (`AGX G18G`, macOS `27.2.1` — see [audit-sprint12-c1a7bbd.md](docs/audits/audit-sprint12-c1a7bbd.md)):**
+> 1. **Apple M5/M6 (`Apple10`+) Neural Optical Flow & Live `MTL4FXFrameInterpolator`:** Shipped 3-level MXFP8/MXFP4 `MTLTensor` (`MTLTensorUsageCompute`) + `mpp::tensor_ops::matmul2d` motion estimation, `R8Unorm` HUD/disocclusion reactive mask, 64-bin scene-cut detector, optional `MTL4MachineLearningCommandEncoder` hook, `Apple9` bypass, and 2-frame warmup `MTL4FXFrameInterpolator` wiring (`0.409–0.776 ms` 720p flow, `1.570–1.623 ms` combined, `1.0000` midpoint SSIM, `0` warm allocs).
+> 2. **Native macOS 27 `XelloApp` Release UX & C99 `XelloBridge`:** Extended C99 bridge (`XelloNetworkTelemetry`, optical flow, `RumblePulseController`); bundled `COMPATIBILITY_MATRIX.toml` with WCAG AA/AAA badges & sidebar filters; added Save Data + hardened STFS DLC/Title-Update manager, paused `Swap Disc…` & System Link LAN pill, Settings System Link / `"Test Rumble"` / Neural Optical Flow controls, native `AppIcon`, and `PrivacyInfo.xcprivacy`.
+> 3. **Full Wave 2 Certification (6-Agent Axiom Audit + Live `cua-driver` + 5-Cycle `memorydetective` Soak):** Resolved all 3 Axiom P1s & 10 P2s plus 4 live GUI/presentation catches (including QuartzCore `CAMetalLayer setMaximumDrawableCount:` `NSInvalidArgumentException` under `CAMetalDisplayLink`); certified **`717/717` Debug CTests**, **`107/107` live `[gpu][metal4]` (`5.05M` assertions)**, **`10/10` HW goldens** (`20.48 ms` CPU / `598.02 ms` Metal 4.1), **`71/71` `XelloAppTests`**, **`6/6` live `cua-driver` L4 GUI scenarios**, **5-cycle CLI + GUI `memorydetective` soak (`0` Xello leaks, `0` retain cycles, `517.6 MiB` peak GUI footprint `<= 3.5 GiB`)**, and **`366.82 ms` median cold launch (`< 600 ms`)**.
+> 4. **Track 4 Public Release Gate (`v1_release_gate_active = true`, UNCHANGED):** `./scripts/package_dmg.sh --dry-run` verifies the honesty gate (`playable = 0/50 < 40`); Track 4 (`package_dmg.sh --execute` + `asc notarization submit/staple`) remains intentionally blocked until `>= 40 / 50` titles reach certified `playable` and the user explicitly confirms Keychain/Notary signing.
 
 #### Goal
-Once Sprint #11 certifies **≥ 80% playable commercial compatibility**, execute final Apple Silicon showcase features, production zero-leak/GUI/security certification, and ship the public Developer ID–signed, Apple-notarized, Gatekeeper-verified **`Xello v1.0` (`Xello.dmg`)**.
+Deliver final Apple Silicon showcase features and production zero-leak/GUI/security certification (**Tracks 1–3 COMPLETE**), then—once commercial compatibility certifies **≥ 80% (`≥ 40 / 50`) `Playable`**—execute Track 4 to ship the public Developer ID–signed, Apple-notarized, Gatekeeper-verified **`Xello v1.0` (`Xello.dmg`)**.
 
 #### Research Corpus Steering Anchors
 - **M5/M6 Neural Accelerators (`Apple10`/`Apple11`):** [apple-macos27-metal41.md §1.5](docs/research/apple-macos27-metal41.md#L147-L165) (`MTL4MachineLearningCommandEncoder` + FP8/FP4 `MTLTensor` optical flow for `MTL4FXFrameInterpolator`, strictly zero `swift-mlx` on the hot path).

@@ -705,6 +705,23 @@ if readme_path.is_file():
         if "\u2014" in line_rm or "\u2013" in line_rm:
             link_errors.append(f"README.md:{idx_rm}: forbidden em-dash or en-dash (use clean human punctuation)")
 
+# Parity check: highest numbered pitfall in AGENTS.md §4 MUST match docs/REFERENCE_HANDBOOK.md §2
+handbook_path = repo_root / "docs/REFERENCE_HANDBOOK.md"
+if agents_path.is_file() and handbook_path.is_file():
+    agents_heading = re.search(r"^##\s+4\.\s+(\d+)\s+Verified\b", agents_path.read_text(encoding="utf-8"), re.M)
+    hb_nums = [
+        int(m.group(1))
+        for m in re.finditer(r"^\|\s+\*\*(\d+)\*\*\s+\|", handbook_path.read_text(encoding="utf-8"), re.M)
+    ]
+    if agents_heading and hb_nums:
+        a_max = int(agents_heading.group(1))
+        h_max = max(hb_nums)
+        if a_max != h_max:
+            link_errors.append(
+                f"Pitfall ledger drift: AGENTS.md §4 claims {a_max} pitfalls, "
+                f"but docs/REFERENCE_HANDBOOK.md §2 highest row is #{h_max}"
+            )
+
 if link_errors:
     fail(9, "Markdown relative/file:// links, anchors & README prose", link_errors)
 else:
@@ -736,6 +753,12 @@ for corpus in ("games", "SystemUpdate", ".local-baselines"):
     ls = subprocess.run(["git", "ls-files", corpus], cwd=repo_root, capture_output=True, text=True, check=False)
     if ls.stdout.strip():
         git_errors.append(f"Tracked files found under forbidden directory '{corpus}/'!")
+
+if subprocess.run(["git", "check-ignore", "-q", "default.profraw"], cwd=repo_root, check=False).returncode != 0:
+    git_errors.append("'*.profraw' is NOT ignored by .gitignore!")
+prof_ls = subprocess.run(["git", "ls-files", "*.profraw", "*.profdata"], cwd=repo_root, capture_output=True, text=True, check=False)
+if prof_ls.stdout.strip():
+    git_errors.append(f"Tracked LLVM profile artifact(s) found: {prof_ls.stdout.strip()}")
 
 if git_errors:
     fail(11, "Git read-only corpus hygiene", git_errors)

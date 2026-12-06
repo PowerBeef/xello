@@ -2324,6 +2324,9 @@ TEST_CASE(
   cfg.enable_readback_capture = false;
   cfg.enable_tier_b_rov = true;
 
+  Metal4GraphicsSystem gpu(cfg);
+  REQUIRE(gpu.Initialize(&mem));
+
   auto& cvars = xello::base::CVarRegistry::Instance();
   const std::string saved_mode = cvars.Get<std::string>("gpu.edram_mode").value_or("auto");
   const auto restore_mode = [&]() {
@@ -2332,9 +2335,6 @@ TEST_CASE(
   };
   REQUIRE(
       cvars.Set<std::string>("gpu.edram_mode", "auto", xello::base::CVarSource::kRuntimeOverride));
-
-  Metal4GraphicsSystem gpu(cfg);
-  REQUIRE(gpu.Initialize(&mem));
 
   // Raw XDK passthrough VS (fetches pos3 + col4 at vf0 stride=7) + PS (exports interp0 to oC0).
   constexpr std::array<std::uint32_t, 27U> k_xdk_pos_col_vs = {

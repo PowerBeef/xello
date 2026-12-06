@@ -32,19 +32,20 @@ Usage:
 
 Modes:
   --quick            Fast per-task gate (sandbox-safe):
-                     check_hygiene.sh -> Debug build -> ctest -> --verify-golden (7/7)
+                     check_hygiene.sh -> Debug build -> ctest -> --verify-golden (10/10)
                      -> lint.sh --changed --include-mm --check-shaders
-                     -> package_dmg.sh --dry-run -> run_cua_qa.sh --dry-run.
+                     -> package_dmg.sh --dry-run -> run_cua_qa.sh --dry-run
+                     -> certify_memory_5cycle.sh --dry-run.
   --full             Full milestone/phase boundary gate (alias: --milestone):
                      check_hygiene.sh -> Debug + Profile + ASan/UBSan builds & ctest
-                     -> Profile --verify-golden (7/7)
+                     -> Profile --verify-golden (10/10)
                      -> full parallel lint.sh --include-mm --check-shaders
                      -> package_dmg.sh --dry-run -> run_cua_qa.sh --dry-run
-                     -> optional read-only games/ smoke.
-  --host-gpu         Live host Metal 4.1 GPU, ASan & Network suite (run outside sandbox):
+                     -> certify_memory_5cycle.sh --dry-run -> optional read-only games/ smoke.
+  --host-gpu         Live host Metal 4.1 GPU, ASan & Network suite (run solo outside sandbox):
                      prints Apple Silicon SoC tier capabilities (xello-cli --host-info),
-                     runs Debug + ASan/UBSan XELLO_REQUIRE_GPU=1 xello-tests "[gpu][metal4]",
-                     runs xello-cli --headless --verify-golden --gpu=metal4,
+                     runs Release + ASan/UBSan XELLO_REQUIRE_GPU=1 xello-tests "[gpu][metal4]",
+                     runs Release xello-cli --headless --verify-golden --gpu=metal4 (10/10),
                      and runs XELLO_REQUIRE_HOST_NET=1 (+ leaks --atExit) "[net],[bridge]".
 
 Options:
@@ -97,21 +98,21 @@ step() {
 }
 
 if [[ "${MODE}" == "host-gpu" ]]; then
-  step "Host Metal 4.1 Live GPU Unit Tests (XELLO_REQUIRE_GPU=1)"
-  echo "[verify] Note: Run --host-gpu outside the terminal sandbox so MTLCreateSystemDefaultDevice() is accessible."
+  step "Host Metal 4.1 Live GPU Unit Tests (Release, XELLO_REQUIRE_GPU=1)"
+  echo "[verify] Note: Run --host-gpu solo outside the terminal sandbox so MTLCreateSystemDefaultDevice() is accessible and GPU KPIs have zero CPU contention."
   echo "[verify] Tip:  For live retail eDRAM A/B bisect, run: xello-cli --stage=playtest --playtest-gpu=metal4 --playtest-ab-tier-a ..."
-  TEST_BIN="${REPO_ROOT}/build/macos-arm64-debug/bin/xello-tests"
-  CLI_BIN="${REPO_ROOT}/build/macos-arm64-debug/bin/xello-cli"
+  TEST_BIN="${REPO_ROOT}/build/macos-arm64-release/bin/xello-tests"
+  CLI_BIN="${REPO_ROOT}/build/macos-arm64-release/bin/xello-cli"
   if [[ ! -x "${TEST_BIN}" || ! -x "${CLI_BIN}" ]]; then
-    cmake --preset macos-arm64-debug
-    cmake --build --preset macos-arm64-debug --target xello-tests xello-cli
+    cmake --preset macos-arm64-release
+    cmake --build --preset macos-arm64-release --target xello-tests xello-cli
   fi
   if [[ -x "${CLI_BIN}" ]]; then
     "${CLI_BIN}" --host-info
   fi
   XELLO_REQUIRE_GPU=1 "${TEST_BIN}" "[gpu][metal4]"
   if [[ -x "${CLI_BIN}" ]]; then
-    step "Host Metal 4.1 Hardware Micro-ROM Goldens (--verify-golden --gpu=metal4)"
+    step "Host Metal 4.1 Hardware Micro-ROM Goldens (10/10 --verify-golden --gpu=metal4)"
     "${CLI_BIN}" --headless --verify-golden --gpu=metal4
   fi
   step "Host Metal 4.1 Obj-C++ AddressSanitizer + UBSan ([gpu][metal4])"
@@ -149,7 +150,7 @@ cmake --build --preset macos-arm64-debug
 step "3. Automated CTest Unit Suite (macos-arm64-debug)"
 ctest --preset macos-arm64-debug --output-on-failure
 
-step "4. Clean-Room Hardware Micro-ROM Goldens (7/7 --verify-golden)"
+step "4. Clean-Room Hardware Micro-ROM Goldens (10/10 --verify-golden)"
 "${REPO_ROOT}/build/macos-arm64-debug/bin/xello-cli" --headless --verify-golden
 
 if [[ "${MODE}" == "full" ]]; then
@@ -180,6 +181,9 @@ step "Release Packaging Dry-Run (package_dmg.sh --dry-run)"
 
 step "Native macOS GUI QA Dry-Run (run_cua_qa.sh --dry-run)"
 ./tests/ui/run_cua_qa.sh --dry-run
+
+step "5-Cycle Memory & Cold-Launch Dry-Run (certify_memory_5cycle.sh --dry-run)"
+./scripts/certify_memory_5cycle.sh --dry-run
 
 if [[ "${MODE}" == "full" && ${SKIP_GAMES} -eq 0 && -d "${REPO_ROOT}/games" ]]; then
   CLI_BIN="${REPO_ROOT}/build/macos-arm64-debug/bin/xello-cli"

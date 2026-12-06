@@ -1860,4 +1860,76 @@ TEST_CASE("Sprint #11 FIFO handoff prevents barging starvation and supports cros
     CHECK(w1_done.load(std::memory_order_acquire));
     CHECK(w2_acquired.load(std::memory_order_acquire));
   }
+
+  // 5. Multi-waiter bounded anti-starvation fairness gate (3 queued waiters vs. 1 tight-loop
+  //    100%-duty barging spinner on RtlCriticalSection — every waiter must make bounded progress).
+  {
+    const std::uint32_t cs_va = fx.scratch + 0xEC0U;
+    auto init_ctx = fx.MakeCtx({cs_va});
+    RtlInitializeCriticalSection(fx.ks, init_ctx);
+
+    constexpr int kNumWaiters = 3;
+    constexpr std::uint32_t kMinTurnsPerWaiter = 5U;
+    std::array<std::atomic<std::uint32_t>, kNumWaiters> waiter_turns{};
+    for (auto& c : waiter_turns) {
+      c.store(0U, std::memory_order_relaxed);
+    }
+    std::atomic<bool> stop_barger{false};
+    std::atomic<int> ready_waiters{0};
+
+    // Hold CS initially so all 3 waiters queue before barging begins.
+    auto hold_ctx = fx.MakeCtx({cs_va});
+    RtlEnterCriticalSection(fx.ks, hold_ctx);
+
+    std::vector<std::thread> waiters;
+    waiters.reserve(kNumWaiters);
+    for (int i = 0; i < kNumWaiters; ++i) {
+      waiters.emplace_back([&, i]() {
+        ready_waiters.fetch_add(1, std::memory_order_release);
+        for (std::uint32_t t = 0U; t < kMinTurnsPerWaiter; ++t) {
+          auto wctx = fx.MakeCtx({cs_va});
+          RtlEnterCriticalSection(fx.ks, wctx);
+          waiter_turns[static_cast<std::size_t>(i)].fetch_add(1U, std::memory_order_release);
+          wctx = fx.MakeCtx({cs_va});
+          RtlLeaveCriticalSection(fx.ks, wctx);
+        }
+      });
+    }
+
+    while (ready_waiters.load(std::memory_order_acquire) < kNumWaiters) {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    // Tight-loop 100%-duty barger repeatedly releases & immediately re-acquires the CS.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+    while (!stop_barger.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < deadline) {
+      hold_ctx = fx.MakeCtx({cs_va});
+      RtlLeaveCriticalSection(fx.ks, hold_ctx);
+      hold_ctx = fx.MakeCtx({cs_va});
+      RtlEnterCriticalSection(fx.ks, hold_ctx);
+      bool all_done = true;
+      for (const auto& c : waiter_turns) {
+        if (c.load(std::memory_order_acquire) < kMinTurnsPerWaiter) {
+          all_done = false;
+          break;
+        }
+      }
+      if (all_done) {
+        stop_barger.store(true, std::memory_order_release);
+      }
+    }
+    hold_ctx = fx.MakeCtx({cs_va});
+    RtlLeaveCriticalSection(fx.ks, hold_ctx);
+
+    for (auto& w : waiters) {
+      w.join();
+    }
+    for (int i = 0; i < kNumWaiters; ++i) {
+      CHECK(waiter_turns[static_cast<std::size_t>(i)].load(std::memory_order_acquire) ==
+            kMinTurnsPerWaiter);
+    }
+    CHECK(stop_barger.load(std::memory_order_acquire));
+  }
 }

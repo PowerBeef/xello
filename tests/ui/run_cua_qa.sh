@@ -29,6 +29,7 @@ RECORDING_DIR="${REPO_ROOT}/.local-baselines/ui_qa"
 # Cleanup state tracked globally for the mandatory EXIT/INT/TERM trap.
 CLEANUP_DONE=0
 CUA_SESSION_STARTED=0
+CUA_DAEMON_PID=""
 RECORDING_ACTIVE=0
 VIRTUAL_DISPLAY_ID=""
 APP_PID=""
@@ -409,6 +410,16 @@ cleanup() {
     CUA_SESSION_STARTED=0
   fi
 
+  if [[ -n "${CUA_DAEMON_PID}" ]]; then
+    if kill -0 "${CUA_DAEMON_PID}" >/dev/null 2>&1; then
+      log_info "Cleanup: stopping ephemeral cua-driver daemon (pid=${CUA_DAEMON_PID})..."
+      kill -TERM "${CUA_DAEMON_PID}" >/dev/null 2>&1 || true
+      sleep 0.5
+      kill -KILL "${CUA_DAEMON_PID}" >/dev/null 2>&1 || true
+    fi
+    CUA_DAEMON_PID=""
+  fi
+
   if [[ -n "${SYNTHETIC_TMP_DIR}" && "${SYNTHETIC_TMP_DIR}" == /tmp/xello_ui_qa_* && -d "${SYNTHETIC_TMP_DIR}" ]]; then
     log_info "Cleanup: removing ephemeral synthetic fixture (${SYNTHETIC_TMP_DIR})..."
     chmod -R u+w "${SYNTHETIC_TMP_DIR}" >/dev/null 2>&1 || true
@@ -713,10 +724,23 @@ log_info "Checking cua-driver macOS TCC permissions (read-only; never bypasses p
 PERM_CLI_JSON="$(cua-driver permissions status --json 2>/dev/null | extract_json_from_stdin || echo '{}')"
 
 if ! cua_call_json start_session "{\"session\":\"${SESSION_ID}\"}" >/dev/null; then
-  log_err "Could not connect to cua-driver daemon to start session."
-  log_err "Run 'cua-driver permissions grant' in an interactive macOS session to start CuaDriver and grant Accessibility + Screen Recording permissions."
-  write_blocked_report "cua-driver daemon unreachable or not running" "false" "false" "failed"
-  exit 2
+  log_info "No active cua-driver socket daemon detected; starting ephemeral 'cua-driver serve'..."
+  cua-driver serve >/dev/null 2>&1 &
+  CUA_DAEMON_PID=$!
+  local_started=0
+  for _ in 1 2 3 4 5 6; do
+    sleep 0.5
+    if cua_call_json start_session "{\"session\":\"${SESSION_ID}\"}" >/dev/null; then
+      local_started=1
+      break
+    fi
+  done
+  if [[ ${local_started} -ne 1 ]]; then
+    log_err "Could not connect to cua-driver daemon to start session (even after ephemeral 'cua-driver serve')."
+    log_err "Run 'cua-driver permissions grant' in an interactive macOS session to start CuaDriver and grant Accessibility + Screen Recording permissions."
+    write_blocked_report "cua-driver daemon unreachable or not running" "false" "false" "failed"
+    exit 2
+  fi
 fi
 CUA_SESSION_STARTED=1
 

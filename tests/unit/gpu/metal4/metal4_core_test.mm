@@ -1620,12 +1620,14 @@ vertex void custom_void_vs(uint vid [[vertex_id]]) { (void)vid; }
     Metal4GraphicsSystem gpu(cfg);
     REQUIRE(gpu.Initialize(&memory));
 
-    // Verify VBlank thread fires interrupt callbacks cleanly.
+    // Verify VBlank thread fires interrupt callbacks cleanly (wait on irq_ticks itself so a
+    // pre-callback VBlank tick under CPU load cannot exit the loop before irq_ticks increments).
     std::atomic<std::uint32_t> irq_ticks{0U};
     gpu.SetInterruptCallback(
         [&](std::uint32_t, std::uint32_t) { irq_ticks.fetch_add(1U, std::memory_order_relaxed); });
-    const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
-    while (gpu.vblank_count() == 0U && std::chrono::steady_clock::now() < wait_deadline) {
+    const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (irq_ticks.load(std::memory_order_relaxed) == 0U &&
+           std::chrono::steady_clock::now() < wait_deadline) {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     CHECK(gpu.vblank_count() >= 1U);

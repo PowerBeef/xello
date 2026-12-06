@@ -47,6 +47,8 @@ compile_commands.json
 *.xcresult
 *.ips
 *.crash
+*.profraw
+*.profdata
 
 # macOS & editor clutter
 .DS_Store
