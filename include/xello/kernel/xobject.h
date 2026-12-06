@@ -3,10 +3,14 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -14,10 +18,12 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace xello::kernel {
 
 class KernelState;
+class XObject;
 class XThread;
 
 // ============================================================================
@@ -108,15 +114,98 @@ enum class WaitAcquireResult : std::uint8_t {
 };
 
 // ============================================================================
-// WaitCoordinator: Deadlock-Free Multi-Object Wait Epoch Engine
+// WaitCoordinator: Targeted Per-Waiter Wakeup & Multi-Object Wait Engine
 // ============================================================================
+
+// Stable per-park mutex/condition_variable owned by WaitCoordinator's deque pool.
+// Because element addresses in std::deque never invalidate until ~WaitCoordinator() (after all
+// threads join), signalers can set `WaiterNode::woken = true` under `park->mutex`, unlock
+// `WaitCoordinator::mutex()`, and then invoke `park->cv.notify_one()` with zero UAF and zero
+// mutex-after-signal thundering-herd contention.
+struct WaiterParkState {
+  std::mutex mutex;
+  std::condition_variable cv;
+  WaiterParkState* next_free = nullptr;
+};
+
+// Stack-allocated waiter record representing one blocked wait in XObject::WaitMultiple,
+// XThread::DelayExecution, RtlEnterCriticalSection, or ExAcquireReadWriteLock*.
+struct WaiterNode {
+  WaiterParkState* park = nullptr;
+  std::atomic<bool> woken{false};
+  bool is_wait_all = false;
+  bool registered_all = false;
+  bool registered_thread = false;
+  bool registered_key = false;
+
+  // Intrusive links in WaitCoordinator::all_waiters_ (guarded by WaitCoordinator::mutex()).
+  WaiterNode* all_prev = nullptr;
+  WaiterNode* all_next = nullptr;
+
+  // Intrusive links in XThread::active_waiter_head_ (guarded by WaitCoordinator::mutex()).
+  WaiterNode* thread_prev = nullptr;
+  WaiterNode* thread_next = nullptr;
+
+  // Intrusive links in WaitCoordinator's keyed wait buckets (for CS / RwLock).
+  const void* wait_key = nullptr;
+  WaiterNode* key_prev = nullptr;
+  WaiterNode* key_next = nullptr;
+};
+
+// Intrusive link binding one WaiterNode to one waited XObject (1..64 per WaitMultiple).
+struct WaitObjectLink {
+  XObject* object = nullptr;
+  WaiterNode* waiter = nullptr;
+  WaitObjectLink* prev = nullptr;
+  WaitObjectLink* next = nullptr;
+  bool linked = false;
+};
 
 // Shared synchronization hub owned by KernelState so KeWaitForSingleObject and
 // KeWaitForMultipleObjects (WaitAny & WaitAll) evaluate and acquire any combination of
-// waitable XObjects atomically under one mutex + condition variable without deadlocks or
-// busy-spinning.
+// waitable XObjects atomically without deadlocks, busy-spinning, or global cv_.notify_all()
+// thundering herds.
 class WaitCoordinator {
  public:
+  static constexpr std::size_t key_bucket_count = 64U;
+
+  // Zero-allocation RAII batch deferring cv.notify_one() until AFTER WaitCoordinator::mutex() is
+  // released, eliminating mutex-after-signal bounce between signaler and woken waiter.
+  class WakeBatch {
+   public:
+    WakeBatch() noexcept = default;
+    ~WakeBatch() noexcept { Flush(); }
+
+    WakeBatch(const WakeBatch&) = delete;
+    WakeBatch& operator=(const WakeBatch&) = delete;
+    WakeBatch(WakeBatch&&) = delete;
+    WakeBatch& operator=(WakeBatch&&) = delete;
+
+    void Push(WaiterParkState* park) noexcept {
+      if (park == nullptr) {
+        return;
+      }
+      if (count_ < parks_.size()) {
+        parks_[count_++] = park;
+      } else {
+        park->cv.notify_one();
+      }
+    }
+
+    void Flush() noexcept {
+      for (std::size_t i = 0U; i < count_; ++i) {
+        parks_[i]->cv.notify_one();
+      }
+      count_ = 0U;
+    }
+
+    [[nodiscard]] bool Empty() const noexcept { return count_ == 0U; }
+
+   private:
+    std::array<WaiterParkState*, 32> parks_{};
+    std::size_t count_ = 0U;
+  };
+
   WaitCoordinator() = default;
   ~WaitCoordinator() = default;
 
@@ -132,24 +221,89 @@ class WaitCoordinator {
   [[nodiscard]] std::condition_variable& cv() noexcept { return cv_; }
   [[nodiscard]] std::uint64_t epoch_locked() const noexcept { return epoch_; }
 
-  // Caller must hold mutex().
-  void NotifyAllLocked() noexcept {
-    ++epoch_;
-    cv_.notify_all();
-  }
+  // Pool of stable WaiterParkState slots (caller holds mutex()).
+  [[nodiscard]] WaiterParkState* AcquireParkStateLocked();
+  void ReleaseParkStateLocked(WaiterParkState* park) noexcept;
 
-  void NotifyAll() noexcept {
-    {
-      std::scoped_lock lock(mutex_);
-      ++epoch_;
-    }
-    cv_.notify_all();
+  // Global waiter list registration for Shutdown / RequestTitleTermination / NotifyAll().
+  void RegisterWaiterLocked(WaiterNode* node) noexcept;
+  void UnregisterWaiterLocked(WaiterNode* node) noexcept;
+
+  // Keyed waiter list registration (used by contended RtlCriticalSection and ExReadWriteLock).
+  void RegisterKeyedWaiterLocked(const void* key, WaiterNode* node) noexcept;
+  void UnregisterKeyedWaiterLocked(WaiterNode* node) noexcept;
+
+  // Unlocks `lock`, flushes any `pre_park_wakes`, sleeps on `node->park->cv` until `node->woken`
+  // or `deadline` (when `has_timeout` is true), and re-acquires `lock`.
+  void ParkLocked(std::unique_lock<std::mutex>& lock, WaiterNode* node, bool has_timeout,
+                  std::chrono::steady_clock::time_point deadline,
+                  WakeBatch* pre_park_wakes = nullptr) noexcept;
+
+  // Marks one WaiterNode woken and queues its park CV into `batch` (or notifies immediately when
+  // `batch == nullptr`). Returns true iff the node transitioned from unwoken -> woken.
+  bool WakeNodeLocked(WaiterNode* node, WakeBatch* batch = nullptr) noexcept;
+
+  // Wakes waiters linked onto `object`:
+  // - `max_non_wait_all == UINT32_MAX`: wakes ALL waiters on `object`.
+  // - Otherwise: wakes any WaitAll waiters on `object` plus up to `max_non_wait_all` WaitAny
+  //   waiters on `object`.
+  std::uint32_t WakeObjectLocked(XObject* object, std::uint32_t max_non_wait_all,
+                                 WakeBatch* batch = nullptr) noexcept;
+
+  // Wakes waiters linked onto `object` using the currently installed WakeBatch (when set by
+  // SignalAndWait), falling back to immediate wake otherwise.
+  std::uint32_t WakeObjectUsingActiveBatchLocked(XObject* object,
+                                                 std::uint32_t max_non_wait_all) noexcept;
+
+  // Wakes up to `max_count` waiters registered under opaque `key` (CS / RwLock).
+  std::uint32_t WakeKeyLocked(const void* key, std::uint32_t max_count,
+                              WakeBatch* batch = nullptr) noexcept;
+
+  // Installs/clears a temporary WakeBatch pointer while holding mutex() (used by SignalAndWait).
+  void SetActiveWakeBatchLocked(WakeBatch* batch) noexcept { active_wake_batch_ = batch; }
+
+  // Wakes ALL active WaiterNodes (Shutdown, RequestTitleTermination, XFile, XNotifyListener).
+  // Caller must hold mutex().
+  void NotifyAllLocked(WakeBatch* batch = nullptr) noexcept;
+
+  // Acquires mutex(), wakes all active WaiterNodes into a local WakeBatch, releases mutex(), and
+  // flushes wakeups without mutex-after-signal contention.
+  void NotifyAll() noexcept;
+
+  // Lightweight diagnostics for verifying zero thundering-herd broadcasts in unit tests.
+  [[nodiscard]] std::uint64_t targeted_wake_count() const noexcept {
+    return targeted_wake_count_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] std::uint64_t broadcast_wake_count() const noexcept {
+    return broadcast_wake_count_.load(std::memory_order_relaxed);
+  }
+  void ResetStatsForTesting() noexcept {
+    targeted_wake_count_.store(0U, std::memory_order_relaxed);
+    broadcast_wake_count_.store(0U, std::memory_order_relaxed);
   }
 
  private:
+  struct KeyBucket {
+    WaiterNode* head = nullptr;
+    WaiterNode* tail = nullptr;
+  };
+
+  [[nodiscard]] static std::size_t HashWaitKey(const void* key) noexcept;
+
   std::mutex mutex_;
   std::condition_variable cv_;
   std::uint64_t epoch_ = 0U;
+
+  std::deque<WaiterParkState> park_pool_;
+  WaiterParkState* free_parks_head_ = nullptr;
+
+  WaiterNode* all_waiters_head_ = nullptr;
+  WaiterNode* all_waiters_tail_ = nullptr;
+  std::array<KeyBucket, key_bucket_count> key_buckets_{};
+  WakeBatch* active_wake_batch_ = nullptr;
+
+  std::atomic<std::uint64_t> targeted_wake_count_{0U};
+  std::atomic<std::uint64_t> broadcast_wake_count_{0U};
 };
 
 // ============================================================================
@@ -263,6 +417,44 @@ class XObject {
       std::uint32_t waiter_thread_id, bool entered_wait,
       std::uint64_t wait_start_pulse_epoch) noexcept;
 
+  // Uniform lock-free fast-state bit layout shared by XEvent, XSemaphore, XMutant, and XTimer.
+  // Upper 16 bits [63:48] hold the slow-path pin count (incremented under WaitCoordinator::mutex()
+  // whenever any WaitMultiple / SignalAndWait / blocked waiter is active on this object).
+  static constexpr std::uint32_t k_fast_pin_shift = 48U;
+  static constexpr std::uint64_t k_fast_pin_unit = 1ULL << k_fast_pin_shift;
+  static constexpr std::uint64_t k_fast_pin_mask = 0xFFFFULL << k_fast_pin_shift;
+
+  // XEvent / XTimer lower bits:
+  static constexpr std::uint64_t k_fast_signaled_bit = 1ULL << 0U;
+  static constexpr std::uint64_t k_fast_manual_reset_bit = 1ULL << 1U;
+  static constexpr std::uint64_t k_fast_init_bit = 1ULL << 2U;
+
+  // XSemaphore lower bits ([31:0] = count, bit 32 = initialized):
+  static constexpr std::uint64_t k_fast_sem_count_mask = 0xFFFFFFFFULL;
+  static constexpr std::uint64_t k_fast_sem_init_bit = 1ULL << 32U;
+
+  // XMutant lower bits ([31:0] = owner_tid, [46:32] = recursion_count, bit 47 = abandoned):
+  static constexpr std::uint64_t k_fast_mutant_owner_mask = 0xFFFFFFFFULL;
+  static constexpr std::uint32_t k_fast_mutant_rec_shift = 32U;
+  static constexpr std::uint64_t k_fast_mutant_rec_mask = 0x7FFFULL << k_fast_mutant_rec_shift;
+  static constexpr std::uint32_t k_fast_mutant_rec_overflow = 0x7FFFU;
+  static constexpr std::uint64_t k_fast_mutant_abandoned_bit = 1ULL << 47U;
+
+  void PinFastStateLocked() noexcept {
+    fast_state_.fetch_add(k_fast_pin_unit, std::memory_order_acq_rel);
+  }
+  void UnpinFastStateLocked() noexcept {
+    fast_state_.fetch_sub(k_fast_pin_unit, std::memory_order_release);
+  }
+
+  // Per-object intrusive waiter list (guarded by wait_coordinator().mutex()).
+  void LinkWaiterLocked(WaitObjectLink* link) noexcept;
+  void UnlinkWaiterLocked(WaitObjectLink* link) noexcept;
+  [[nodiscard]] bool HasWaitersLocked() const noexcept { return waiter_list_head_ != nullptr; }
+  [[nodiscard]] WaitObjectLink* waiter_list_head_locked() const noexcept {
+    return waiter_list_head_;
+  }
+
   // Invoked when handle_ref_count_ transitions 1 -> 0 (object still alive via pointer ref).
   virtual void OnAllHandlesClosed() {}
   // Invoked when guest_pointer_ref_count_ transitions 1 -> 0 (object still alive via C++ ref).
@@ -270,12 +462,17 @@ class XObject {
 
   KernelState* kernel_state_ = nullptr;
   ObjectType type_ = ObjectType::kUndefined;
+  std::atomic<std::uint64_t> fast_state_{0ULL};
 
  private:
+  [[nodiscard]] std::optional<std::uint32_t> TryFastWaitNoLock(
+      bool poll_only, std::uint32_t waiter_thread_id) noexcept;
+
   [[nodiscard]] static std::uint32_t WaitMultipleLocked(
       std::unique_lock<std::mutex>& lock, WaitCoordinator& coord, std::span<XObject* const> objects,
       bool wait_all, std::optional<std::uint64_t> timeout_ns, bool alertable,
-      std::uint8_t wait_mode = 1U, WaitRegistration* pre_registered = nullptr);
+      std::uint8_t wait_mode = 1U, WaitRegistration* pre_registered = nullptr,
+      WaitCoordinator::WakeBatch* wake_batch = nullptr);
 
   mutable std::mutex name_mutex_;
   std::string name_;
@@ -284,6 +481,8 @@ class XObject {
   std::atomic<std::int32_t> guest_pointer_ref_count_{0};
   std::atomic<std::uint32_t> guest_object_ptr_{0U};
   std::atomic<std::uint32_t> primary_handle_{x_invalid_handle_value};
+  WaitObjectLink* waiter_list_head_ = nullptr;
+  WaitObjectLink* waiter_list_tail_ = nullptr;
 };
 
 // ============================================================================

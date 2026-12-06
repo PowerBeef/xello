@@ -738,3 +738,91 @@ TEST_CASE("S7-CPU-06: VirtualHeap Deallocate MADV_FREE & SetProtectZero page-0 g
   CHECK(mem.QueryProtect(0x00000000U) == xello::memory::PageAccess::kReadWrite);
   CHECK(mem.Read<std::uint32_t>(0x00000000U) == 0x12345678U);
 }
+
+TEST_CASE("Sprint10 DirtyTracker NEON vectorized scan and 4-way parallel CRC32C exact parity",
+          "[memory][dirty][crc32][sprint10]") {
+  using xello::memory::DirtyConsumer;
+  using xello::memory::DirtyTracker;
+
+  // 1. Exhaustive alignment/offset coverage across NEON 64-page, 16-page, 8-page, and scalar
+  //    tails for ALL 8 independent DirtyConsumer bit lanes.
+  auto tracker = std::make_unique<DirtyTracker>();
+  for (std::uint8_t c_idx = 0U; c_idx < xello::memory::dirty_consumer_count; ++c_idx) {
+    const auto consumer = static_cast<DirtyConsumer>(c_idx);
+    const auto sibling = static_cast<DirtyConsumer>((c_idx + 1U) & 7U);
+
+    // Probe offsets 0..135 across unaligned start page 3 (covers prologue + 64B + 16B + 8B + tail).
+    constexpr std::uint32_t k_base_page = 3U;
+    constexpr std::uint32_t k_span_pages = 136U;
+    for (std::uint32_t rel :
+         {0U, 1U, 12U, 13U, 15U, 16U, 28U, 29U, 44U, 60U, 76U, 77U, 92U, 108U, 124U, 131U, 135U}) {
+      tracker->ResetAllClean();
+      const std::uint32_t target_page = k_base_page + rel;
+      tracker->MarkPageDirty(target_page);
+
+      REQUIRE(tracker->HasDirtyPagesInRange(k_base_page * DirtyTracker::page_size,
+                                            k_span_pages * DirtyTracker::page_size, consumer));
+
+      std::vector<std::uint32_t> found;
+      const std::uint32_t consumed = tracker->ConsumeDirtyPagesInRange(
+          k_base_page * DirtyTracker::page_size, k_span_pages * DirtyTracker::page_size,
+          [&](std::uint32_t p) { found.push_back(p); }, consumer);
+      REQUIRE(consumed == 1U);
+      REQUIRE(found == std::vector<std::uint32_t>{target_page});
+      CHECK_FALSE(tracker->HasDirtyPagesInRange(k_base_page * DirtyTracker::page_size,
+                                                k_span_pages * DirtyTracker::page_size, consumer));
+      // Sibling consumer must still observe the exact same page dirty!
+      CHECK(tracker->HasDirtyPagesInRange(k_base_page * DirtyTracker::page_size,
+                                          k_span_pages * DirtyTracker::page_size, sibling));
+    }
+  }
+
+  // 2. Full 512 MiB (131,072-page) sparse scan accuracy across entire physical space.
+  tracker->ResetAllClean();
+  const std::vector<std::uint32_t> sparse_pages = {0U,  1U,   15U,    16U,    63U,
+                                                   64U, 127U, 65535U, 65536U, 131071U};
+  for (const std::uint32_t p : sparse_pages) {
+    tracker->MarkPageDirty(p);
+  }
+  std::vector<std::uint32_t> scanned;
+  const std::uint32_t total = tracker->ConsumeDirtyPagesInRange(
+      0U, static_cast<std::uint32_t>(xello::memory::physical_ram_size),
+      [&](std::uint32_t p) { scanned.push_back(p); }, DirtyConsumer::kSmcValidator);
+  REQUIRE(total == sparse_pages.size());
+  REQUIRE(scanned == sparse_pages);
+  CHECK_FALSE(tracker->HasDirtyPagesInRange(
+      0U, static_cast<std::uint32_t>(xello::memory::physical_ram_size),
+      DirtyConsumer::kSmcValidator));
+
+  // 3. Bit-exact software CRC32C Castagnoli parity across 4-way 4 KiB, 4-way 1 KiB, 64 B, tail
+  //    lengths, non-zero seeds, and unaligned pointers.
+  const auto software_crc32c = [](const std::uint8_t* data, std::size_t len,
+                                  std::uint32_t seed) -> std::uint32_t {
+    std::uint32_t crc = ~seed;
+    for (std::size_t i = 0U; i < len; ++i) {
+      crc ^= data[i];
+      for (int bit = 0; bit < 8; ++bit) {
+        crc = (crc >> 1U) ^ (0x82F63B78U & (0U - (crc & 1U)));
+      }
+    }
+    return ~crc;
+  };
+
+  std::vector<std::uint8_t> buf(9230U);
+  for (std::size_t i = 0U; i < buf.size(); ++i) {
+    buf[i] = static_cast<std::uint8_t>(((i * 197U) ^ (i >> 3U) ^ 0x5AU) & 0xFFU);
+  }
+
+  for (const std::uint32_t seed : {0U, 0x12345678U, 0xDEADBEEFU, 0xFFFFFFFFU}) {
+    for (const std::size_t align_off : {0U, 1U, 3U, 7U}) {
+      for (const std::size_t len : {0U, 1U, 7U, 8U, 63U, 64U, 255U, 256U, 1023U, 1024U, 1025U,
+                                    2048U, 4095U, 4096U, 4097U, 8192U, 9217U}) {
+        const std::uint32_t hw = DirtyTracker::HashBytes(buf.data() + align_off, len, seed);
+        const std::uint32_t sw = software_crc32c(buf.data() + align_off, len, seed);
+        REQUIRE(hw == sw);
+      }
+      REQUIRE(DirtyTracker::HashPage4K(buf.data() + align_off, seed) ==
+              software_crc32c(buf.data() + align_off, 4096U, seed));
+    }
+  }
+}

@@ -7014,4 +7014,121 @@ TEST_CASE("Sprint 9 GPU fixes: 7e3 full-precision src blend & inline ROV interlo
         std::string::npos);
 }
 
+TEST_CASE("Sprint 10 GPU ucode: R500 subsc0/subsc1 src3_reg_negate & Fable II Bink 1.9 YCbCr PS",
+          "[gpu][ucode][sprint10]") {
+  // 1. Raw-XDK hex: Diablo III Overlook Road TERRAIN_A [066] (`subsc1 r1.x, -c29.z, r3.x`) &
+  //    TERRAIN_B [072] (`subsc0 r0.x, -c28.z, r2.x`). On R500, `src3_reg_negate` flips the
+  //    subtraction order of `subsc0`/`subsc1` by negating BOTH operands: `(-c_op) - (-r_op)` ==
+  //    `r_op - c_op` (matching `subs`), whereas `mulsc0`/`mulsc1` negates ONLY `c_op`.
+  {
+    // Build a minimal pixel shader wrapping the exact raw 3-dword retail ALU slots:
+    //   Slot 0 (CF): Alloc(colors) + ExecEnd(addr=1, cnt=4)
+    //   Slot 1: raw TERRAIN_A [066] = 0xBC140109U, 0x056C6CC0U, 0xA1031C1DU (subsc1 -c29.z, r3.x)
+    //   Slot 2: raw TERRAIN_B [072] = 0xB8120000U, 0x01BEBEC0U, 0xB007261CU (subsc0 -c28.z, r2.x)
+    //   Slot 3: mulsc0 r2.x, -c10.x, r1.x (verify mulsc still negates ONLY c_op, NOT both!)
+    //   Slot 4: export oC0 = max(r0, r1) + r2
+    const RawInstructionSlot raw_subsc1_d3 = {
+        .dword_0 = 0xBC140109U, .dword_1 = 0x056C6CC0U, .dword_2 = 0xA1031C1DU};
+    const RawInstructionSlot raw_subsc0_d3 = {
+        .dword_0 = 0xB8120000U, .dword_1 = 0x01BEBEC0U, .dword_2 = 0xB007261CU};
+    const AluInstruction dec_subsc1 = DecodeAlu(raw_subsc1_d3);
+    const AluInstruction dec_subsc0 = DecodeAlu(raw_subsc0_d3);
+    REQUIRE(dec_subsc1.scalar_opc == AluScalarOpcode::kSubConst1);
+    REQUIRE(dec_subsc1.src_negate[2]);
+    REQUIRE(dec_subsc0.scalar_opc == AluScalarOpcode::kSubConst0);
+    REQUIRE(dec_subsc0.src_negate[2]);
+
+    const RawInstructionSlot raw_mulsc0 = EncodeAlu(AluInstruction{
+        .scalar_opc = AluScalarOpcode::kMulConst0,
+        .scalar_dest = 2U,
+        .scalar_write_mask = 0x1U,
+        .src_reg = {0U, 0U, 10U},
+        .src_is_const = {false, false, true},
+        .src_swiz = {0x00U, 0x00U, 0x44U},  // temp_reg=1 (r1.x), const_chan=X (c10.x)
+        .src_negate = {false, false, true},
+    });
+    const RawInstructionSlot raw_export_oc0 = EncodeAlu(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 1U, 0U},
+    });
+    const RawInstructionSlot raw_keep_r2 = EncodeAlu(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = 0U,
+        .vector_write_mask = 0x1U,
+        .src_reg = {0U, 2U, 0U},
+    });
+
+    // Pack CF0=Alloc(colors) + CF1=ExecEnd(addr=1, cnt=5) into slot 0 (3 dwords = 2x 48-bit CFs).
+    UcodeProgramBuilder cf_b;
+    cf_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+        .alloc_size = 0U,
+    });
+    cf_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = 0U,
+        .count = 5U,
+    });
+    std::vector<std::uint32_t> words = cf_b.Build();
+    REQUIRE(words.size() == 3U);
+    for (const RawInstructionSlot& slot :
+         {raw_subsc1_d3, raw_subsc0_d3, raw_mulsc0, raw_keep_r2, raw_export_oc0}) {
+      words.push_back(slot.dword_0);
+      words.push_back(slot.dword_1);
+      words.push_back(slot.dword_2);
+    }
+
+    const CompiledShader ps =
+        CompileUcodeToMsl4(words, ShaderType::kPixel, EmitOptions{}, DecodeOptions{},
+                           AnalyzeOptions{.run_optimizations = false});
+    REQUIRE(ps.ok);
+    // subsc1 with src_negate[2]: (-c[29].z) - (-r[3].x) == r[3].x - c[29].z
+    CHECK(ps.msl_source.find("((-float_consts[29].z) - (-r[3].x))") != std::string::npos);
+    // subsc0 with src_negate[2]: (-c[28].z) - (-r[2].x) == r[2].x - c[28].z
+    CHECK(ps.msl_source.find("((-float_consts[28].z) - (-r[2].x))") != std::string::npos);
+    // mulsc0 with src_negate[2]: ONLY c_op is negated (raw_swiz=0x44 -> temp_reg=4, r[4].x,
+    // c[10].x)
+    CHECK(ps.msl_source.find("xenos_mul((-float_consts[10].x), r[4].x)") != std::string::npos);
+  }
+
+  // 2. Raw-XDK hex: Fable II Bink 1.9 YCbCr-to-RGB pixel shader (hash=0x26F193F1F6EBC226, 36
+  //    dwords): locks exact tf2 (Y) / tf0 (Cb) / tf1 (Cr) sampling, BT.601 matrix arithmetic,
+  //    zero kill/discard, and clean Metal 4.1 emission (verifying Bink highlight flecks do NOT
+  //    originate from UCODE->MSL4 translation).
+  {
+    constexpr std::array<std::uint32_t, 36U> k_fable2_bink_ps = {
+        0x00153002U, 0x00001200U, 0xC4000000U, 0x00006005U, 0x00002200U, 0x00000000U,
+        0x10281001U, 0x1F1FFFFBU, 0x00004000U, 0x10080001U, 0x1F1FFEFFU, 0x00004000U,
+        0x10180001U, 0x1F1FF7FFU, 0x00004000U, 0xC8010000U, 0x001A1A6CU, 0x9100FDFFU,
+        0xC80C0000U, 0x00060600U, 0xA100FE00U, 0x00200000U, 0x000000CBU, 0xE2000000U,
+        0xC8060000U, 0x006CBCC1U, 0xAB01FD00U, 0xC8060000U, 0x00C1BC00U, 0xA000FE00U,
+        0x14878000U, 0x00C0C01BU, 0x81001F1FU, 0x00000000U, 0x00000000U, 0x00000000U,
+    };
+    CHECK(ComputeUcodeHash(k_fable2_bink_ps, ShaderType::kPixel) == 0x26F193F1F6EBC226ULL);
+
+    const CompiledShader bink = CompileUcodeToMsl4(k_fable2_bink_ps, ShaderType::kPixel);
+    REQUIRE(bink.ok);
+    CHECK_FALSE(bink.ir_module.metadata.uses_kill);
+    CHECK(bink.ir_module.metadata.color_target_mask == 0x1U);
+    REQUIRE(bink.ir_module.metadata.texture_bindings.size() == 3U);
+    CHECK(bink.ir_module.metadata.texture_bindings[0].fetch_slot == 0U);
+    CHECK(bink.ir_module.metadata.texture_bindings[1].fetch_slot == 1U);
+    CHECK(bink.ir_module.metadata.texture_bindings[2].fetch_slot == 2U);
+    CHECK(bink.msl_source.find("tex_0 [[texture(0)]]") != std::string::npos);
+    CHECK(bink.msl_source.find("tex_1 [[texture(1)]]") != std::string::npos);
+    CHECK(bink.msl_source.find("tex_2 [[texture(2)]]") != std::string::npos);
+    CHECK(bink.msl_source.find("float_consts[253]") != std::string::npos);
+    CHECK(bink.msl_source.find("float_consts[254]") != std::string::npos);
+    CHECK(bink.msl_source.find("float_consts[255]") != std::string::npos);
+    CHECK(bink.msl_source.find("float_consts[31]") != std::string::npos);
+    CHECK(bink.msl_source.find("tex_0.sample(") != std::string::npos);
+    CHECK(bink.msl_source.find("tex_1.sample(") != std::string::npos);
+    CHECK(bink.msl_source.find("tex_2.sample(") != std::string::npos);
+  }
+}
+
 }  // namespace xello::gpu::ucode

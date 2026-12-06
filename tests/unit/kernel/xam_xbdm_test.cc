@@ -4633,7 +4633,7 @@ TEST_CASE(
   REQUIRE(cm.SetContentRoot(content_root_dir.path()));
   const std::optional<UserProfile> user0 = GetXamState(h.ks).profile_manager().GetProfile(0U);
   REQUIRE(user0.has_value());
-  const std::uint64_t user0_xuid = user0->xuid;
+  const std::uint64_t user0_xuid = user0.value_or(UserProfile{}).xuid;
 
   // Build synthetic disc 1 with a 42-char Marketplace DLC (00000002) containing a PNG thumbnail,
   // plus a separate 000D0000 XBLA container under \Content\0000000000000000\<TITLE_ID>\.
@@ -5190,14 +5190,15 @@ TEST_CASE(
   {
     const auto prof0 = GetXamState(h.ks).profile_manager().GetProfile(0U);
     REQUIRE(prof0.has_value());
+    const std::uint64_t prof0_xuid = prof0.value_or(UserProfile{}).xuid;
 
     auto ctx = h.MakeContext();
-    ctx.r[3] = prof0->xuid;
+    ctx.r[3] = prof0_xuid;
     CHECK(h.CallByOrdinal("xam.xex", 0x0218U, ctx) == default_country_us);
 
     GetXamState(h.ks).set_locale(39U);
     ctx = h.MakeContext();
-    ctx.r[3] = prof0->xuid;
+    ctx.r[3] = prof0_xuid;
     CHECK(h.CallByOrdinal("xam.xex", 0x0218U, ctx) == 39U);
     GetXamState(h.ks).set_locale(default_country_us);
 
@@ -5241,7 +5242,7 @@ TEST_CASE(
     ctx.r[6] = 0xFFFE07DFU;
     ctx.r[7] = handle_va;
     CHECK(h.CallByOrdinal("xam.xex", 0x0279U, ctx) == x_error_success);
-    const std::uint32_t empty_h = h.memory.Read<std::uint32_t>(handle_va);
+    const auto empty_h = h.memory.Read<std::uint32_t>(handle_va);
     REQUIRE(empty_h != 0U);
 
     ctx = h.MakeContext();
@@ -5285,13 +5286,13 @@ TEST_CASE(
     REQUIRE(prof0.has_value());
     h.memory.Write<std::uint32_t>(handle_va, 0U);
     ctx = h.MakeContext();
-    ctx.r[3] = prof0->xuid;
+    ctx.r[3] = prof0.value_or(UserProfile{}).xuid;
     ctx.r[4] = storage_device_id_hdd;
     ctx.r[5] = content_type_saved_game;
     ctx.r[6] = 0x4D53085FU;
     ctx.r[7] = handle_va;
     CHECK(h.CallByOrdinal("xam.xex", 0x0279U, ctx) == x_error_success);
-    const std::uint32_t agg_h = h.memory.Read<std::uint32_t>(handle_va);
+    const auto agg_h = h.memory.Read<std::uint32_t>(handle_va);
     REQUIRE(agg_h != 0U);
 
     h.memory.ZeroGuest(enum_buf_va, 0x200U);
@@ -5344,7 +5345,7 @@ TEST_CASE(
     ctx.r[6] = 0x4D53085FU;
     ctx.r[7] = handle_va;
     REQUIRE(h.CallByOrdinal("xam.xex", 0x0279U, ctx) == x_error_success);
-    const std::uint32_t msg_h = h.memory.Read<std::uint32_t>(handle_va);
+    const auto msg_h = h.memory.Read<std::uint32_t>(handle_va);
     REQUIRE(msg_h != 0U);
 
     const std::uint32_t priv_out_va = h.scratch_base + 0x580U;
@@ -5355,7 +5356,7 @@ TEST_CASE(
     ctx.r[3] = msg_h;
     ctx.r[4] = priv_out_va;
     REQUIRE(h.CallByOrdinal("xam.xex", 0x024FU, ctx) == x_error_success);
-    const std::uint32_t priv_va = h.memory.Read<std::uint32_t>(priv_out_va);
+    const auto priv_va = h.memory.Read<std::uint32_t>(priv_out_va);
     REQUIRE(priv_va != 0U);
     CHECK(h.memory.Read<std::uint32_t>(priv_va + 0x00U) == 0x000000FEU);
     CHECK(h.memory.Read<std::uint32_t>(priv_va + 0x04U) == 0x0002000EU);
@@ -5398,6 +5399,445 @@ TEST_CASE(
     priv_obj.Reset();
     REQUIRE(h.ks.object_table().RemoveHandle(msg_h) == x_status_success);
     CHECK_FALSE(h.ks.object_table().LookupByGuestPtr(priv_va));
+  }
+
+  CHECK(h.ks.hle_dispatcher().UniqueUnimplementedCount() == 0U);
+  CHECK(h.ks.object_table().ActiveHandleCount() == 0U);
+}
+
+TEST_CASE("Sprint 10: XNA / .NET CF Xbox LIVE Party & Community UI Exports",
+          "[kernel][xam][sprint10]") {
+  TempDirGuard tmp("xello_s10_party_xam");
+  XamConfig xam_cfg{};
+  xam_cfg.profile_root = tmp.path() / "profiles";
+  xam_cfg.content_root = tmp.path() / "content";
+
+  XamTestHarness h;
+  h.Init(xam_cfg);
+  xello::kernel::xboxkrnl::RegisterXboxkrnlExports(h.ks);
+
+  // 1. Dynamic resolution via XexGetModuleHandle("xam.xex") + XexGetProcedureAddress must succeed
+  //    for every Xbox LIVE Party & Community UI ordinal that XNA RuntimeHost.xex resolves into its
+  //    all-or-nothing import table.
+  const std::uint32_t mod_name_va = h.scratch_base + 0x000U;
+  const std::uint32_t mod_handle_va = h.scratch_base + 0x040U;
+  const std::uint32_t proc_out_va = h.scratch_base + 0x044U;
+  (void)WriteGuestString(h.memory, mod_name_va, "xam.xex", 32U);
+  {
+    auto ctx = h.MakeContext();
+    ctx.r[3] = mod_name_va;
+    ctx.r[4] = mod_handle_va;
+    REQUIRE(h.CallByName("xboxkrnl.exe", "XexGetModuleHandle", ctx) == x_status_success);
+  }
+  const auto xam_handle = h.memory.Read<std::uint32_t>(mod_handle_va);
+  REQUIRE(xam_handle != 0U);
+
+  constexpr std::array<std::uint32_t, 6> k_party_ordinals = {0x0AFFU, 0x0B00U, 0x0B0BU,
+                                                             0x0B10U, 0x0305U, 0x030BU};
+  for (const std::uint32_t ord : k_party_ordinals) {
+    h.memory.Write<std::uint32_t>(proc_out_va, 0U);
+    auto ctx = h.MakeContext();
+    ctx.r[3] = xam_handle;
+    ctx.r[4] = ord;
+    ctx.r[5] = proc_out_va;
+    REQUIRE(h.CallByName("xboxkrnl.exe", "XexGetProcedureAddress", ctx) == x_status_success);
+    const auto resolved = h.memory.Read<std::uint32_t>(proc_out_va);
+    CHECK(resolved != 0U);
+    CHECK(resolved == h.ks.hle_dispatcher().FindThunkAddress("xam.xex", ord));
+  }
+
+  constexpr std::uint32_t k_xparty_e_not_in_party = 0x807D0003U;
+  constexpr std::uint32_t k_e_invalidarg = 0x80070057U;
+
+  const std::uint32_t ro_va =
+      h.memory.AllocateVirtual(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+  REQUIRE(ro_va != 0U);
+  h.memory.FillGuest(ro_va, 0xAAU, 0x1000U);
+  REQUIRE(h.memory.Protect(ro_va, 0x1000U, xello::memory::PageAccess::kReadOnly));
+
+  // 2. XamPartyGetUserList (0x0AFF): validates output pointer, zeroes dwUserCount, returns
+  //    XPARTY_E_NOT_IN_PARTY (which XNA GamerServices treats as an empty party without throwing).
+  {
+    auto ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = 0U;
+    CHECK(static_cast<std::uint32_t>(h.CallByOrdinal("xam.xex", 0x0AFFU, ctx)) == k_e_invalidarg);
+
+    ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = ro_va;
+    CHECK(static_cast<std::uint32_t>(h.CallByOrdinal("xam.xex", 0x0AFFU, ctx)) == k_e_invalidarg);
+
+    const std::uint32_t list_va = h.scratch_base + 0x100U;
+    h.memory.Write<std::uint32_t>(list_va, 0xDEADBEEFU);
+    ctx = h.MakeContext();
+    ctx.r[3] = 1U;
+    ctx.r[4] = list_va;
+    CHECK(static_cast<std::uint32_t>(h.CallByOrdinal("xam.xex", 0x0AFFU, ctx)) ==
+          k_xparty_e_not_in_party);
+    CHECK(h.memory.Read<std::uint32_t>(list_va) == 0U);
+  }
+
+  // 3. XamPartySendGameInvites (0x0B00): sync, async overlapped, and read-only overlapped guard.
+  {
+    auto ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = 0U;
+    ctx.r[5] = 0U;
+    ctx.r[6] = 0U;
+    CHECK(static_cast<std::uint32_t>(h.CallByOrdinal("xam.xex", 0x0B00U, ctx)) ==
+          k_xparty_e_not_in_party);
+
+    ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = 0U;
+    ctx.r[5] = 0U;
+    ctx.r[6] = ro_va;
+    CHECK(h.CallByOrdinal("xam.xex", 0x0B00U, ctx) == x_error_invalid_parameter);
+
+    const std::uint32_t ov_va = h.scratch_base + 0x140U;
+    h.memory.ZeroGuest(ov_va, sizeof(GuestXamOverlapped));
+    ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = 0U;
+    ctx.r[5] = 0U;
+    ctx.r[6] = ov_va;
+    CHECK(h.CallByOrdinal("xam.xex", 0x0B00U, ctx) == x_error_io_pending);
+
+    auto ext_ctx = h.MakeContext();
+    ext_ctx.r[3] = ov_va;
+    CHECK(static_cast<std::uint32_t>(h.CallByName("xam.xex", "XGetOverlappedExtendedError",
+                                                  ext_ctx)) == k_xparty_e_not_in_party);
+  }
+
+  // 4. XamPartySetCustomData (0x0B0B) and XamPartyGetBandwidth (0x0B10).
+  {
+    auto ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = 0U;
+    ctx.r[5] = 0U;
+    CHECK(static_cast<std::uint32_t>(h.CallByOrdinal("xam.xex", 0x0B0BU, ctx)) ==
+          k_xparty_e_not_in_party);
+
+    const std::uint32_t bw_va = h.scratch_base + 0x180U;
+    h.memory.Write<std::uint32_t>(bw_va, 0x12345678U);
+    ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = bw_va;
+    CHECK(static_cast<std::uint32_t>(h.CallByOrdinal("xam.xex", 0x0B10U, ctx)) ==
+          k_xparty_e_not_in_party);
+    CHECK(h.memory.Read<std::uint32_t>(bw_va) == 0U);
+
+    ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = 0U;
+    CHECK(static_cast<std::uint32_t>(h.CallByOrdinal("xam.xex", 0x0B10U, ctx)) ==
+          k_xparty_e_not_in_party);
+  }
+
+  // 5. XamShowPartyUI (0x0305) & XamShowCommunitySessionsUI (0x030B) dispatch cleanly through
+  //    the system UI dialog pipeline without crashing or leaking handles.
+  {
+    int ui_calls = 0;
+    GetXamState(h.ks).SetUiCallback([&ui_calls](const UiDialogRequest& req) {
+      ++ui_calls;
+      CHECK(req.kind == UiDialogKind::kGamerCard);
+      UiDialogResponse resp{};
+      resp.result_code = x_error_success;
+      return resp;
+    });
+
+    auto ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x0305U, ctx) == x_error_success);
+
+    ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = 0U;
+    CHECK(h.CallByOrdinal("xam.xex", 0x030BU, ctx) == x_error_success);
+    CHECK(ui_calls == 2);
+    GetXamState(h.ks).SetUiCallback({});
+  }
+
+  CHECK(h.ks.hle_dispatcher().UniqueUnimplementedCount() == 0U);
+  CHECK(h.ks.object_table().ActiveHandleCount() == 0U);
+}
+
+TEST_CASE(
+    "Sprint 10: Generic Disc-Embedded STFS Auto-Mount Across @0x0257 PIRS Relaunch, TU Overlay, "
+    "XContentQueryVolumeDeviceType & Overlapped HRESULT",
+    "[kernel][xam][sprint10]") {
+  TempDirGuard tmp("xello_s10_disc_stfs");
+  TempDirGuard disc_dir("xello_s10_comp_disc");
+  TempDirGuard host_dlc_dir("xello_s10_host_dlc");
+
+  XamConfig xam_cfg{};
+  xam_cfg.profile_root = tmp.path() / "profiles";
+  xam_cfg.content_root = tmp.path() / "content";
+
+  constexpr std::uint32_t k_title_id = 0x5841144CU;
+  XamTestHarness h;
+  h.Init(xam_cfg, k_title_id);
+  ContentManager& cm = GetXamState(h.ks).content_manager();
+
+  // Build a generic compilation-disc layout containing 00000002/ DLCs, 000B0000/ TU, 00000000/
+  // common pack, 00007000/ GOD pack, and an embedded 000D0000/ XBLA PIRS container.
+  const std::string dlc_ep1_file = "111111111111111111111111111111111111111111";
+  const std::string dlc_ep2_file = "222222222222222222222222222222222222222222";
+  const std::string host_ep3_file = "333333333333333333333333333333333333333333";
+  const std::string tu_file = "TU_00000001_00000000";
+  const std::string common_file = "444444444444444444444444444444444444444444";
+  const std::string god_file = "666666666666666666666666666666666666666666";
+  const std::string main_pirs_file = "555555555555555555555555555555555555555555";
+
+  const std::filesystem::path content_base =
+      disc_dir.path() / "Content" / "0000000000000000" / "5841144C";
+  WriteMinimalSyntheticStfs(content_base / "00000002" / dlc_ep1_file, xello::vfs::StfsMagic::kPirs,
+                            k_title_id, content_type_marketplace_content, "Episode One Pack",
+                            "ep1_stage.bin", "DISC_EPISODE_1_PAYLOAD");
+  WriteMinimalSyntheticStfs(content_base / "00000002" / dlc_ep2_file, xello::vfs::StfsMagic::kPirs,
+                            k_title_id, content_type_marketplace_content, "Episode Two Pack",
+                            "ep2_stage.bin", "DISC_EPISODE_2_PAYLOAD");
+  WriteMinimalSyntheticStfs(content_base / "000B0000" / tu_file, xello::vfs::StfsMagic::kPirs,
+                            k_title_id, content_type_installer, "Disc Title Update 1", "patch.bin",
+                            "DISC_TU_PATCH_BYTES");
+  WriteMinimalSyntheticStfs(content_base / "00000000" / common_file, xello::vfs::StfsMagic::kPirs,
+                            k_title_id, 0x00000000U, "Common Pack", "common.bin",
+                            "DISC_COMMON_BYTES");
+  WriteMinimalSyntheticStfs(content_base / "00007000" / god_file, xello::vfs::StfsMagic::kPirs,
+                            k_title_id, 0x00007000U, "GOD Pack", "god.bin", "DISC_GOD_BYTES");
+  WriteMinimalSyntheticStfs(content_base / "000D0000" / main_pirs_file,
+                            xello::vfs::StfsMagic::kPirs, k_title_id, 0x000D0000U, "Main XBLA App",
+                            "default.xex", "INNER_PIRS_XEX_PAYLOAD");
+
+  // Host DLC directory contains one duplicate (dlc_ep1_file) + one distinct pack (host_ep3_file).
+  WriteMinimalSyntheticStfs(host_dlc_dir.path() / "5841144C" / "00000002" / dlc_ep1_file,
+                            xello::vfs::StfsMagic::kPirs, k_title_id,
+                            content_type_marketplace_content, "Episode One Pack", "ep1_stage.bin",
+                            "HOST_EPISODE_1_PAYLOAD");
+  WriteMinimalSyntheticStfs(host_dlc_dir.path() / "5841144C" / "00000002" / host_ep3_file,
+                            xello::vfs::StfsMagic::kPirs, k_title_id,
+                            content_type_marketplace_content, "Episode Three Host", "ep3_stage.bin",
+                            "HOST_EPISODE_3_PAYLOAD");
+  REQUIRE(cm.RegisterDlcSearchDirectory(host_dlc_dir.path()) == 2U);
+
+  // Mount compilation disc at \Device\Cdrom0 with persistent `disc:` symlink.
+  REQUIRE(h.vfs.MountDevice(std::make_unique<xello::vfs::HostPathDevice>(
+              xello::vfs::kCdromDevicePath, disc_dir.path(), /*read_only=*/true)) ==
+          xello::vfs::VfsStatus::kSuccess);
+  REQUIRE(h.vfs.RegisterSymbolicLink("disc:", xello::vfs::kCdromDevicePath));
+
+  // Simulate @0x0257 PIRS relaunch: mount inner 000D0000 PIRS zero-copy at \Device\ContentLaunch1
+  // and rebind `game:` / `d:` to the inner PIRS while \Device\Cdrom0 + `disc:` remain mounted.
+  std::shared_ptr<xello::vfs::VfsEntry> inner_pirs_entry = h.vfs.ResolvePathShared(
+      R"(disc:\Content\0000000000000000\5841144C\000D0000\)" + main_pirs_file);
+  REQUIRE(inner_pirs_entry != nullptr);
+  auto inner_pirs_dev = std::make_unique<xello::vfs::StfsContainerDevice>(
+      R"(\Device\ContentLaunch1)", xello::vfs::MakeVfsEntryStfsBackingReader(inner_pirs_entry));
+  REQUIRE(h.vfs.MountDevice(R"(\Device\ContentLaunch1)", std::move(inner_pirs_dev)) ==
+          xello::vfs::VfsStatus::kSuccess);
+  REQUIRE(h.vfs.RegisterSymbolicLink("game:", R"(\Device\ContentLaunch1)"));
+  REQUIRE(h.vfs.RegisterSymbolicLink("d:", R"(\Device\ContentLaunch1)"));
+
+  // 1. ScanDiscEmbeddedContent / DiscoveredDlcCount / GetDiscoveredDlcPackages discover & dedup.
+  CHECK(cm.ScanDiscEmbeddedContent() == 6U);
+  CHECK(cm.DiscoveredDlcCount() == 7U);  // 6 disc + 1 unique host (ep1 deduplicated)
+  const std::vector<ContentPackageInfo> discovered = cm.GetDiscoveredDlcPackages(k_title_id);
+  CHECK(discovered.size() == 7U);
+
+  // 2. XamContentCreateEnumerator + async overlapped XamEnumerate enumerates all 4 marketplace
+  //    packs (ep1 deduped + ep2 + host ep3 + 00000000 fallback, excluding
+  //    00007000/000B0000/000D0000) and reports HRESULT_FROM_WIN32(ERROR_NO_MORE_FILES) (0x80070012)
+  //    on exhaustion.
+  const std::uint32_t buf_sz_va = h.scratch_base + 0x000U;
+  const std::uint32_t handle_va = h.scratch_base + 0x004U;
+  const std::uint32_t items_va = h.scratch_base + 0x008U;
+  const std::uint32_t ov_va = h.scratch_base + 0x020U;
+  const std::uint32_t enum_buf_va = h.scratch_base + 0x100U;
+  {
+    auto ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = storage_device_id_any;
+    ctx.r[5] = content_type_marketplace_content;
+    ctx.r[6] = 0U;
+    ctx.r[7] = 8U;
+    ctx.r[8] = buf_sz_va;
+    ctx.r[9] = handle_va;
+    REQUIRE(h.CallByName("xam.xex", "XamContentCreateEnumerator", ctx) == x_error_success);
+    const auto enum_h = h.memory.Read<std::uint32_t>(handle_va);
+    const auto buf_sz = h.memory.Read<std::uint32_t>(buf_sz_va);
+    REQUIRE(enum_h != 0U);
+    CHECK(buf_sz == 8U * static_cast<std::uint32_t>(sizeof(GuestXContentData)));
+
+    // First overlapped batch returns all 3 DLC packs with extended error == 0.
+    h.memory.ZeroGuest(ov_va, sizeof(GuestXamOverlapped));
+    h.memory.ZeroGuest(enum_buf_va, buf_sz);
+    ctx = h.MakeContext();
+    ctx.r[3] = enum_h;
+    ctx.r[4] = 0U;
+    ctx.r[5] = enum_buf_va;
+    ctx.r[6] = buf_sz;
+    ctx.r[7] = 0U;
+    ctx.r[8] = ov_va;
+    CHECK(h.CallByName("xam.xex", "XamEnumerate", ctx) == x_error_io_pending);
+    auto ext_ctx = h.MakeContext();
+    ext_ctx.r[3] = ov_va;
+    CHECK(h.CallByName("xam.xex", "XGetOverlappedExtendedError", ext_ctx) == x_error_success);
+    const std::uint32_t ov_res_va = h.scratch_base + 0x060U;
+    auto res_ctx = h.MakeContext();
+    res_ctx.r[3] = ov_va;
+    res_ctx.r[4] = ov_res_va;
+    res_ctx.r[5] = 0U;
+    CHECK(h.CallByName("xam.xex", "XamGetOverlappedResult", res_ctx) == x_error_success);
+    CHECK(h.memory.Read<std::uint32_t>(ov_res_va) == 4U);
+
+    // Second overlapped batch reaches exhaustion -> extended error MUST be 0x80070012.
+    h.memory.ZeroGuest(ov_va, sizeof(GuestXamOverlapped));
+    ctx = h.MakeContext();
+    ctx.r[3] = enum_h;
+    ctx.r[4] = 0U;
+    ctx.r[5] = enum_buf_va;
+    ctx.r[6] = buf_sz;
+    ctx.r[7] = 0U;
+    ctx.r[8] = ov_va;
+    CHECK(h.CallByName("xam.xex", "XamEnumerate", ctx) == x_error_io_pending);
+    ext_ctx = h.MakeContext();
+    ext_ctx.r[3] = ov_va;
+    CHECK(static_cast<std::uint32_t>(
+              h.CallByName("xam.xex", "XGetOverlappedExtendedError", ext_ctx)) == 0x80070012U);
+    REQUIRE(h.ks.object_table().RemoveHandle(enum_h) == x_status_success);
+  }
+
+  // 3. XamContentAggregateCreateEnumerator + XamContentCreateInternal mounts disc-only Episode 2
+  //    zero-copy while `game:\default.xex` simultaneously reads from the inner PIRS!
+  {
+    const std::uint32_t agg_h_va = h.scratch_base + 0x070U;
+    const std::uint32_t agg_buf_va = h.scratch_base + 0xB00U;
+    const std::uint32_t root_va = h.scratch_base + 0xD80U;
+    const std::uint32_t disp_va = h.scratch_base + 0xDC0U;
+    h.memory.Write<std::uint32_t>(agg_h_va, 0U);
+    auto ctx = h.MakeContext();
+    ctx.r[3] = 0xFFFFFFFFFFFFFFFFULL;
+    ctx.r[4] = storage_device_id_hdd;
+    ctx.r[5] = content_type_marketplace_content;
+    ctx.r[6] = k_title_id;
+    ctx.r[7] = agg_h_va;
+    REQUIRE(h.CallByOrdinal("xam.xex", 0x0279U, ctx) == x_error_success);
+    const auto agg_h = h.memory.Read<std::uint32_t>(agg_h_va);
+    REQUIRE(agg_h != 0U);
+
+    bool found_ep2 = false;
+    for (int i = 0; i < 6; ++i) {
+      h.memory.ZeroGuest(agg_buf_va, sizeof(GuestXContentAggregateData));
+      h.memory.Write<std::uint32_t>(items_va, 0U);
+      ctx = h.MakeContext();
+      ctx.r[3] = agg_h;
+      ctx.r[4] = 0U;
+      ctx.r[5] = agg_buf_va;
+      ctx.r[6] = static_cast<std::uint32_t>(sizeof(GuestXContentAggregateData));
+      ctx.r[7] = items_va;
+      ctx.r[8] = 0U;
+      const std::uint64_t rc = h.CallByOrdinal("xam.xex", 0x0250U, ctx);
+      if (rc == x_error_no_more_files) {
+        break;
+      }
+      REQUIRE(rc == x_error_success);
+      GuestXContentAggregateData agg{};
+      h.memory.CopyFromGuest(&agg, agg_buf_va, sizeof(agg));
+      if (std::string_view(agg.content_data.file_name, content_max_file_name_chars) ==
+          dlc_ep2_file) {
+        found_ep2 = true;
+        (void)WriteGuestString(h.memory, root_va, "ep2_disc", 32U);
+        h.memory.Write<std::uint32_t>(disp_va, 0U);
+        auto mctx = h.MakeContext();
+        mctx.r[3] = root_va;
+        mctx.r[4] = agg_buf_va;
+        mctx.r[5] = content_flag_open_existing;
+        mctx.r[6] = disp_va;
+        mctx.r[7] = 0U;
+        mctx.r[8] = 0U;
+        mctx.r[9] = 0ULL;
+        mctx.r[10] = 0U;
+        REQUIRE(h.CallByOrdinal("xam.xex", 0x0271U, mctx) == x_error_success);
+        CHECK(h.memory.Read<std::uint32_t>(disp_va) == content_disposition_existing);
+      }
+    }
+    REQUIRE(found_ep2);
+    REQUIRE(h.ks.object_table().RemoveHandle(agg_h) == x_status_success);
+
+    std::vector<std::byte> ep2_bytes;
+    REQUIRE(h.vfs.ReadFileAll(R"(ep2_disc:\ep2_stage.bin)", &ep2_bytes) ==
+            xello::vfs::VfsStatus::kSuccess);
+    CHECK(std::string(reinterpret_cast<const char*>(ep2_bytes.data()), ep2_bytes.size()) ==
+          "DISC_EPISODE_2_PAYLOAD");
+    std::vector<std::byte> game_bytes;
+    REQUIRE(h.vfs.ReadFileAll(R"(game:\default.xex)", &game_bytes) ==
+            xello::vfs::VfsStatus::kSuccess);
+    CHECK(std::string(reinterpret_cast<const char*>(game_bytes.data()), game_bytes.size()) ==
+          "INNER_PIRS_XEX_PAYLOAD");
+    REQUIRE(cm.CloseContent("ep2_disc") == x_error_success);
+  }
+
+  // 4. MountInstalledTitleUpdates discovers & mounts disc-embedded 000B0000 STFS TU zero-copy.
+  {
+    CHECK(cm.MountInstalledTitleUpdates(k_title_id) == 1U);
+    std::vector<std::byte> tu_bytes;
+    REQUIRE(h.vfs.ReadFileAll(R"(update:\patch.bin)", &tu_bytes) ==
+            xello::vfs::VfsStatus::kSuccess);
+    CHECK(std::string(reinterpret_cast<const char*>(tu_bytes.data()), tu_bytes.size()) ==
+          "DISC_TU_PATCH_BYTES");
+  }
+
+  // 5. XContentQueryVolumeDeviceType (XMsgStartIORequest app=0xFE, msg=0x00020021).
+  {
+    const std::uint32_t req_va = h.scratch_base + 0xE00U;
+    const std::uint32_t dev_type_va = h.scratch_base + 0xE80U;
+
+    // Sync query for "GAME" -> storage_device_type_hdd (1).
+    h.memory.ZeroGuest(req_va, 0x4CU);
+    (void)WriteGuestString(h.memory, req_va, "GAME", 64U);
+    h.memory.Write<std::uint32_t>(req_va + 0x44U, dev_type_va);
+    h.memory.Write<std::uint32_t>(dev_type_va, 0U);
+    auto ctx = h.MakeContext();
+    ctx.r[3] = 0x000000FEU;
+    ctx.r[4] = 0x00020021U;
+    ctx.r[5] = 0U;
+    ctx.r[6] = req_va;
+    ctx.r[7] = 0x4CU;
+    CHECK(h.CallByName("xam.xex", "XMsgStartIORequest", ctx) == x_error_success);
+    CHECK(h.memory.Read<std::uint32_t>(dev_type_va) == storage_device_type_hdd);
+
+    // Async overlapped query for "mu0" -> storage_device_type_mu (2).
+    h.memory.ZeroGuest(req_va, 0x4CU);
+    (void)WriteGuestString(h.memory, req_va, "mu0", 64U);
+    h.memory.Write<std::uint32_t>(req_va + 0x44U, dev_type_va);
+    h.memory.Write<std::uint32_t>(dev_type_va, 0U);
+    h.memory.ZeroGuest(ov_va, sizeof(GuestXamOverlapped));
+    ctx = h.MakeContext();
+    ctx.r[3] = 0x000000FEU;
+    ctx.r[4] = 0x00020021U;
+    ctx.r[5] = ov_va;
+    ctx.r[6] = req_va;
+    ctx.r[7] = 0x4CU;
+    CHECK(h.CallByName("xam.xex", "XMsgStartIORequest", ctx) == x_error_io_pending);
+    CHECK(h.memory.Read<std::uint32_t>(dev_type_va) == storage_device_type_mu);
+    auto ext_ctx = h.MakeContext();
+    ext_ctx.r[3] = ov_va;
+    CHECK(h.CallByName("xam.xex", "XGetOverlappedExtendedError", ext_ctx) == x_error_success);
+  }
+
+  // 6. `disc:` fallback resolves disc content even when mounted under an alternate device path.
+  {
+    REQUIRE(h.vfs.UnmountDevice(xello::vfs::kCdromDevicePath) == xello::vfs::VfsStatus::kSuccess);
+    REQUIRE(h.vfs.MountDevice(std::make_unique<xello::vfs::HostPathDevice>(
+                R"(\Device\DiscAlt0)", disc_dir.path(), /*read_only=*/true)) ==
+            xello::vfs::VfsStatus::kSuccess);
+    REQUIRE(h.vfs.RegisterSymbolicLink("disc:", R"(\Device\DiscAlt0)"));
+    CHECK(cm.ScanDiscEmbeddedContent() == 6U);
+    const std::vector<ContentPackageInfo> god_list =
+        cm.EnumerateContent(0ULL, k_title_id, 0x00007000U, storage_device_id_any, true);
+    REQUIRE(god_list.size() == 1U);
+    CHECK(god_list[0].file_name == god_file);
   }
 
   CHECK(h.ks.hle_dispatcher().UniqueUnimplementedCount() == 0U);

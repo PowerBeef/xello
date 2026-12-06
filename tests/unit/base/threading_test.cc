@@ -190,3 +190,48 @@ TEST_CASE("ThreadRole maps to Apple Silicon QoS classes and configures live thre
   CHECK(set_ok);
   CHECK(truncated_name.size() == 63U);
 }
+
+TEST_CASE("CoreTopology RecommendedGuestSpinBackoff adapts to M3/M4 4P vs M6 2S+4P+6E vs Max",
+          "[base][threading][sprint10]") {
+  using namespace xello::base;
+
+  // 2-tier 8-core M3/M4 (4P + 4E): tighter yield quanta & longer sleep backoff so spinning guest
+  // threads yield precious P-cores quickly to active rendering / VBlank / audio threads.
+  const CoreTopology m4_8core = BuildCoreTopologyFromLevels(
+      {
+          PerfLevelInfo{.level_index = 0U, .name = "Performance", .physical_cpu_count = 4U},
+          PerfLevelInfo{.level_index = 1U, .name = "Efficiency", .physical_cpu_count = 4U},
+      },
+      128U, 16384U);
+  const GuestSpinBackoffPolicy m4_policy = m4_8core.RecommendedGuestSpinBackoff();
+  CHECK(m4_policy.fast_yield_quanta == 4U);
+  CHECK(m4_policy.spinlock_pause_iters == 8U);
+  CHECK(m4_policy.tier1_sleep_us >= 50U);
+  CHECK(m4_policy.tier3_sleep_us >= m4_policy.tier2_sleep_us);
+
+  // 3-tier 12-core Apple M6 (2S + 4P + 6E): 6 HP cores match Xenon 1:1.
+  const CoreTopology m6_12core = BuildCoreTopologyFromLevels(
+      {
+          PerfLevelInfo{.level_index = 0U, .name = "Super", .physical_cpu_count = 2U},
+          PerfLevelInfo{.level_index = 1U, .name = "Performance", .physical_cpu_count = 4U},
+          PerfLevelInfo{.level_index = 2U, .name = "Efficiency", .physical_cpu_count = 6U},
+      },
+      128U, 16384U);
+  const GuestSpinBackoffPolicy m6_policy = m6_12core.RecommendedGuestSpinBackoff();
+  CHECK(m6_policy.fast_yield_quanta == 8U);
+  CHECK(m6_policy.spinlock_pause_iters == 16U);
+  CHECK(m6_policy.fast_yield_quanta > m4_policy.fast_yield_quanta);
+  CHECK(m6_policy.tier3_sleep_us < m4_policy.tier3_sleep_us);
+
+  // High HP-core Pro/Max/Ultra (12P + 4E): widest fast-yield quanta with bounded ceiling.
+  const CoreTopology max_16core = BuildCoreTopologyFromLevels(
+      {
+          PerfLevelInfo{.level_index = 0U, .name = "Performance", .physical_cpu_count = 12U},
+          PerfLevelInfo{.level_index = 1U, .name = "Efficiency", .physical_cpu_count = 4U},
+      },
+      128U, 16384U);
+  const GuestSpinBackoffPolicy max_policy = max_16core.RecommendedGuestSpinBackoff();
+  CHECK(max_policy.fast_yield_quanta == 12U);
+  CHECK(max_policy.spinlock_pause_iters == 32U);
+  CHECK(max_policy.tier1_sleep_us <= m6_policy.tier1_sleep_us);
+}

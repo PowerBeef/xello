@@ -2366,4 +2366,157 @@ TEST_CASE("Track 4 hardening: CRIT-04 view pool, CRIT-05 GPU-write CRC bypass, C
   gpu.Shutdown();
 }
 
+TEST_CASE("Sprint 10: Level-0 Packed Mip-Tail GPU Untile (16x16 & 128x8 DXT1, mip_address=0)",
+          "[gpu][metal4][sprint10][packed_mips]") {
+  if (!RequireLiveMetal4Device()) {
+    SKIP("Metal GPU device unavailable in sandboxed environment.");
+  }
+
+  xello::memory::Memory memory;
+  REQUIRE(memory.Initialize());
+
+  constexpr std::uint32_t k_w = 64U;
+  constexpr std::uint32_t k_h = 64U;
+
+  Metal4GraphicsConfig cfg{};
+  cfg.default_width = k_w;
+  cfg.default_height = k_h;
+  cfg.enable_vblank_thread = false;
+  cfg.start_command_processor_thread = false;
+  cfg.enable_mmio_hooks = false;
+  cfg.enable_readback_capture = true;
+
+  Metal4GraphicsSystem gpu(cfg);
+  REQUIRE(gpu.Initialize(&memory));
+
+  const auto vs_ucode = BuildPosAttr4VsUcode();
+  const auto ps_ucode = BuildTexturedPsUcode();
+  gpu.OnShaderLoad(ShaderType::kVertex, 0x0010A000U, vs_ucode);
+  gpu.OnShaderLoad(ShaderType::kPixel, 0x0010B000U, ps_ucode);
+
+  constexpr std::uint32_t k_vb_phys = 0x00200000U;
+  // Use U in [0, 0.25] so even a 128px-wide texture has dU/dx = 32/64 = 0.5 (LOD <= 0) on a 64px
+  // quad.
+  const std::array<VertexPosColor4, 6U> quad = {{
+      {-1.0F, -1.0F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+      {1.0F, -1.0F, 0.5F, 1.0F, 0.25F, 1.0F, 0.0F, 1.0F},
+      {1.0F, 1.0F, 0.5F, 1.0F, 0.25F, 0.0F, 0.0F, 1.0F},
+      {-1.0F, -1.0F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+      {1.0F, 1.0F, 0.5F, 1.0F, 0.25F, 0.0F, 0.0F, 1.0F},
+      {-1.0F, 1.0F, 0.5F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F},
+  }};
+  WriteBeVertices4(memory, k_vb_phys, quad);
+
+  // Build DXT1 solid-color 8-byte blocks (c0=c1=RGB565, index bits=0) in Endian::k8in16 guest
+  // order.
+  const auto make_dxt1_solid_8in16 =
+      [](std::uint16_t rgb565) noexcept -> std::array<std::uint8_t, 8U> {
+    const std::uint16_t swapped = static_cast<std::uint16_t>((rgb565 >> 8U) | (rgb565 << 8U));
+    std::array<std::uint8_t, 8U> blk{};
+    std::memcpy(blk.data() + 0U, &swapped, 2U);
+    std::memcpy(blk.data() + 2U, &swapped, 2U);
+    return blk;
+  };
+  const auto blk_white = make_dxt1_solid_8in16(0xFFFFU);
+  const auto blk_red = make_dxt1_solid_8in16(0xF800U);
+  const auto blk_green = make_dxt1_solid_8in16(0x07E0U);
+
+  auto write_tiled_dxt1_rect = [&](std::uint32_t base_phys, std::uint32_t ox, std::uint32_t oy,
+                                   std::uint32_t bw, std::uint32_t bh,
+                                   const std::array<std::uint8_t, 8U>& blk) {
+    auto* base = memory.TranslatePhysical(base_phys);
+    for (std::uint32_t by = 0U; by < bh; ++by) {
+      for (std::uint32_t bx = 0U; bx < bw; ++bx) {
+        const std::uint32_t off = TiledOffset2D(ox + bx, oy + by, 32U, 8U);
+        std::memcpy(base + off, blk.data(), 8U);
+      }
+    }
+  };
+
+  // 1) 16x16 DXT1 packed_mips=1 mip_max=2, mip_phys=0:
+  //    (0..3, 0..3) left ZERO (black!); Level 0 (4x4 blocks) at (4, 0) = WHITE;
+  //    Level 1 (2x2 blocks) at (2, 0) = RED.
+  constexpr std::uint32_t k_tex16_phys = 0x00300000U;
+  std::memset(memory.TranslatePhysical(k_tex16_phys), 0, 8192U);
+  write_tiled_dxt1_rect(k_tex16_phys, 4U, 0U, 4U, 4U, blk_white);
+  write_tiled_dxt1_rect(k_tex16_phys, 2U, 0U, 2U, 2U, blk_red);
+
+  // 2) 128x8 DXT1 packed_mips=1 mip_max=1, mip_phys=0:
+  //    (0..31, 0..1) left ZERO (black!); Level 0 (32x2 blocks) at (0, 4) = WHITE;
+  //    Level 1 (16x1 blocks) at (0, 2) = GREEN.
+  constexpr std::uint32_t k_tex128x8_phys = 0x00310000U;
+  std::memset(memory.TranslatePhysical(k_tex128x8_phys), 0, 8192U);
+  write_tiled_dxt1_rect(k_tex128x8_phys, 0U, 4U, 32U, 2U, blk_white);
+  write_tiled_dxt1_rect(k_tex128x8_phys, 0U, 2U, 16U, 1U, blk_green);
+
+  auto& regs = gpu.command_processor()->register_file();
+  RbModeControl mc{};
+  mc.set_edram_mode(EdramMode::kColorDepth);
+  regs.Write(Register::kRbModeControl, mc.raw);
+  RbSurfaceInfo si{};
+  si.set_surface_pitch(k_w);
+  si.set_msaa_samples(MsaaSamples::k1X);
+  regs.Write(Register::kRbSurfaceInfo, si.raw);
+  RbColorInfo ci{};
+  ci.set_color_format(ColorRenderTargetFormat::k_8_8_8_8);
+  regs.Write(Register::kRbColorInfo, ci.raw);
+  regs.Write(Register::kRbClearColor, 0xFF000000U);
+  regs.Write(Register::kRbColorMask, 0xFU);
+  ConfigureVfc(regs, 0U, k_vb_phys, static_cast<std::uint32_t>(quad.size() * 8U), Endian::k8in32);
+
+  DrawCallInfo draw{};
+  draw.primitive_type = PrimitiveType::kTriangleList;
+  draw.index_source = IndexSource::kAutoIndex;
+  draw.index_count = 6U;
+
+  const std::size_t mid = (32U * k_w + 32U) * 4U;
+
+  // Verify 16x16 Level 0 (minLOD=0) renders WHITE, not black!
+  regs.SetTextureFetchConstant(
+      1U, MakeTexFetchConst2D(k_tex16_phys, 16U, 16U, TextureFormat::k_DXT1, Endian::k8in16, true,
+                              0x688U, 0U, 2U, 0U, true, true));
+  gpu.OnDraw(draw);
+  (void)gpu.Swap(0U, k_w, k_h);
+  std::vector<std::uint8_t> rgba;
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+  CHECK(rgba[mid + 0U] >= 245U);
+  CHECK(rgba[mid + 1U] >= 245U);
+  CHECK(rgba[mid + 2U] >= 245U);
+
+  // Verify 16x16 Level 1 (minLOD=1) renders RED from base_address (NOT mip_base)!
+  regs.SetTextureFetchConstant(
+      1U, MakeTexFetchConst2D(k_tex16_phys, 16U, 16U, TextureFormat::k_DXT1, Endian::k8in16, true,
+                              0x688U, 1U, 2U, 0U, true, true));
+  gpu.OnDraw(draw);
+  (void)gpu.Swap(0U, k_w, k_h);
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+  CHECK(rgba[mid + 0U] >= 245U);
+  CHECK(rgba[mid + 1U] <= 10U);
+  CHECK(rgba[mid + 2U] <= 10U);
+
+  // Verify 128x8 Level 0 (minLOD=0) renders WHITE from (0, 4)!
+  regs.SetTextureFetchConstant(
+      1U, MakeTexFetchConst2D(k_tex128x8_phys, 128U, 8U, TextureFormat::k_DXT1, Endian::k8in16,
+                              true, 0x688U, 0U, 1U, 0U, true, true));
+  gpu.OnDraw(draw);
+  (void)gpu.Swap(0U, k_w, k_h);
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+  CHECK(rgba[mid + 0U] >= 245U);
+  CHECK(rgba[mid + 1U] >= 245U);
+  CHECK(rgba[mid + 2U] >= 245U);
+
+  // Verify 128x8 Level 1 (minLOD=1) renders GREEN from (0, 2) in base_address!
+  regs.SetTextureFetchConstant(
+      1U, MakeTexFetchConst2D(k_tex128x8_phys, 128U, 8U, TextureFormat::k_DXT1, Endian::k8in16,
+                              true, 0x688U, 1U, 1U, 0U, true, true));
+  gpu.OnDraw(draw);
+  (void)gpu.Swap(0U, k_w, k_h);
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+  CHECK(rgba[mid + 0U] <= 10U);
+  CHECK(rgba[mid + 1U] >= 245U);
+  CHECK(rgba[mid + 2U] <= 10U);
+
+  gpu.Shutdown();
+}
+
 }  // namespace xello::gpu::metal4

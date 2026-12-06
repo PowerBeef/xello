@@ -1,0 +1,131 @@
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+# Clean-room hardware-derived micro-test ROM & deterministic golden manifest.
+# Zero proprietary code, firmware, keys, or retail assets; zero GPL/libxenon code.
+
+suite_id = "hw_xenos_cube_array_resolve"
+subsystem = "gpu-common + gpu-metal4 (Cube/Arr/LOD)"
+description = "Xenos dynamic 6-face cubemap + 2D-array slice resolves (RB_COPY_DEST_BASE/copy_dest_array/copy_dest_slice), SQ_TEX_4 mip minLOD/lodMaxClamp & S5.5 lod_bias, and live Metal 4.1 PM4 cubemap/LOD sampling"
+output_word_count = 20
+expected_crc32 = "0x50EBA2D7"
+
+pm4_words = [
+  "0x00002208", "0x00000006",
+  "0x00032318", "0x00000000", "0x02000000", "0x00400040", "0x00000308", "0xC0003600", "0x00030088",
+  "0x00032318", "0x00000000", "0x02000000", "0x00400040", "0x00000318", "0xC0003600", "0x00030088",
+  "0x00032318", "0x00000000", "0x02000000", "0x00400040", "0x00000328", "0xC0003600", "0x00030088",
+  "0x00032318", "0x00000000", "0x02000000", "0x00400040", "0x00000338", "0xC0003600", "0x00030088",
+  "0x00032318", "0x00000000", "0x02000000", "0x00400040", "0x00000348", "0xC0003600", "0x00030088",
+  "0x00032318", "0x00000000", "0x02000000", "0x00400040", "0x00000358", "0xC0003600", "0x00030088",
+  "0x00032318", "0x00000000", "0x02100000", "0x00300030", "0x00000308", "0xC0003600", "0x00030088",
+  "0x00032318", "0x00000000", "0x02100000", "0x00300030", "0x00000318", "0xC0003600", "0x00030088",
+  "0x00032318", "0x00000000", "0x02100000", "0x00300030", "0x00000328", "0xC0003600", "0x00030088",
+  "0x00032318", "0x00000000", "0x02100000", "0x00300030", "0x00000338", "0xC0003600", "0x00030088",
+]
+
+ps_cube_lod_words = [
+  "0x00003002", "0x20051000", "0x10000005", "0x00000000", "0x1007C400", "0x20000000",
+  "0x000F0001", "0x00A6CD00", "0xF2000000", "0x4C100200", "0x000000C6", "0xE0000081",
+  "0x00030001", "0x00006C6C", "0xCB010200", "0xC4102021", "0x1F1FF688", "0x0000C040",
+  "0x90203001", "0x1F1FF688", "0x00004000", "0x000F8000", "0x00000000", "0xE0020300",
+]
+
+[[checks]]
+word_index = 0
+name = "cube_six_face_ids_and_exact_rt_mask"
+expected = "0x5432103F"
+
+[[checks]]
+word_index = 1
+name = "cube_six_offcenter_reconstructed_dirs_crc32"
+expected = "0xCB0988F6"
+
+[[checks]]
+word_index = 2
+name = "cube_sq_tex_dim_and_base_level_bytes"
+expected = "0x03018000"
+
+[[checks]]
+word_index = 3
+name = "cube_64x64_mip_count_packed_level_and_xoff"
+expected = "0x00070210"
+
+[[checks]]
+word_index = 4
+name = "cube_packed_mips_and_2d_tiling_bijection_crc32"
+expected = "0xA4052543"
+
+[[checks]]
+word_index = 5
+name = "pm4_cube_resolve_count_and_face_stride_bytes"
+expected = "0x06004000"
+
+[[checks]]
+word_index = 6
+name = "pm4_cube_resolve_face0_to_face5_delta_bytes"
+expected = "0x00014000"
+
+[[checks]]
+word_index = 7
+name = "pm4_cube_face3_depth_resolve_guest_base"
+expected = "0x0200C000"
+
+[[checks]]
+word_index = 8
+name = "pm4_non_array_slice_ignored_base_delta"
+expected = "0x00000000"
+
+[[checks]]
+word_index = 9
+name = "sq_tex_2d_array_stacked_depth4_64x64"
+expected = "0x10410040"
+
+[[checks]]
+word_index = 10
+name = "arr_64x64x4_total_and_slice_pitch_kib"
+expected = "0x00400010"
+
+[[checks]]
+word_index = 11
+name = "pm4_arr_48x48_32px_aligned_slice_stride"
+expected = "0x00004000"
+
+[[checks]]
+word_index = 12
+name = "pm4_arr_4_slice_resolve_bases_crc32"
+expected = "0xB5909F53"
+
+[[checks]]
+word_index = 13
+name = "sq_tex4_mip_min2_max5_packed"
+expected = "0x00020005"
+
+[[checks]]
+word_index = 14
+name = "sq_tex4_mip_inverted_min6_max2_clamped"
+expected = "0x00060006"
+
+[[checks]]
+word_index = 15
+name = "sq_tex4_s5_5_lod_bias_pos_1_5_f32"
+expected = "0x3FC00000"
+
+[[checks]]
+word_index = 16
+name = "sq_tex4_s5_5_lod_bias_neg_1_0_f32"
+expected = "0xBF800000"
+
+[[checks]]
+word_index = 17
+name = "sq_tex4_s5_5_lod_bias_extremes_crc32"
+expected = "0x1CBEFA4C"
+
+[[checks]]
+word_index = 18
+name = "ucode_pack_texture_fetch_meta_neg1_word"
+expected = "0x24BE0688"
+
+[[checks]]
+word_index = 19
+name = "msl4_cube_2d_lod_bias_emission_flags"
+expected = "0x0000000F"

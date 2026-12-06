@@ -150,6 +150,15 @@ class ContentManager {
   // packages (including nested <TitleID>/<ContentType>/<STFS> layouts) without modifying any files.
   // Returns the number of newly discovered STFS packages.
   std::size_t RegisterDlcSearchDirectory(const std::filesystem::path& search_dir);
+
+  // Scans the mounted read-only disc device (\Device\Cdrom0\Content\...) for embedded STFS
+  // packages (00000002/ DLC, 000B0000/ Title Updates, 00000000/, 00007000/, 000D0000/) zero-copy
+  // via VfsEntry without touching host disk. Preserves discovery across @0x0257 PIRS relaunches
+  // even when game:/d: are rebound to \Device\ContentLaunchN. Returns total disc STFS packs found.
+  std::size_t ScanDiscEmbeddedContent() const;
+
+  // Returns total deduplicated STFS DLC / TU / XBLA packages discovered across both registered
+  // host DLC directories and mounted VFS disc-embedded Content/ directories.
   [[nodiscard]] std::size_t DiscoveredDlcCount() const noexcept;
   [[nodiscard]] std::vector<ContentPackageInfo> GetDiscoveredDlcPackages(
       std::uint32_t title_id = 0U) const;

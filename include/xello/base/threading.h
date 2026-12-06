@@ -31,6 +31,22 @@ struct PerfLevelInfo {
   std::uint32_t l2_cache_bytes = 0;
 };
 
+// Adaptive guest spin-yield and spinlock backoff policy tuned to Apple Silicon core topology
+// (e.g., 4P M3/M4 Apple9 vs 2S+4P+6E M6 vs >=10P Pro/Max/Ultra) so tight guest spin loops never
+// starve active rendering, VBlank, or real-time audio threads.
+struct GuestSpinBackoffPolicy {
+  std::uint32_t spinlock_pause_iters = 16U;
+  std::uint32_t fast_yield_quanta = 8U;
+  std::uint32_t tier2_streak = 32U;
+  std::uint32_t tier3_streak = 128U;
+  std::uint32_t tier1_sleep_us = 50U;
+  std::uint32_t tier2_sleep_us = 125U;
+  std::uint32_t tier3_sleep_us = 250U;
+  std::uint64_t streak_window_ns = 500'000ULL;
+
+  [[nodiscard]] constexpr bool operator==(const GuestSpinBackoffPolicy&) const noexcept = default;
+};
+
 struct CoreTopology {
   std::uint32_t perf_level_count = 0;
   std::uint32_t total_physical_cpus = 0;
@@ -52,6 +68,7 @@ struct CoreTopology {
 
   [[nodiscard]] std::uint32_t RecommendedBackgroundCompilerThreads() const noexcept;
   [[nodiscard]] std::uint32_t RecommendedBackgroundIoThreads() const noexcept;
+  [[nodiscard]] GuestSpinBackoffPolicy RecommendedGuestSpinBackoff() const noexcept;
 };
 
 enum class ThreadRole : std::uint8_t {

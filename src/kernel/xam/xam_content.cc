@@ -22,6 +22,19 @@ namespace xello::kernel::xam {
 
 namespace {
 
+// Converts a Win32/Xbox X_ERROR_* code into the authentic Xbox 360 XOVERLAPPED::dwExtendedError
+// HRESULT (`S_OK` on success, `HRESULT_FROM_WIN32(err)` on Win32 errors such as
+// `ERROR_NO_MORE_FILES` -> `0x80070012`, preserving existing HRESULTs verbatim).
+[[nodiscard]] constexpr std::uint32_t ToOverlappedExtendedError(std::uint32_t err) noexcept {
+  if (err == x_error_success) {
+    return 0U;
+  }
+  if ((err & 0x80000000U) != 0U) {
+    return err;
+  }
+  return 0x80070000U | (err & 0xFFFFU);
+}
+
 [[nodiscard]] ContentPackageInfo ReadGuestContentData(const memory::Memory& memory,
                                                       std::uint32_t content_data_ptr) {
   GuestXContentData raw{};
@@ -273,8 +286,7 @@ void HandleContentCreateCommon(KernelState& ks, cpu::ppc::PPCContext& ctx, std::
 
   const auto finish = [&](std::uint32_t err, std::uint32_t disp_out) {
     if (overlapped_ptr != 0U) {
-      const std::uint32_t ext_err = (err == x_error_success) ? 0U : err;
-      CompleteOverlapped(ks, overlapped_ptr, err, ext_err,
+      CompleteOverlapped(ks, overlapped_ptr, err, ToOverlappedExtendedError(err),
                          (err == x_error_success) ? disp_out : 0U);
       ReturnU32(ctx, x_error_io_pending);
     } else {
@@ -412,8 +424,7 @@ void XamEnumerate_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
         ReturnU32(ctx, x_error_invalid_parameter);
         return;
       }
-      CompleteOverlapped(ks, overlapped_ptr, err, (err == x_error_success) ? 0U : err,
-                         items_written);
+      CompleteOverlapped(ks, overlapped_ptr, err, ToOverlappedExtendedError(err), items_written);
       ReturnU32(ctx, x_error_io_pending);
     } else {
       ReturnU32(ctx, err);
@@ -495,7 +506,7 @@ void XamContentClose_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   XELLO_LOG_DEBUG(base::LogCategory::kKernel, "XamContentClose(root='{}', ov=0x{:08X}) -> 0x{:X}",
                   root_name, overlapped_ptr, err);
   if (overlapped_ptr != 0U) {
-    CompleteOverlapped(ks, overlapped_ptr, err, (err == x_error_success) ? 0U : err, 0U);
+    CompleteOverlapped(ks, overlapped_ptr, err, ToOverlappedExtendedError(err), 0U);
     ReturnU32(ctx, x_error_io_pending);
     return;
   }
@@ -525,7 +536,7 @@ void XamContentDelete_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     err = GetXamState(ks).content_manager().DeleteContent(xuid, ks.title_id(), info);
   }
   if (overlapped_ptr != 0U) {
-    CompleteOverlapped(ks, overlapped_ptr, err, (err == x_error_success) ? 0U : err, 0U);
+    CompleteOverlapped(ks, overlapped_ptr, err, ToOverlappedExtendedError(err), 0U);
     ReturnU32(ctx, x_error_io_pending);
     return;
   }
@@ -691,7 +702,7 @@ void XamContentSetThumbnail_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     err = GetXamState(ks).content_manager().SetThumbnail(xuid, ks.title_id(), info, bytes);
   }
   if (overlapped_ptr != 0U) {
-    CompleteOverlapped(ks, overlapped_ptr, err, (err == x_error_success) ? 0U : err,
+    CompleteOverlapped(ks, overlapped_ptr, err, ToOverlappedExtendedError(err),
                        (err == x_error_success) ? thumb_bytes : 0U);
     ReturnU32(ctx, x_error_io_pending);
     return;
@@ -750,7 +761,7 @@ void XamContentGetThumbnail_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     }
   }
   if (overlapped_ptr != 0U) {
-    CompleteOverlapped(ks, overlapped_ptr, err, (err == x_error_success) ? 0U : err, transferred);
+    CompleteOverlapped(ks, overlapped_ptr, err, ToOverlappedExtendedError(err), transferred);
     ReturnU32(ctx, x_error_io_pending);
     return;
   }
@@ -804,7 +815,7 @@ void XamContentGetCreator_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     }
   }
   if (overlapped_ptr != 0U) {
-    CompleteOverlapped(ks, overlapped_ptr, err, (err == x_error_success) ? 0U : err, 0U);
+    CompleteOverlapped(ks, overlapped_ptr, err, ToOverlappedExtendedError(err), 0U);
     ReturnU32(ctx, x_error_io_pending);
     return;
   }
@@ -828,7 +839,7 @@ void XamContentGetDeviceState_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       ReturnU32(ctx, x_error_invalid_parameter);
       return;
     }
-    CompleteOverlapped(ks, overlapped_ptr, err, (err == x_error_success) ? 0U : err, 0U);
+    CompleteOverlapped(ks, overlapped_ptr, err, ToOverlappedExtendedError(err), 0U);
     ReturnU32(ctx, x_error_io_pending);
     return;
   }
@@ -846,7 +857,8 @@ void XamContentGetLicenseMask_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     if (overlapped_ptr != 0U && ks.memory() != nullptr &&
         detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
                                        /*require_write=*/true)) {
-      CompleteOverlapped(ks, overlapped_ptr, x_error_invalid_parameter, x_error_invalid_parameter);
+      CompleteOverlapped(ks, overlapped_ptr, x_error_invalid_parameter,
+                         ToOverlappedExtendedError(x_error_invalid_parameter));
       ReturnU32(ctx, x_error_io_pending);
     } else {
       ReturnU32(ctx, x_error_invalid_parameter);
@@ -890,7 +902,7 @@ void XamContentFlush_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   XELLO_LOG_DEBUG(base::LogCategory::kKernel, "XamContentFlush(root='{}', ov=0x{:08X}) -> 0x{:X}",
                   root_name, overlapped_ptr, err);
   if (overlapped_ptr != 0U) {
-    CompleteOverlapped(ks, overlapped_ptr, err, (err == x_error_success) ? 0U : err, 0U);
+    CompleteOverlapped(ks, overlapped_ptr, err, ToOverlappedExtendedError(err), 0U);
     ReturnU32(ctx, x_error_io_pending);
     return;
   }
@@ -969,8 +981,7 @@ void XamContentCreateInternal_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
   const auto finish = [&](std::uint32_t err, std::uint32_t disp_out) {
     if (overlapped_ptr != 0U) {
-      const std::uint32_t ext_err = (err == x_error_success) ? 0U : err;
-      CompleteOverlapped(ks, overlapped_ptr, err, ext_err,
+      CompleteOverlapped(ks, overlapped_ptr, err, ToOverlappedExtendedError(err),
                          (err == x_error_success) ? disp_out : 0U);
       ReturnU32(ctx, x_error_io_pending);
     } else {
@@ -1023,6 +1034,12 @@ void XamContentCreateInternal_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t err = xam.content_manager().CreateContent(
       user_index, eff_xuid, eff_title_id, root_name, info, flags, &disposition);
 
+  XELLO_LOG_DEBUG(base::LogCategory::kKernel,
+                  "XamContentCreateInternal(user={}, tid=0x{:08X}, root='{}', file='{}', dev={}, "
+                  "type=0x{:X}, flags=0x{:X}, ov=0x{:08X}) -> err=0x{:X} disp={}",
+                  user_index, eff_title_id, root_name, info.file_name, info.device_id,
+                  info.content_type, flags, overlapped_ptr, err, disposition);
+
   if (err == x_error_success) {
     if (disposition_ptr != 0U &&
         detail::IsGuestRangeAccessible(*ks.memory(), disposition_ptr, sizeof(std::uint32_t),
@@ -1066,6 +1083,7 @@ void XamContentAggregateCreateEnumerator_Shim(KernelState& ks, cpu::ppc::PPCCont
   }
   std::vector<ContentPackageInfo> items = GetXamState(ks).content_manager().ListContent(
       eff_xuid, eff_title_id, content_type, device_id, /*include_common=*/true);
+  const std::size_t item_count = items.size();
 
   auto enumerator =
       MakeObject<XContentAggregateEnumerator>(&ks, std::move(items), eff_title_id, eff_xuid);
@@ -1084,6 +1102,10 @@ void XamContentAggregateCreateEnumerator_Shim(KernelState& ks, cpu::ppc::PPCCont
   }
 
   ks.memory()->Write<std::uint32_t>(out_handle_ptr, handle);
+  XELLO_LOG_DEBUG(base::LogCategory::kKernel,
+                  "XamContentAggregateCreateEnumerator(xuid=0x{:016X}, dev={}, type=0x{:X}, "
+                  "tid=0x{:08X}) -> handle=0x{:08X} items={}",
+                  eff_xuid, device_id, content_type, eff_title_id, handle, item_count);
   ReturnU32(ctx, x_error_success);
 }
 

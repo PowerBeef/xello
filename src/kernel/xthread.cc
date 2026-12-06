@@ -286,6 +286,7 @@ bool XThread::AllocateGuestResources() {
   if (kpcr_guest_addr_ == 0U) {
     return false;
   }
+  kpcr_guest_addr_atomic_.store(kpcr_guest_addr_, std::memory_order_release);
   kthread_guest_addr_ = kernel_state_->AllocateKernelMemory(sizeof(GuestKthread), 128U);
   if (kthread_guest_addr_ == 0U) {
     CleanupGuestResources();
@@ -497,6 +498,7 @@ void XThread::CleanupGuestResources() {
     guest_resources_allocated_ = false;
     kthread_addr = std::exchange(kthread_guest_addr_, 0U);
     kpcr_addr = std::exchange(kpcr_guest_addr_, 0U);
+    kpcr_guest_addr_atomic_.store(0U, std::memory_order_release);
     tls_base = std::exchange(tls_alloc_base_, 0U);
     tls_directory_addr_ = 0U;
     tls_static_addr_ = 0U;
@@ -686,20 +688,25 @@ void XThread::ThreadMain() {
 
   {
     WaitCoordinator& coord = wait_coordinator();
-    std::scoped_lock lock(coord.mutex());
-    terminated_.store(true, std::memory_order_release);
+    WaitCoordinator::WakeBatch wake_batch;
     {
-      std::scoped_lock res_lock(guest_resources_mutex_);
-      if (guest_resources_allocated_ && kernel_state_ != nullptr &&
-          kernel_state_->memory() != nullptr && kernel_state_->memory()->IsInitialized()) {
-        auto* kthread = reinterpret_cast<GuestKthread*>(
-            kernel_state_->memory()->TranslateVirtual(kthread_guest_addr_));
-        kthread->signal_state = 1;
-        kthread->exit_status = result_code;
-        kthread->exit_time = base::QueryGuestSystemTime();
+      std::scoped_lock lock(coord.mutex());
+      terminated_.store(true, std::memory_order_release);
+      {
+        std::scoped_lock res_lock(guest_resources_mutex_);
+        if (guest_resources_allocated_ && kernel_state_ != nullptr &&
+            kernel_state_->memory() != nullptr && kernel_state_->memory()->IsInitialized()) {
+          auto* kthread = reinterpret_cast<GuestKthread*>(
+              kernel_state_->memory()->TranslateVirtual(kthread_guest_addr_));
+          kthread->signal_state = 1;
+          kthread->exit_status = result_code;
+          kthread->exit_time = base::QueryGuestSystemTime();
+        }
+      }
+      if (HasWaitersLocked()) {
+        (void)coord.WakeObjectLocked(this, std::numeric_limits<std::uint32_t>::max(), &wake_batch);
       }
     }
-    coord.NotifyAllLocked();
   }
 
   // `[S6-KRN-05]`: Dekker handshake with OnAllHandlesClosed() / MarkDetached() so an exited
@@ -1039,7 +1046,14 @@ void XThread::Terminate(std::uint32_t exit_code) {
     std::scoped_lock exit_lock(exit_mutex_);
   }
   exit_cv_.notify_all();
-  wait_coordinator().NotifyAll();
+  {
+    WaitCoordinator& coord = wait_coordinator();
+    WaitCoordinator::WakeBatch wake_batch;
+    {
+      std::scoped_lock lock(coord.mutex());
+      WakeActiveWaitersLocked(coord, &wake_batch);
+    }
+  }
 }
 
 void XThread::Join() {
@@ -1152,14 +1166,15 @@ void XThread::set_last_error(std::uint32_t error) noexcept {
 }
 
 void XThread::YieldExecution() noexcept {
-  // On 12-core Apple Silicon (where host cores exceed active Xbox 360 guest threads), raw
-  // `std::this_thread::yield()` returns in ~150 ns, letting `Sleep(0)` / `NtYieldExecution` spin
-  // loops burn >3M HLE calls/sec and starve GPU/worker threads. Keep single yields zero-latency,
-  // and apply a tiny sub-millisecond backoff (50 -> 100 -> 250 us) only during sustained tight
-  // spin streaks (still 4x finer than the Xbox 360's 1 ms clock tick).
+  // Adaptive spin-yield backoff tuned to the host Apple Silicon core topology (e.g., 4P M3/M4
+  // Apple9 vs 2S+4P+6E M6 vs >=10P Pro/Max/Ultra): keep short cooperative yields zero-latency,
+  // and back off smoothly during sustained Sleep(0) / NtYieldExecution spin streaks so spinning
+  // guest threads never starve peer guest, Metal 4 rendering, VBlank, or real-time audio threads.
+  static const base::GuestSpinBackoffPolicy policy =
+      base::QueryCoreTopology().RecommendedGuestSpinBackoff();
   const std::uint64_t now_ns = base::QueryHostUptimeNs();
   if (last_zero_yield_ns_ != 0ULL && now_ns >= last_zero_yield_ns_ &&
-      (now_ns - last_zero_yield_ns_) <= 500'000ULL) {
+      (now_ns - last_zero_yield_ns_) <= policy.streak_window_ns) {
     if (zero_yield_streak_ < 1024U) {
       ++zero_yield_streak_;
     }
@@ -1168,12 +1183,15 @@ void XThread::YieldExecution() noexcept {
   }
   last_zero_yield_ns_ = now_ns;
 
-  if (zero_yield_streak_ < 8U) {
+  if (zero_yield_streak_ < policy.fast_yield_quanta) {
     std::this_thread::yield();
     return;
   }
   const std::uint32_t backoff_us =
-      (zero_yield_streak_ < 32U) ? 50U : ((zero_yield_streak_ < 128U) ? 100U : 250U);
+      (zero_yield_streak_ < policy.tier2_streak)
+          ? policy.tier1_sleep_us
+          : ((zero_yield_streak_ < policy.tier3_streak) ? policy.tier2_sleep_us
+                                                        : policy.tier3_sleep_us);
   std::this_thread::sleep_for(std::chrono::microseconds(backoff_us));
   last_zero_yield_ns_ = base::QueryHostUptimeNs();
 }
@@ -1248,32 +1266,60 @@ std::uint32_t XThread::DelayExecution(bool alertable, std::int64_t interval_100n
   const auto deadline = std::chrono::steady_clock::now() + delay_ns;
 
   std::unique_lock lock(coord.mutex());
+  WaiterNode wait_node{};
+  bool registered = false;
+  const auto cleanup_wait_node_locked = [&]() noexcept {
+    if (!registered) {
+      return;
+    }
+    DetachActiveWaiterLocked(&wait_node);
+    coord.UnregisterWaiterLocked(&wait_node);
+    coord.ReleaseParkStateLocked(wait_node.park);
+    wait_node.park = nullptr;
+    registered = false;
+  };
+
   while (true) {
     if (HasDeliverableKernelApcsLocked()) {
       lock.unlock();
-      (void)DeliverPendingApcs(/*include_user_apcs=*/false);
-      lock.lock();
+      try {
+        (void)DeliverPendingApcs(/*include_user_apcs=*/false);
+        lock.lock();
+      } catch (...) {
+        lock.lock();
+        cleanup_wait_node_locked();
+        throw;
+      }
       continue;
     }
     if (deliver_user_apcs && HasDeliverableUserApcsLocked()) {
+      cleanup_wait_node_locked();
       lock.unlock();
       (void)DeliverPendingApcs(/*include_user_apcs=*/true);
       return x_status_user_apc;
     }
     if (alertable && ConsumeAlertedLocked()) {
+      cleanup_wait_node_locked();
       return x_status_alerted;
     }
     if (is_stopping()) {
+      cleanup_wait_node_locked();
       return x_status_cancelled;
     }
     if (std::chrono::steady_clock::now() >= deadline) {
+      cleanup_wait_node_locked();
       return x_status_success;
     }
 
-    const std::uint64_t seen_epoch = coord.epoch_locked();
-    (void)coord.cv().wait_until(lock, deadline, [&]() noexcept {
-      return coord.epoch_locked() != seen_epoch || is_stopping();
-    });
+    if (!registered) {
+      wait_node.park = coord.AcquireParkStateLocked();
+      if (!registered_in_kernel_) {
+        coord.RegisterWaiterLocked(&wait_node);
+      }
+      AttachActiveWaiterLocked(&wait_node);
+      registered = true;
+    }
+    coord.ParkLocked(lock, &wait_node, /*has_timeout=*/true, deadline);
   }
 }
 
@@ -1499,13 +1545,60 @@ void XThread::SwitchToFiber(const FiberState& target, FiberState* out_previous) 
 }
 
 std::uint8_t XThread::CurrentIrql() const noexcept {
+  if (kernel_state_ == nullptr || kernel_state_->memory() == nullptr ||
+      !kernel_state_->memory()->IsInitialized()) {
+    return 0U;
+  }
+  if (GetCurrentThread() == this) {
+    const std::uint32_t kpcr_va = kpcr_guest_addr_atomic_.load(std::memory_order_acquire);
+    if (kpcr_va == 0U) {
+      return 0U;
+    }
+    return kernel_state_->memory()->Read<std::uint8_t>(kpcr_va + offsetof(GuestKpcr, current_irql));
+  }
   std::scoped_lock res_lock(guest_resources_mutex_);
-  if (!guest_resources_allocated_ || kpcr_guest_addr_ == 0U || kernel_state_ == nullptr ||
-      kernel_state_->memory() == nullptr || !kernel_state_->memory()->IsInitialized()) {
+  if (!guest_resources_allocated_ || kpcr_guest_addr_ == 0U) {
     return 0U;
   }
   return kernel_state_->memory()->Read<std::uint8_t>(kpcr_guest_addr_ +
                                                      offsetof(GuestKpcr, current_irql));
+}
+
+void XThread::AttachActiveWaiterLocked(WaiterNode* node) noexcept {
+  if (node == nullptr || node->registered_thread) {
+    return;
+  }
+  node->thread_prev = nullptr;
+  node->thread_next = active_waiter_head_;
+  if (active_waiter_head_ != nullptr) {
+    active_waiter_head_->thread_prev = node;
+  }
+  active_waiter_head_ = node;
+  node->registered_thread = true;
+}
+
+void XThread::DetachActiveWaiterLocked(WaiterNode* node) noexcept {
+  if (node == nullptr || !node->registered_thread) {
+    return;
+  }
+  if (node->thread_prev != nullptr) {
+    node->thread_prev->thread_next = node->thread_next;
+  } else {
+    active_waiter_head_ = node->thread_next;
+  }
+  if (node->thread_next != nullptr) {
+    node->thread_next->thread_prev = node->thread_prev;
+  }
+  node->thread_prev = nullptr;
+  node->thread_next = nullptr;
+  node->registered_thread = false;
+}
+
+void XThread::WakeActiveWaitersLocked(WaitCoordinator& coord,
+                                      WaitCoordinator::WakeBatch* batch) noexcept {
+  for (WaiterNode* node = active_waiter_head_; node != nullptr; node = node->thread_next) {
+    (void)coord.WakeNodeLocked(node, batch);
+  }
 }
 
 bool XThread::HasPendingApcsLocked(bool include_user_apcs) const noexcept {
@@ -1545,20 +1638,23 @@ void XThread::EnqueueApc(std::uint32_t routine, std::uint32_t arg1, std::uint32_
                          std::uint32_t arg3, std::uint32_t kernel_routine,
                          std::uint32_t guest_apc_ptr, std::uint8_t apc_mode) {
   WaitCoordinator& coord = wait_coordinator();
-  std::scoped_lock lock(coord.mutex());
-  apc_queue_.push_back(ApcEntry{
-      .routine = routine,
-      .arg1 = arg1,
-      .arg2 = arg2,
-      .arg3 = arg3,
-      .kernel_routine = kernel_routine,
-      .guest_apc_ptr = guest_apc_ptr,
-      .apc_mode = apc_mode,
-      .host_callback = {},
-  });
-  pending_apc_count_.store(static_cast<std::uint32_t>(apc_queue_.size()),
-                           std::memory_order_release);
-  coord.NotifyAllLocked();
+  WaitCoordinator::WakeBatch wake_batch;
+  {
+    std::scoped_lock lock(coord.mutex());
+    apc_queue_.push_back(ApcEntry{
+        .routine = routine,
+        .arg1 = arg1,
+        .arg2 = arg2,
+        .arg3 = arg3,
+        .kernel_routine = kernel_routine,
+        .guest_apc_ptr = guest_apc_ptr,
+        .apc_mode = apc_mode,
+        .host_callback = {},
+    });
+    pending_apc_count_.store(static_cast<std::uint32_t>(apc_queue_.size()),
+                             std::memory_order_release);
+    WakeActiveWaitersLocked(coord, &wake_batch);
+  }
 }
 
 void XThread::EnqueueHostApc(std::function<void()> callback, std::uint8_t apc_mode) {
@@ -1566,20 +1662,23 @@ void XThread::EnqueueHostApc(std::function<void()> callback, std::uint8_t apc_mo
     return;
   }
   WaitCoordinator& coord = wait_coordinator();
-  std::scoped_lock lock(coord.mutex());
-  apc_queue_.push_back(ApcEntry{
-      .routine = 0U,
-      .arg1 = 0U,
-      .arg2 = 0U,
-      .arg3 = 0U,
-      .kernel_routine = 0U,
-      .guest_apc_ptr = 0U,
-      .apc_mode = apc_mode,
-      .host_callback = std::move(callback),
-  });
-  pending_apc_count_.store(static_cast<std::uint32_t>(apc_queue_.size()),
-                           std::memory_order_release);
-  coord.NotifyAllLocked();
+  WaitCoordinator::WakeBatch wake_batch;
+  {
+    std::scoped_lock lock(coord.mutex());
+    apc_queue_.push_back(ApcEntry{
+        .routine = 0U,
+        .arg1 = 0U,
+        .arg2 = 0U,
+        .arg3 = 0U,
+        .kernel_routine = 0U,
+        .guest_apc_ptr = 0U,
+        .apc_mode = apc_mode,
+        .host_callback = std::move(callback),
+    });
+    pending_apc_count_.store(static_cast<std::uint32_t>(apc_queue_.size()),
+                             std::memory_order_release);
+    WakeActiveWaitersLocked(coord, &wake_batch);
+  }
 }
 
 bool XThread::RemoveQueuedApc(std::uint32_t guest_apc_ptr) {
@@ -1608,6 +1707,9 @@ bool XThread::RemoveQueuedApc(std::uint32_t guest_apc_ptr) {
 }
 
 std::size_t XThread::DeliverPendingApcs(bool include_user_apcs) {
+  if (pending_apc_count_.load(std::memory_order_acquire) == 0U) {
+    return 0U;
+  }
   if (AreSpecialKernelApcsDisabled()) {
     return 0U;
   }
@@ -1752,10 +1854,13 @@ std::size_t XThread::DeliverPendingApcs(bool include_user_apcs) {
 
 void XThread::Alert() {
   WaitCoordinator& coord = wait_coordinator();
-  std::scoped_lock lock(coord.mutex());
-  alerted_ = true;
-  alerted_atomic_.store(true, std::memory_order_release);
-  coord.NotifyAllLocked();
+  WaitCoordinator::WakeBatch wake_batch;
+  {
+    std::scoped_lock lock(coord.mutex());
+    alerted_ = true;
+    alerted_atomic_.store(true, std::memory_order_release);
+    WakeActiveWaitersLocked(coord, &wake_batch);
+  }
 }
 
 bool XThread::TestAlert() {

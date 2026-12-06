@@ -372,7 +372,8 @@ class XThread : public XObject {
     while (cur > 0 && !special_apc_disable_.compare_exchange_weak(
                           cur, cur - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
     }
-    if (cur == 1 && GetCurrentThread() == this && !AreSpecialKernelApcsDisabled()) {
+    if (cur == 1 && GetCurrentThread() == this && HasPendingApcsFast() &&
+        !AreSpecialKernelApcsDisabled()) {
       (void)DeliverPendingApcs(/*include_user_apcs=*/false);
     }
   }
@@ -460,12 +461,25 @@ class XThread : public XObject {
   [[nodiscard]] bool HasPendingUserApcsLocked() const noexcept;
   [[nodiscard]] bool HasDeliverableKernelApcsLocked() const noexcept;
   [[nodiscard]] bool HasDeliverableUserApcsLocked() const noexcept;
+  [[nodiscard]] bool HasPendingApcsFast() const noexcept {
+    return pending_apc_count_.load(std::memory_order_acquire) != 0U;
+  }
+  [[nodiscard]] bool IsAlertedFast() const noexcept {
+    return alerted_atomic_.load(std::memory_order_acquire);
+  }
   [[nodiscard]] bool ConsumeAlertedLocked() noexcept {
     const bool was = alerted_;
     alerted_ = false;
     alerted_atomic_.store(false, std::memory_order_release);
     return was;
   }
+
+  // Targeted per-thread waiter slot linkage (guarded by wait_coordinator().mutex()) so
+  // EnqueueApc / Alert / Terminate wake ONLY this thread instead of broadcasting to all threads.
+  void AttachActiveWaiterLocked(WaiterNode* node) noexcept;
+  void DetachActiveWaiterLocked(WaiterNode* node) noexcept;
+  void WakeActiveWaitersLocked(WaitCoordinator& coord,
+                               WaitCoordinator::WakeBatch* batch = nullptr) noexcept;
 
  protected:
   // Main thread execution hook. Subclasses (XHostThread) override this.
@@ -498,6 +512,7 @@ class XThread : public XObject {
 
   mutable std::mutex guest_resources_mutex_;
   std::uint32_t kpcr_guest_addr_ = 0U;
+  std::atomic<std::uint32_t> kpcr_guest_addr_atomic_{0U};
   std::uint32_t kthread_guest_addr_ = 0U;
   std::uint32_t tls_alloc_base_ = 0U;
   std::uint32_t tls_directory_addr_ = 0U;
@@ -546,6 +561,7 @@ class XThread : public XObject {
   // Guarded by wait_coordinator().mutex().
   std::deque<ApcEntry> apc_queue_;
   bool alerted_ = false;
+  WaiterNode* active_waiter_head_ = nullptr;
 
   // Lock-free mirrors of `apc_queue_.size()` and `alerted_` for the `DelayExecution(0)` fast path,
   // plus per-thread adaptive spin-yield tracking (only mutated on this thread's own host thread).

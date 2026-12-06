@@ -661,7 +661,13 @@ void ContentManager::RefreshDiscContentPackages() const {
     return;
   }
 
-  const std::shared_ptr<vfs::VfsDevice> cdrom = vfs_->FindDeviceShared(vfs::kCdromDevicePath);
+  std::shared_ptr<vfs::VfsDevice> cdrom = vfs_->FindDeviceShared(vfs::kCdromDevicePath);
+  if (!cdrom) {
+    const std::string disc_target = vfs_->ResolveSymbolicLinks("disc:");
+    if (!disc_target.empty() && disc_target[0] == '\\') {
+      cdrom = vfs_->FindDeviceShared(disc_target);
+    }
+  }
   const std::uint64_t gen = vfs_->disc_swap_generation();
   {
     std::scoped_lock lock(mutex_);
@@ -688,7 +694,7 @@ void ContentManager::RefreshDiscContentPackages() const {
       const auto walk = [&](auto& self, const std::shared_ptr<vfs::VfsEntry>& node,
                             std::uint32_t grand_parent_hex, std::uint32_t parent_hex,
                             int depth) -> void {
-        if (!node || depth > 4) {
+        if (!node || depth > 5) {
           return;
         }
         for (const std::shared_ptr<vfs::VfsEntry>& child : node->children()) {
@@ -791,10 +797,36 @@ std::size_t ContentManager::RegisterDlcSearchDirectory(const std::filesystem::pa
   return added;
 }
 
+std::size_t ContentManager::ScanDiscEmbeddedContent() const {
+  RefreshDiscContentPackages();
+  std::scoped_lock lock(mutex_);
+  return disc_content_packages_.size();
+}
+
 std::size_t ContentManager::DiscoveredDlcCount() const noexcept {
   try {
+    RefreshDiscContentPackages();
     std::scoped_lock lock(mutex_);
-    return dlc_packages_.size();
+    std::unordered_set<std::string> seen;
+    seen.reserve(dlc_packages_.size() + disc_content_packages_.size());
+    const auto make_key = [](const ContentPackageInfo& pkg) -> std::string {
+      std::string key = FormatHex32(pkg.title_id);
+      key.push_back(':');
+      key += FormatHex32(pkg.content_type);
+      key.push_back(':');
+      key.reserve(key.size() + pkg.file_name.size());
+      for (const char ch : pkg.file_name) {
+        key.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+      }
+      return key;
+    };
+    for (const ContentPackageInfo& pkg : dlc_packages_) {
+      seen.insert(make_key(pkg));
+    }
+    for (const ContentPackageInfo& pkg : disc_content_packages_) {
+      seen.insert(make_key(pkg));
+    }
+    return seen.size();
   } catch (...) {
     return 0U;
   }
@@ -802,13 +834,31 @@ std::size_t ContentManager::DiscoveredDlcCount() const noexcept {
 
 std::vector<ContentPackageInfo> ContentManager::GetDiscoveredDlcPackages(
     std::uint32_t title_id) const {
+  RefreshDiscContentPackages();
   std::vector<ContentPackageInfo> out;
   std::scoped_lock lock(mutex_);
-  for (const ContentPackageInfo& pkg : dlc_packages_) {
-    if (title_id == 0U || pkg.title_id == title_id) {
-      out.push_back(pkg);
+  std::unordered_set<std::string> seen;
+  seen.reserve(dlc_packages_.size() + disc_content_packages_.size());
+  const auto append_list = [&](const std::vector<ContentPackageInfo>& list) {
+    for (const ContentPackageInfo& pkg : list) {
+      if (title_id != 0U && pkg.title_id != title_id) {
+        continue;
+      }
+      std::string key = FormatHex32(pkg.title_id);
+      key.push_back(':');
+      key += FormatHex32(pkg.content_type);
+      key.push_back(':');
+      key.reserve(key.size() + pkg.file_name.size());
+      for (const char ch : pkg.file_name) {
+        key.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+      }
+      if (seen.insert(std::move(key)).second) {
+        out.push_back(pkg);
+      }
     }
-  }
+  };
+  append_list(dlc_packages_);
+  append_list(disc_content_packages_);
   return out;
 }
 
@@ -816,6 +866,8 @@ std::size_t ContentManager::MountInstalledTitleUpdates(std::uint32_t title_id) {
   if (title_id == 0U || vfs_ == nullptr) {
     return 0U;
   }
+
+  RefreshDiscContentPackages();
 
   std::filesystem::path root_copy;
   std::vector<ContentPackageInfo> dlc_tu_candidates;
@@ -831,6 +883,12 @@ std::size_t ContentManager::MountInstalledTitleUpdates(std::uint32_t title_id) {
         dlc_tu_candidates.push_back(pkg);
       }
     }
+    for (const ContentPackageInfo& pkg : disc_content_packages_) {
+      if (pkg.content_type == content_type_installer &&
+          (pkg.title_id == title_id || pkg.title_id == 0U) && pkg.vfs_entry != nullptr) {
+        dlc_tu_candidates.push_back(pkg);
+      }
+    }
     mounted_tu_overlays_ = 0U;
   }
 
@@ -838,6 +896,7 @@ std::size_t ContentManager::MountInstalledTitleUpdates(std::uint32_t title_id) {
 
   struct DiscoveredTuCandidate {
     std::filesystem::path host_path;
+    std::shared_ptr<vfs::VfsEntry> vfs_entry;
     bool is_stfs = false;
     std::string sort_key;
   };
@@ -862,7 +921,30 @@ std::size_t ContentManager::MountInstalledTitleUpdates(std::uint32_t title_id) {
     }
     candidates.push_back(DiscoveredTuCandidate{
         .host_path = p,
+        .vfs_entry = nullptr,
         .is_stfs = is_stfs,
+        .sort_key = std::move(sort_key),
+    });
+  };
+  const auto add_vfs_candidate = [&](const std::shared_ptr<vfs::VfsEntry>& entry) {
+    if (!entry || entry->is_directory()) {
+      return;
+    }
+    std::string dedup_key = "vfs:" + entry->path();
+    for (char& ch : dedup_key) {
+      ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    if (!seen_paths.insert(std::move(dedup_key)).second) {
+      return;
+    }
+    std::string sort_key = entry->name();
+    for (char& ch : sort_key) {
+      ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    candidates.push_back(DiscoveredTuCandidate{
+        .host_path = {},
+        .vfs_entry = entry,
+        .is_stfs = true,
         .sort_key = std::move(sort_key),
     });
   };
@@ -926,7 +1008,11 @@ std::size_t ContentManager::MountInstalledTitleUpdates(std::uint32_t title_id) {
   }
 
   for (const ContentPackageInfo& dlc_tu : dlc_tu_candidates) {
-    add_candidate(dlc_tu.host_path, /*is_stfs=*/true);
+    if (dlc_tu.vfs_entry != nullptr) {
+      add_vfs_candidate(dlc_tu.vfs_entry);
+    } else {
+      add_candidate(dlc_tu.host_path, /*is_stfs=*/true);
+    }
   }
 
   struct MountedTuLayer {
@@ -940,8 +1026,14 @@ std::size_t ContentManager::MountInstalledTitleUpdates(std::uint32_t title_id) {
   ready_layers.reserve(candidates.size());
   for (const DiscoveredTuCandidate& cand : candidates) {
     if (cand.is_stfs) {
-      auto stfs_dev =
-          std::make_unique<vfs::StfsContainerDevice>(vfs::kUpdateDevicePath, cand.host_path);
+      std::unique_ptr<vfs::StfsContainerDevice> stfs_dev;
+      if (cand.vfs_entry != nullptr) {
+        stfs_dev = std::make_unique<vfs::StfsContainerDevice>(
+            vfs::kUpdateDevicePath, vfs::MakeVfsEntryStfsBackingReader(cand.vfs_entry));
+      } else {
+        stfs_dev =
+            std::make_unique<vfs::StfsContainerDevice>(vfs::kUpdateDevicePath, cand.host_path);
+      }
       if (stfs_dev->Mount() != vfs::VfsStatus::kSuccess) {
         continue;
       }

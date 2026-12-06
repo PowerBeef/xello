@@ -3,6 +3,7 @@
 
 #include "xello/base/clock.h"
 #include "xello/base/logging.h"
+#include "xello/base/threading.h"
 #include "xello/cpu/a64/a64_backend.h"
 #include "xello/kernel/hle_abi.h"
 #include "xello/kernel/xboxkrnl.h"
@@ -293,6 +294,52 @@ void SyncGuestRwLockWord(memory::Memory* mem, std::uint32_t lock_ptr, const RwLo
   mem->Write<std::uint32_t>(lock_ptr, word);
 }
 
+[[nodiscard]] const void* RwExclusiveWaitKey(const RwLockHostState* rw) noexcept {
+  return static_cast<const void*>(rw);
+}
+
+[[nodiscard]] const void* RwSharedWaitKey(const RwLockHostState* rw) noexcept {
+  return static_cast<const void*>(reinterpret_cast<const std::uint8_t*>(rw) + 1U);
+}
+
+struct ScopedKeyedWaiter {
+  WaitCoordinator& coord;
+  XThread* thread = nullptr;
+  WaiterNode node{};
+  bool active = false;
+
+  ScopedKeyedWaiter(WaitCoordinator& c, const void* key, XThread* thr) : coord(c), thread(thr) {
+    node.park = coord.AcquireParkStateLocked();
+    coord.RegisterWaiterLocked(&node);
+    if (key != nullptr) {
+      coord.RegisterKeyedWaiterLocked(key, &node);
+    }
+    if (thread != nullptr) {
+      thread->AttachActiveWaiterLocked(&node);
+    }
+    active = true;
+  }
+
+  void EndLocked() noexcept {
+    if (!active) {
+      return;
+    }
+    if (thread != nullptr) {
+      thread->DetachActiveWaiterLocked(&node);
+    }
+    coord.UnregisterKeyedWaiterLocked(&node);
+    coord.UnregisterWaiterLocked(&node);
+    coord.ReleaseParkStateLocked(node.park);
+    node.park = nullptr;
+    active = false;
+  }
+
+  ~ScopedKeyedWaiter() noexcept { EndLocked(); }
+
+  ScopedKeyedWaiter(const ScopedKeyedWaiter&) = delete;
+  ScopedKeyedWaiter& operator=(const ScopedKeyedWaiter&) = delete;
+};
+
 void AcquireGuestSpinLock(KernelState& ks, std::uint32_t lock_ptr) {
   memory::Memory* mem = ks.memory();
   if ((lock_ptr & 3U) != 0U || !IsGuestRangeWritable(mem, lock_ptr, sizeof(std::uint32_t))) {
@@ -306,6 +353,10 @@ void AcquireGuestSpinLock(KernelState& ks, std::uint32_t lock_ptr) {
                                           std::memory_order_relaxed)) {
     return;
   }
+
+  static const base::GuestSpinBackoffPolicy policy =
+      base::QueryCoreTopology().RecommendedGuestSpinBackoff();
+  std::uint32_t spin_iters = 0U;
   while (!IsWaitStopping(ks)) {
     if (atomic_word.load(std::memory_order_relaxed) == 0U) {
       expected = 0U;
@@ -314,7 +365,19 @@ void AcquireGuestSpinLock(KernelState& ks, std::uint32_t lock_ptr) {
         return;
       }
     }
-    std::this_thread::yield();
+    ++spin_iters;
+    if (spin_iters <= policy.spinlock_pause_iters) {
+#if defined(__aarch64__)
+      asm volatile("yield" ::: "memory");
+#endif
+    } else if (spin_iters <= policy.spinlock_pause_iters + policy.fast_yield_quanta) {
+      std::this_thread::yield();
+    } else {
+      const std::uint32_t sleep_us =
+          (spin_iters <= policy.spinlock_pause_iters + policy.tier2_streak) ? policy.tier1_sleep_us
+                                                                            : policy.tier2_sleep_us;
+      std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
+    }
   }
 }
 
@@ -809,10 +872,8 @@ void KeWaitForMultipleObjects(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
 
-  std::vector<ObjectRef<XObject>> refs;
-  std::vector<XObject*> raw_ptrs;
-  refs.reserve(count);
-  raw_ptrs.reserve(count);
+  std::array<ObjectRef<XObject>, max_wait_objects> refs{};
+  std::array<XObject*, max_wait_objects> raw_ptrs{};
 
   for (std::uint32_t i = 0U; i < count; ++i) {
     const auto obj_guest_ptr = mem->Read<std::uint32_t>(objects_ptr + (i * 4U));
@@ -821,13 +882,14 @@ void KeWaitForMultipleObjects(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       ReturnStatus(ctx, x_status_invalid_parameter);
       return;
     }
-    raw_ptrs.push_back(obj.Get());
-    refs.push_back(std::move(obj));
+    raw_ptrs[i] = obj.Get();
+    refs[i] = std::move(obj);
   }
 
   const std::optional<std::uint64_t> timeout_ns = ReadNtTimeoutNs(*mem, timeout_ptr);
-  ReturnStatus(ctx, XObject::WaitMultiple(raw_ptrs, /*wait_all=*/wait_type == 0U, timeout_ns,
-                                          alertable, wait_mode));
+  ReturnStatus(
+      ctx, XObject::WaitMultiple(std::span<XObject* const>(raw_ptrs.data(), count),
+                                 /*wait_all=*/wait_type == 0U, timeout_ns, alertable, wait_mode));
 }
 
 void NtWaitForSingleObjectEx(KernelState& ks, cpu::ppc::PPCContext& ctx) {
@@ -863,10 +925,8 @@ void NtWaitForMultipleObjectsEx(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
 
-  std::vector<ObjectRef<XObject>> refs;
-  std::vector<XObject*> raw_ptrs;
-  refs.reserve(count);
-  raw_ptrs.reserve(count);
+  std::array<ObjectRef<XObject>, max_wait_objects> refs{};
+  std::array<XObject*, max_wait_objects> raw_ptrs{};
 
   for (std::uint32_t i = 0U; i < count; ++i) {
     const auto handle = mem->Read<std::uint32_t>(handles_ptr + (i * 4U));
@@ -875,13 +935,14 @@ void NtWaitForMultipleObjectsEx(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       ReturnStatus(ctx, x_status_invalid_handle);
       return;
     }
-    raw_ptrs.push_back(obj.Get());
-    refs.push_back(std::move(obj));
+    raw_ptrs[i] = obj.Get();
+    refs[i] = std::move(obj);
   }
 
   const std::optional<std::uint64_t> timeout_ns = ReadNtTimeoutNs(*mem, timeout_ptr);
-  ReturnStatus(ctx, XObject::WaitMultiple(raw_ptrs, /*wait_all=*/wait_type == 0U, timeout_ns,
-                                          alertable, wait_mode));
+  ReturnStatus(
+      ctx, XObject::WaitMultiple(std::span<XObject* const>(raw_ptrs.data(), count),
+                                 /*wait_all=*/wait_type == 0U, timeout_ns, alertable, wait_mode));
 }
 
 void NtSignalAndWaitForSingleObjectEx(KernelState& ks, cpu::ppc::PPCContext& ctx) {
@@ -961,8 +1022,14 @@ void KeDelayExecutionThread(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const auto deadline =
       now + std::chrono::nanoseconds(static_cast<std::int64_t>(std::min(*delay_ns, max_delta_ns)));
   WaitCoordinator& coord = ks.wait_coordinator();
-  std::unique_lock lock(coord.mutex());
-  (void)coord.cv().wait_until(lock, deadline, [&]() noexcept { return IsWaitStopping(ks); });
+  {
+    std::unique_lock lock(coord.mutex());
+    ScopedKeyedWaiter waiter(coord, /*key=*/nullptr, /*thr=*/nullptr);
+    while (!IsWaitStopping(ks) && std::chrono::steady_clock::now() < deadline) {
+      coord.ParkLocked(lock, &waiter.node, /*has_timeout=*/true, deadline);
+    }
+    waiter.EndLocked();
+  }
   ReturnStatus(ctx, IsWaitStopping(ks) ? x_status_cancelled : x_status_success);
 }
 
@@ -1836,7 +1903,7 @@ void KeEnterCriticalRegion(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 void KeLeaveCriticalRegion(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   if (XThread* cur = XThread::GetCurrentThread(); cur != nullptr) {
     cur->LeaveCriticalRegion();
-    if (!cur->AreNormalKernelApcsDisabled()) {
+    if (cur->HasPendingApcsFast() && !cur->AreNormalKernelApcsDisabled()) {
       (void)cur->DeliverPendingApcs(/*include_user_apcs=*/false);
     }
     ReturnU32(ctx, 0U);
@@ -1885,17 +1952,22 @@ void RtlInitializeCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
   if (const auto existing = FindExistingCriticalSection(ks, cs_ptr); existing != nullptr) {
     WaitCoordinator& coord = ks.wait_coordinator();
-    std::scoped_lock lock(coord.mutex());
-    const bool had_waiters = (existing->waiter_count > 0) || (existing->fallback_waiter_count > 0);
-    existing->waiter_count = 0;
-    existing->released_for_waiter = false;
-    ++existing->generation;
-    existing->fallback_owner_thread_id = 0U;
-    existing->fallback_recursion_count = 0;
-    existing->fallback_waiter_count = 0;
-    write_init_fields(mem);
-    if (had_waiters) {
-      coord.NotifyAllLocked();
+    WaitCoordinator::WakeBatch wake_batch;
+    {
+      std::scoped_lock lock(coord.mutex());
+      const bool had_waiters =
+          (existing->waiter_count > 0) || (existing->fallback_waiter_count > 0);
+      existing->waiter_count = 0;
+      existing->released_for_waiter = false;
+      ++existing->generation;
+      existing->fallback_owner_thread_id = 0U;
+      existing->fallback_recursion_count = 0;
+      existing->fallback_waiter_count = 0;
+      write_init_fields(mem);
+      if (had_waiters) {
+        (void)coord.WakeKeyLocked(existing.get(), std::numeric_limits<std::uint32_t>::max(),
+                                  &wake_batch);
+      }
     }
   } else {
     // Write unlocked guest fields BEFORE registering in state->critical_sections so thread-exit
@@ -1970,6 +2042,7 @@ void RtlEnterCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     // 3. Contended / uninitialized slow path synchronized via WaitCoordinator.
     const auto host_cs = GetOrCreateCriticalSection(ks, cs_ptr);
     WaitCoordinator& coord = ks.wait_coordinator();
+    WaitCoordinator::WakeBatch relay_batch;
     std::unique_lock lock(coord.mutex());
     while (true) {
       // Load lock_count (acquire) BEFORE header_type (acquire) so any fast-path CAS that
@@ -2037,9 +2110,14 @@ void RtlEnterCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
       ++host_cs->waiter_count;
       const std::uint64_t my_gen = host_cs->generation;
-      coord.cv().wait(lock, [&]() noexcept {
-        return host_cs->released_for_waiter || host_cs->generation != my_gen || IsWaitStopping(ks);
-      });
+      {
+        ScopedKeyedWaiter waiter(coord, host_cs.get(), XThread::GetCurrentThread());
+        while (!host_cs->released_for_waiter && host_cs->generation == my_gen &&
+               !IsWaitStopping(ks)) {
+          coord.ParkLocked(lock, &waiter.node, /*has_timeout=*/false, {});
+        }
+        waiter.EndLocked();
+      }
 
       if (host_cs->generation != my_gen) {
         if (IsWaitStopping(ks)) {
@@ -2056,7 +2134,7 @@ void RtlEnterCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
           if (host_cs->waiter_count == 0) {
             host_cs->released_for_waiter = false;
           } else {
-            coord.NotifyAllLocked();
+            (void)coord.WakeKeyLocked(host_cs.get(), 1U, &relay_batch);
           }
         }
         ReturnStatus(ctx, x_status_cancelled);
@@ -2075,6 +2153,7 @@ void RtlEnterCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   // Fallback locked path for unaligned or non-direct-RW guest pointers.
   const auto host_cs = GetOrCreateCriticalSection(ks, cs_ptr);
   WaitCoordinator& coord = ks.wait_coordinator();
+  WaitCoordinator::WakeBatch relay_batch;
 
   std::unique_lock lock(coord.mutex());
   if (host_cs->fallback_owner_thread_id == caller_id) {
@@ -2087,11 +2166,18 @@ void RtlEnterCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   if (host_cs->fallback_owner_thread_id != 0U) {
     ++host_cs->fallback_waiter_count;
     SyncGuestCriticalSectionFallbackFields(ks.memory(), cs_ptr, *host_cs);
-    coord.cv().wait(lock, [&]() noexcept {
-      return host_cs->fallback_owner_thread_id == 0U || IsWaitStopping(ks);
-    });
+    {
+      ScopedKeyedWaiter waiter(coord, host_cs.get(), XThread::GetCurrentThread());
+      while (host_cs->fallback_owner_thread_id != 0U && !IsWaitStopping(ks)) {
+        coord.ParkLocked(lock, &waiter.node, /*has_timeout=*/false, {});
+      }
+      waiter.EndLocked();
+    }
     --host_cs->fallback_waiter_count;
     if (IsWaitStopping(ks)) {
+      if (host_cs->fallback_owner_thread_id == 0U && host_cs->fallback_waiter_count > 0) {
+        (void)coord.WakeKeyLocked(host_cs.get(), 1U, &relay_batch);
+      }
       SyncGuestCriticalSectionFallbackFields(ks.memory(), cs_ptr, *host_cs);
       ReturnStatus(ctx, x_status_cancelled);
       return;
@@ -2235,14 +2321,17 @@ void RtlLeaveCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       return;
     }
 
-    // Contended final leave: decrement lock_count and wake sleepers ONLY if waiters remain.
+    // Contended final leave: decrement lock_count and wake strictly 1 waiter on THIS CS.
     const auto host_cs = GetOrCreateCriticalSection(ks, cs_ptr);
     WaitCoordinator& coord = ks.wait_coordinator();
-    std::scoped_lock lock(coord.mutex());
-    (void)AtomicAddBeI32(view.LockCount(), -1, std::memory_order_acq_rel);
-    if (host_cs->waiter_count > 0) {
-      host_cs->released_for_waiter = true;
-      coord.NotifyAllLocked();
+    {
+      WaitCoordinator::WakeBatch wake_batch;
+      std::scoped_lock lock(coord.mutex());
+      (void)AtomicAddBeI32(view.LockCount(), -1, std::memory_order_acq_rel);
+      if (host_cs->waiter_count > 0) {
+        host_cs->released_for_waiter = true;
+        (void)coord.WakeKeyLocked(host_cs.get(), 1U, &wake_batch);
+      }
     }
     ReturnStatus(ctx, x_status_success);
     return;
@@ -2253,13 +2342,14 @@ void RtlLeaveCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   WaitCoordinator& coord = ks.wait_coordinator();
 
   {
+    WaitCoordinator::WakeBatch wake_batch;
     std::scoped_lock lock(coord.mutex());
     if (host_cs->fallback_owner_thread_id == caller_id && host_cs->fallback_recursion_count > 0) {
       --host_cs->fallback_recursion_count;
       if (host_cs->fallback_recursion_count == 0) {
         host_cs->fallback_owner_thread_id = 0U;
         if (host_cs->fallback_waiter_count > 0) {
-          coord.NotifyAllLocked();
+          (void)coord.WakeKeyLocked(host_cs.get(), 1U, &wake_batch);
         }
       }
       SyncGuestCriticalSectionFallbackFields(ks.memory(), cs_ptr, *host_cs);
@@ -2300,8 +2390,8 @@ void AbandonCriticalSectionsOwnedBy(KernelState& ks, std::uint32_t kthread_guest
   };
 
   WaitCoordinator& coord = ks.wait_coordinator();
+  WaitCoordinator::WakeBatch wake_batch;
   std::scoped_lock lock(coord.mutex());
-  bool should_notify = false;
 
   for (const auto& [cs_ptr, host_cs] : snapshot) {
     if (FastGuestCsView view{}; TryGetFastGuestCs(ks.memory(), cs_ptr, &view)) {
@@ -2313,7 +2403,7 @@ void AbandonCriticalSectionsOwnedBy(KernelState& ks, std::uint32_t kthread_guest
         if (host_cs->waiter_count > 0) {
           view.LockCount().store(EncodeBeI32(host_cs->waiter_count - 1), std::memory_order_release);
           host_cs->released_for_waiter = true;
-          should_notify = true;
+          (void)coord.WakeKeyLocked(host_cs.get(), 1U, &wake_batch);
         } else {
           view.LockCount().store(k_be_unlocked_lock_count, std::memory_order_release);
         }
@@ -2324,13 +2414,9 @@ void AbandonCriticalSectionsOwnedBy(KernelState& ks, std::uint32_t kthread_guest
       host_cs->fallback_recursion_count = 0;
       SyncGuestCriticalSectionFallbackFields(ks.memory(), cs_ptr, *host_cs);
       if (host_cs->fallback_waiter_count > 0) {
-        should_notify = true;
+        (void)coord.WakeKeyLocked(host_cs.get(), 1U, &wake_batch);
       }
     }
-  }
-
-  if (should_notify) {
-    coord.NotifyAllLocked();
   }
 }
 
@@ -2349,7 +2435,7 @@ void KfReleaseSpinLock(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   SetCurrentIrql(ks, ctx, old_irql);
   if (old_irql == 0U) {
     if (XThread* cur = XThread::GetCurrentThread();
-        cur != nullptr && !cur->AreSpecialKernelApcsDisabled()) {
+        cur != nullptr && cur->HasPendingApcsFast() && !cur->AreSpecialKernelApcsDisabled()) {
       (void)cur->DeliverPendingApcs(/*include_user_apcs=*/false);
     }
   }
@@ -2388,7 +2474,7 @@ void KfLowerIrql(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   SetCurrentIrql(ks, ctx, new_irql);
   if (new_irql == 0U) {
     if (XThread* cur = XThread::GetCurrentThread();
-        cur != nullptr && !cur->AreSpecialKernelApcsDisabled()) {
+        cur != nullptr && cur->HasPendingApcsFast() && !cur->AreSpecialKernelApcsDisabled()) {
       (void)cur->DeliverPendingApcs(/*include_user_apcs=*/false);
     }
   }
@@ -2401,13 +2487,17 @@ void ExInitializeReadWriteLock(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     const auto rw = GetOrCreateRwLock(ks, lock_ptr);
     WaitCoordinator& coord = ks.wait_coordinator();
     {
+      WaitCoordinator::WakeBatch wake_batch;
       std::scoped_lock lock(coord.mutex());
       rw->exclusive_owner_thread_id = 0U;
       rw->exclusive_recursion = 0U;
       rw->total_shared_count = 0U;
       rw->exclusive_waiters = 0U;
       rw->shared_owners.clear();
-      coord.NotifyAllLocked();
+      (void)coord.WakeKeyLocked(RwExclusiveWaitKey(rw.get()),
+                                std::numeric_limits<std::uint32_t>::max(), &wake_batch);
+      (void)coord.WakeKeyLocked(RwSharedWaitKey(rw.get()),
+                                std::numeric_limits<std::uint32_t>::max(), &wake_batch);
     }
     if (memory::Memory* mem = ks.memory(); IsGuestRangeAllocated(mem, lock_ptr, 16U)) {
       mem->ZeroGuest(lock_ptr, 16U);
@@ -2422,6 +2512,7 @@ void ExAcquireReadWriteLockExclusive(KernelState& ks, cpu::ppc::PPCContext& ctx)
     const auto rw = GetOrCreateRwLock(ks, lock_ptr);
     const std::uint32_t caller_id = XObject::CurrentWaiterThreadId();
     WaitCoordinator& coord = ks.wait_coordinator();
+    WaitCoordinator::WakeBatch relay_batch;
 
     std::unique_lock lock(coord.mutex());
     if (rw->exclusive_owner_thread_id == caller_id) {
@@ -2433,13 +2524,24 @@ void ExAcquireReadWriteLockExclusive(KernelState& ks, cpu::ppc::PPCContext& ctx)
 
     if (rw->exclusive_owner_thread_id != 0U || rw->total_shared_count > 0U) {
       ++rw->exclusive_waiters;
-      coord.cv().wait(lock, [&]() noexcept {
-        return (rw->exclusive_owner_thread_id == 0U && rw->total_shared_count == 0U) ||
-               IsWaitStopping(ks);
-      });
+      {
+        ScopedKeyedWaiter waiter(coord, RwExclusiveWaitKey(rw.get()), XThread::GetCurrentThread());
+        while ((rw->exclusive_owner_thread_id != 0U || rw->total_shared_count > 0U) &&
+               !IsWaitStopping(ks)) {
+          coord.ParkLocked(lock, &waiter.node, /*has_timeout=*/false, {});
+        }
+        waiter.EndLocked();
+      }
       --rw->exclusive_waiters;
       if (IsWaitStopping(ks)) {
-        coord.NotifyAllLocked();
+        if (rw->exclusive_owner_thread_id == 0U) {
+          if (rw->exclusive_waiters > 0U && rw->total_shared_count == 0U) {
+            (void)coord.WakeKeyLocked(RwExclusiveWaitKey(rw.get()), 1U, &relay_batch);
+          } else if (rw->exclusive_waiters == 0U) {
+            (void)coord.WakeKeyLocked(RwSharedWaitKey(rw.get()),
+                                      std::numeric_limits<std::uint32_t>::max(), &relay_batch);
+          }
+        }
         ReturnU32(ctx, 0U);
         return;
       }
@@ -2469,11 +2571,13 @@ void ExAcquireReadWriteLockShared(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
     const bool already_shared = rw->shared_owners.contains(caller_id);
     if (rw->exclusive_owner_thread_id != 0U || (!already_shared && rw->exclusive_waiters > 0U)) {
-      coord.cv().wait(lock, [&]() noexcept {
-        return (rw->exclusive_owner_thread_id == 0U &&
-                (already_shared || rw->exclusive_waiters == 0U)) ||
-               IsWaitStopping(ks);
-      });
+      ScopedKeyedWaiter waiter(coord, RwSharedWaitKey(rw.get()), XThread::GetCurrentThread());
+      while ((rw->exclusive_owner_thread_id != 0U ||
+              (!already_shared && rw->exclusive_waiters > 0U)) &&
+             !IsWaitStopping(ks)) {
+        coord.ParkLocked(lock, &waiter.node, /*has_timeout=*/false, {});
+      }
+      waiter.EndLocked();
       if (IsWaitStopping(ks)) {
         ReturnU32(ctx, 0U);
         return;
@@ -2493,13 +2597,19 @@ void ExReleaseReadWriteLock(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     const auto rw = GetOrCreateRwLock(ks, lock_ptr);
     const std::uint32_t caller_id = XObject::CurrentWaiterThreadId();
     WaitCoordinator& coord = ks.wait_coordinator();
+    WaitCoordinator::WakeBatch wake_batch;
 
     std::scoped_lock lock(coord.mutex());
     if (rw->exclusive_owner_thread_id == caller_id && rw->exclusive_recursion > 0U) {
       --rw->exclusive_recursion;
       if (rw->exclusive_recursion == 0U) {
         rw->exclusive_owner_thread_id = 0U;
-        coord.NotifyAllLocked();
+        if (rw->exclusive_waiters > 0U) {
+          (void)coord.WakeKeyLocked(RwExclusiveWaitKey(rw.get()), 1U, &wake_batch);
+        } else {
+          (void)coord.WakeKeyLocked(RwSharedWaitKey(rw.get()),
+                                    std::numeric_limits<std::uint32_t>::max(), &wake_batch);
+        }
       }
       SyncGuestRwLockWord(ks.memory(), lock_ptr, *rw);
     } else if (const auto it = rw->shared_owners.find(caller_id);
@@ -2511,8 +2621,8 @@ void ExReleaseReadWriteLock(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       if (rw->total_shared_count > 0U) {
         --rw->total_shared_count;
       }
-      if (rw->total_shared_count == 0U) {
-        coord.NotifyAllLocked();
+      if (rw->total_shared_count == 0U && rw->exclusive_waiters > 0U) {
+        (void)coord.WakeKeyLocked(RwExclusiveWaitKey(rw.get()), 1U, &wake_batch);
       }
       SyncGuestRwLockWord(ks.memory(), lock_ptr, *rw);
     }

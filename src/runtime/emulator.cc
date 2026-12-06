@@ -1084,6 +1084,7 @@ bool Emulator::ResetForTitleRelaunchLocked(std::vector<std::uint8_t> preserved_l
   }
   if (const kernel::xam::XamState* xam_state = kernel::xam::FindXamState(*kernel_state_);
       xam_state != nullptr) {
+    (void)xam_state->content_manager().ScanDiscEmbeddedContent();
     dlc_packages_found_.store(
         static_cast<std::uint32_t>(xam_state->content_manager().DiscoveredDlcCount()),
         std::memory_order_release);
@@ -1531,6 +1532,7 @@ BootReport Emulator::LaunchTitle(const std::filesystem::path& path, std::uint32_
         const vfs::AutoMountResult parent_mount = vfs_->AutoMountPackage(
             path.parent_path(), vfs::kCdromDevicePath, /*host_dir_read_only=*/true);
         if (parent_mount.status == vfs::VfsStatus::kSuccess) {
+          (void)vfs_->RegisterSymbolicLink("disc:", vfs::kCdromDevicePath);
           std::scoped_lock disc_lock(disc_state_mutex_);
           active_disc_path_ = path.parent_path().string();
         }
@@ -1544,6 +1546,7 @@ BootReport Emulator::LaunchTitle(const std::filesystem::path& path, std::uint32_
         report.stop_reason = "mount_failed:" + std::string(vfs::ToString(mount.status));
         return report;
       }
+      (void)vfs_->RegisterSymbolicLink("disc:", vfs::kCdromDevicePath);
       {
         std::scoped_lock disc_lock(disc_state_mutex_);
         active_disc_path_ = path.string();
@@ -1705,6 +1708,15 @@ bool Emulator::SwapDisc(const std::filesystem::path& disc_path, std::string* err
     std::scoped_lock disc_lock(disc_state_mutex_);
     active_disc_path_ = disc_path.string();
   }
+  if (kernel_state_ != nullptr) {
+    if (const kernel::xam::XamState* xam_state = kernel::xam::FindXamState(*kernel_state_);
+        xam_state != nullptr) {
+      (void)xam_state->content_manager().ScanDiscEmbeddedContent();
+      dlc_packages_found_.store(
+          static_cast<std::uint32_t>(xam_state->content_manager().DiscoveredDlcCount()),
+          std::memory_order_release);
+    }
+  }
   XELLO_LOG_INFO(base::LogCategory::kRuntime,
                  "Swapped active disc to '{}' (format={}, generation={})", disc_path.string(),
                  vfs::ToString(format), generation);
@@ -1742,9 +1754,14 @@ BootReport Emulator::ExecuteLoadedTitle(kernel::XexModule* primary_module, std::
   kernel_state_->set_media_id(primary_module->media_id());
   UpdateLoadedImageKernelVariables(*primary_module);
 
-  if (primary_module->title_id() != 0U) {
-    if (kernel::xam::XamState* xam_state = kernel::xam::FindXamState(*kernel_state_);
-        xam_state != nullptr) {
+  if (kernel::xam::XamState* xam_state = kernel::xam::FindXamState(*kernel_state_);
+      xam_state != nullptr) {
+    (void)xam_state->content_manager().ScanDiscEmbeddedContent();
+    dlc_packages_found_.store(
+        static_cast<std::uint32_t>(xam_state->content_manager().DiscoveredDlcCount()),
+        std::memory_order_release);
+    report.dlc_packages_found = dlc_packages_found_.load(std::memory_order_acquire);
+    if (primary_module->title_id() != 0U) {
       const std::size_t tu_count =
           xam_state->content_manager().MountInstalledTitleUpdates(primary_module->title_id());
       if (tu_count > 0U) {

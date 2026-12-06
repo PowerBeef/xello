@@ -35,6 +35,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace xello::gpu::metal4 {
@@ -1959,6 +1960,318 @@ TEST_CASE("Sprint 9 Wave 3: Diablo III 1120x584 2x MSAA zero-escalation Tier-A t
   }
 
   gpu.Shutdown();
+}
+
+TEST_CASE("Sprint 10 GPU Tier-B: DetectXenos4xMsaaFastClear wrap guard & "
+          "DetectXenosFullSurfaceOverwrite",
+          "[gpu][metal4][rov][sprint10]") {
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+
+  const auto write_be_f32 = [&](std::uint32_t phys, float val) {
+    std::uint32_t bits = 0U;
+    std::memcpy(&bits, &val, sizeof(bits));
+    const std::uint32_t be = GpuEndianSwap32(bits, Endian::k8in32);
+    std::memcpy(mem.TranslatePhysical(phys), &be, sizeof(be));
+  };
+
+  const auto write_vb_xy = [&](std::uint32_t vb_phys, std::uint32_t stride_dw,
+                               std::span<const std::array<float, 2U>> pts) {
+    for (std::size_t i = 0U; i < pts.size(); ++i) {
+      write_be_f32(vb_phys + static_cast<std::uint32_t>(i * stride_dw) * 4U, pts[i][0]);
+      write_be_f32(vb_phys + static_cast<std::uint32_t>(i * stride_dw + 1U) * 4U, pts[i][1]);
+    }
+  };
+
+  const auto bind_vfc0 = [&](RegisterFile& r, std::uint32_t vb_phys, std::uint32_t size_dw) {
+    VertexFetchConstant vfc{};
+    vfc.words[0] = (vb_phys & ~3U) | 3U;
+    vfc.words[1] = (static_cast<std::uint32_t>(Endian::k8in32) << 0U) | (size_dw << 2U);
+    r.Write(static_cast<Register>(static_cast<std::uint32_t>(Register::kSqFetchConstBase) + 0U),
+            vfc.words[0]);
+    r.Write(static_cast<Register>(static_cast<std::uint32_t>(Register::kSqFetchConstBase) + 1U),
+            vfc.words[1]);
+  };
+
+  const auto init_base_regs = [&](RegisterFile& r, std::uint32_t surf_raw, float xs, float ys,
+                                  float xo, float yo, std::uint32_t vte_raw) {
+    r.Reset();
+    r.Write(Register::kRbModeControl, 0x00000004U);  // kColorDepth
+    r.Write(Register::kRbSurfaceInfo, surf_raw);
+    r.Write(Register::kRbColorMask, 0x0000FFFFU);
+    r.Write(Register::kRbColorInfo, 0x00000000U);
+    r.Write(Register::kRbDepthInfo, 0x000002D0U);      // base=720
+    r.Write(Register::kRbBlendControl0, 0x00010001U);  // ONE/ZERO (blend disabled)
+    r.Write(Register::kRbDepthControl, 0x00000000U);
+    r.Write(Register::kRbColorControl, 0x00000000U);
+    r.Write(Register::kPaSuScModeCntl, 0x00000000U);
+    r.Write(Register::kPaClVteCntl, vte_raw);
+    r.WriteFloat(Register::kPaClVportXScale, xs);
+    r.WriteFloat(Register::kPaClVportXOffset, xo);
+    r.WriteFloat(Register::kPaClVportYScale, ys);
+    r.WriteFloat(Register::kPaClVportYOffset, yo);
+    r.Write(Register::kPaScScreenScissorTl, 0x00000000U);
+    r.Write(Register::kPaScScreenScissorBr, (8192U << 16U) | 8192U);
+    r.Write(Register::kPaScWindowScissorTl, 0x00000000U);
+    r.Write(Register::kPaScWindowScissorBr, (8192U << 16U) | 8192U);
+  };
+
+  // 1. DetectXenos4xMsaaFastClear tile_tracker fallback guard:
+  //    A 1280x720 depth clear at base=720 MUST NOT be misclassified as kTo2x (which would require
+  //    1440 tiles and wrap 720+1440=2160 > 2048 into RT0[0..111]!), even if tile 720 previously
+  //    held a 2x-MSAA color or depth surface.
+  {
+    EdramTileTracker tracker;
+    EdramPassDesc prev_2x{};
+    prev_2x.color_targets[0] = MakeColorSurface(0U, 1120U, 584U, ColorRenderTargetFormat::k_8_8_8_8,
+                                                MsaaSamples::k2X, /*cleared=*/true);
+    prev_2x.depth_target = MakeDepthSurface(1022U, 1120U, 584U, DepthRenderTargetFormat::kD24FS8,
+                                            MsaaSamples::k2X, /*cleared=*/true);
+    tracker.CommitRenderPass(prev_2x, EdramTier::kTierA_NativeTBDR);
+
+    RegisterFile depth_1280_regs;
+    init_base_regs(depth_1280_regs, (2U << 16U) | 640U, 640.0F, -360.0F, 640.0F, 360.0F,
+                   0x00000300U);
+    depth_1280_regs.Write(Register::kRbModeControl, 0x00000005U);  // kDepthOnly
+    depth_1280_regs.Write(Register::kRbDepthInfo, 720U);
+    depth_1280_regs.Write(Register::kRbDepthControl, 0x00008777U);
+
+    DrawCallInfo rect_draw{};
+    rect_draw.primitive_type = PrimitiveType::kRectangleList;
+    rect_draw.index_source = IndexSource::kAutoIndex;
+    rect_draw.index_count = 3U;
+
+    // Tile 720 is kColor32 (role mismatch) AND 720 + 1440 > 2048 (wrap guard) -> MUST be kTo1x!
+    CHECK(DetectXenos4xMsaaFastClear(rect_draw, depth_1280_regs, 1280U, 720U, nullptr, &tracker) ==
+          FastClearRemapMode::kTo1x);
+
+    // Even if tile 720 is kDepthStencil 2x (from a smaller prior target), 720 + 1440 > 2048 ->
+    // MUST still return kTo1x (never wrap modulo 2048)!
+    EdramTileTracker wrap_tracker;
+    EdramPassDesc prev_d_2x{};
+    prev_d_2x.depth_target = MakeDepthSurface(720U, 1120U, 584U, DepthRenderTargetFormat::kD24FS8,
+                                              MsaaSamples::k2X, /*cleared=*/true);
+    wrap_tracker.CommitRenderPass(prev_d_2x, EdramTier::kTierA_NativeTBDR);
+    CHECK(DetectXenos4xMsaaFastClear(rect_draw, depth_1280_regs, 1280U, 720U, nullptr,
+                                     &wrap_tracker) == FastClearRemapMode::kTo1x);
+  }
+
+  // 2. DetectXenosFullSurfaceOverwrite: 4x-remapped non-80-multiple targets (768x768 pitch=800,
+  //    1024x1024 pitch=1040) & 1120x584 kTo2x MUST classify as kScreenSpaceClear!
+  {
+    DrawCallInfo rect_draw{};
+    rect_draw.primitive_type = PrimitiveType::kRectangleList;
+    rect_draw.index_source = IndexSource::kAutoIndex;
+    rect_draw.index_count = 3U;
+
+    // 768x768 (pitch=800): 4x-remapped half-res rect (-0.5,-0.5)..(383.5,383.5).
+    constexpr std::uint32_t k_vb_768 = 0x00310000U;
+    const std::array<std::array<float, 2U>, 3U> v768 = {
+        {{-0.5F, -0.5F}, {383.5F, -0.5F}, {383.5F, 383.5F}}};
+    write_vb_xy(k_vb_768, 4U, v768);
+    RegisterFile r768;
+    init_base_regs(r768, (2U << 16U) | 400U, 384.0F, -384.0F, 384.0F, 384.0F, 0x00000300U);
+    bind_vfc0(r768, k_vb_768, 12U);
+    CHECK(DetectXenosFullSurfaceOverwrite(&rect_draw, r768, 1280U, 720U, MsaaSamples::k1X, 800U,
+                                          720U, FastClearRemapMode::kTo1x, false, &mem, 0U, 4U,
+                                          0U) == FullSurfaceOverwriteKind::kScreenSpaceClear);
+
+    // 1024x1024 (pitch=1040): 4x-remapped half-res rect (-0.5,-0.5)..(511.5,511.5).
+    constexpr std::uint32_t k_vb_1024 = 0x00310100U;
+    const std::array<std::array<float, 2U>, 3U> v1024 = {
+        {{-0.5F, -0.5F}, {511.5F, -0.5F}, {511.5F, 511.5F}}};
+    write_vb_xy(k_vb_1024, 4U, v1024);
+    RegisterFile r1024;
+    init_base_regs(r1024, (2U << 16U) | 520U, 512.0F, -512.0F, 512.0F, 512.0F, 0x00000300U);
+    bind_vfc0(r1024, k_vb_1024, 12U);
+    CHECK(DetectXenosFullSurfaceOverwrite(&rect_draw, r1024, 1280U, 720U, MsaaSamples::k1X, 1040U,
+                                          720U, FastClearRemapMode::kTo1x, false, &mem, 0U, 4U,
+                                          0U) == FullSurfaceOverwriteKind::kScreenSpaceClear);
+
+    // 1x-MSAA full-surface screen-space kRectangleList clear (1120x584) -> kScreenSpaceClear.
+    constexpr std::uint32_t k_vb_1x_full = 0x00310200U;
+    const std::array<std::array<float, 2U>, 3U> v1x_full = {
+        {{-0.5F, -0.5F}, {1119.5F, -0.5F}, {1119.5F, 583.5F}}};
+    write_vb_xy(k_vb_1x_full, 4U, v1x_full);
+    RegisterFile r1x;
+    init_base_regs(r1x, 1120U, 560.0F, -292.0F, 560.0F, 292.0F, 0x00000300U);
+    bind_vfc0(r1x, k_vb_1x_full, 12U);
+    CHECK(DetectXenosFullSurfaceOverwrite(&rect_draw, r1x, 1280U, 720U, MsaaSamples::k1X, 1120U,
+                                          584U, FastClearRemapMode::kNone, false, &mem, 0U, 4U,
+                                          0U) == FullSurfaceOverwriteKind::kScreenSpaceClear);
+
+    // 1x-MSAA partial edge strip (0..1080 out of 1120) -> MUST be rejected (kNone)!
+    constexpr std::uint32_t k_vb_1x_partial = 0x00310300U;
+    const std::array<std::array<float, 2U>, 3U> v1x_part = {
+        {{-0.5F, -0.5F}, {1079.5F, -0.5F}, {1079.5F, 583.5F}}};
+    write_vb_xy(k_vb_1x_partial, 4U, v1x_part);
+    bind_vfc0(r1x, k_vb_1x_partial, 12U);
+    CHECK(DetectXenosFullSurfaceOverwrite(&rect_draw, r1x, 1280U, 720U, MsaaSamples::k1X, 1120U,
+                                          584U, FastClearRemapMode::kNone, false, &mem, 0U, 4U,
+                                          0U) == FullSurfaceOverwriteKind::kNone);
+  }
+
+  // 3. DetectXenosFullSurfaceOverwrite: Fullscreen opaque post-FX positive & negative guards.
+  {
+    RegisterFile r_post;
+    init_base_regs(r_post, 1280U, 640.0F, -360.0F, 640.0F, 360.0F, 0x0000043FU);
+
+    // 4-vertex NDC kTriangleStrip covering [-1, 1] x [-1, 1] -> kOpaqueFullscreenPostFx!
+    constexpr std::uint32_t k_vb_strip = 0x00311000U;
+    const std::array<std::array<float, 2U>, 4U> ndc_strip = {
+        {{-1.0F, 1.0F}, {1.0F, 1.0F}, {-1.0F, -1.0F}, {1.0F, -1.0F}}};
+    write_vb_xy(k_vb_strip, 4U, ndc_strip);
+    bind_vfc0(r_post, k_vb_strip, 16U);
+    DrawCallInfo strip_draw{};
+    strip_draw.primitive_type = PrimitiveType::kTriangleStrip;
+    strip_draw.index_source = IndexSource::kAutoIndex;
+    strip_draw.index_count = 4U;
+    CHECK(DetectXenosFullSurfaceOverwrite(&strip_draw, r_post, 1280U, 720U, MsaaSamples::k1X, 1280U,
+                                          720U, FastClearRemapMode::kNone, false, &mem, 0U, 4U,
+                                          0U) == FullSurfaceOverwriteKind::kOpaqueFullscreenPostFx);
+
+    // 3-vertex oversized fullscreen triangle (-1,-1),(3,-1),(-1,3) -> kOpaqueFullscreenPostFx!
+    constexpr std::uint32_t k_vb_tri = 0x00311100U;
+    const std::array<std::array<float, 2U>, 3U> ndc_big_tri = {
+        {{-1.0F, -1.0F}, {3.0F, -1.0F}, {-1.0F, 3.0F}}};
+    write_vb_xy(k_vb_tri, 4U, ndc_big_tri);
+    bind_vfc0(r_post, k_vb_tri, 12U);
+    DrawCallInfo tri_draw{};
+    tri_draw.primitive_type = PrimitiveType::kTriangleList;
+    tri_draw.index_source = IndexSource::kAutoIndex;
+    tri_draw.index_count = 3U;
+    CHECK(DetectXenosFullSurfaceOverwrite(&tri_draw, r_post, 1280U, 720U, MsaaSamples::k1X, 1280U,
+                                          720U, FastClearRemapMode::kNone, false, &mem, 0U, 4U,
+                                          0U) == FullSurfaceOverwriteKind::kOpaqueFullscreenPostFx);
+
+    // Half-screen 3-vertex triangle (-1,-1),(1,-1),(-1,1) -> MUST be rejected (kNone)!
+    constexpr std::uint32_t k_vb_half = 0x00311200U;
+    const std::array<std::array<float, 2U>, 3U> ndc_half_tri = {
+        {{-1.0F, -1.0F}, {1.0F, -1.0F}, {-1.0F, 1.0F}}};
+    write_vb_xy(k_vb_half, 4U, ndc_half_tri);
+    bind_vfc0(r_post, k_vb_half, 12U);
+    CHECK(DetectXenosFullSurfaceOverwrite(&tri_draw, r_post, 1280U, 720U, MsaaSamples::k1X, 1280U,
+                                          720U, FastClearRemapMode::kNone, false, &mem, 0U, 4U,
+                                          0U) == FullSurfaceOverwriteKind::kNone);
+
+    // Bowtie degenerate 4-vertex strip (misses left edge midpoint) -> MUST be rejected (kNone)!
+    constexpr std::uint32_t k_vb_bowtie = 0x00311300U;
+    const std::array<std::array<float, 2U>, 4U> ndc_bowtie = {
+        {{-1.0F, -1.0F}, {1.0F, 1.0F}, {1.0F, -1.0F}, {-1.0F, 1.0F}}};
+    write_vb_xy(k_vb_bowtie, 4U, ndc_bowtie);
+    bind_vfc0(r_post, k_vb_bowtie, 16U);
+    CHECK(DetectXenosFullSurfaceOverwrite(&strip_draw, r_post, 1280U, 720U, MsaaSamples::k1X, 1280U,
+                                          720U, FastClearRemapMode::kNone, false, &mem, 0U, 4U,
+                                          0U) == FullSurfaceOverwriteKind::kNone);
+
+    // HUD sub-quad [0, 0.5] x [0, 0.5] -> MUST be rejected (kNone)!
+    constexpr std::uint32_t k_vb_hud = 0x00311400U;
+    const std::array<std::array<float, 2U>, 4U> ndc_hud = {
+        {{0.0F, 0.5F}, {0.5F, 0.5F}, {0.0F, 0.0F}, {0.5F, 0.0F}}};
+    write_vb_xy(k_vb_hud, 4U, ndc_hud);
+    bind_vfc0(r_post, k_vb_hud, 16U);
+    CHECK(DetectXenosFullSurfaceOverwrite(&strip_draw, r_post, 1280U, 720U, MsaaSamples::k1X, 1280U,
+                                          720U, FastClearRemapMode::kNone, false, &mem, 0U, 4U,
+                                          0U) == FullSurfaceOverwriteKind::kNone);
+
+    // Rebind valid fullscreen strip and test every negative state guard!
+    bind_vfc0(r_post, k_vb_strip, 16U);
+
+    // PS uses kill -> rejected.
+    CHECK(DetectXenosFullSurfaceOverwrite(&strip_draw, r_post, 1280U, 720U, MsaaSamples::k1X, 1280U,
+                                          720U, FastClearRemapMode::kNone, /*ps_uses_kill=*/true,
+                                          &mem, 0U, 4U, 0U) == FullSurfaceOverwriteKind::kNone);
+
+    // Blend enabled -> rejected.
+    r_post.Write(Register::kRbBlendControl0, 0x07060706U);
+    CHECK(DetectXenosFullSurfaceOverwrite(&strip_draw, r_post, 1280U, 720U, MsaaSamples::k1X, 1280U,
+                                          720U, FastClearRemapMode::kNone, false, &mem, 0U, 4U,
+                                          0U) == FullSurfaceOverwriteKind::kNone);
+    r_post.Write(Register::kRbBlendControl0, 0x00010001U);
+
+    // Partial color write mask (RGB only = 0x7) -> rejected.
+    r_post.Write(Register::kRbColorMask, 0x00000007U);
+    CHECK(DetectXenosFullSurfaceOverwrite(&strip_draw, r_post, 1280U, 720U, MsaaSamples::k1X, 1280U,
+                                          720U, FastClearRemapMode::kNone, false, &mem, 0U, 4U,
+                                          0U) == FullSurfaceOverwriteKind::kNone);
+    r_post.Write(Register::kRbColorMask, 0x0000FFFFU);
+
+    // Alpha test enabled -> rejected.
+    r_post.Write(Register::kRbColorControl, 0x00000008U);
+    CHECK(DetectXenosFullSurfaceOverwrite(&strip_draw, r_post, 1280U, 720U, MsaaSamples::k1X, 1280U,
+                                          720U, FastClearRemapMode::kNone, false, &mem, 0U, 4U,
+                                          0U) == FullSurfaceOverwriteKind::kNone);
+    r_post.Write(Register::kRbColorControl, 0x00000000U);
+
+    // Depth active -> rejected for kOpaqueFullscreenPostFx.
+    r_post.Write(Register::kRbDepthControl, 0x00000002U);
+    CHECK(DetectXenosFullSurfaceOverwrite(&strip_draw, r_post, 1280U, 720U, MsaaSamples::k1X, 1280U,
+                                          720U, FastClearRemapMode::kNone, false, &mem, 0U, 4U,
+                                          0U) == FullSurfaceOverwriteKind::kNone);
+    r_post.Write(Register::kRbDepthControl, 0x00000000U);
+
+    // Partial scissor -> rejected.
+    r_post.Write(Register::kPaScWindowScissorBr, (720U << 16U) | 1200U);
+    CHECK(DetectXenosFullSurfaceOverwrite(&strip_draw, r_post, 1280U, 720U, MsaaSamples::k1X, 1280U,
+                                          720U, FastClearRemapMode::kNone, false, &mem, 0U, 4U,
+                                          0U) == FullSurfaceOverwriteKind::kNone);
+    r_post.Write(Register::kPaScWindowScissorBr, (8192U << 16U) | 8192U);
+  }
+}
+
+TEST_CASE("Sprint 10 GPU VBlank QoS 60 Hz pacing & ZPD zero-draw sync skip",
+          "[gpu][metal4][rov][sprint10]") {
+  if (!RequireLiveMetal4Device()) {
+    SKIP("Live Metal 4.1 device unavailable in sandboxed ctest.");
+  }
+
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+
+  Metal4GraphicsConfig cfg{};
+  cfg.default_width = 160U;
+  cfg.default_height = 64U;
+  cfg.enable_vblank_thread = true;
+  cfg.vblank_interval_us = default_vblank_interval_us;
+  cfg.start_command_processor_thread = false;
+  cfg.enable_mmio_hooks = false;
+  cfg.enable_readback_capture = false;
+  cfg.enable_tier_b_rov = true;
+
+  Metal4GraphicsSystem gpu(cfg);
+  REQUIRE(gpu.Initialize(&mem));
+
+  // 1. Verify high-precision mach_wait_until + QOS_CLASS_USER_INTERACTIVE VBlank fires cleanly at
+  //    ~60 Hz (not coalesced into ~150 ms XNU utility timer windows -> >= 6 ticks in 140 ms).
+  const std::uint64_t v0 = gpu.vblank_count();
+  std::this_thread::sleep_for(std::chrono::milliseconds(140));
+  const std::uint64_t v1 = gpu.vblank_count();
+  CHECK((v1 - v0) >= 6U);
+
+  // 2. Verify OnEventWriteZpd skips redundant synchronous GPU drains when zero ZPD-counted draws
+  //    ran since the last completed drain, while writing the exact LE 8-dword report + dirty page.
+  constexpr std::uint32_t k_zpd_va = 0xA0480000U;
+  constexpr std::uint32_t k_zpd_phys = 0x00480000U;
+  mem.Write<std::uint32_t>(k_zpd_va + 0x10U, pm4_zpd_sentinel);
+  mem.Write<std::uint32_t>(k_zpd_va + 0x14U, pm4_zpd_sentinel);
+
+  gpu.OnEventWriteZpd(0x15U, k_zpd_phys);
+  gpu.OnEventWriteZpd(0x15U, k_zpd_phys);
+
+  const Metal4GraphicsStats stats = gpu.Stats();
+  CHECK(stats.zpd_events_resolved >= 2U);
+  CHECK(stats.zpd_zero_draw_skips >= 2U);
+  CHECK(mem.Read<std::uint32_t>(k_zpd_va + 0x10U) == 0U);
+  CHECK(mem.Read<std::uint32_t>(k_zpd_va + 0x14U) == 0U);
+
+  // 3. Verify StopVBlankThread() joins promptly (<= 50 ms) thanks to <= 2 ms mach_wait_until
+  // slices.
+  const auto stop_t0 = std::chrono::steady_clock::now();
+  gpu.Shutdown();
+  const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - stop_t0)
+                           .count();
+  CHECK(stop_ms <= 50);
 }
 
 }  // namespace xello::gpu::metal4

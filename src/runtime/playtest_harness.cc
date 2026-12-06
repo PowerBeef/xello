@@ -26,11 +26,15 @@
 #include "xello/gpu/common/pm4.h"
 #include "xello/gpu/common/primitive_processor.h"
 #include "xello/gpu/common/registers.h"
+#include "xello/gpu/common/texture_tiling.h"
 #include "xello/gpu/common/xenos.h"
+#include "xello/gpu/metal4/edram_manager.h"
 #include "xello/gpu/metal4/edram_rov.h"
+#include "xello/gpu/metal4/mesh_pipeline.h"
 #include "xello/gpu/metal4/metal4_barrier_tracker.h"
 #include "xello/gpu/metal4/metal4_context.h"
 #include "xello/gpu/metal4/metal4_graphics_system.h"
+#include "xello/gpu/metal4/texture_cache.h"
 #include "xello/gpu/ucode/msl4_emitter.h"
 #include "xello/gpu/ucode/ucode.h"
 #include "xello/gpu/ucode/ucode_analyzer.h"
@@ -38,7 +42,13 @@
 #include "xello/hid/gamepad_mapping.h"
 #include "xello/hid/input_system.h"
 #include "xello/hid/mac_input_system.h"
+#include "xello/kernel/export_resolver.h"
+#include "xello/kernel/hle_abi.h"
 #include "xello/kernel/kernel_state.h"
+#include "xello/kernel/xboxkrnl.h"
+#include "xello/kernel/xex_headers.h"
+#include "xello/kernel/xex_module.h"
+#include "xello/kernel/xthread.h"
 #include "xello/memory/memory.h"
 #include "xello/runtime/title_profile.h"
 #include "xello/vfs/disc_image_device.h"
@@ -58,6 +68,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <limits>
 #include <mach/mach.h>
@@ -763,7 +774,7 @@ constexpr double k_black_luma_threshold = 4.0 / 255.0;
 // wedge boundaries so clean gradients, cartoon scenes on pure-white canvases, curved shading, text
 // screens, and letterboxed logos have zero false positives.
 [[nodiscard]] double ComputeGeometryExplosionFlatSpanRatio(const RgbaImage& image,
-                                                           std::span<const float> luma,
+                                                           std::span<const double> luma,
                                                            double non_black_ratio,
                                                            double dominant_color_ratio) {
   if (image.empty() || non_black_ratio < 0.35 || dominant_color_ratio >= 0.90) {
@@ -1094,6 +1105,291 @@ constexpr double k_black_luma_threshold = 4.0 / 255.0;
       1.0);
 }
 
+struct FlatOcclusionBandResult {
+  double flat_occlusion_band_ratio = 0.0;
+  double max_abrupt_edge_run_ratio = 0.0;
+  std::string orientation = "none";
+  std::array<double, 4U> bounds_norm = {0.0, 0.0, 0.0, 0.0};
+};
+
+// Mirrors scripts/inspect_png.py::detect_flat_occlusion_band 1-for-1.
+// Detects abrupt straight horizontal/vertical step edges bordering flat/low-detail occlusion bands
+// while excluding symmetric pure-black cinematic letterbox/pillarbox bars and sparse/monochrome
+// logo canvases (`unique_colors_5bit < 48` or pure-white >= 0.96 backdrop).
+[[nodiscard]] FlatOcclusionBandResult DetectFlatOcclusionBand(std::uint32_t rw_u32,
+                                                              std::uint32_t rh_u32,
+                                                              std::span<const double> luma,
+                                                              std::uint32_t unique_colors_5bit,
+                                                              double non_black_ratio) {
+  FlatOcclusionBandResult out{};
+  if (rw_u32 < 32U || rh_u32 < 32U || unique_colors_5bit < 48U || non_black_ratio < 0.35) {
+    return out;
+  }
+  const int rw = static_cast<int>(rw_u32);
+  const int rh = static_cast<int>(rh_u32);
+  if (luma.size() != static_cast<std::size_t>(rw_u32) * static_cast<std::size_t>(rh_u32)) {
+    return out;
+  }
+
+  const auto luma_at = [&](int rx, int ry) noexcept -> double {
+    return luma[static_cast<std::size_t>(ry) * static_cast<std::size_t>(rw_u32) +
+                static_cast<std::size_t>(rx)];
+  };
+
+  const auto is_pure_black_strip = [&](int sx0, int sy0, int sx1, int sy1) noexcept -> bool {
+    if (sx1 <= sx0 || sy1 <= sy0) {
+      return false;
+    }
+    const int step_y = std::max(1, (sy1 - sy0) / 16);
+    const int step_x = std::max(1, (sx1 - sx0) / 32);
+    double sum = 0.0;
+    double sq_sum = 0.0;
+    std::uint64_t sample_n = 0U;
+    for (int yy = sy0; yy < sy1; yy += step_y) {
+      for (int xx = sx0; xx < sx1; xx += step_x) {
+        const double v = luma_at(xx, yy);
+        sum += v;
+        sq_sum += v * v;
+        ++sample_n;
+      }
+    }
+    const double n = static_cast<double>(std::max<std::uint64_t>(1U, sample_n));
+    const double mean = sum / n;
+    const double var = std::max(0.0, (sq_sum / n) - (mean * mean));
+    return mean < 0.015 && std::sqrt(var) < 0.015;
+  };
+
+  double best_ratio = 0.0;
+  double best_run_ratio = 0.0;
+  std::string best_orient = "none";
+  std::array<double, 4U> best_bounds = {0.0, 0.0, 0.0, 0.0};
+
+  const int min_h_run = std::max(16, static_cast<int>(0.35 * static_cast<double>(rw)));
+  const int min_h_band = std::max(12, static_cast<int>(0.12 * static_cast<double>(rh)));
+  constexpr double k_step_thresh = 0.075;
+  const double total_area = static_cast<double>(rw) * static_cast<double>(rh);
+
+  // Horizontal edge scan (catches bottom/top hard-cut occlusion bands & scissor height cuts).
+  for (int ry = 4; ry < rh - 4; ++ry) {
+    const int y_hi = std::min(rh - 1, ry + 2);
+    const int y_lo = std::max(0, ry - 2);
+    for (const int sign : {-1, 1}) {
+      int best_len = 0;
+      int best_sx = 0;
+      int cur_len = 0;
+      int cur_sx = 0;
+      int gap = 0;
+      for (int rx = 0; rx < rw; ++rx) {
+        const double d = luma_at(rx, y_hi) - luma_at(rx, y_lo);
+        const bool ok = (sign < 0) ? (d <= -k_step_thresh) : (d >= k_step_thresh);
+        if (ok) {
+          if (cur_len == 0) {
+            cur_sx = rx;
+          }
+          cur_len += 1 + gap;
+          gap = 0;
+          if (cur_len > best_len) {
+            best_len = cur_len;
+            best_sx = cur_sx;
+          }
+        } else if (cur_len > 0 && gap < 4) {
+          ++gap;
+        } else {
+          cur_len = 0;
+          gap = 0;
+        }
+      }
+      if (best_len < min_h_run) {
+        continue;
+      }
+      const int bx0 = best_sx;
+      const int bx1 = std::min(rw, best_sx + best_len);
+      const int by0 = (sign < 0) ? std::min(rh - 1, ry + 3) : 0;
+      const int by1 = (sign < 0) ? rh : std::max(1, ry - 2);
+      const int bh = by1 - by0;
+      if (bh < min_h_band) {
+        continue;
+      }
+      // Exclude symmetric pure-black cinematic letterbox bars.
+      if ((bx1 - bx0) >= static_cast<int>(0.85 * static_cast<double>(rw))) {
+        if (sign < 0 && is_pure_black_strip(0, 0, rw, std::min(rh, bh)) &&
+            is_pure_black_strip(bx0, by0, bx1, by1)) {
+          continue;
+        }
+        if (sign > 0 && is_pure_black_strip(0, std::max(0, rh - bh), rw, rh) &&
+            is_pure_black_strip(bx0, by0, bx1, by1)) {
+          continue;
+        }
+      }
+      // Measure band flatness (low local gradient & low luma variance inside band).
+      const int step_x = std::max(1, (bx1 - bx0) / 64);
+      const int step_y = std::max(1, bh / 32);
+      double lsum = 0.0;
+      double lsq = 0.0;
+      std::uint64_t smooth_cnt = 0U;
+      std::uint64_t sample_cnt = 0U;
+      for (int yy = by0; yy < by1 - 1; yy += step_y) {
+        for (int xx = bx0; xx < bx1 - 1; xx += step_x) {
+          const double v = luma_at(xx, yy);
+          lsum += v;
+          lsq += v * v;
+          const double g = std::fabs(luma_at(xx + 1, yy) - v) + std::fabs(luma_at(xx, yy + 1) - v);
+          if (g < 0.025) {
+            ++smooth_cnt;
+          }
+          ++sample_cnt;
+        }
+      }
+      if (sample_cnt == 0U) {
+        continue;
+      }
+      const double inv_cnt = 1.0 / static_cast<double>(sample_cnt);
+      const double b_mean = lsum * inv_cnt;
+      const double b_std = std::sqrt(std::max(0.0, (lsq * inv_cnt) - (b_mean * b_mean)));
+      const double smooth_ratio = static_cast<double>(smooth_cnt) * inv_cnt;
+      if (smooth_ratio >= 0.80 && b_std <= 0.085 && b_mean < 0.96) {
+        const double area_ratio =
+            (static_cast<double>(bx1 - bx0) * static_cast<double>(bh)) / total_area;
+        const double run_ratio = static_cast<double>(bx1 - bx0) / static_cast<double>(rw);
+        if (area_ratio > best_ratio) {
+          best_ratio = area_ratio;
+          best_run_ratio = run_ratio;
+          best_orient = "horizontal";
+          best_bounds = {
+              static_cast<double>(bx0) / static_cast<double>(rw),
+              static_cast<double>(by0) / static_cast<double>(rh),
+              static_cast<double>(bx1) / static_cast<double>(rw),
+              static_cast<double>(by1) / static_cast<double>(rh),
+          };
+        }
+      }
+    }
+  }
+
+  // Vertical edge scan (catches left/right hard-cut occlusion bands & scissor width cuts).
+  const int min_v_run = std::max(16, static_cast<int>(0.35 * static_cast<double>(rh)));
+  const int min_v_band = std::max(12, static_cast<int>(0.12 * static_cast<double>(rw)));
+  for (int rx = 4; rx < rw - 4; ++rx) {
+    const int x_hi = std::min(rw - 1, rx + 2);
+    const int x_lo = std::max(0, rx - 2);
+    for (const int sign : {-1, 1}) {
+      int best_len = 0;
+      int best_sy = 0;
+      int cur_len = 0;
+      int cur_sy = 0;
+      int gap = 0;
+      for (int ry = 0; ry < rh; ++ry) {
+        const double d = luma_at(x_hi, ry) - luma_at(x_lo, ry);
+        const bool ok = (sign < 0) ? (d <= -k_step_thresh) : (d >= k_step_thresh);
+        if (ok) {
+          if (cur_len == 0) {
+            cur_sy = ry;
+          }
+          cur_len += 1 + gap;
+          gap = 0;
+          if (cur_len > best_len) {
+            best_len = cur_len;
+            best_sy = cur_sy;
+          }
+        } else if (cur_len > 0 && gap < 4) {
+          ++gap;
+        } else {
+          cur_len = 0;
+          gap = 0;
+        }
+      }
+      if (best_len < min_v_run) {
+        continue;
+      }
+      const int by0 = best_sy;
+      const int by1 = std::min(rh, best_sy + best_len);
+      const int bx0 = (sign < 0) ? std::min(rw - 1, rx + 3) : 0;
+      const int bx1 = (sign < 0) ? rw : std::max(1, rx - 2);
+      const int bw = bx1 - bx0;
+      if (bw < min_v_band) {
+        continue;
+      }
+      // Exclude symmetric pure-black 4:3 pillarbox bars.
+      if ((by1 - by0) >= static_cast<int>(0.85 * static_cast<double>(rh))) {
+        if (sign < 0 && is_pure_black_strip(0, 0, std::min(rw, bw), rh) &&
+            is_pure_black_strip(bx0, by0, bx1, by1)) {
+          continue;
+        }
+        if (sign > 0 && is_pure_black_strip(std::max(0, rw - bw), 0, rw, rh) &&
+            is_pure_black_strip(bx0, by0, bx1, by1)) {
+          continue;
+        }
+      }
+      const int step_x = std::max(1, bw / 32);
+      const int step_y = std::max(1, (by1 - by0) / 64);
+      double lsum = 0.0;
+      double lsq = 0.0;
+      std::uint64_t smooth_cnt = 0U;
+      std::uint64_t sample_cnt = 0U;
+      for (int yy = by0; yy < by1 - 1; yy += step_y) {
+        for (int xx = bx0; xx < bx1 - 1; xx += step_x) {
+          const double v = luma_at(xx, yy);
+          lsum += v;
+          lsq += v * v;
+          const double g = std::fabs(luma_at(xx + 1, yy) - v) + std::fabs(luma_at(xx, yy + 1) - v);
+          if (g < 0.025) {
+            ++smooth_cnt;
+          }
+          ++sample_cnt;
+        }
+      }
+      if (sample_cnt == 0U) {
+        continue;
+      }
+      const double inv_cnt = 1.0 / static_cast<double>(sample_cnt);
+      const double b_mean = lsum * inv_cnt;
+      const double b_std = std::sqrt(std::max(0.0, (lsq * inv_cnt) - (b_mean * b_mean)));
+      const double smooth_ratio = static_cast<double>(smooth_cnt) * inv_cnt;
+      if (smooth_ratio >= 0.80 && b_std <= 0.085 && b_mean < 0.96) {
+        const double area_ratio =
+            (static_cast<double>(bw) * static_cast<double>(by1 - by0)) / total_area;
+        const double run_ratio = static_cast<double>(by1 - by0) / static_cast<double>(rh);
+        if (area_ratio > best_ratio) {
+          best_ratio = area_ratio;
+          best_run_ratio = run_ratio;
+          best_orient = "vertical";
+          best_bounds = {
+              static_cast<double>(bx0) / static_cast<double>(rw),
+              static_cast<double>(by0) / static_cast<double>(rh),
+              static_cast<double>(bx1) / static_cast<double>(rw),
+              static_cast<double>(by1) / static_cast<double>(rh),
+          };
+        }
+      }
+    }
+  }
+
+  out.flat_occlusion_band_ratio = best_ratio;
+  out.max_abrupt_edge_run_ratio = best_run_ratio;
+  out.orientation = std::move(best_orient);
+  out.bounds_norm = best_bounds;
+  return out;
+}
+
+[[nodiscard]] const ReferenceCheckpoint* FindMatchingReferenceCheckpoint(
+    const ReferenceSpec& spec, std::string_view label) noexcept {
+  if (label.empty()) {
+    return nullptr;
+  }
+  if (const ReferenceCheckpoint* exact = spec.FindCheckpoint(label); exact != nullptr) {
+    return exact;
+  }
+  const ReferenceCheckpoint* best_prefix = nullptr;
+  for (const auto& cp : spec.checkpoints) {
+    if (!cp.id.empty() && label.starts_with(cp.id)) {
+      if (best_prefix == nullptr || cp.id.size() > best_prefix->id.size()) {
+        best_prefix = &cp;
+      }
+    }
+  }
+  return best_prefix;
+}
+
 [[nodiscard]] double ComputeMeanSsim(const RgbaImage& a, const RgbaImage& b) noexcept {
   if (a.empty() || b.empty() || a.width != b.width || a.height != b.height) {
     return 0.0;
@@ -1304,6 +1600,158 @@ constexpr double k_black_luma_threshold = 4.0 / 255.0;
     return false;
   }
   *out = static_cast<std::uint64_t>(ival->get());
+  return true;
+}
+
+[[nodiscard]] bool ParseRoiAssertionTable(const toml::table& r_tbl, std::size_t r_idx,
+                                          std::string_view context_prefix,
+                                          PlaytestRoiAssertion* out_roi, std::string* out_error) {
+  PlaytestRoiAssertion roi{};
+  if (const auto* rn = r_tbl.get("name")) {
+    const auto* s = rn->as_string();
+    if (s == nullptr) {
+      *out_error = std::string(context_prefix) + " roi #" + std::to_string(r_idx) +
+                   " 'name' must be a string";
+      return false;
+    }
+    roi.name = s->get();
+  }
+  if (roi.name.empty()) {
+    roi.name = "roi_" + std::to_string(r_idx);
+  }
+  const std::string roi_prefix = std::string(context_prefix) + " roi '" + roi.name + "'";
+
+  const auto parse_roi_coord = [&](const char* key, double* dst) -> bool {
+    if (const auto* node = r_tbl.get(key)) {
+      double v = 0.0;
+      if (!ReadTomlDouble(node, &v) || !std::isfinite(v)) {
+        *out_error = roi_prefix + " '" + std::string(key) + "' must be a finite number";
+        return false;
+      }
+      *dst = v;
+    }
+    return true;
+  };
+  if (!parse_roi_coord("x0", &roi.x0) || !parse_roi_coord("y0", &roi.y0) ||
+      !parse_roi_coord("x1", &roi.x1) || !parse_roi_coord("y1", &roi.y1)) {
+    return false;
+  }
+  if (roi.x0 < 0.0 || roi.x0 >= roi.x1 || roi.x1 > 1.0 || roi.y0 < 0.0 || roi.y0 >= roi.y1 ||
+      roi.y1 > 1.0) {
+    *out_error = roi_prefix + " requires 0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0";
+    return false;
+  }
+
+  const auto parse_roi_range = [&](const char* key, double lo, double hi,
+                                   std::optional<double>* dst) -> bool {
+    if (const auto* node = r_tbl.get(key)) {
+      double v = 0.0;
+      if (!ReadTomlDouble(node, &v) || !std::isfinite(v) || v < lo || v > hi) {
+        std::ostringstream oss;
+        oss << roi_prefix << " '" << key << "' must be in [" << lo << ", " << hi << "]";
+        *out_error = oss.str();
+        return false;
+      }
+      *dst = v;
+    }
+    return true;
+  };
+  const auto parse_roi_nonneg = [&](const char* key, std::optional<double>* dst) -> bool {
+    if (const auto* node = r_tbl.get(key)) {
+      double v = 0.0;
+      if (!ReadTomlDouble(node, &v) || !std::isfinite(v) || v < 0.0) {
+        *out_error = roi_prefix + " '" + std::string(key) + "' must be a non-negative number";
+        return false;
+      }
+      *dst = v;
+    }
+    return true;
+  };
+
+  if (!parse_roi_range("min_non_black_ratio", 0.0, 1.0, &roi.min_non_black_ratio) ||
+      !parse_roi_range("max_non_black_ratio", 0.0, 1.0, &roi.max_non_black_ratio) ||
+      !parse_roi_nonneg("min_edge_energy", &roi.min_edge_energy) ||
+      !parse_roi_nonneg("max_edge_energy", &roi.max_edge_energy) ||
+      !parse_roi_range("max_dominant_color_ratio", 0.0, 1.0, &roi.max_dominant_color_ratio) ||
+      !parse_roi_range("min_mean_luma", 0.0, 1.0, &roi.min_mean_luma) ||
+      !parse_roi_range("max_mean_luma", 0.0, 1.0, &roi.max_mean_luma) ||
+      !parse_roi_range("min_r_mean", 0.0, 255.0, &roi.min_r_mean) ||
+      !parse_roi_range("max_r_mean", 0.0, 255.0, &roi.max_r_mean) ||
+      !parse_roi_range("min_g_mean", 0.0, 255.0, &roi.min_g_mean) ||
+      !parse_roi_range("max_g_mean", 0.0, 255.0, &roi.max_g_mean) ||
+      !parse_roi_range("min_b_mean", 0.0, 255.0, &roi.min_b_mean) ||
+      !parse_roi_range("max_b_mean", 0.0, 255.0, &roi.max_b_mean) ||
+      !parse_roi_range("min_saturation", 0.0, 1.0, &roi.min_saturation) ||
+      !parse_roi_range("max_saturation", 0.0, 1.0, &roi.max_saturation) ||
+      !parse_roi_nonneg("min_channel_dominance_ratio", &roi.min_channel_dominance_ratio) ||
+      !parse_roi_range("max_flat_occlusion_band_ratio", 0.0, 1.0,
+                       &roi.max_flat_occlusion_band_ratio) ||
+      !parse_roi_range("min_centroid_x", 0.0, 1.0, &roi.min_centroid_x) ||
+      !parse_roi_range("max_centroid_x", 0.0, 1.0, &roi.max_centroid_x) ||
+      !parse_roi_range("min_centroid_y", 0.0, 1.0, &roi.min_centroid_y) ||
+      !parse_roi_range("max_centroid_y", 0.0, 1.0, &roi.max_centroid_y) ||
+      !parse_roi_range("max_border_clip_ratio", 0.0, 1.0, &roi.max_border_clip_ratio) ||
+      !parse_roi_range("max_horizontal_asymmetry", 0.0, 1.0, &roi.max_horizontal_asymmetry)) {
+    return false;
+  }
+
+  if (const auto* dc = r_tbl.get("dominant_channel")) {
+    const auto* s = dc->as_string();
+    if (s == nullptr) {
+      *out_error = roi_prefix + " 'dominant_channel' must be a string";
+      return false;
+    }
+    const std::string_view raw = TrimAscii(s->get());
+    if (EqualsIgnoreCaseAscii(raw, "red")) {
+      roi.dominant_channel = "red";
+    } else if (EqualsIgnoreCaseAscii(raw, "green")) {
+      roi.dominant_channel = "green";
+    } else if (EqualsIgnoreCaseAscii(raw, "blue")) {
+      roi.dominant_channel = "blue";
+    } else if (EqualsIgnoreCaseAscii(raw, "neutral")) {
+      roi.dominant_channel = "neutral";
+    } else {
+      *out_error = roi_prefix + " 'dominant_channel' must be one of red|green|blue|neutral";
+      return false;
+    }
+  }
+
+  if (const auto* uc = r_tbl.get("min_unique_colors_5bit")) {
+    std::uint32_t v = 0U;
+    if (!ReadTomlUint32(uc, &v)) {
+      *out_error = roi_prefix + " 'min_unique_colors_5bit' must be a non-negative integer";
+      return false;
+    }
+    roi.min_unique_colors_5bit = v;
+  }
+
+  const auto check_min_le_max = [&](const std::optional<double>& lo,
+                                    const std::optional<double>& hi, const char* lo_name,
+                                    const char* hi_name) -> bool {
+    if (lo.has_value() && hi.has_value() && *lo > *hi) {
+      *out_error = roi_prefix + " " + lo_name + " exceeds " + hi_name;
+      return false;
+    }
+    return true;
+  };
+  if (!check_min_le_max(roi.min_non_black_ratio, roi.max_non_black_ratio, "min_non_black_ratio",
+                        "max_non_black_ratio") ||
+      !check_min_le_max(roi.min_edge_energy, roi.max_edge_energy, "min_edge_energy",
+                        "max_edge_energy") ||
+      !check_min_le_max(roi.min_mean_luma, roi.max_mean_luma, "min_mean_luma", "max_mean_luma") ||
+      !check_min_le_max(roi.min_r_mean, roi.max_r_mean, "min_r_mean", "max_r_mean") ||
+      !check_min_le_max(roi.min_g_mean, roi.max_g_mean, "min_g_mean", "max_g_mean") ||
+      !check_min_le_max(roi.min_b_mean, roi.max_b_mean, "min_b_mean", "max_b_mean") ||
+      !check_min_le_max(roi.min_saturation, roi.max_saturation, "min_saturation",
+                        "max_saturation") ||
+      !check_min_le_max(roi.min_centroid_x, roi.max_centroid_x, "min_centroid_x",
+                        "max_centroid_x") ||
+      !check_min_le_max(roi.min_centroid_y, roi.max_centroid_y, "min_centroid_y",
+                        "max_centroid_y")) {
+    return false;
+  }
+
+  *out_roi = std::move(roi);
   return true;
 }
 
@@ -2105,13 +2553,16 @@ struct PlaytestLaunchTarget {
       [&](std::size_t step_idx, std::string_view raw_label, const std::string& golden_file,
           bool check_frozen_anomaly, std::uint32_t settle_non_black_swaps = 0U,
           std::optional<double> settle_min_non_black_ratio = std::nullopt,
-          std::uint64_t* out_settled_swaps = nullptr,
-          bool* out_settle_cut_short_by_cap = nullptr) -> PlaytestCapturedFrame {
+          std::uint64_t* out_settled_swaps = nullptr, bool* out_settle_cut_short_by_cap = nullptr,
+          std::size_t* out_ref_ui_roi_failures = nullptr) -> PlaytestCapturedFrame {
     if (out_settled_swaps != nullptr) {
       *out_settled_swaps = 0U;
     }
     if (out_settle_cut_short_by_cap != nullptr) {
       *out_settle_cut_short_by_cap = false;
+    }
+    if (out_ref_ui_roi_failures != nullptr) {
+      *out_ref_ui_roi_failures = 0U;
     }
     PlaytestCapturedFrame cf{};
     cf.capture_index = next_capture_index++;
@@ -2302,6 +2753,25 @@ struct PlaytestLaunchTarget {
             "xello-gpu-metal4 (display mode / render target)", cf.screenshot_path, {},
             static_cast<double>(cf.metrics.width),
             static_cast<double>(run_config.reference_spec->native_width)));
+      }
+    }
+
+    if (!settle_cut_short_by_cap && run_config.reference_spec.has_value()) {
+      if (const ReferenceCheckpoint* ref_cp =
+              FindMatchingReferenceCheckpoint(*run_config.reference_spec, cf.label);
+          ref_cp != nullptr && !ref_cp->ui_rois.empty()) {
+        auto ref_roi_issues = FrameQualityAnalyzer::EvaluateRoiAssertions(
+            captured, ref_cp->ui_rois, step_idx, cf.capture_index, cf.screenshot_path,
+            cf.diff_path);
+        if (!ref_roi_issues.empty()) {
+          schedule_gputrace_if_requested();
+          if (out_ref_ui_roi_failures != nullptr) {
+            *out_ref_ui_roi_failures = ref_roi_issues.size();
+          }
+          for (auto& iss : ref_roi_issues) {
+            report.issues.push_back(std::move(iss));
+          }
+        }
       }
     }
 
@@ -2514,10 +2984,11 @@ struct PlaytestLaunchTarget {
       case PlaytestAction::kCapture: {
         std::uint64_t settled_swaps = 0U;
         bool settle_cut_short = false;
+        std::size_t ref_ui_roi_failures = 0U;
         const PlaytestCapturedFrame cf =
             perform_capture(step_idx, step.label, step.golden_file, /*check_frozen_anomaly=*/true,
                             step.settle_non_black_swaps, step.settle_min_non_black_ratio,
-                            &settled_swaps, &settle_cut_short);
+                            &settled_swaps, &settle_cut_short, &ref_ui_roi_failures);
         rec.detail = "captured via " + cf.source +
                      (cf.screenshot_path.empty() ? "" : (" -> " + cf.screenshot_path));
         if (step.settle_non_black_swaps > 0U) {
@@ -2526,6 +2997,10 @@ struct PlaytestLaunchTarget {
         }
         if (settle_cut_short) {
           report.terminated_by_max_ms_cap = true;
+        }
+        if (ref_ui_roi_failures > 0U) {
+          rec.passed = false;
+          rec.detail += " [ref_ui_roi failed: " + std::to_string(ref_ui_roi_failures) + "]";
         }
         if (step.forbid_geometry_explosion.value_or(false)) {
           const double max_geo = step.max_geometry_explosion_span_ratio.value_or(
@@ -2552,6 +3027,38 @@ struct PlaytestLaunchTarget {
                 .diagnosis = "capture forbid_geometry_explosion failed: central viewport "
                              "flat/Gouraud wedge span ratio exceeded threshold",
                 .suggested_subsystem = "cpu-a64 (vupkd3d128) / gpu-ucode (vfetch)",
+            });
+          }
+        }
+        if (step.forbid_flat_occlusion_band.value_or(false) ||
+            step.max_flat_occlusion_band_ratio.has_value()) {
+          const double max_band = step.max_flat_occlusion_band_ratio.value_or(
+              effective_thresholds.max_flat_occlusion_band_ratio);
+          if (cf.source == "unavailable") {
+            rec.passed = false;
+            schedule_gputrace_if_requested();
+            report.issues.push_back(MakeIssue(
+                IssueSeverity::kError, IssueCategory::kAssertionFailed, step_idx, cf.capture_index,
+                "capture flat_occlusion_band check failed: no rendered frame available",
+                "xello-gpu-metal4 (VdSwap / readback)"));
+          } else if (cf.metrics.flat_occlusion_band_ratio > max_band) {
+            rec.passed = false;
+            schedule_gputrace_if_requested();
+            report.issues.push_back(PlaytestIssue{
+                .severity = IssueSeverity::kError,
+                .category = IssueCategory::kFlatOcclusionBand,
+                .step_index = step_idx,
+                .frame_index = cf.capture_index,
+                .screenshot_path = cf.screenshot_path,
+                .diff_path = cf.diff_path,
+                .metric_value = cf.metrics.flat_occlusion_band_ratio,
+                .threshold = max_band,
+                .diagnosis = "capture flat_occlusion_band check failed: abrupt hard-cut " +
+                             cf.metrics.flat_occlusion_band_orientation +
+                             " flat occlusion band ratio exceeded threshold",
+                .suggested_subsystem =
+                    "xello-gpu-metal4 / xello-gpu-ucode (scissor / eDRAM resolve height / "
+                    "overlay draw)",
             });
           }
         }
@@ -2676,6 +3183,20 @@ struct PlaytestLaunchTarget {
                         "assert_visual forbid_geometry_explosion failed: central viewport "
                         "flat/Gouraud wedge span ratio exceeded threshold",
                         "cpu-a64 (vupkd3d128) / gpu-ucode (vfetch)");
+          }
+        }
+        if (step.forbid_flat_occlusion_band.value_or(false) ||
+            step.max_flat_occlusion_band_ratio.has_value()) {
+          const double max_band = step.max_flat_occlusion_band_ratio.value_or(
+              effective_thresholds.max_flat_occlusion_band_ratio);
+          if (m.flat_occlusion_band_ratio > max_band) {
+            fail_assert(
+                IssueCategory::kFlatOcclusionBand, m.flat_occlusion_band_ratio, max_band,
+                "assert_visual flat_occlusion_band check failed: abrupt hard-cut " +
+                    m.flat_occlusion_band_orientation +
+                    " flat occlusion band ratio exceeded threshold",
+                "xello-gpu-metal4 / xello-gpu-ucode (scissor / eDRAM resolve height / overlay "
+                "draw)");
           }
         }
         if (!step.rois.empty()) {
@@ -3905,12 +4426,15 @@ PlaytestScriptLoadResult PlaytestScript::LoadFromString(std::string_view toml_te
         !parse_opt_bool("expect_changed_from_prev", &step.expect_changed_from_prev) ||
         !parse_opt_bool("detect_geometry_explosion", &step.forbid_geometry_explosion) ||
         !parse_opt_bool("forbid_geometry_explosion", &step.forbid_geometry_explosion) ||
+        !parse_opt_bool("forbid_flat_occlusion_band", &step.forbid_flat_occlusion_band) ||
         !parse_opt_nonneg_double("min_non_black_ratio", &step.min_non_black_ratio) ||
         !parse_opt_nonneg_double("max_tile_seam_score", &step.max_tile_seam_score) ||
         !parse_opt_nonneg_double("max_magenta_ratio", &step.max_magenta_ratio) ||
         !parse_opt_nonneg_double("min_golden_ssim", &step.min_golden_ssim) ||
         !parse_opt_nonneg_double("max_geometry_explosion_span_ratio",
                                  &step.max_geometry_explosion_span_ratio) ||
+        !parse_opt_nonneg_double("max_flat_occlusion_band_ratio",
+                                 &step.max_flat_occlusion_band_ratio) ||
         !parse_opt_nonneg_double("min_fps", &step.min_fps) ||
         !parse_opt_nonneg_double("max_p99_frame_ms", &step.max_p99_frame_ms) ||
         !parse_opt_u64("max_hitches_100ms", &step.max_hitches_100ms) ||
@@ -3933,6 +4457,13 @@ PlaytestScriptLoadResult PlaytestScript::LoadFromString(std::string_view toml_te
                              " 'max_geometry_explosion_span_ratio' must be in [0.0, 1.0]";
       return result;
     }
+    if (step.max_flat_occlusion_band_ratio.has_value() &&
+        (*step.max_flat_occlusion_band_ratio > 1.0 ||
+         !std::isfinite(*step.max_flat_occlusion_band_ratio))) {
+      result.error_message =
+          "Step #" + std::to_string(idx) + " 'max_flat_occlusion_band_ratio' must be in [0.0, 1.0]";
+      return result;
+    }
 
     if (const auto* roi_node = tbl->get("roi")) {
       if (step.action != PlaytestAction::kCapture && step.action != PlaytestAction::kAssertVisual) {
@@ -3948,111 +4479,18 @@ PlaytestScriptLoadResult PlaytestScript::LoadFromString(std::string_view toml_te
         return result;
       }
       step.rois.reserve(roi_arr->size());
+      const std::string step_ctx = "Step #" + std::to_string(idx);
       for (std::size_t r_idx = 0U; r_idx < roi_arr->size(); ++r_idx) {
         const auto* r_tbl = (*roi_arr)[r_idx].as_table();
         if (r_tbl == nullptr) {
-          result.error_message = "Step #" + std::to_string(idx) + " roi #" + std::to_string(r_idx) +
-                                 " must be a TOML table";
+          result.error_message =
+              step_ctx + " roi #" + std::to_string(r_idx) + " must be a TOML table";
           return result;
         }
         PlaytestRoiAssertion roi{};
-        if (const auto* rn = r_tbl->get("name")) {
-          const auto* s = rn->as_string();
-          if (s == nullptr) {
-            result.error_message = "Step #" + std::to_string(idx) + " roi #" +
-                                   std::to_string(r_idx) + " 'name' must be a string";
-            return result;
-          }
-          roi.name = s->get();
-        }
-        if (roi.name.empty()) {
-          roi.name = "roi_" + std::to_string(r_idx);
-        }
-
-        const auto parse_roi_coord = [&](const char* key, double* dst) -> bool {
-          if (const auto* node = r_tbl->get(key)) {
-            double v = 0.0;
-            if (!ReadTomlDouble(node, &v) || !std::isfinite(v)) {
-              result.error_message = "Step #" + std::to_string(idx) + " roi '" + roi.name + "' '" +
-                                     std::string(key) + "' must be a finite number";
-              return false;
-            }
-            *dst = v;
-          }
-          return true;
-        };
-        if (!parse_roi_coord("x0", &roi.x0) || !parse_roi_coord("y0", &roi.y0) ||
-            !parse_roi_coord("x1", &roi.x1) || !parse_roi_coord("y1", &roi.y1)) {
+        if (!ParseRoiAssertionTable(*r_tbl, r_idx, step_ctx, &roi, &result.error_message)) {
           return result;
         }
-        if (roi.x0 < 0.0 || roi.x0 >= roi.x1 || roi.x1 > 1.0 || roi.y0 < 0.0 || roi.y0 >= roi.y1 ||
-            roi.y1 > 1.0) {
-          result.error_message = "Step #" + std::to_string(idx) + " roi '" + roi.name +
-                                 "' requires 0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0";
-          return result;
-        }
-
-        const auto parse_roi_unit = [&](const char* key, std::optional<double>* dst) -> bool {
-          if (const auto* node = r_tbl->get(key)) {
-            double v = 0.0;
-            if (!ReadTomlDouble(node, &v) || !std::isfinite(v) || v < 0.0 || v > 1.0) {
-              result.error_message = "Step #" + std::to_string(idx) + " roi '" + roi.name + "' '" +
-                                     std::string(key) + "' must be in [0.0, 1.0]";
-              return false;
-            }
-            *dst = v;
-          }
-          return true;
-        };
-        const auto parse_roi_nonneg = [&](const char* key, std::optional<double>* dst) -> bool {
-          if (const auto* node = r_tbl->get(key)) {
-            double v = 0.0;
-            if (!ReadTomlDouble(node, &v) || !std::isfinite(v) || v < 0.0) {
-              result.error_message = "Step #" + std::to_string(idx) + " roi '" + roi.name + "' '" +
-                                     std::string(key) + "' must be a non-negative number";
-              return false;
-            }
-            *dst = v;
-          }
-          return true;
-        };
-
-        if (!parse_roi_unit("min_non_black_ratio", &roi.min_non_black_ratio) ||
-            !parse_roi_unit("max_non_black_ratio", &roi.max_non_black_ratio) ||
-            !parse_roi_nonneg("min_edge_energy", &roi.min_edge_energy) ||
-            !parse_roi_nonneg("max_edge_energy", &roi.max_edge_energy) ||
-            !parse_roi_unit("max_dominant_color_ratio", &roi.max_dominant_color_ratio) ||
-            !parse_roi_unit("min_mean_luma", &roi.min_mean_luma) ||
-            !parse_roi_unit("max_mean_luma", &roi.max_mean_luma)) {
-          return result;
-        }
-        if (const auto* uc = r_tbl->get("min_unique_colors_5bit")) {
-          std::uint32_t v = 0U;
-          if (!ReadTomlUint32(uc, &v)) {
-            result.error_message = "Step #" + std::to_string(idx) + " roi '" + roi.name +
-                                   "' 'min_unique_colors_5bit' must be a non-negative integer";
-            return result;
-          }
-          roi.min_unique_colors_5bit = v;
-        }
-        if (roi.min_non_black_ratio && roi.max_non_black_ratio &&
-            *roi.min_non_black_ratio > *roi.max_non_black_ratio) {
-          result.error_message = "Step #" + std::to_string(idx) + " roi '" + roi.name +
-                                 "' min_non_black_ratio exceeds max_non_black_ratio";
-          return result;
-        }
-        if (roi.min_edge_energy && roi.max_edge_energy &&
-            *roi.min_edge_energy > *roi.max_edge_energy) {
-          result.error_message = "Step #" + std::to_string(idx) + " roi '" + roi.name +
-                                 "' min_edge_energy exceeds max_edge_energy";
-          return result;
-        }
-        if (roi.min_mean_luma && roi.max_mean_luma && *roi.min_mean_luma > *roi.max_mean_luma) {
-          result.error_message = "Step #" + std::to_string(idx) + " roi '" + roi.name +
-                                 "' min_mean_luma exceeds max_mean_luma";
-          return result;
-        }
-
         step.rois.push_back(std::move(roi));
       }
     }
@@ -4277,6 +4715,8 @@ std::string_view ToString(IssueCategory category) noexcept {
       return "dead_color_channel";
     case IssueCategory::kGeometryExplosionSuspect:
       return "geometry_explosion_suspect";
+    case IssueCategory::kFlatOcclusionBand:
+      return "flat_occlusion_band";
   }
   return "assertion_failed";
 }
@@ -4295,7 +4735,7 @@ FrameVisualMetrics FrameQualityAnalyzer::Analyze(const RgbaImage& image,
   m.width = w;
   m.height = h;
 
-  std::vector<float> luma(pixels, 0.0F);
+  std::vector<double> luma(pixels, 0.0);
   std::array<std::uint32_t, 4096U> hist{};
   std::bitset<32768U> seen_5bit{};
   std::uint64_t non_black_count = 0U;
@@ -4310,43 +4750,101 @@ FrameVisualMetrics FrameQualityAnalyzer::Analyze(const RgbaImage& image,
   std::uint8_t a_max = 0U;
   double luma_sum = 0.0;
   double luma_sq_sum = 0.0;
+  double sat_sum = 0.0;
+  double luma_wx = 0.0;
+  double luma_wy = 0.0;
+  double luma_wsum = 0.0;
+  bool has_active_bbox = false;
+  std::uint32_t bbox_x0 = w;
+  std::uint32_t bbox_y0 = h;
+  std::uint32_t bbox_x1 = 0U;
+  std::uint32_t bbox_y1 = 0U;
+  std::uint32_t border_top = 0U;
+  std::uint32_t border_bot = 0U;
+  std::uint32_t border_left = 0U;
+  std::uint32_t border_right = 0U;
+  const double inv_w = 1.0 / static_cast<double>(w);
+  const double inv_h = 1.0 / static_cast<double>(h);
 
-  for (std::size_t i = 0U; i < pixels; ++i) {
-    const std::size_t off = i * 4U;
-    const std::uint8_t r = image.rgba[off + 0U];
-    const std::uint8_t g = image.rgba[off + 1U];
-    const std::uint8_t b = image.rgba[off + 2U];
-    const std::uint8_t a = image.rgba[off + 3U];
+  for (std::uint32_t ry = 0U; ry < h; ++ry) {
+    const double ny = (static_cast<double>(ry) + 0.5) * inv_h;
+    const std::size_t row_px = static_cast<std::size_t>(ry) * w;
+    for (std::uint32_t rx = 0U; rx < w; ++rx) {
+      const std::size_t i = row_px + rx;
+      const std::size_t off = i * 4U;
+      const std::uint8_t r = image.rgba[off + 0U];
+      const std::uint8_t g = image.rgba[off + 1U];
+      const std::uint8_t b = image.rgba[off + 2U];
+      const std::uint8_t a = image.rgba[off + 3U];
 
-    r_sum += r;
-    g_sum += g;
-    b_sum += b;
-    a_sum += a;
-    r_max = std::max(r_max, r);
-    g_max = std::max(g_max, g);
-    b_max = std::max(b_max, b);
-    a_max = std::max(a_max, a);
+      r_sum += r;
+      g_sum += g;
+      b_sum += b;
+      a_sum += a;
+      r_max = std::max(r_max, r);
+      g_max = std::max(g_max, g);
+      b_max = std::max(b_max, b);
+      a_max = std::max(a_max, a);
 
-    const double y = PixelLuma01(r, g, b);
-    luma[i] = static_cast<float>(y);
-    luma_sum += y;
-    luma_sq_sum += y * y;
+      const std::uint8_t mx = std::max({r, g, b});
+      if (mx > 0U) {
+        const std::uint8_t mn = std::min({r, g, b});
+        sat_sum += static_cast<double>(mx - mn) / static_cast<double>(mx);
+      }
 
-    if (y > k_black_luma_threshold) {
-      ++non_black_count;
+      const double y = PixelLuma01(r, g, b);
+      luma[i] = y;
+      luma_sum += y;
+      luma_sq_sum += y * y;
+
+      const double nx = (static_cast<double>(rx) + 0.5) * inv_w;
+      luma_wx += nx * y;
+      luma_wy += ny * y;
+      luma_wsum += y;
+
+      if (y > 0.04) {
+        if (!has_active_bbox) {
+          has_active_bbox = true;
+          bbox_x0 = rx;
+          bbox_y0 = ry;
+          bbox_x1 = rx;
+          bbox_y1 = ry;
+        } else {
+          bbox_x0 = std::min(bbox_x0, rx);
+          bbox_y0 = std::min(bbox_y0, ry);
+          bbox_x1 = std::max(bbox_x1, rx);
+          bbox_y1 = std::max(bbox_y1, ry);
+        }
+        if (ry == 0U) {
+          ++border_top;
+        }
+        if (ry + 1U == h) {
+          ++border_bot;
+        }
+        if (rx == 0U) {
+          ++border_left;
+        }
+        if (rx + 1U == w) {
+          ++border_right;
+        }
+      }
+
+      if (y > k_black_luma_threshold) {
+        ++non_black_count;
+      }
+      if (r >= 200U && b >= 200U && g <= 55U) {
+        ++magenta_count;
+      }
+
+      const std::size_t bin = (static_cast<std::size_t>(r >> 4U) << 8U) |
+                              (static_cast<std::size_t>(g >> 4U) << 4U) |
+                              static_cast<std::size_t>(b >> 4U);
+      ++hist[bin];
+      const std::size_t bin5 = (static_cast<std::size_t>(r >> 3U) << 10U) |
+                               (static_cast<std::size_t>(g >> 3U) << 5U) |
+                               static_cast<std::size_t>(b >> 3U);
+      seen_5bit.set(bin5);
     }
-    if (r >= 200U && b >= 200U && g <= 55U) {
-      ++magenta_count;
-    }
-
-    const std::size_t bin = (static_cast<std::size_t>(r >> 4U) << 8U) |
-                            (static_cast<std::size_t>(g >> 4U) << 4U) |
-                            static_cast<std::size_t>(b >> 4U);
-    ++hist[bin];
-    const std::size_t bin5 = (static_cast<std::size_t>(r >> 3U) << 10U) |
-                             (static_cast<std::size_t>(g >> 3U) << 5U) |
-                             static_cast<std::size_t>(b >> 3U);
-    seen_5bit.set(bin5);
   }
 
   const double inv_pixels = 1.0 / static_cast<double>(pixels);
@@ -4364,6 +4862,81 @@ FrameVisualMetrics FrameQualityAnalyzer::Analyze(const RgbaImage& image,
   m.b_max = b_max;
   m.a_max = a_max;
   m.unique_colors_5bit = static_cast<std::uint32_t>(seen_5bit.count());
+  m.mean_saturation = sat_sum * inv_pixels;
+
+  {
+    std::array<std::pair<const char*, double>, 3U> ch_means = {{
+        {"red", m.r_mean},
+        {"green", m.g_mean},
+        {"blue", m.b_mean},
+    }};
+    std::ranges::stable_sort(
+        ch_means, [](const auto& a, const auto& b) noexcept { return a.second > b.second; });
+    m.dominant_channel = (ch_means[0].second > std::max(4.0, ch_means[1].second * 1.15))
+                             ? std::string(ch_means[0].first)
+                             : std::string("neutral");
+    m.channel_dominance_ratio = ch_means[0].second / std::max(1.0, ch_means[1].second);
+  }
+
+  m.luma_centroid_norm = (luma_wsum > 1e-6)
+                             ? std::array<double, 2U>{luma_wx / luma_wsum, luma_wy / luma_wsum}
+                             : std::array<double, 2U>{0.5, 0.5};
+  if (has_active_bbox) {
+    m.active_bbox_norm = {
+        static_cast<double>(bbox_x0) * inv_w,
+        static_cast<double>(bbox_y0) * inv_h,
+        static_cast<double>(bbox_x1 + 1U) * inv_w,
+        static_cast<double>(bbox_y1 + 1U) * inv_h,
+    };
+  }
+  m.border_clip_ratios = {
+      static_cast<double>(border_top) * inv_w,
+      static_cast<double>(border_bot) * inv_w,
+      static_cast<double>(border_left) * inv_h,
+      static_cast<double>(border_right) * inv_h,
+  };
+
+  // Forward-difference edge centroid & horizontal asymmetry (1-for-1 with scripts/inspect_png.py).
+  {
+    double edge_wx = 0.0;
+    double edge_wy = 0.0;
+    double edge_wsum = 0.0;
+    for (std::uint32_t ry = 0U; ry < h; ++ry) {
+      const double ny = (static_cast<double>(ry) + 0.5) * inv_h;
+      const std::size_t row = static_cast<std::size_t>(ry) * w;
+      for (std::uint32_t rx = 0U; rx < w; ++rx) {
+        const double cur = luma[row + rx];
+        double local_grad = 0.0;
+        if (rx + 1U < w) {
+          local_grad += std::fabs(cur - luma[row + rx + 1U]);
+        }
+        if (ry + 1U < h) {
+          local_grad += std::fabs(cur - luma[row + w + rx]);
+        }
+        if (local_grad > 0.0) {
+          const double nx = (static_cast<double>(rx) + 0.5) * inv_w;
+          edge_wx += nx * local_grad;
+          edge_wy += ny * local_grad;
+          edge_wsum += local_grad;
+        }
+      }
+    }
+    m.edge_centroid_norm = (edge_wsum > 1e-6)
+                               ? std::array<double, 2U>{edge_wx / edge_wsum, edge_wy / edge_wsum}
+                               : std::array<double, 2U>{0.5, 0.5};
+
+    const std::uint32_t half_w = w / 2U;
+    if (half_w > 0U) {
+      double asym_sum = 0.0;
+      for (std::uint32_t ry = 0U; ry < h; ++ry) {
+        const std::size_t row = static_cast<std::size_t>(ry) * w;
+        for (std::uint32_t rx = 0U; rx < half_w; ++rx) {
+          asym_sum += std::fabs(luma[row + rx] - luma[row + (w - 1U - rx)]);
+        }
+      }
+      m.horizontal_asymmetry = asym_sum / (static_cast<double>(half_w) * static_cast<double>(h));
+    }
+  }
 
   std::uint32_t max_bin = 0U;
   std::uint32_t unique_bins = 0U;
@@ -4495,6 +5068,15 @@ FrameVisualMetrics FrameQualityAnalyzer::Analyze(const RgbaImage& image,
                                 seam_excess(by32_sum, by32_cnt, iy_sum, iy_cnt)});
   m.geometry_explosion_flat_span_ratio =
       ComputeGeometryExplosionFlatSpanRatio(image, luma, m.non_black_ratio, m.dominant_color_ratio);
+
+  {
+    FlatOcclusionBandResult band =
+        DetectFlatOcclusionBand(w, h, luma, m.unique_colors_5bit, m.non_black_ratio);
+    m.flat_occlusion_band_ratio = band.flat_occlusion_band_ratio;
+    m.max_abrupt_edge_run_ratio = band.max_abrupt_edge_run_ratio;
+    m.flat_occlusion_band_orientation = std::move(band.orientation);
+    m.flat_occlusion_band_bounds_norm = band.bounds_norm;
+  }
 
   if (prev_image != nullptr && !prev_image->empty() && prev_image->width == w &&
       prev_image->height == h) {
@@ -4861,8 +5443,8 @@ ReferenceSpecLoadResult LoadReferenceSpecFromString(std::string_view toml_text) 
   }
 
   if (const auto* cps = root["checkpoints"].as_array()) {
-    for (const auto& elem : *cps) {
-      const auto* tbl = elem.as_table();
+    for (std::size_t cp_idx = 0U; cp_idx < cps->size(); ++cp_idx) {
+      const auto* tbl = (*cps)[cp_idx].as_table();
       if (tbl == nullptr) {
         continue;
       }
@@ -4881,6 +5463,30 @@ ReferenceSpecLoadResult LoadReferenceSpecFromString(std::string_view toml_text) 
       }
       if (const auto* s = tbl->get_as<std::string>("known_emulation_glitches_to_watch")) {
         cp.known_emulation_glitches_to_watch = s->get();
+      }
+      if (const auto* ui_rois_node = tbl->get("ui_rois")) {
+        const auto* ui_rois_arr = ui_rois_node->as_array();
+        if (ui_rois_arr == nullptr) {
+          res.error_message = "Checkpoint '" + (cp.id.empty() ? std::to_string(cp_idx) : cp.id) +
+                              "' 'ui_rois' must be an array of tables ([[checkpoints.ui_rois]])";
+          return res;
+        }
+        cp.ui_rois.reserve(ui_rois_arr->size());
+        const std::string cp_ctx =
+            "Checkpoint '" + (cp.id.empty() ? std::to_string(cp_idx) : cp.id) + "'";
+        for (std::size_t r_idx = 0U; r_idx < ui_rois_arr->size(); ++r_idx) {
+          const auto* r_tbl = (*ui_rois_arr)[r_idx].as_table();
+          if (r_tbl == nullptr) {
+            res.error_message =
+                cp_ctx + " ui_roi #" + std::to_string(r_idx) + " must be a TOML table";
+            return res;
+          }
+          PlaytestRoiAssertion roi{};
+          if (!ParseRoiAssertionTable(*r_tbl, r_idx, cp_ctx, &roi, &res.error_message)) {
+            return res;
+          }
+          cp.ui_rois.push_back(std::move(roi));
+        }
       }
       if (!cp.id.empty()) {
         spec.checkpoints.push_back(std::move(cp));
@@ -5056,6 +5662,103 @@ std::vector<PlaytestIssue> FrameQualityAnalyzer::EvaluateRoiAssertions(
       fail_roi(rm.mean_luma, *roi.max_mean_luma, ">", "max_mean_luma",
                "xello-gpu-metal4 (ROI blown-out luminance / double-gamma)");
     }
+    if (roi.min_r_mean.has_value() && rm.r_mean < *roi.min_r_mean) {
+      fail_roi(rm.r_mean, *roi.min_r_mean, "<", "min_r_mean",
+               "xello-gpu-metal4 / xello-gpu-ucode (ROI missing red fill / color swizzle / blend)");
+    }
+    if (roi.max_r_mean.has_value() && rm.r_mean > *roi.max_r_mean) {
+      fail_roi(rm.r_mean, *roi.max_r_mean, ">", "max_r_mean",
+               "xello-gpu-metal4 / xello-gpu-ucode (ROI unexpected red bleed / channel swap)");
+    }
+    if (roi.min_g_mean.has_value() && rm.g_mean < *roi.min_g_mean) {
+      fail_roi(
+          rm.g_mean, *roi.min_g_mean, "<", "min_g_mean",
+          "xello-gpu-metal4 / xello-gpu-ucode (ROI missing green fill / color swizzle / blend)");
+    }
+    if (roi.max_g_mean.has_value() && rm.g_mean > *roi.max_g_mean) {
+      fail_roi(rm.g_mean, *roi.max_g_mean, ">", "max_g_mean",
+               "xello-gpu-metal4 / xello-gpu-ucode (ROI unexpected green bleed / channel swap)");
+    }
+    if (roi.min_b_mean.has_value() && rm.b_mean < *roi.min_b_mean) {
+      fail_roi(
+          rm.b_mean, *roi.min_b_mean, "<", "min_b_mean",
+          "xello-gpu-metal4 / xello-gpu-ucode (ROI missing blue fill / color swizzle / blend)");
+    }
+    if (roi.max_b_mean.has_value() && rm.b_mean > *roi.max_b_mean) {
+      fail_roi(rm.b_mean, *roi.max_b_mean, ">", "max_b_mean",
+               "xello-gpu-metal4 / xello-gpu-ucode (ROI unexpected blue bleed / channel swap)");
+    }
+    if (roi.min_saturation.has_value() && rm.mean_saturation < *roi.min_saturation) {
+      fail_roi(rm.mean_saturation, *roi.min_saturation, "<", "min_saturation",
+               "xello-gpu-metal4 / xello-gpu-ucode (ROI desaturated / empty UI fill)");
+    }
+    if (roi.max_saturation.has_value() && rm.mean_saturation > *roi.max_saturation) {
+      fail_roi(rm.mean_saturation, *roi.max_saturation, ">", "max_saturation",
+               "xello-gpu-metal4 / xello-gpu-ucode (ROI unexpected chroma / oversaturated UI)");
+    }
+    if (roi.dominant_channel.has_value() && rm.dominant_channel != *roi.dominant_channel) {
+      issues.push_back(PlaytestIssue{
+          .severity = IssueSeverity::kError,
+          .category = IssueCategory::kAssertionFailed,
+          .step_index = step_index,
+          .frame_index = frame_index,
+          .screenshot_path = std::string(screenshot_path),
+          .diff_path = std::string(diff_path),
+          .metric_value = rm.channel_dominance_ratio,
+          .threshold = roi.min_channel_dominance_ratio.value_or(1.15),
+          .diagnosis = "roi '" + roi_name + "' dominant_channel failed: actual='" +
+                       rm.dominant_channel + "' (ratio=" + fmt_num(rm.channel_dominance_ratio) +
+                       ") != expected='" + *roi.dominant_channel + "'",
+          .suggested_subsystem =
+              "xello-gpu-metal4 / xello-gpu-ucode (ROI UI fill color / blend / SQ_TEX swizzle)",
+      });
+    }
+    if (roi.min_channel_dominance_ratio.has_value() &&
+        rm.channel_dominance_ratio < *roi.min_channel_dominance_ratio) {
+      fail_roi(rm.channel_dominance_ratio, *roi.min_channel_dominance_ratio, "<",
+               "min_channel_dominance_ratio",
+               "xello-gpu-metal4 / xello-gpu-ucode (ROI weak dominant channel / missing UI fill)");
+    }
+    if (roi.max_flat_occlusion_band_ratio.has_value() &&
+        rm.flat_occlusion_band_ratio > *roi.max_flat_occlusion_band_ratio) {
+      fail_roi(rm.flat_occlusion_band_ratio, *roi.max_flat_occlusion_band_ratio, ">",
+               "max_flat_occlusion_band_ratio",
+               "xello-gpu-metal4 / xello-gpu-ucode (scissor / eDRAM resolve height / overlay "
+               "draw)");
+    }
+
+    const std::array<double, 2U> centroid =
+        (rm.edge_energy > 0.002) ? rm.edge_centroid_norm : rm.luma_centroid_norm;
+    if (roi.min_centroid_x.has_value() && centroid[0] < *roi.min_centroid_x) {
+      fail_roi(centroid[0], *roi.min_centroid_x, "<", "min_centroid_x",
+               "xello-gpu-metal4 / xello-gpu-ucode (ROI UI horizontal shift / viewport alignment)");
+    }
+    if (roi.max_centroid_x.has_value() && centroid[0] > *roi.max_centroid_x) {
+      fail_roi(centroid[0], *roi.max_centroid_x, ">", "max_centroid_x",
+               "xello-gpu-metal4 / xello-gpu-ucode (ROI UI horizontal shift / viewport alignment)");
+    }
+    if (roi.min_centroid_y.has_value() && centroid[1] < *roi.min_centroid_y) {
+      fail_roi(centroid[1], *roi.min_centroid_y, "<", "min_centroid_y",
+               "xello-gpu-metal4 / xello-gpu-ucode (ROI UI vertical shift / viewport alignment)");
+    }
+    if (roi.max_centroid_y.has_value() && centroid[1] > *roi.max_centroid_y) {
+      fail_roi(centroid[1], *roi.max_centroid_y, ">", "max_centroid_y",
+               "xello-gpu-metal4 / xello-gpu-ucode (ROI UI vertical shift / viewport alignment)");
+    }
+    if (roi.max_border_clip_ratio.has_value()) {
+      const double max_clip = std::max({rm.border_clip_ratios[0], rm.border_clip_ratios[1],
+                                        rm.border_clip_ratios[2], rm.border_clip_ratios[3]});
+      if (max_clip > *roi.max_border_clip_ratio) {
+        fail_roi(max_clip, *roi.max_border_clip_ratio, ">", "max_border_clip_ratio",
+                 "xello-gpu-metal4 / xello-gpu-ucode (ROI UI text/widget clipped against border)");
+      }
+    }
+    if (roi.max_horizontal_asymmetry.has_value() &&
+        rm.horizontal_asymmetry > *roi.max_horizontal_asymmetry) {
+      fail_roi(rm.horizontal_asymmetry, *roi.max_horizontal_asymmetry, ">",
+               "max_horizontal_asymmetry",
+               "xello-gpu-metal4 / xello-gpu-ucode (ROI UI widget off-center / asymmetric layout)");
+    }
   }
   return issues;
 }
@@ -5191,6 +5894,24 @@ std::vector<PlaytestIssue> FrameQualityAnalyzer::DetectVisualAnomalies(
         .diagnosis = "Suspected 3D geometry vertex explosion: central active viewport dominated by "
                      "long flat/Gouraud polygon wedge spans",
         .suggested_subsystem = "cpu-a64 (vupkd3d128) / gpu-ucode (vfetch)",
+    });
+  }
+
+  if (metrics.flat_occlusion_band_ratio > thresholds.max_flat_occlusion_band_ratio) {
+    issues.push_back(PlaytestIssue{
+        .severity = IssueSeverity::kWarning,
+        .category = IssueCategory::kFlatOcclusionBand,
+        .step_index = step_index,
+        .frame_index = frame_index,
+        .screenshot_path = std::string(screenshot_path),
+        .diff_path = std::string(diff_path),
+        .metric_value = metrics.flat_occlusion_band_ratio,
+        .threshold = thresholds.max_flat_occlusion_band_ratio,
+        .diagnosis = "Abrupt hard-cut " + metrics.flat_occlusion_band_orientation +
+                     " flat occlusion band detected (possible scissor/viewport cut, eDRAM resolve "
+                     "height mismatch, or fullscreen overlay artifact)",
+        .suggested_subsystem =
+            "xello-gpu-metal4 / xello-gpu-ucode (scissor / eDRAM resolve height / overlay draw)",
     });
   }
 
@@ -6242,8 +6963,32 @@ std::string PlaytestHarness::SerializeReportJson(const PlaytestReport& report) {
        << R"(        "tile_seam_score": )" << m.tile_seam_score << ",\n"
        << R"(        "geometry_explosion_flat_span_ratio": )"
        << m.geometry_explosion_flat_span_ratio << ",\n"
-       << R"(        "has_prev_comparison": )" << (m.has_prev_comparison ? "true" : "false")
+       << R"(        "mean_saturation": )" << std::setprecision(5) << m.mean_saturation << ",\n"
+       << R"(        "dominant_channel": ")" << JsonEscape(m.dominant_channel) << "\",\n"
+       << R"(        "channel_dominance_ratio": )" << std::setprecision(4)
+       << m.channel_dominance_ratio << ",\n"
+       << R"(        "luma_centroid_norm": [)" << m.luma_centroid_norm[0] << ", "
+       << m.luma_centroid_norm[1] << "],\n"
+       << R"(        "edge_centroid_norm": [)" << m.edge_centroid_norm[0] << ", "
+       << m.edge_centroid_norm[1] << "],\n"
+       << R"(        "active_bbox_norm": [)" << m.active_bbox_norm[0] << ", "
+       << m.active_bbox_norm[1] << ", " << m.active_bbox_norm[2] << ", " << m.active_bbox_norm[3]
+       << "],\n"
+       << R"(        "border_clip_ratios": [)" << m.border_clip_ratios[0] << ", "
+       << m.border_clip_ratios[1] << ", " << m.border_clip_ratios[2] << ", "
+       << m.border_clip_ratios[3] << "],\n"
+       << R"(        "horizontal_asymmetry": )" << std::setprecision(5) << m.horizontal_asymmetry
        << ",\n"
+       << R"(        "flat_occlusion_band_ratio": )" << m.flat_occlusion_band_ratio << ",\n"
+       << R"(        "max_abrupt_edge_run_ratio": )" << m.max_abrupt_edge_run_ratio << ",\n"
+       << R"(        "flat_occlusion_band_orientation": ")"
+       << JsonEscape(m.flat_occlusion_band_orientation) << "\",\n"
+       << R"(        "flat_occlusion_band_bounds_norm": [)" << std::setprecision(4)
+       << m.flat_occlusion_band_bounds_norm[0] << ", " << m.flat_occlusion_band_bounds_norm[1]
+       << ", " << m.flat_occlusion_band_bounds_norm[2] << ", "
+       << m.flat_occlusion_band_bounds_norm[3] << "],\n"
+       << std::setprecision(5) << R"(        "has_prev_comparison": )"
+       << (m.has_prev_comparison ? "true" : "false") << ",\n"
        << R"(        "frame_diff_mad": )" << m.frame_diff_mad << ",\n"
        << R"(        "consecutive_ssim": )" << m.consecutive_ssim << ",\n"
        << R"(        "luma_delta_from_prev": )" << m.luma_delta_from_prev << ",\n"
@@ -6435,15 +7180,16 @@ bool PlaytestHarness::WriteReportJson(const PlaytestReport& report,
 }
 
 // ============================================================================
-// P2-1: 7-Suite Clean-Room Hardware Micro-Test ROM & Golden Verifier
+// P2-1 / Sprint #10: 10-Suite Clean-Room Hardware Micro-Test ROM & Golden Verifier
 // ============================================================================
 
 namespace {
 
-constexpr std::array<std::string_view, 7U> k_canonical_hw_golden_suites = {
+constexpr std::array<std::string_view, 10U> k_canonical_hw_golden_suites = {
     "hw_vmx128_d3d_pack",     "hw_ppc_llsc_mem",        "hw_xenos_edram_alias",
     "hw_xenos_msaa_centroid", "hw_xenos_alu_cube_kill", "hw_xenos_memexport_tess",
-    "hw_xma2_loop_straddle",
+    "hw_xma2_loop_straddle",  "hw_xenos_tess_patches",  "hw_xenos_cube_array_resolve",
+    "hw_krnl_dll_tls_seh",
 };
 
 [[nodiscard]] std::uint32_t ComputeBigEndianWordsCrc32(
@@ -7263,6 +8009,12 @@ class GoldenUcodeBuilder {
     return idx;
   }
 
+  std::uint32_t AddTFetch(const gpu::ucode::TextureFetchInstruction& tf) {
+    const auto idx = static_cast<std::uint32_t>(body_.size());
+    body_.push_back(gpu::ucode::EncodeTextureFetch(tf));
+    return idx;
+  }
+
   [[nodiscard]] std::vector<std::uint32_t> Build() const {
     std::vector<gpu::ucode::ControlFlowInstruction> padded = cfs_;
     if ((padded.size() % 2U) != 0U) {
@@ -7447,14 +8199,122 @@ class GoldenUcodeBuilder {
   return b.Build();
 }
 
+[[nodiscard]] std::vector<std::uint32_t> BuildGoldenTex2DSamplePsUcode(std::uint8_t tex_slot = 1U) {
+  GoldenUcodeBuilder b;
+  const std::uint32_t tf0 = b.AddTFetch(gpu::ucode::TextureFetchInstruction{
+      .opcode = gpu::ucode::FetchOpcode::kTextureFetch,
+      .src_reg = 0U,
+      .src_swiz = 0x24U,
+      .dst_reg = 1U,
+      .dst_swiz = 0x688U,
+      .const_index = tex_slot,
+      .dimension = gpu::ucode::TextureDimension::k2D,
+      .use_computed_lod = true,
+  });
+  const std::uint32_t alu = b.AddAlu(gpu::ucode::AluInstruction{
+      .vector_opc = gpu::ucode::AluVectorOpcode::kMax,
+      .vector_dest = 0U,
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {1U, 1U, 0U},
+  });
+  (void)b.AddCf({.opcode = gpu::ucode::ControlFlowOpcode::kExec,
+                 .address = tf0,
+                 .count = 1U,
+                 .serialize = 0x1U});
+  (void)b.AddCf({.opcode = gpu::ucode::ControlFlowOpcode::kAlloc,
+                 .alloc_type = gpu::ucode::AllocType::kInterpolators,
+                 .alloc_size = 0U});
+  (void)b.AddCf({.opcode = gpu::ucode::ControlFlowOpcode::kExecEnd, .address = alu, .count = 1U});
+  return b.Build();
+}
+
+[[nodiscard]] std::vector<std::uint32_t> BuildGoldenCubeSamplePsUcode(std::uint8_t tex_slot = 1U) {
+  using gpu::ucode::SwizzleChannel;
+  GoldenUcodeBuilder b;
+  const std::uint8_t swiz_zzxy = gpu::ucode::EncodeAluSwizzle(
+      {SwizzleChannel::kZ, SwizzleChannel::kZ, SwizzleChannel::kX, SwizzleChannel::kY});
+  const std::uint8_t swiz_yxzz = gpu::ucode::EncodeAluSwizzle(
+      {SwizzleChannel::kY, SwizzleChannel::kX, SwizzleChannel::kZ, SwizzleChannel::kZ});
+  const std::uint8_t swiz_xxxx = gpu::ucode::EncodeAluSwizzle(
+      {SwizzleChannel::kX, SwizzleChannel::kX, SwizzleChannel::kX, SwizzleChannel::kX});
+  const std::uint8_t swiz_zzzz = gpu::ucode::EncodeAluSwizzle(
+      {SwizzleChannel::kZ, SwizzleChannel::kZ, SwizzleChannel::kZ, SwizzleChannel::kZ});
+
+  // 1. cube r1, r0.zzxy, r0.yxzz -> (tc, sc, 2*ma, face_id)
+  const std::uint32_t s_cube = b.AddAlu(gpu::ucode::AluInstruction{
+      .vector_opc = gpu::ucode::AluVectorOpcode::kCube,
+      .vector_dest = 1U,
+      .vector_write_mask = 0xFU,
+      .src_reg = {0U, 0U, 0U},
+      .src_swiz = {swiz_zzxy, swiz_yxzz, 0U},
+  });
+  // 2. rcp r2.x, |r1.z|
+  (void)b.AddAlu(gpu::ucode::AluInstruction{
+      .scalar_opc = gpu::ucode::AluScalarOpcode::kRecipIeee,
+      .scalar_dest = 2U,
+      .scalar_write_mask = 0x1U,
+      .src_reg = {0U, 0U, 1U},
+      .src_abs = {false, false, true},
+      .src_swiz = {0U, 0U, swiz_zzzz},
+  });
+  // 3. mad r1.xy, r1.xy, r2.xx, c[0].xx  (c[0] = (1.5, 1.5, 1.5, 1.5); preserves r1.w = face_id)
+  (void)b.AddAlu(gpu::ucode::AluInstruction{
+      .vector_opc = gpu::ucode::AluVectorOpcode::kMulAdd,
+      .vector_dest = 1U,
+      .vector_write_mask = 0x3U,
+      .src_reg = {1U, 2U, 0U},
+      .src_is_const = {false, false, true},
+      .src_swiz = {0x00U, swiz_xxxx, swiz_xxxx},
+  });
+  // 4. tfetchCube r3, r1.yxw, tf<tex_slot>
+  gpu::ucode::TextureFetchInstruction tf_cube{};
+  tf_cube.opcode = gpu::ucode::FetchOpcode::kTextureFetch;
+  tf_cube.src_reg = 1U;
+  tf_cube.src_swiz = gpu::ucode::EncodeTextureSrcSwizzle(
+      {SwizzleChannel::kY, SwizzleChannel::kX, SwizzleChannel::kW});
+  tf_cube.dst_reg = 3U;
+  tf_cube.dst_swiz = 0x688U;
+  tf_cube.const_index = tex_slot;
+  tf_cube.dimension = gpu::ucode::TextureDimension::kCube;
+  tf_cube.use_computed_lod = true;
+  const std::uint32_t s_tf = b.AddTFetch(tf_cube);
+  // 5. oC0 = r3
+  const std::uint32_t s_out = b.AddAlu(gpu::ucode::AluInstruction{
+      .vector_opc = gpu::ucode::AluVectorOpcode::kMax,
+      .vector_dest = 0U,
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {3U, 3U, 0U},
+  });
+
+  (void)b.AddCf({.opcode = gpu::ucode::ControlFlowOpcode::kExec, .address = s_cube, .count = 3U});
+  (void)b.AddCf({.opcode = gpu::ucode::ControlFlowOpcode::kExec,
+                 .address = s_tf,
+                 .count = 1U,
+                 .serialize = 0x1U});
+  (void)b.AddCf({.opcode = gpu::ucode::ControlFlowOpcode::kAlloc,
+                 .alloc_type = gpu::ucode::AllocType::kInterpolators,
+                 .alloc_size = 0U});
+  (void)b.AddCf({.opcode = gpu::ucode::ControlFlowOpcode::kExecEnd, .address = s_out, .count = 1U});
+  return b.Build();
+}
+
 [[nodiscard]] bool VerifyGoldenHelperShadersCompile(std::string* err) {
   const auto vs1 = BuildGoldenPosColorVsUcode(0U);
   const auto vs3 = BuildGoldenPos3InterpVsUcode(3U);
   const auto ps = BuildGoldenPassThroughPsUcode();
+  const auto ps_tex2d = BuildGoldenTex2DSamplePsUcode(1U);
+  const auto ps_cube = BuildGoldenCubeSamplePsUcode(1U);
   const auto c_vs1 = gpu::ucode::CompileUcodeToMsl4(vs1, gpu::ucode::ShaderType::kVertex);
   const auto c_vs3 = gpu::ucode::CompileUcodeToMsl4(vs3, gpu::ucode::ShaderType::kVertex);
   const auto c_ps = gpu::ucode::CompileUcodeToMsl4(ps, gpu::ucode::ShaderType::kPixel);
-  if (!c_vs1.ok || !c_vs3.ok || !c_ps.ok) {
+  const auto c_tex2d = gpu::ucode::CompileUcodeToMsl4(ps_tex2d, gpu::ucode::ShaderType::kPixel);
+  const auto c_cube = gpu::ucode::CompileUcodeToMsl4(ps_cube, gpu::ucode::ShaderType::kPixel);
+  if (!c_vs1.ok || !c_vs3.ok || !c_ps.ok || !c_tex2d.ok || !c_cube.ok ||
+      c_cube.msl_source.find("xenos_cube(") == std::string::npos ||
+      c_cube.msl_source.find("xenos_cube_face_uv_to_dir(") == std::string::npos ||
+      c_cube.msl_source.find("float_consts[0]") == std::string::npos) {
     *err = "CPU-side CompileUcodeToMsl4 check failed on golden helper shaders";
     return false;
   }
@@ -7624,7 +8484,9 @@ class GoldenPm4StreamBuilder {
 
   void EmitResolveToGuest(std::uint32_t dest_phys, std::uint32_t w, std::uint32_t h,
                           gpu::ColorFormat dest_fmt, gpu::CopySampleSelect sample_sel,
-                          std::int32_t exp_bias, bool clear_color, std::uint32_t clear_color_val) {
+                          std::int32_t exp_bias, bool clear_color, std::uint32_t clear_color_val,
+                          bool copy_dest_array = false, std::uint32_t copy_dest_slice = 0U,
+                          bool copy_dest_swap = true) {
     gpu::RbCopyControl cc{};
     cc.set_copy_command(gpu::CopyCommand::kRaw);
     cc.set_copy_src_select(0U);
@@ -7642,10 +8504,11 @@ class GoldenPm4StreamBuilder {
 
     gpu::RbCopyDestInfo di{};
     di.set_copy_dest_endian(gpu::Endian::kNone);
-    di.set_copy_dest_array(false);
+    di.set_copy_dest_array(copy_dest_array);
+    di.set_copy_dest_slice(copy_dest_slice);
     di.set_copy_dest_format(dest_fmt);
     di.set_copy_dest_exp_bias(exp_bias);
-    di.set_copy_dest_swap(true);
+    di.set_copy_dest_swap(copy_dest_swap);
     WriteReg(gpu::Register::kRbCopyDestInfo, di.raw);
 
     WriteReg(gpu::Register::kRbClearColor, clear_color_val);
@@ -9344,6 +10207,2076 @@ void WriteXmaPacketBits(std::array<std::uint8_t, apu::xma_packet_size_bytes>* pk
   return true;
 }
 
+// ----------------------------------------------------------------------------
+// Suite 8: hw_xenos_tess_patches
+// ----------------------------------------------------------------------------
+[[nodiscard]] bool RunSuiteXenosTessPatches(const toml::table& manifest, bool try_live_metal4,
+                                            bool require_live_metal4,
+                                            HwGoldenSuiteResult* suite_res,
+                                            std::vector<std::uint32_t>* out_words,
+                                            std::string* err) {
+  std::vector<std::uint32_t> pm4_words;
+  std::vector<std::uint32_t> domain_vs_words;
+  if (!ParseRequiredU32Array(manifest, "pm4_words", &pm4_words, err) ||
+      !ParseRequiredU32Array(manifest, "domain_vs_words", &domain_vs_words, err)) {
+    return false;
+  }
+  if (!VerifyGoldenHelperShadersCompile(err)) {
+    return false;
+  }
+
+  // 1. VGT_HOS_CNTL mode decode & tessellation factor clamping across DISCRETE/CONTINUOUS/ADAPTIVE
+  const auto m_disc = gpu::metal4::DecodeVgtHosTessMode(0U);
+  const auto m_cont = gpu::metal4::DecodeVgtHosTessMode(1U);
+  const auto m_adap = gpu::metal4::DecodeVgtHosTessMode(2U);
+  const auto m_masked = gpu::metal4::DecodeVgtHosTessMode(0xFFFFFC02U);
+  const std::uint32_t hos_modes_packed =
+      (static_cast<std::uint32_t>(m_disc) << 24U) | (static_cast<std::uint32_t>(m_cont) << 16U) |
+      (static_cast<std::uint32_t>(m_adap) << 8U) | static_cast<std::uint32_t>(m_masked);
+
+  const auto d_lo =
+      gpu::metal4::ComputeTessFactor(0.25F, gpu::metal4::TessellationMode::kDiscrete, 1.0F, 16.0F);
+  const auto d_mid =
+      gpu::metal4::ComputeTessFactor(3.95F, gpu::metal4::TessellationMode::kDiscrete, 1.0F, 16.0F);
+  const auto d_hi =
+      gpu::metal4::ComputeTessFactor(25.0F, gpu::metal4::TessellationMode::kDiscrete, 2.0F, 8.0F);
+  const auto d_nan =
+      gpu::metal4::ComputeTessFactor(std::numeric_limits<float>::quiet_NaN(),
+                                     gpu::metal4::TessellationMode::kDiscrete, 3.0F, 12.0F);
+  const std::uint32_t disc_segs_packed = ((d_lo.segments & 0xFFU) << 24U) |
+                                         ((d_mid.segments & 0xFFU) << 16U) |
+                                         ((d_hi.segments & 0xFFU) << 8U) | (d_nan.segments & 0xFFU);
+  const auto disc_mid_f32_bits = std::bit_cast<std::uint32_t>(d_mid.clamped_factor);
+
+  const auto c_1 =
+      gpu::metal4::ComputeTessFactor(1.0F, gpu::metal4::TessellationMode::kContinuous, 1.0F, 16.0F);
+  const auto c_105 = gpu::metal4::ComputeTessFactor(
+      1.05F, gpu::metal4::TessellationMode::kContinuous, 1.0F, 16.0F);
+  const auto c_201 = gpu::metal4::ComputeTessFactor(
+      2.01F, gpu::metal4::TessellationMode::kContinuous, 1.0F, 16.0F);
+  const auto c_55 =
+      gpu::metal4::ComputeTessFactor(5.5F, gpu::metal4::TessellationMode::kContinuous, 1.0F, 16.0F);
+  const std::uint32_t cont_segs_packed = ((c_1.segments & 0xFFU) << 24U) |
+                                         ((c_105.segments & 0xFFU) << 16U) |
+                                         ((c_201.segments & 0xFFU) << 8U) | (c_55.segments & 0xFFU);
+
+  const auto a_25 =
+      gpu::metal4::ComputeTessFactor(2.5F, gpu::metal4::TessellationMode::kAdaptive, 1.0F, 16.0F);
+  const auto a_40 =
+      gpu::metal4::ComputeTessFactor(4.0F, gpu::metal4::TessellationMode::kAdaptive, 1.0F, 16.0F);
+  const auto a_45 =
+      gpu::metal4::ComputeTessFactor(4.5F, gpu::metal4::TessellationMode::kAdaptive, 1.0F, 16.0F);
+  const auto a_152 =
+      gpu::metal4::ComputeTessFactor(15.2F, gpu::metal4::TessellationMode::kAdaptive, 1.0F, 16.0F);
+  const std::uint32_t adap_segs_packed = ((a_25.segments & 0xFFU) << 24U) |
+                                         ((a_40.segments & 0xFFU) << 16U) |
+                                         ((a_45.segments & 0xFFU) << 8U) | (a_152.segments & 0xFFU);
+
+  // 2. C0 continuous symmetry + barycentric / UV domain-coordinate invariance
+  std::vector<std::uint32_t> coord_words;
+  const auto record_spacing_curve = [&](float factor, gpu::metal4::TessellationMode mode) -> bool {
+    const auto tf = gpu::metal4::ComputeTessFactor(factor, mode, 1.0F, 16.0F);
+    std::vector<float> vals(tf.segments + 1U, 0.0F);
+    for (std::uint32_t i = 0U; i <= tf.segments; ++i) {
+      vals[i] = gpu::metal4::EvaluateTessCoord(i, tf.segments, tf.clamped_factor, mode);
+      coord_words.push_back(std::bit_cast<std::uint32_t>(vals[i]));
+      if (i > 0U && vals[i] < vals[i - 1U]) {
+        return false;
+      }
+    }
+    if (std::fabs(vals.front()) > 1e-6F || std::fabs(vals.back() - 1.0F) > 1e-6F) {
+      return false;
+    }
+    for (std::uint32_t i = 0U; i <= tf.segments; ++i) {
+      const float mirror_sum = vals[i] + vals[tf.segments - i];
+      if (std::fabs(mirror_sum - 1.0F) > 1e-5F) {
+        return false;
+      }
+    }
+    return true;
+  };
+  if (!record_spacing_curve(2.5F, gpu::metal4::TessellationMode::kContinuous) ||
+      !record_spacing_curve(4.0F, gpu::metal4::TessellationMode::kContinuous) ||
+      !record_spacing_curve(5.5F, gpu::metal4::TessellationMode::kAdaptive) ||
+      !record_spacing_curve(5.0F, gpu::metal4::TessellationMode::kDiscrete)) {
+    *err = "Tessellation EvaluateTessCoord symmetry or monotonicity invariant failed";
+    return false;
+  }
+  const std::uint32_t coord_curve_crc = ComputeBigEndianWordsCrc32(coord_words);
+
+  std::vector<std::uint32_t> domain_words;
+  // Triangle patch N=4 barycentric coordinates: u + v + w == 1.0 for all 15 vertices.
+  constexpr std::uint32_t k_tri_n = 4U;
+  for (std::uint32_t row = 0U; row <= k_tri_n; ++row) {
+    for (std::uint32_t col = 0U; col <= (k_tri_n - row); ++col) {
+      const std::uint32_t a_idx = k_tri_n - row - col;
+      const float w = gpu::metal4::EvaluateTessCoord(row, k_tri_n, static_cast<float>(k_tri_n),
+                                                     gpu::metal4::TessellationMode::kDiscrete);
+      const float v = gpu::metal4::EvaluateTessCoord(col, k_tri_n, static_cast<float>(k_tri_n),
+                                                     gpu::metal4::TessellationMode::kDiscrete);
+      const float u = gpu::metal4::EvaluateTessCoord(a_idx, k_tri_n, static_cast<float>(k_tri_n),
+                                                     gpu::metal4::TessellationMode::kDiscrete);
+      if (std::fabs((u + v + w) - 1.0F) > 1e-6F) {
+        *err = "Triangle patch barycentric partition-of-unity failed";
+        return false;
+      }
+      domain_words.push_back(std::bit_cast<std::uint32_t>(u));
+      domain_words.push_back(std::bit_cast<std::uint32_t>(v));
+      domain_words.push_back(std::bit_cast<std::uint32_t>(w));
+    }
+  }
+  // Quad patch continuous T=3.5 -> 4x4 grid (25 vertices) UV symmetry check.
+  const auto quad_tf =
+      gpu::metal4::ComputeTessFactor(3.5F, gpu::metal4::TessellationMode::kContinuous, 1.0F, 16.0F);
+  for (std::uint32_t iy = 0U; iy <= quad_tf.segments; ++iy) {
+    const float v = gpu::metal4::EvaluateTessCoord(iy, quad_tf.segments, quad_tf.clamped_factor,
+                                                   gpu::metal4::TessellationMode::kContinuous);
+    for (std::uint32_t ix = 0U; ix <= quad_tf.segments; ++ix) {
+      const float u = gpu::metal4::EvaluateTessCoord(ix, quad_tf.segments, quad_tf.clamped_factor,
+                                                     gpu::metal4::TessellationMode::kContinuous);
+      domain_words.push_back(std::bit_cast<std::uint32_t>(u));
+      domain_words.push_back(std::bit_cast<std::uint32_t>(v));
+    }
+  }
+  const std::uint32_t domain_invariance_crc = ComputeBigEndianWordsCrc32(domain_words);
+
+  // 3. Exact topology vertex / primitive / mesh-threadgroup counts across tri, quad, and line
+  const auto tri4 = gpu::metal4::ComputeTessTopologyCounts(gpu::PrimitiveType::kTrianglePatch,
+                                                           gpu::metal4::TessellationMode::kDiscrete,
+                                                           {4.0F, 4.0F, 4.0F, 4.0F}, {4.0F, 4.0F});
+  const auto tri16 = gpu::metal4::ComputeTessTopologyCounts(
+      gpu::PrimitiveType::kTrianglePatch, gpu::metal4::TessellationMode::kDiscrete,
+      {16.0F, 16.0F, 16.0F, 16.0F}, {16.0F, 16.0F});
+  const auto quad8 = gpu::metal4::ComputeTessTopologyCounts(
+      gpu::PrimitiveType::kQuadPatch, gpu::metal4::TessellationMode::kDiscrete,
+      {8.0F, 8.0F, 8.0F, 8.0F}, {8.0F, 8.0F});
+  const auto quad16 = gpu::metal4::ComputeTessTopologyCounts(
+      gpu::PrimitiveType::kQuadPatch, gpu::metal4::TessellationMode::kDiscrete,
+      {16.0F, 16.0F, 16.0F, 16.0F}, {16.0F, 16.0F});
+  const auto line6 = gpu::metal4::ComputeTessTopologyCounts(
+      gpu::PrimitiveType::kLinePatch, gpu::metal4::TessellationMode::kDiscrete,
+      {6.0F, 1.0F, 1.0F, 1.0F}, {1.0F, 1.0F});
+  const auto line55 = gpu::metal4::ComputeTessTopologyCounts(
+      gpu::PrimitiveType::kLinePatch, gpu::metal4::TessellationMode::kContinuous,
+      {5.5F, 1.0F, 1.0F, 1.0F}, {1.0F, 1.0F});
+  const auto atri_ring = gpu::metal4::ComputeTessTopologyCounts(
+      gpu::PrimitiveType::kTrianglePatch, gpu::metal4::TessellationMode::kAdaptive,
+      {2.0F, 4.0F, 6.0F, 1.0F}, {4.0F, 4.0F});
+  const auto aquad = gpu::metal4::ComputeTessTopologyCounts(
+      gpu::PrimitiveType::kQuadPatch, gpu::metal4::TessellationMode::kAdaptive,
+      {2.0F, 4.0F, 6.0F, 8.0F}, {4.0F, 4.0F});
+
+  // 4. MTL4MeshRenderPipelineDescriptor domain/mesh MSL 4.1 invariance (zero legacy drawPatches)
+  gpu::ucode::EmitOptions dom_opts{};
+  dom_opts.tessellation_domain_mode = true;
+  const auto dom_vs =
+      gpu::ucode::CompileUcodeToMsl4(domain_vs_words, gpu::ucode::ShaderType::kVertex, dom_opts);
+
+  gpu::ucode::EmitOptions mesh_opts{};
+  mesh_opts.emit_mesh_callable_vs = true;
+  const auto mesh_vs =
+      gpu::ucode::CompileUcodeToMsl4(domain_vs_words, gpu::ucode::ShaderType::kVertex, mesh_opts);
+  if (!dom_vs.ok || !mesh_vs.ok) {
+    *err = "CompileUcodeToMsl4 failed on Suite 8 domain/mesh VS";
+    return false;
+  }
+
+  const bool supports_all_patches =
+      gpu::metal4::SupportsPrimitiveType(gpu::PrimitiveType::kTrianglePatch) &&
+      gpu::metal4::SupportsPrimitiveType(gpu::PrimitiveType::kQuadPatch) &&
+      gpu::metal4::SupportsPrimitiveType(gpu::PrimitiveType::kLinePatch) &&
+      gpu::IsPatchPrimitiveType(gpu::PrimitiveType::kTrianglePatch) &&
+      gpu::IsPatchPrimitiveType(gpu::PrimitiveType::kQuadPatch) &&
+      gpu::IsPatchPrimitiveType(gpu::PrimitiveType::kLinePatch);
+  const bool dom_sig_ok = dom_vs.is_tessellation_domain &&
+                          dom_vs.msl_source.find("xenos_domain_eval(") != std::string::npos &&
+                          dom_vs.msl_source.find("[[patch(") == std::string::npos &&
+                          dom_vs.msl_source.find("drawPatches") == std::string::npos;
+  const bool mesh_sig_ok =
+      mesh_vs.is_mesh_callable_vs &&
+      mesh_vs.msl_source.find("[[mesh]] void xenos_vs_mesh_main(") != std::string::npos &&
+      mesh_vs.msl_source.find("[[patch(") == std::string::npos;
+  const std::uint32_t mesh_msl4_flags =
+      (supports_all_patches ? 1U : 0U) | (dom_sig_ok ? 2U : 0U) | (mesh_sig_ok ? 4U : 0U);
+
+  // 5. Execute PM4 VGT_HOS_* + triangle/quad/line patch draws through CommandProcessor
+  memory::Memory mem;
+  if (!mem.Initialize(memory::MemoryConfig{.protect_zero = true})) {
+    *err = "Failed to initialize Memory for Suite 8 CommandProcessor";
+    return false;
+  }
+  const std::uint32_t ib_guest =
+      mem.AllocatePhysical(0x10000U, 4096U, memory::PageAccess::kReadWrite);
+  if (ib_guest == 0U) {
+    *err = "Failed to allocate guest PM4 indirect buffer for Suite 8";
+    return false;
+  }
+  for (std::size_t i = 0U; i < pm4_words.size(); ++i) {
+    mem.Write<std::uint32_t>(ib_guest + static_cast<std::uint32_t>(i * 4U), pm4_words[i]);
+  }
+  GoldenMockCommandBackend mock_backend;
+  gpu::CommandProcessor cp(&mem, &mock_backend);
+  if (!cp.ExecuteIndirectBuffer(memory::Memory::PhysicalMirrorToPhysical(ib_guest),
+                                static_cast<std::uint32_t>(pm4_words.size()))) {
+    *err = "CommandProcessor::ExecuteIndirectBuffer failed on Suite 8 PM4 stream";
+    return false;
+  }
+  if (mock_backend.draws.size() != 3U) {
+    *err = "Expected 3 patch draws (tri, quad, line) from Suite 8 PM4 stream";
+    return false;
+  }
+  const std::uint32_t pm4_draws_packed =
+      (static_cast<std::uint32_t>(mock_backend.draws.size()) << 24U) |
+      (static_cast<std::uint32_t>(mock_backend.draws[0].primitive_type) << 16U) |
+      (static_cast<std::uint32_t>(mock_backend.draws[1].primitive_type) << 8U) |
+      static_cast<std::uint32_t>(mock_backend.draws[2].primitive_type);
+  const std::uint32_t final_hos_cntl = cp.register_file().Read(gpu::Register::kVgtHosCntl);
+  const std::uint32_t final_hos_max = cp.register_file().Read(gpu::Register::kVgtHosMaxTessLevel);
+  const std::uint32_t final_hos_min = cp.register_file().Read(gpu::Register::kVgtHosMinTessLevel);
+  const std::uint32_t final_hos_reuse = cp.register_file().Read(gpu::Register::kVgtHosReuseDepth);
+
+  // 6. Real PM4 -> Metal4GraphicsSystem live Mesh-shader tessellation verification (--gpu=metal4)
+  const LiveMetal4ProbeStatus probe =
+      ProbeLiveMetal4ForGolden(try_live_metal4, require_live_metal4, suite_res, err);
+  if (probe == LiveMetal4ProbeStatus::kUnavailableRequiredFail) {
+    return false;
+  }
+  if (probe == LiveMetal4ProbeStatus::kReady) {
+    constexpr std::uint32_t k_w = 64U;
+    constexpr std::uint32_t k_h = 64U;
+    gpu::metal4::Metal4GraphicsSystem gpu(MakeLiveGoldenMetal4Config(k_w, k_h));
+    if (!gpu.Initialize(&mem)) {
+      *err = "Suite 8: Metal4GraphicsSystem::Initialize failed";
+      return false;
+    }
+    const std::uint32_t scratch_va =
+        mem.AllocatePhysical(0x80000U, 4096U, memory::PageAccess::kReadWrite);
+    if (scratch_va == 0U) {
+      gpu.Shutdown();
+      *err = "Suite 8: failed to allocate live Metal 4 guest buffers";
+      return false;
+    }
+    const std::uint32_t base_phys = memory::Memory::PhysicalMirrorToPhysical(scratch_va);
+    const std::uint32_t ps_phys = base_phys + 0x00000U;
+    const std::uint32_t vb_tri_phys = base_phys + 0x01000U;
+    const std::uint32_t vb_quad_phys = base_phys + 0x02000U;
+    const std::uint32_t vb_line_phys = base_phys + 0x03000U;
+    const std::uint32_t ib_tri_phys = base_phys + 0x04000U;
+    const std::uint32_t ib_quad_phys = base_phys + 0x06000U;
+    const std::uint32_t ib_line_phys = base_phys + 0x08000U;
+    const std::uint32_t fb_tri_phys = base_phys + 0x10000U;
+    const std::uint32_t fb_quad_phys = base_phys + 0x20000U;
+    const std::uint32_t fb_line_phys = base_phys + 0x30000U;
+
+    const auto ps = BuildGoldenPassThroughPsUcode();
+    WriteBeWordsToPhysical(mem, ps_phys, ps);
+
+    // 32-byte control points: pos(float4) + color(float4).
+    const std::array<float, 24U> tri_cps = {
+        -1.0F, 1.0F, 0.5F, 1.0F, 1.0F, 0.0F,  0.0F, 1.0F, -1.0F, -1.0F, 0.5F, 1.0F,
+        1.0F,  0.0F, 0.0F, 1.0F, 1.0F, -1.0F, 0.5F, 1.0F, 1.0F,  0.0F,  0.0F, 1.0F,
+    };
+    const std::array<float, 32U> quad_cps = {
+        -1.0F, -1.0F, 0.5F,  1.0F, 0.0F, 1.0F, 0.0F, 1.0F, 1.0F, -1.0F, 0.5F,
+        1.0F,  0.0F,  1.0F,  0.0F, 1.0F, 1.0F, 1.0F, 0.5F, 1.0F, 0.0F,  1.0F,
+        0.0F,  1.0F,  -1.0F, 1.0F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F,
+    };
+    const std::array<float, 16U> line_cps = {
+        -1.0F, 0.0F, 0.5F, 1.0F, 0.0F, 0.0F, 1.0F, 1.0F,
+        1.0F,  0.0F, 0.5F, 1.0F, 0.0F, 0.0F, 1.0F, 1.0F,
+    };
+    WriteBeFloatsToPhysical(mem, vb_tri_phys, tri_cps);
+    WriteBeFloatsToPhysical(mem, vb_quad_phys, quad_cps);
+    WriteBeFloatsToPhysical(mem, vb_line_phys, line_cps);
+    std::memset(mem.TranslatePhysical(fb_tri_phys), 0, k_w * k_h * 4U);
+    std::memset(mem.TranslatePhysical(fb_quad_phys), 0, k_w * k_h * 4U);
+    std::memset(mem.TranslatePhysical(fb_line_phys), 0, k_w * k_h * 4U);
+
+    // Pass A: Discrete Triangle Patch (N=4) via MTL4MeshRenderPipelineDescriptor + guest PS
+    GoldenPm4StreamBuilder pm4;
+    pm4.ImLoad(gpu::ShaderType::kPixel, ps_phys, static_cast<std::uint32_t>(ps.size()));
+    pm4.WriteStandardPassState(k_w, k_h, gpu::ColorRenderTargetFormat::k_8_8_8_8,
+                               gpu::MsaaSamples::k1X, 0U, 512U,
+                               gpu::DepthRenderTargetFormat::kD24S8);
+    pm4.WriteReg(gpu::Register::kPaSuScModeCntl, 0U);
+    pm4.WriteReg(gpu::Register::kVgtHosCntl, 0U);
+    pm4.WriteReg(gpu::Register::kVgtHosMinTessLevel, std::bit_cast<std::uint32_t>(1.0F));
+    pm4.WriteReg(gpu::Register::kVgtHosMaxTessLevel, std::bit_cast<std::uint32_t>(4.0F));
+    pm4.WriteReg(gpu::Register::kVgtHosReuseDepth, 16U);
+    pm4.WriteVertexFetchConst(0U, vb_tri_phys, static_cast<std::uint32_t>(tri_cps.size()),
+                              gpu::Endian::k8in32);
+    pm4.DrawAuto(gpu::PrimitiveType::kTrianglePatch, 3U);
+    pm4.EmitResolveToGuest(fb_tri_phys, k_w, k_h, gpu::ColorFormat::k_8_8_8_8,
+                           gpu::CopySampleSelect::kSample0, 0, true, 0U);
+    pm4.EmitXeSwapTiledRgba8(fb_tri_phys, k_w, k_h);
+
+    std::vector<std::uint8_t> rgba_tri;
+    if (!pm4.Submit(mem, *gpu.command_processor(), ib_tri_phys) ||
+        !gpu.ReadbackLastFrameRGBA8(&rgba_tri)) {
+      gpu.Shutdown();
+      *err = "Suite 8: live Metal 4 PM4 discrete kTrianglePatch mesh draw/resolve failed";
+      return false;
+    }
+    const auto p_tri_in = SampleRgba8Golden(rgba_tri, k_w, 12U, 52U);
+    const auto p_tri_out = SampleRgba8Golden(rgba_tri, k_w, 52U, 12U);
+    if (!PixelNearRgba(p_tri_in, 255U, 0U, 0U, 255U, 8) || p_tri_out[0] > 8U || p_tri_out[1] > 8U ||
+        p_tri_out[2] > 8U) {
+      gpu.Shutdown();
+      *err = "Suite 8: live Metal 4 PM4 kTrianglePatch pixel coverage mismatch";
+      return false;
+    }
+
+    // Pass B: Continuous Quad Patch (T=5.5 -> fractional-even 6x6, 100% watertight!)
+    pm4.Clear();
+    pm4.WriteStandardPassState(k_w, k_h, gpu::ColorRenderTargetFormat::k_8_8_8_8,
+                               gpu::MsaaSamples::k1X, 0U, 512U,
+                               gpu::DepthRenderTargetFormat::kD24S8);
+    pm4.WriteReg(gpu::Register::kPaSuScModeCntl, 0U);
+    pm4.WriteReg(gpu::Register::kVgtHosCntl, 1U);
+    pm4.WriteReg(gpu::Register::kVgtHosMinTessLevel, std::bit_cast<std::uint32_t>(1.0F));
+    pm4.WriteReg(gpu::Register::kVgtHosMaxTessLevel, std::bit_cast<std::uint32_t>(5.5F));
+    pm4.WriteReg(gpu::Register::kVgtHosReuseDepth, 16U);
+    pm4.WriteVertexFetchConst(0U, vb_quad_phys, static_cast<std::uint32_t>(quad_cps.size()),
+                              gpu::Endian::k8in32);
+    pm4.DrawAuto(gpu::PrimitiveType::kQuadPatch, 4U);
+    pm4.EmitResolveToGuest(fb_quad_phys, k_w, k_h, gpu::ColorFormat::k_8_8_8_8,
+                           gpu::CopySampleSelect::kSample0, 0, true, 0U);
+    pm4.EmitXeSwapTiledRgba8(fb_quad_phys, k_w, k_h);
+
+    std::vector<std::uint8_t> rgba_quad;
+    if (!pm4.Submit(mem, *gpu.command_processor(), ib_quad_phys) ||
+        !gpu.ReadbackLastFrameRGBA8(&rgba_quad)) {
+      gpu.Shutdown();
+      *err = "Suite 8: live Metal 4 PM4 continuous kQuadPatch mesh draw/resolve failed";
+      return false;
+    }
+    for (std::uint32_t y = 0U; y < k_h; ++y) {
+      for (std::uint32_t x = 0U; x < k_w; ++x) {
+        const auto px = SampleRgba8Golden(rgba_quad, k_w, x, y);
+        if (!PixelNearRgba(px, 0U, 255U, 0U, 255U, 8)) {
+          gpu.Shutdown();
+          *err = "Suite 8: live Metal 4 PM4 continuous kQuadPatch crack/coverage mismatch";
+          return false;
+        }
+      }
+    }
+    // Verify bit-exact resolved guest RAM matches CPU mathematical reference (all 0xFF00FF00).
+    const auto* quad_raw =
+        reinterpret_cast<const std::uint32_t*>(mem.TranslatePhysical(fb_quad_phys));
+    for (std::size_t i = 0U; i < static_cast<std::size_t>(k_w) * k_h; ++i) {
+      if (quad_raw[i] != 0xFF00FF00U) {
+        gpu.Shutdown();
+        *err = "Suite 8: live Metal 4 PM4 kQuadPatch resolved guest RAM word mismatch";
+        return false;
+      }
+    }
+
+    // Pass C: Adaptive Line Patch (min=2.0, max=8.0) along horizontal center y=0
+    pm4.Clear();
+    pm4.WriteStandardPassState(k_w, k_h, gpu::ColorRenderTargetFormat::k_8_8_8_8,
+                               gpu::MsaaSamples::k1X, 0U, 512U,
+                               gpu::DepthRenderTargetFormat::kD24S8);
+    pm4.WriteReg(gpu::Register::kPaSuScModeCntl, 0U);
+    pm4.WriteReg(gpu::Register::kVgtHosCntl, 2U);
+    pm4.WriteReg(gpu::Register::kVgtHosMinTessLevel, std::bit_cast<std::uint32_t>(2.0F));
+    pm4.WriteReg(gpu::Register::kVgtHosMaxTessLevel, std::bit_cast<std::uint32_t>(8.0F));
+    pm4.WriteReg(gpu::Register::kVgtHosReuseDepth, 16U);
+    pm4.WriteVertexFetchConst(0U, vb_line_phys, static_cast<std::uint32_t>(line_cps.size()),
+                              gpu::Endian::k8in32);
+    pm4.DrawAuto(gpu::PrimitiveType::kLinePatch, 2U);
+    pm4.EmitResolveToGuest(fb_line_phys, k_w, k_h, gpu::ColorFormat::k_8_8_8_8,
+                           gpu::CopySampleSelect::kSample0, 0, true, 0U);
+    pm4.EmitXeSwapTiledRgba8(fb_line_phys, k_w, k_h);
+
+    std::vector<std::uint8_t> rgba_line;
+    const bool line_submit_ok = pm4.Submit(mem, *gpu.command_processor(), ib_line_phys);
+    const bool line_read_ok = line_submit_ok && gpu.ReadbackLastFrameRGBA8(&rgba_line);
+    const auto stats = gpu.Stats();
+    gpu.Shutdown();
+
+    if (!line_submit_ok || !line_read_ok || stats.tess_draws < 3U || stats.mesh_shader_draws < 3U ||
+        stats.resolves_executed < 3U) {
+      *err = "Suite 8: live Metal 4 PM4 adaptive kLinePatch mesh draw/resolve failed";
+      return false;
+    }
+    std::uint32_t lit_line_cols = 0U;
+    for (std::uint32_t x = 4U; x < k_w - 4U; ++x) {
+      bool col_lit = false;
+      for (std::uint32_t y = 30U; y <= 34U; ++y) {
+        const auto px = SampleRgba8Golden(rgba_line, k_w, x, y);
+        if (px[2] >= 240U && px[0] <= 8U && px[1] <= 8U) {
+          col_lit = true;
+          break;
+        }
+      }
+      if (col_lit) {
+        ++lit_line_cols;
+      }
+    }
+    const auto p_line_top = SampleRgba8Golden(rgba_line, k_w, 32U, 8U);
+    const auto p_line_bot = SampleRgba8Golden(rgba_line, k_w, 32U, 56U);
+    if (lit_line_cols < 50U || p_line_top[2] > 8U || p_line_bot[2] > 8U) {
+      *err = "Suite 8: live Metal 4 PM4 adaptive kLinePatch rasterized line coverage mismatch";
+      return false;
+    }
+
+    std::uint32_t gpu_crc = 0xFFFFFFFFU;
+    gpu_crc = UpdateCrc32(
+        gpu_crc, std::span<const std::uint8_t>(mem.TranslatePhysical(fb_tri_phys), k_w * k_h * 4U));
+    gpu_crc = UpdateCrc32(gpu_crc, std::span<const std::uint8_t>(
+                                       mem.TranslatePhysical(fb_quad_phys), k_w * k_h * 4U));
+    gpu_crc = UpdateCrc32(gpu_crc, std::span<const std::uint8_t>(
+                                       mem.TranslatePhysical(fb_line_phys), k_w * k_h * 4U));
+    suite_res->live_gpu_crc32 = ~gpu_crc;
+    suite_res->live_gpu_parity_passed = true;
+  }
+
+  const std::array<std::uint32_t, 20U> results = {
+      hos_modes_packed,
+      disc_segs_packed,
+      disc_mid_f32_bits,
+      cont_segs_packed,
+      adap_segs_packed,
+      coord_curve_crc,
+      domain_invariance_crc,
+      (tri4.vertex_count << 16U) | (tri4.primitive_count << 8U) | tri4.mesh_threadgroups,
+      (tri16.vertex_count << 16U) | (tri16.primitive_count << 4U) | tri16.mesh_threadgroups,
+      (quad8.vertex_count << 16U) | (quad8.primitive_count << 4U) | quad8.mesh_threadgroups,
+      (quad16.vertex_count << 16U) | (quad16.primitive_count << 4U) | quad16.mesh_threadgroups,
+      (line6.vertex_count << 24U) | (line6.primitive_count << 16U) | (line55.vertex_count << 8U) |
+          line55.primitive_count,
+      (atri_ring.vertex_count << 16U) | (atri_ring.primitive_count << 8U) |
+          atri_ring.mesh_threadgroups,
+      (aquad.vertex_count << 16U) | (aquad.primitive_count << 8U) | aquad.mesh_threadgroups,
+      mesh_msl4_flags,
+      pm4_draws_packed,
+      final_hos_cntl,
+      final_hos_max,
+      final_hos_min,
+      final_hos_reuse,
+  };
+  out_words->assign(results.begin(), results.end());
+  return true;
+}
+
+// ----------------------------------------------------------------------------
+// Suite 9: hw_xenos_cube_array_resolve
+// ----------------------------------------------------------------------------
+[[nodiscard]] bool RunSuiteXenosCubeArrayResolve(const toml::table& manifest, bool try_live_metal4,
+                                                 bool require_live_metal4,
+                                                 HwGoldenSuiteResult* suite_res,
+                                                 std::vector<std::uint32_t>* out_words,
+                                                 std::string* err) {
+  std::vector<std::uint32_t> pm4_words;
+  std::vector<std::uint32_t> ps_cube_lod_words;
+  if (!ParseRequiredU32Array(manifest, "pm4_words", &pm4_words, err) ||
+      !ParseRequiredU32Array(manifest, "ps_cube_lod_words", &ps_cube_lod_words, err)) {
+    return false;
+  }
+  if (!VerifyGoldenHelperShadersCompile(err)) {
+    return false;
+  }
+
+  // 1. All 6 cubemap faces (+X/-X/+Y/-Y/+Z/-Z): xenos_cube <-> xenos_cube_face_uv_to_dir
+  const std::array<std::array<float, 3U>, 6U> offcenter_dirs = {{
+      {4.0F, -1.5F, 2.5F},    // Face 0 (+X)
+      {-4.0F, 1.5F, -2.5F},   // Face 1 (-X)
+      {-1.0F, 4.0F, 2.0F},    // Face 2 (+Y)
+      {1.0F, -4.0F, -2.0F},   // Face 3 (-Y)
+      {2.0F, 1.0F, 4.0F},     // Face 4 (+Z)
+      {-2.0F, -1.0F, -4.0F},  // Face 5 (-Z)
+  }};
+  std::uint32_t face_ids_packed = 0U;
+  std::uint32_t exact_rt_mask = 0U;
+  std::array<std::uint32_t, 18U> recon_dir_words{};
+  for (std::uint32_t f = 0U; f < 6U; ++f) {
+    const float x = offcenter_dirs[f][0];
+    const float y = offcenter_dirs[f][1];
+    const float z = offcenter_dirs[f][2];
+    const auto cube_out = EvalXenosCubeRef({z, z, x, y}, {y, x, z, z});
+    const auto face_id = static_cast<std::uint32_t>(std::lround(cube_out[3]));
+    face_ids_packed |= ((face_id & 0xFU) << (f * 4U));
+
+    const float inv_2ma = 1.0F / std::fabs(cube_out[2]);
+    const float s_biased = (cube_out[1] * inv_2ma) + 1.5F;
+    const float t_biased = (cube_out[0] * inv_2ma) + 1.5F;
+    const auto recon = EvalXenosCubeFaceUvToDirRef(s_biased, t_biased, cube_out[3]);
+
+    const float ma = std::max({std::fabs(x), std::fabs(y), std::fabs(z)});
+    if (std::fabs(recon[0] - (x / ma)) <= 1e-6F && std::fabs(recon[1] - (y / ma)) <= 1e-6F &&
+        std::fabs(recon[2] - (z / ma)) <= 1e-6F && face_id == f) {
+      exact_rt_mask |= (1U << f);
+    }
+    recon_dir_words[f * 3U + 0U] = std::bit_cast<std::uint32_t>(recon[0]);
+    recon_dir_words[f * 3U + 1U] = std::bit_cast<std::uint32_t>(recon[1]);
+    recon_dir_words[f * 3U + 2U] = std::bit_cast<std::uint32_t>(recon[2]);
+  }
+  const std::uint32_t cube_ids_and_mask = (face_ids_packed << 8U) | exact_rt_mask;
+  const std::uint32_t cube_dirs_crc = ComputeBigEndianWordsCrc32(recon_dir_words);
+
+  // 2. SQ_TEX Cube & 2D-Array fetch descriptors, mip packing, and 64x64 2D tiling bijectivity
+  gpu::TextureFetchConstant cube_tfc{};
+  cube_tfc.words[0] = 2U | (1U << 31U);  // type=2, tiled=1
+  cube_tfc.words[1] = static_cast<std::uint32_t>(gpu::TextureFormat::k_8_8_8_8) | 0x02000000U;
+  cube_tfc.words[2] = (63U & 0x1FFFU) | ((63U & 0x1FFFU) << 13U);
+  cube_tfc.words[3] = gpu::PackTextureFetchSwizzle(0x688U);
+  cube_tfc.words[4] = (6U << 6U);  // mip_max_level = 6 (7 mips: 64..1)
+  cube_tfc.words[5] =
+      (static_cast<std::uint32_t>(gpu::TextureDimension::kCube) << 9U) | (1U << 11U);
+
+  const gpu::TextureMipLayout cube_layout = gpu::CalculateTextureMipLayout(gpu::TextureLayoutDesc{
+      .format = gpu::TextureFormat::k_8_8_8_8,
+      .dimension = gpu::TextureDimension::kCube,
+      .width = 64U,
+      .height = 64U,
+      .depth = 6U,
+      .mip_levels = 7U,
+      .tiled = true,
+      .packed_mips = true,
+  });
+  const std::uint32_t cube_dim_and_base =
+      (static_cast<std::uint32_t>(cube_tfc.dimension()) << 24U) |
+      (cube_layout.base_level_bytes & 0xFFFFFFU);
+  const std::uint32_t cube_mip_summary = (cube_layout.mip_count << 16U) |
+                                         (cube_layout.packed_mip_level << 8U) |
+                                         (cube_layout.levels[2].packed_offset.x_blocks & 0xFFU);
+
+  std::vector<std::uint32_t> packed_mip_words;
+  for (std::uint32_t lv = cube_layout.packed_mip_level; lv < cube_layout.mip_count; ++lv) {
+    const auto off = cube_layout.levels[lv].packed_offset;
+    packed_mip_words.push_back((off.x_blocks << 16U) | (off.y_blocks << 8U) | off.z_slices);
+  }
+  std::bitset<4096U> seen_tiled_blocks{};
+  for (std::uint32_t y = 0U; y < 64U; ++y) {
+    for (std::uint32_t x = 0U; x < 64U; ++x) {
+      const std::uint32_t blk = gpu::TiledBlockIndex2D(x, y, 64U, 4U);
+      if (blk < 4096U) {
+        seen_tiled_blocks.set(blk);
+      }
+    }
+  }
+  packed_mip_words.push_back(static_cast<std::uint32_t>(seen_tiled_blocks.count()));
+  const std::uint32_t packed_mips_and_tiling_crc = ComputeBigEndianWordsCrc32(packed_mip_words);
+
+  gpu::TextureFetchConstant arr_tfc{};
+  arr_tfc.words[0] = 2U | (1U << 31U);
+  arr_tfc.words[1] =
+      static_cast<std::uint32_t>(gpu::TextureFormat::k_8_8_8_8) | (1U << 10U) | 0x02100000U;
+  arr_tfc.words[2] = (63U & 0x1FFFU) | ((63U & 0x1FFFU) << 13U) | ((3U & 0x3FU) << 26U);  // depth=4
+  arr_tfc.words[3] = gpu::PackTextureFetchSwizzle(0x688U);
+  arr_tfc.words[4] = 0U;
+  arr_tfc.words[5] = static_cast<std::uint32_t>(gpu::TextureDimension::k2D) << 9U;
+
+  const gpu::TextureMipLayout arr_layout = gpu::CalculateTextureMipLayout(gpu::TextureLayoutDesc{
+      .format = gpu::TextureFormat::k_8_8_8_8,
+      .dimension = gpu::TextureDimension::k2D,
+      .width = 64U,
+      .height = 64U,
+      .depth = 4U,
+      .mip_levels = 1U,
+      .tiled = true,
+      .packed_mips = false,
+  });
+  const std::uint32_t arr_tfc_dims = ((arr_tfc.stacked() ? 1U : 0U) << 28U) |
+                                     (arr_tfc.depth_stack() << 20U) |
+                                     (arr_tfc.width_stack() << 10U) | arr_tfc.height_stack();
+  const std::uint32_t arr_layout_kib = ((arr_layout.base_level_bytes / 1024U) << 16U) |
+                                       (arr_layout.levels[0].slice_pitch_bytes / 1024U);
+
+  // 3. Execute PM4 stream: 6 cubemap face resolves (64x64) + 4 2D-array slice resolves (48x48)
+  memory::Memory mem;
+  if (!mem.Initialize(memory::MemoryConfig{.protect_zero = true})) {
+    *err = "Failed to initialize Memory for Suite 9 CommandProcessor";
+    return false;
+  }
+  const std::uint32_t ib_guest =
+      mem.AllocatePhysical(0x10000U, 4096U, memory::PageAccess::kReadWrite);
+  if (ib_guest == 0U) {
+    *err = "Failed to allocate guest PM4 indirect buffer for Suite 9";
+    return false;
+  }
+  for (std::size_t i = 0U; i < pm4_words.size(); ++i) {
+    mem.Write<std::uint32_t>(ib_guest + static_cast<std::uint32_t>(i * 4U), pm4_words[i]);
+  }
+  GoldenMockCommandBackend mock_backend;
+  gpu::CommandProcessor cp(&mem, &mock_backend);
+  if (!cp.ExecuteIndirectBuffer(memory::Memory::PhysicalMirrorToPhysical(ib_guest),
+                                static_cast<std::uint32_t>(pm4_words.size()))) {
+    *err = "CommandProcessor::ExecuteIndirectBuffer failed on Suite 9 PM4 stream";
+    return false;
+  }
+  if (mock_backend.resolves.size() != 10U) {
+    *err = "Expected 10 resolves (6 cube faces + 4 array slices) from Suite 9 PM4 stream";
+    return false;
+  }
+
+  std::array<std::uint32_t, 6U> cube_face_bases{};
+  for (std::uint32_t f = 0U; f < 6U; ++f) {
+    const auto creq =
+        gpu::metal4::EdramManager::BuildColorResolveRequest(mock_backend.resolves[f], 64U, 64U);
+    cube_face_bases[f] = creq.dest_base_bytes;
+  }
+  const auto face3_dreq =
+      gpu::metal4::EdramManager::BuildDepthResolveRequest(mock_backend.resolves[3], 64U, 64U);
+
+  gpu::ResolveInfo non_array_info = mock_backend.resolves[3];
+  non_array_info.copy_dest_info.set_copy_dest_array(false);
+  const auto non_array_creq =
+      gpu::metal4::EdramManager::BuildColorResolveRequest(non_array_info, 64U, 64U);
+
+  std::array<std::uint32_t, 4U> arr_slice_bases{};
+  for (std::uint32_t s = 0U; s < 4U; ++s) {
+    const auto creq = gpu::metal4::EdramManager::BuildColorResolveRequest(
+        mock_backend.resolves[6U + s], 48U, 48U);
+    arr_slice_bases[s] = creq.dest_base_bytes;
+  }
+
+  const std::uint32_t cube_resolve_summary =
+      (6U << 24U) | ((cube_face_bases[1] - cube_face_bases[0]) & 0xFFFFFFU);
+  const std::uint32_t cube_f0_f5_delta = cube_face_bases[5] - cube_face_bases[0];
+  const std::uint32_t non_array_delta = non_array_creq.dest_base_bytes - 0x02000000U;
+  const std::uint32_t arr_48x48_stride = arr_slice_bases[1] - arr_slice_bases[0];
+  const std::uint32_t arr_bases_crc = ComputeBigEndianWordsCrc32(arr_slice_bases);
+
+  // 4. SQ_TEX_4 mip_min_level [5:2], mip_max_level [9:6], S5.5 lod_bias [21:12] + MSL 4.1 emission
+  gpu::TextureFetchConstant tfc_lod_pos{};
+  // mip_min=2 (2<<2), mip_max=5 (5<<6), lod_bias_raw=+48 (+1.5f) at [21:12]
+  tfc_lod_pos.words[4] = (2U << 2U) | (5U << 6U) | ((48U & 0x3FFU) << 12U);
+
+  gpu::TextureFetchConstant tfc_lod_neg{};
+  // mip_min=6, mip_max=2 (inverted -> effective max clamps to 6!), lod_bias_raw=-32 (-1.0f)
+  tfc_lod_neg.words[4] =
+      (6U << 2U) | (2U << 6U) | ((static_cast<std::uint32_t>(-32) & 0x3FFU) << 12U);
+
+  gpu::TextureFetchConstant tfc_lod_min_ext{};
+  tfc_lod_min_ext.words[4] = (static_cast<std::uint32_t>(-512) & 0x3FFU) << 12U;  // -16.0f
+  gpu::TextureFetchConstant tfc_lod_max_ext{};
+  tfc_lod_max_ext.words[4] = (511U & 0x3FFU) << 12U;  // +15.96875f
+
+  const std::uint32_t mip_normal_packed =
+      (tfc_lod_pos.mip_min_level() << 16U) | tfc_lod_pos.mip_max_level();
+  const std::uint32_t mip_inverted_clamped =
+      (tfc_lod_neg.mip_min_level() << 16U) |
+      std::max(tfc_lod_neg.mip_min_level(), tfc_lod_neg.mip_max_level());
+  const auto lod_pos_bits = std::bit_cast<std::uint32_t>(tfc_lod_pos.lod_bias());
+  const auto lod_neg_bits = std::bit_cast<std::uint32_t>(tfc_lod_neg.lod_bias());
+  const std::array<std::uint32_t, 2U> lod_extreme_bits = {
+      std::bit_cast<std::uint32_t>(tfc_lod_min_ext.lod_bias()),
+      std::bit_cast<std::uint32_t>(tfc_lod_max_ext.lod_bias()),
+  };
+  const std::uint32_t lod_extremes_crc = ComputeBigEndianWordsCrc32(lod_extreme_bits);
+
+  const std::uint32_t packed_meta_neg =
+      gpu::ucode::PackTextureFetchMetaWord(0x688U, tfc_lod_neg.lod_bias_raw(), 2U, 2U, 2U, false);
+  const std::int32_t signed_bias_raw = base::SignExtend<10U>((packed_meta_neg >> 12U) & 0x3FFU);
+  if (signed_bias_raw != -32) {
+    *err = "PackTextureFetchMetaWord S5.5 lod_bias round-trip mismatch";
+    return false;
+  }
+
+  const auto compiled_ps =
+      gpu::ucode::CompileUcodeToMsl4(ps_cube_lod_words, gpu::ucode::ShaderType::kPixel);
+  if (!compiled_ps.ok) {
+    *err = "CompileUcodeToMsl4 failed on Suite 9 cube+lod PS: " + compiled_ps.error;
+    return false;
+  }
+  const bool has_cube_fn =
+      compiled_ps.msl_source.find("xenos_cube(") != std::string::npos &&
+      compiled_ps.msl_source.find("xenos_cube_face_uv_to_dir(") != std::string::npos;
+  const bool has_tex_types =
+      compiled_ps.msl_source.find("texturecube<float, access::sample>") != std::string::npos &&
+      compiled_ps.msl_source.find("texture2d<float, access::sample>") != std::string::npos;
+  const bool has_cube_lod_bias =
+      compiled_ps.msl_source.find("bias(1.0f + xenos_sampler_lod_bias(fetch_consts, 1u))") !=
+      std::string::npos;
+  const bool has_2d_lod_bias =
+      compiled_ps.msl_source.find("bias(xenos_sampler_lod_bias(fetch_consts, 2u))") !=
+      std::string::npos;
+  const std::uint32_t msl_cube_lod_flags = (has_cube_fn ? 1U : 0U) | (has_tex_types ? 2U : 0U) |
+                                           (has_cube_lod_bias ? 4U : 0U) |
+                                           (has_2d_lod_bias ? 8U : 0U);
+
+  // 5. Real PM4 -> Metal4GraphicsSystem live 6-face cubemap + 2D-array + mip clamp (--gpu=metal4)
+  const LiveMetal4ProbeStatus probe =
+      ProbeLiveMetal4ForGolden(try_live_metal4, require_live_metal4, suite_res, err);
+  if (probe == LiveMetal4ProbeStatus::kUnavailableRequiredFail) {
+    return false;
+  }
+  if (probe == LiveMetal4ProbeStatus::kReady) {
+    constexpr std::uint32_t k_w = 64U;
+    constexpr std::uint32_t k_h = 64U;
+    constexpr std::uint32_t k_slice_bytes = k_w * k_h * 4U;  // 16,384 B
+    gpu::metal4::Metal4GraphicsSystem gpu(MakeLiveGoldenMetal4Config(k_w, k_h));
+    if (!gpu.Initialize(&mem)) {
+      *err = "Suite 9: Metal4GraphicsSystem::Initialize failed";
+      return false;
+    }
+    const std::uint32_t scratch_va =
+        mem.AllocatePhysical(0x100000U, 4096U, memory::PageAccess::kReadWrite);
+    if (scratch_va == 0U) {
+      gpu.Shutdown();
+      *err = "Suite 9: failed to allocate live Metal 4 guest buffers";
+      return false;
+    }
+    const std::uint32_t base_phys = memory::Memory::PhysicalMirrorToPhysical(scratch_va);
+    const std::uint32_t vs_phys = base_phys + 0x00000U;
+    const std::uint32_t ps_pass_phys = base_phys + 0x01000U;
+    const std::uint32_t ps_cube_phys = base_phys + 0x02000U;
+    const std::uint32_t ps_2d_phys = base_phys + 0x03000U;
+    const std::uint32_t vb_pool_phys = base_phys + 0x04000U;
+    const std::uint32_t ib_pool_phys = base_phys + 0x08000U;
+    const std::uint32_t cube_phys = base_phys + 0x20000U;  // 6 * 16 KiB = 96 KiB
+    const std::uint32_t arr_phys = base_phys + 0x40000U;   // 4 * 16 KiB = 64 KiB
+    const std::uint32_t mip_phys = base_phys + 0x60000U;   // 32x32 base + mip chain
+    const std::uint32_t fb_cube_sample_phys = base_phys + 0x80000U;
+    const std::uint32_t fb_mip_phys = base_phys + 0x90000U;
+
+    const auto vs = BuildGoldenPosColorVsUcode(0U);
+    const auto ps_pass = BuildGoldenPassThroughPsUcode();
+    const auto ps_cube = BuildGoldenCubeSamplePsUcode(1U);
+    const auto ps_2d = BuildGoldenTex2DSamplePsUcode(1U);
+    WriteBeWordsToPhysical(mem, vs_phys, vs);
+    WriteBeWordsToPhysical(mem, ps_pass_phys, ps_pass);
+    WriteBeWordsToPhysical(mem, ps_cube_phys, ps_cube);
+    WriteBeWordsToPhysical(mem, ps_2d_phys, ps_2d);
+    std::memset(mem.TranslatePhysical(cube_phys), 0, k_slice_bytes * 6U);
+    std::memset(mem.TranslatePhysical(arr_phys), 0, k_slice_bytes * 4U);
+    std::memset(mem.TranslatePhysical(fb_cube_sample_phys), 0, k_slice_bytes);
+    std::memset(mem.TranslatePhysical(fb_mip_phys), 0, k_slice_bytes);
+
+    // 6 distinct bit-exact primary/secondary RGBA8 colors (copy_dest_swap=false -> LE 0xAABBGGRR).
+    const std::array<std::array<float, 4U>, 6U> face_rgb_f = {{
+        {1.0F, 0.0F, 0.0F, 1.0F},  // Face 0 (+X): Red     0xFF0000FF
+        {0.0F, 1.0F, 0.0F, 1.0F},  // Face 1 (-X): Green   0xFF00FF00
+        {0.0F, 0.0F, 1.0F, 1.0F},  // Face 2 (+Y): Blue    0xFFFF0000
+        {1.0F, 1.0F, 0.0F, 1.0F},  // Face 3 (-Y): Yellow  0xFF00FFFF
+        {1.0F, 0.0F, 1.0F, 1.0F},  // Face 4 (+Z): Magenta 0xFFFF00FF
+        {0.0F, 1.0F, 1.0F, 1.0F},  // Face 5 (-Z): Cyan    0xFFFFFF00
+    }};
+    const std::array<std::uint32_t, 6U> expected_face_u32 = {
+        0xFF0000FFU, 0xFF00FF00U, 0xFFFF0000U, 0xFF00FFFFU, 0xFFFF00FFU, 0xFFFFFF00U,
+    };
+
+    // 5A: Dynamic 6-face cubemap resolve via PM4 (copy_dest_array=true, copy_dest_slice=0..5)
+    GoldenPm4StreamBuilder pm4;
+    pm4.ImLoad(gpu::ShaderType::kVertex, vs_phys, static_cast<std::uint32_t>(vs.size()));
+    pm4.ImLoad(gpu::ShaderType::kPixel, ps_pass_phys, static_cast<std::uint32_t>(ps_pass.size()));
+    for (std::uint32_t f = 0U; f < 6U; ++f) {
+      const std::uint32_t vb_f = vb_pool_phys + (f * 256U);
+      const auto& c = face_rgb_f[f];
+      const std::array<float, 24U> tri = {
+          -1.0F, 1.0F, 0.5F, 1.0F, c[0],  c[1],  c[2], c[3], 3.0F, 1.0F, 0.5F, 1.0F,
+          c[0],  c[1], c[2], c[3], -1.0F, -3.0F, 0.5F, 1.0F, c[0], c[1], c[2], c[3],
+      };
+      WriteBeFloatsToPhysical(mem, vb_f, tri);
+      pm4.WriteStandardPassState(k_w, k_h, gpu::ColorRenderTargetFormat::k_8_8_8_8,
+                                 gpu::MsaaSamples::k1X, 0U, 512U,
+                                 gpu::DepthRenderTargetFormat::kD24S8);
+      pm4.WriteVertexFetchConst(0U, vb_f, static_cast<std::uint32_t>(tri.size()),
+                                gpu::Endian::k8in32);
+      pm4.DrawAuto(gpu::PrimitiveType::kTriangleList, 3U);
+      pm4.EmitResolveToGuest(cube_phys, k_w, k_h, gpu::ColorFormat::k_8_8_8_8,
+                             gpu::CopySampleSelect::kSample0, 0, true, 0U,
+                             /*copy_dest_array=*/true, /*copy_dest_slice=*/f,
+                             /*copy_dest_swap=*/false);
+    }
+    // 5B: Dynamic 4-slice 2D-array resolve via PM4 (copy_dest_array=true, copy_dest_slice=0..3)
+    for (std::uint32_t s = 0U; s < 4U; ++s) {
+      const std::uint32_t vb_s = vb_pool_phys + (((s + 2U) % 6U) * 256U);
+      pm4.WriteStandardPassState(k_w, k_h, gpu::ColorRenderTargetFormat::k_8_8_8_8,
+                                 gpu::MsaaSamples::k1X, 0U, 512U,
+                                 gpu::DepthRenderTargetFormat::kD24S8);
+      pm4.WriteVertexFetchConst(0U, vb_s, 24U, gpu::Endian::k8in32);
+      pm4.DrawAuto(gpu::PrimitiveType::kTriangleList, 3U);
+      pm4.EmitResolveToGuest(arr_phys, k_w, k_h, gpu::ColorFormat::k_8_8_8_8,
+                             gpu::CopySampleSelect::kSample0, 0, true, 0U,
+                             /*copy_dest_array=*/true, /*copy_dest_slice=*/s,
+                             /*copy_dest_swap=*/false);
+    }
+    if (!pm4.Submit(mem, *gpu.command_processor(), ib_pool_phys)) {
+      gpu.Shutdown();
+      *err = "Suite 9: live Metal 4 PM4 6-face cube + 4-slice array resolves failed";
+      return false;
+    }
+    gpu.OnFlushPendingWork();
+
+    const std::uint32_t center_off = gpu::TiledOffset2D(32U, 32U, k_w, 4U);
+    for (std::uint32_t f = 0U; f < 6U; ++f) {
+      const auto* base_u8 = mem.TranslatePhysical(cube_phys + (f * k_slice_bytes));
+      std::uint32_t w0 = 0U;
+      std::uint32_t wc = 0U;
+      std::memcpy(&w0, base_u8, sizeof(w0));
+      std::memcpy(&wc, base_u8 + center_off, sizeof(wc));
+      if (w0 != expected_face_u32[f] || wc != expected_face_u32[f]) {
+        gpu.Shutdown();
+        *err = "Suite 9: live Metal 4 PM4 resolved cubemap face " + std::to_string(f) + " mismatch";
+        return false;
+      }
+    }
+    for (std::uint32_t s = 0U; s < 4U; ++s) {
+      const auto* base_u8 = mem.TranslatePhysical(arr_phys + (s * k_slice_bytes));
+      std::uint32_t w0 = 0U;
+      std::memcpy(&w0, base_u8, sizeof(w0));
+      if (w0 != expected_face_u32[(s + 2U) % 6U]) {
+        gpu.Shutdown();
+        *err =
+            "Suite 9: live Metal 4 PM4 resolved 2D-array slice " + std::to_string(s) + " mismatch";
+        return false;
+      }
+    }
+
+    // 5C: Sample all 6 GPU-resolved cubemap faces in 6 vertical strips via cube + tfetchCube!
+    gpu::TextureFetchConstant live_cube_tfc{};
+    live_cube_tfc.words[0] = 2U | (2U << 10U) | (2U << 13U) | (2U << 16U) | (1U << 31U);
+    live_cube_tfc.words[1] =
+        static_cast<std::uint32_t>(gpu::TextureFormat::k_8_8_8_8) | (cube_phys & 0xFFFFF000U);
+    live_cube_tfc.words[2] = ((k_w - 1U) & 0x1FFFU) | (((k_h - 1U) & 0x1FFFU) << 13U);
+    live_cube_tfc.words[3] = gpu::PackTextureFetchSwizzle(0x688U);
+    live_cube_tfc.words[4] = 0U;
+    live_cube_tfc.words[5] = static_cast<std::uint32_t>(gpu::TextureDimension::kCube) << 9U;
+
+    const std::array<std::array<float, 3U>, 6U> sample_dirs = {{
+        {1.0F, 0.0F, 0.0F},   // +X -> Face 0 (Red)
+        {-1.0F, 0.0F, 0.0F},  // -X -> Face 1 (Green)
+        {0.0F, 1.0F, 0.0F},   // +Y -> Face 2 (Blue)
+        {0.0F, -1.0F, 0.0F},  // -Y -> Face 3 (Yellow)
+        {0.0F, 0.0F, 1.0F},   // +Z -> Face 4 (Magenta)
+        {0.0F, 0.0F, -1.0F},  // -Z -> Face 5 (Cyan)
+    }};
+    // Build 6 vertical strips (10 px wide each: x in [f*10 .. f*10+10)) as 6 quads = 36 vertices.
+    const std::uint32_t vb_strips_phys = vb_pool_phys + 0x1000U;
+    std::vector<float> strip_verts;
+    strip_verts.reserve(36U * 8U);
+    for (std::uint32_t f = 0U; f < 6U; ++f) {
+      const float x0 = -1.0F + (static_cast<float>(f * 10U) / 32.0F);
+      const float x1 = -1.0F + (static_cast<float>((f + 1U) * 10U) / 32.0F);
+      const auto& d = sample_dirs[f];
+      const std::array<std::array<float, 2U>, 6U> corners = {{
+          {x0, 1.0F},
+          {x1, 1.0F},
+          {x0, -1.0F},
+          {x1, 1.0F},
+          {x1, -1.0F},
+          {x0, -1.0F},
+      }};
+      for (const auto& xy : corners) {
+        strip_verts.insert(strip_verts.end(), {xy[0], xy[1], 0.5F, 1.0F, d[0], d[1], d[2], 1.0F});
+      }
+    }
+    WriteBeFloatsToPhysical(mem, vb_strips_phys, strip_verts);
+
+    pm4.Clear();
+    pm4.ImLoad(gpu::ShaderType::kPixel, ps_cube_phys, static_cast<std::uint32_t>(ps_cube.size()));
+    pm4.WriteStandardPassState(k_w, k_h, gpu::ColorRenderTargetFormat::k_8_8_8_8,
+                               gpu::MsaaSamples::k1X, 0U, 512U,
+                               gpu::DepthRenderTargetFormat::kD24S8);
+    pm4.WriteTextureFetchConst(1U, live_cube_tfc);
+    pm4.WriteVertexFetchConst(0U, vb_strips_phys, static_cast<std::uint32_t>(strip_verts.size()),
+                              gpu::Endian::k8in32);
+    pm4.WriteAluConstFloat(gpu::ps_const_base, 0U, {1.5F, 1.5F, 1.5F, 1.5F});
+    pm4.DrawAuto(gpu::PrimitiveType::kTriangleList, 36U);
+    pm4.EmitResolveToGuest(fb_cube_sample_phys, k_w, k_h, gpu::ColorFormat::k_8_8_8_8,
+                           gpu::CopySampleSelect::kSample0, 0, true, 0U);
+    pm4.EmitXeSwapTiledRgba8(fb_cube_sample_phys, k_w, k_h);
+
+    std::vector<std::uint8_t> rgba_cube;
+    if (!pm4.Submit(mem, *gpu.command_processor(), ib_pool_phys + 0x2000U) ||
+        !gpu.ReadbackLastFrameRGBA8(&rgba_cube)) {
+      gpu.Shutdown();
+      *err = "Suite 9: live Metal 4 PM4 6-face cubemap sample draw failed";
+      return false;
+    }
+    for (std::uint32_t f = 0U; f < 6U; ++f) {
+      const auto px = SampleRgba8Golden(rgba_cube, k_w, (f * 10U) + 5U, 32U);
+      const auto er = static_cast<std::uint8_t>(face_rgb_f[f][0] * 255.0F);
+      const auto eg = static_cast<std::uint8_t>(face_rgb_f[f][1] * 255.0F);
+      const auto eb = static_cast<std::uint8_t>(face_rgb_f[f][2] * 255.0F);
+      if (!PixelNearRgba(px, er, eg, eb, 255U, 10)) {
+        gpu.Shutdown();
+        *err = "Suite 9: live Metal 4 PM4 sampled cubemap face " + std::to_string(f) + " mismatch";
+        return false;
+      }
+    }
+
+    // 5D: Verify TextureCache MTLTextureType2DArray (depth=4) + Mip minLOD/lodMaxClamp live draw!
+    gpu::TextureFetchConstant live_arr_tfc{};
+    live_arr_tfc.words[0] = 2U | (2U << 10U) | (2U << 13U) | (2U << 16U) | (1U << 31U);
+    live_arr_tfc.words[1] = static_cast<std::uint32_t>(gpu::TextureFormat::k_8_8_8_8) |
+                            (1U << 10U) | (arr_phys & 0xFFFFF000U);
+    live_arr_tfc.words[2] =
+        ((k_w - 1U) & 0x1FFFU) | (((k_h - 1U) & 0x1FFFU) << 13U) | ((3U & 0x3FU) << 26U);
+    live_arr_tfc.words[3] = gpu::PackTextureFetchSwizzle(0x688U);
+    live_arr_tfc.words[4] = 0U;
+    live_arr_tfc.words[5] = static_cast<std::uint32_t>(gpu::TextureDimension::k2D) << 9U;
+
+    const gpu::TextureMipLayout mip_layout = gpu::CalculateTextureMipLayout(gpu::TextureLayoutDesc{
+        .format = gpu::TextureFormat::k_8_8_8_8,
+        .dimension = gpu::TextureDimension::k2D,
+        .width = 32U,
+        .height = 32U,
+        .depth = 1U,
+        .mip_levels = 3U,
+        .tiled = true,
+        .packed_mips = false,
+    });
+    const std::uint32_t mip_chain_phys = mip_phys + mip_layout.base_level_bytes;
+    std::memset(mem.TranslatePhysical(mip_phys), 0, mip_layout.total_bytes);
+    const std::array<std::uint32_t, 3U> mip_colors_u32 = {
+        0xFF0000FFU,  // Mip 0 (32x32): Red
+        0xFF00FF00U,  // Mip 1 (16x16): Green
+        0xFFFF0000U,  // Mip 2 (8x8):   Blue
+    };
+    for (std::uint32_t lv = 0U; lv < 3U; ++lv) {
+      const auto& l = mip_layout.levels[lv];
+      const std::uint32_t lv_base = (lv == 0U) ? mip_phys : (mip_chain_phys + l.byte_offset);
+      auto* dst = mem.TranslatePhysical(lv_base);
+      for (std::uint32_t y = 0U; y < l.height_texels; ++y) {
+        for (std::uint32_t x = 0U; x < l.width_texels; ++x) {
+          const std::uint32_t off = gpu::TiledOffset2D(x, y, l.storage_width_blocks, 4U);
+          std::memcpy(dst + off, &mip_colors_u32[lv], sizeof(std::uint32_t));
+        }
+      }
+    }
+    mem.dirty_tracker().MarkRangeDirty(mip_phys, mip_layout.total_bytes);
+
+    gpu::TextureFetchConstant live_mip_tfc{};
+    live_mip_tfc.words[0] = 2U | (2U << 10U) | (2U << 13U) | (2U << 16U) | (1U << 31U);
+    live_mip_tfc.words[1] =
+        static_cast<std::uint32_t>(gpu::TextureFormat::k_8_8_8_8) | (mip_phys & 0xFFFFF000U);
+    live_mip_tfc.words[2] = (31U & 0x1FFFU) | ((31U & 0x1FFFU) << 13U);
+    live_mip_tfc.words[3] = gpu::PackTextureFetchSwizzle(0x688U);  // point mag/min/mip
+    live_mip_tfc.words[4] = (2U << 2U) | (2U << 6U);  // minLOD = 2, maxLOD = 2 -> Blue!
+    live_mip_tfc.words[5] = (static_cast<std::uint32_t>(gpu::TextureDimension::k2D) << 9U) |
+                            (mip_chain_phys & 0xFFFFF000U);
+
+    // Confirm TextureCache resolves stacked 2DArray (depth=4) and mip minLOD=2/maxLOD=2!
+    auto* mctx = gpu.context();
+    auto* tc = gpu.texture_cache();
+    auto* bt = gpu.barrier_tracker();
+    if (mctx == nullptr || tc == nullptr || bt == nullptr || !mctx->BeginFrame()) {
+      gpu.Shutdown();
+      *err = "Suite 9: failed to begin Metal 4 frame for TextureCache 2DArray/LOD check";
+      return false;
+    }
+    bt->BeginCommandBuffer();
+    const auto arr_res = tc->ResolveTexture(live_arr_tfc, bt);
+    const auto mip_res = tc->ResolveTexture(live_mip_tfc, bt);
+    bt->EndCommandBuffer();
+    const std::uint64_t tc_fence = mctx->EndAndCommitFrame();
+    const bool tc_wait_ok = (tc_fence != 0U) && mctx->WaitForFence(tc_fence, 5000U);
+    if (!tc_wait_ok || !arr_res.ok || !arr_res.is_2d_array || arr_res.depth != 4U || !mip_res.ok ||
+        mip_res.mip_levels != 3U || std::fabs(mip_res.applied_min_lod - 2.0F) > 1e-4F ||
+        std::fabs(mip_res.applied_max_lod - 2.0F) > 1e-4F) {
+      gpu.Shutdown();
+      *err = "Suite 9: live Metal 4 TextureCache 2DArray or minLOD/lodMaxClamp mismatch";
+      return false;
+    }
+
+    // Live PM4 draw sampling live_mip_tfc -> minLOD=2 MUST sample Mip 2 (Blue), not Mip 0 (Red)!
+    const std::uint32_t vb_uv_phys = vb_pool_phys + 0x2000U;
+    const std::array<float, 24U> uv_tri = {
+        -1.0F, 1.0F, 0.5F, 1.0F, 0.0F,  0.0F,  0.0F, 1.0F, 3.0F, 1.0F, 0.5F, 1.0F,
+        2.0F,  0.0F, 0.0F, 1.0F, -1.0F, -3.0F, 0.5F, 1.0F, 0.0F, 2.0F, 0.0F, 1.0F,
+    };
+    WriteBeFloatsToPhysical(mem, vb_uv_phys, uv_tri);
+
+    pm4.Clear();
+    pm4.ImLoad(gpu::ShaderType::kPixel, ps_2d_phys, static_cast<std::uint32_t>(ps_2d.size()));
+    pm4.WriteStandardPassState(k_w, k_h, gpu::ColorRenderTargetFormat::k_8_8_8_8,
+                               gpu::MsaaSamples::k1X, 0U, 512U,
+                               gpu::DepthRenderTargetFormat::kD24S8);
+    pm4.WriteTextureFetchConst(1U, live_mip_tfc);
+    pm4.WriteVertexFetchConst(0U, vb_uv_phys, static_cast<std::uint32_t>(uv_tri.size()),
+                              gpu::Endian::k8in32);
+    pm4.DrawAuto(gpu::PrimitiveType::kTriangleList, 3U);
+    pm4.EmitResolveToGuest(fb_mip_phys, k_w, k_h, gpu::ColorFormat::k_8_8_8_8,
+                           gpu::CopySampleSelect::kSample0, 0, true, 0U);
+    pm4.EmitXeSwapTiledRgba8(fb_mip_phys, k_w, k_h);
+
+    std::vector<std::uint8_t> rgba_mip;
+    const bool mip_submit_ok = pm4.Submit(mem, *gpu.command_processor(), ib_pool_phys + 0x4000U);
+    const bool mip_read_ok = mip_submit_ok && gpu.ReadbackLastFrameRGBA8(&rgba_mip);
+    gpu.Shutdown();
+
+    if (!mip_submit_ok || !mip_read_ok) {
+      *err = "Suite 9: live Metal 4 PM4 mip minLOD/lodMaxClamp draw failed";
+      return false;
+    }
+    const auto p_mip = SampleRgba8Golden(rgba_mip, k_w, 32U, 32U);
+    if (!PixelNearRgba(p_mip, 0U, 0U, 255U, 255U, 10)) {
+      *err = "Suite 9: live Metal 4 PM4 mip minLOD=2 draw did not sample Mip 2 (Blue)";
+      return false;
+    }
+
+    std::uint32_t gpu_crc = 0xFFFFFFFFU;
+    gpu_crc = UpdateCrc32(gpu_crc, std::span<const std::uint8_t>(mem.TranslatePhysical(cube_phys),
+                                                                 k_slice_bytes * 6U));
+    gpu_crc = UpdateCrc32(gpu_crc, std::span<const std::uint8_t>(mem.TranslatePhysical(arr_phys),
+                                                                 k_slice_bytes * 4U));
+    gpu_crc = UpdateCrc32(gpu_crc, std::span<const std::uint8_t>(
+                                       mem.TranslatePhysical(fb_cube_sample_phys), k_slice_bytes));
+    gpu_crc = UpdateCrc32(
+        gpu_crc, std::span<const std::uint8_t>(mem.TranslatePhysical(fb_mip_phys), k_slice_bytes));
+    suite_res->live_gpu_crc32 = ~gpu_crc;
+    suite_res->live_gpu_parity_passed = true;
+  }
+
+  const std::array<std::uint32_t, 20U> results = {
+      cube_ids_and_mask,
+      cube_dirs_crc,
+      cube_dim_and_base,
+      cube_mip_summary,
+      packed_mips_and_tiling_crc,
+      cube_resolve_summary,
+      cube_f0_f5_delta,
+      face3_dreq.guest_base_bytes,
+      non_array_delta,
+      arr_tfc_dims,
+      arr_layout_kib,
+      arr_48x48_stride,
+      arr_bases_crc,
+      mip_normal_packed,
+      mip_inverted_clamped,
+      lod_pos_bits,
+      lod_neg_bits,
+      lod_extremes_crc,
+      packed_meta_neg,
+      msl_cube_lod_flags,
+  };
+  out_words->assign(results.begin(), results.end());
+  return true;
+}
+
+// ----------------------------------------------------------------------------
+// Suite 10: hw_krnl_dll_tls_seh (Tier-1 JIT + Tier-2 .xlaot AOT Parity)
+// ----------------------------------------------------------------------------
+struct GoldenXexCodeBlock {
+  std::uint32_t rva = 0U;
+  std::vector<std::uint32_t> words;
+};
+
+struct GoldenXexPdataSpec {
+  std::uint32_t begin_rva = 0U;
+  std::uint8_t prolog_insns = 0U;
+  std::uint32_t func_insns = 0U;
+  bool has_exception_handler = false;
+  std::uint32_t handler_va = 0U;
+  std::uint32_t handler_data = 0U;
+};
+
+struct GoldenXexExportSpec {
+  std::uint16_t ordinal = 1U;
+  std::string name;
+  std::uint32_t rva = 0U;
+};
+
+struct GoldenXexImportSpec {
+  std::string library;
+  std::uint16_t ordinal = 0U;
+};
+
+struct GoldenSyntheticXexSpec {
+  std::uint32_t base_address = 0x82000000U;
+  std::uint32_t image_size = 0x5000U;
+  kernel::Xex2ModuleFlags module_flags =
+      kernel::Xex2ModuleFlags::kTitle | kernel::Xex2ModuleFlags::kUserMode;
+  std::uint32_t entry_rva = 0x1000U;
+  std::uint32_t title_id = 0x584D0010U;
+  std::uint32_t tls_template_rva = 0x3000U;
+  std::array<std::uint32_t, 2U> tls_init_words = {0U, 0U};
+  std::uint32_t tls_index_rva = 0U;  // 0 => stripped PE DataDirectory[9]
+  std::vector<std::uint32_t> tls_callback_rvas;
+  std::vector<GoldenXexCodeBlock> code_blocks;
+  std::vector<GoldenXexPdataSpec> pdata_entries;
+  std::vector<GoldenXexExportSpec> exports;
+  std::vector<GoldenXexImportSpec> imports;
+};
+
+[[nodiscard]] std::vector<std::byte> BuildGoldenSyntheticXex2(const GoldenSyntheticXexSpec& spec) {
+  std::vector<std::byte> pe(spec.image_size, std::byte{0});
+  auto* pe_u8 = reinterpret_cast<std::uint8_t*>(pe.data());
+
+  // 1. DOS + PE32 headers (big-endian PowerPC Xbox 360 image).
+  base::StoreLittleEndian<std::uint16_t>(pe_u8 + 0x00U, 0x5A4DU);
+  constexpr std::uint32_t k_pe_off = 0x80U;
+  base::StoreLittleEndian<std::uint32_t>(pe_u8 + 0x3CU, k_pe_off);
+  base::StoreLittleEndian<std::uint32_t>(pe_u8 + k_pe_off, 0x00004550U);
+  base::StoreLittleEndian<std::uint16_t>(pe_u8 + k_pe_off + 4U, 0x01F2U);
+  base::StoreLittleEndian<std::uint16_t>(pe_u8 + k_pe_off + 6U, 4U);
+  base::StoreLittleEndian<std::uint16_t>(pe_u8 + k_pe_off + 20U, 0xE0U);
+  base::StoreLittleEndian<std::uint16_t>(pe_u8 + k_pe_off + 22U, 0x0102U);
+
+  const std::size_t opt_off = k_pe_off + 24U;
+  base::StoreLittleEndian<std::uint16_t>(pe_u8 + opt_off + 0U, 0x010BU);
+  base::StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 16U, spec.entry_rva);
+  base::StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 28U, spec.base_address);
+  base::StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 56U, spec.image_size);
+  base::StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 92U, 16U);
+
+  const auto write_sec = [&](std::size_t idx, std::string_view name, std::uint32_t rva,
+                             std::uint32_t sz, std::uint32_t chars) {
+    std::uint8_t* s = pe_u8 + opt_off + 0xE0U + (idx * 40U);
+    const std::size_t n = std::min<std::size_t>(name.size(), 8U);
+    std::copy_n(reinterpret_cast<const std::uint8_t*>(name.data()), n, s);
+    base::StoreLittleEndian<std::uint32_t>(s + 8U, sz);
+    base::StoreLittleEndian<std::uint32_t>(s + 12U, rva);
+    base::StoreLittleEndian<std::uint32_t>(s + 16U, sz);
+    base::StoreLittleEndian<std::uint32_t>(s + 20U, rva);
+    base::StoreLittleEndian<std::uint32_t>(s + 36U, chars);
+  };
+  write_sec(0U, ".text", 0x1000U, 0x1000U, 0x60000020U);
+  write_sec(1U, ".rdata", 0x2000U, 0x1000U, 0x40000040U);
+  write_sec(2U, ".data", 0x3000U, 0x1000U, 0xC0000040U);
+  write_sec(3U, ".pdata", 0x4000U, 0x1000U, 0x40000040U);
+
+  // 2. Write PPC64 code blocks + static .tls template bytes.
+  for (const auto& blk : spec.code_blocks) {
+    for (std::size_t i = 0U; i < blk.words.size(); ++i) {
+      base::StoreBigEndian<std::uint32_t>(pe_u8 + blk.rva + (i * 4U), blk.words[i]);
+    }
+  }
+  base::StoreBigEndian<std::uint32_t>(pe_u8 + spec.tls_template_rva + 0U, spec.tls_init_words[0]);
+  base::StoreBigEndian<std::uint32_t>(pe_u8 + spec.tls_template_rva + 4U, spec.tls_init_words[1]);
+
+  // 3. Write .pdata (DataDirectory[3]) and inline [fn_begin - 8] / [fn_begin - 4] handler records.
+  if (!spec.pdata_entries.empty()) {
+    const auto pdata_sz = static_cast<std::uint32_t>(spec.pdata_entries.size() * 8U);
+    base::StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 96U + (3U * 8U) + 0U, 0x4000U);
+    base::StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 96U + (3U * 8U) + 4U, pdata_sz);
+    for (std::size_t i = 0U; i < spec.pdata_entries.size(); ++i) {
+      const auto& p = spec.pdata_entries[i];
+      const std::uint32_t begin_va = spec.base_address + p.begin_rva;
+      const std::uint32_t packed = static_cast<std::uint32_t>(p.prolog_insns) |
+                                   ((p.func_insns & 0x3FFFFFU) << 8U) | (1U << 30U) |
+                                   (p.has_exception_handler ? (1U << 31U) : 0U);
+      base::StoreBigEndian<std::uint32_t>(pe_u8 + 0x4000U + (i * 8U) + 0U, begin_va);
+      base::StoreBigEndian<std::uint32_t>(pe_u8 + 0x4000U + (i * 8U) + 4U, packed);
+      if (p.has_exception_handler && p.begin_rva >= 8U) {
+        base::StoreBigEndian<std::uint32_t>(pe_u8 + p.begin_rva - 8U, p.handler_va);
+        base::StoreBigEndian<std::uint32_t>(pe_u8 + p.begin_rva - 4U, p.handler_data);
+      }
+    }
+  }
+
+  // 4. Write XEX2 Export Table (RVA 0x2200) + PE32 DataDirectory[0] Export Directory (RVA 0x2400).
+  std::uint32_t xex_export_table_va = 0U;
+  if (!spec.exports.empty()) {
+    constexpr std::uint32_t k_xex_exp_rva = 0x2200U;
+    xex_export_table_va = spec.base_address + k_xex_exp_rva;
+    base::StoreBigEndian<std::uint32_t>(pe_u8 + k_xex_exp_rva + 0x20U, spec.base_address >> 16U);
+    base::StoreBigEndian<std::uint32_t>(pe_u8 + k_xex_exp_rva + 0x24U,
+                                        static_cast<std::uint32_t>(spec.exports.size()));
+    base::StoreBigEndian<std::uint32_t>(pe_u8 + k_xex_exp_rva + 0x28U, 1U);
+    for (std::size_t i = 0U; i < spec.exports.size(); ++i) {
+      base::StoreBigEndian<std::uint32_t>(pe_u8 + k_xex_exp_rva + 0x2CU + (i * 4U),
+                                          spec.exports[i].rva);
+    }
+
+    constexpr std::uint32_t k_pe_exp_rva = 0x2400U;
+    constexpr std::uint32_t k_funcs_rva = 0x2430U;
+    constexpr std::uint32_t k_names_rva = 0x2450U;
+    constexpr std::uint32_t k_ords_rva = 0x2470U;
+    std::uint32_t name_cursor = 0x2490U;
+    base::StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 96U + 0U, k_pe_exp_rva);
+    base::StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 96U + 4U, 0x180U);
+    base::StoreLittleEndian<std::uint32_t>(pe_u8 + k_pe_exp_rva + 16U, 1U);
+    base::StoreLittleEndian<std::uint32_t>(pe_u8 + k_pe_exp_rva + 20U,
+                                           static_cast<std::uint32_t>(spec.exports.size()));
+    base::StoreLittleEndian<std::uint32_t>(pe_u8 + k_pe_exp_rva + 24U,
+                                           static_cast<std::uint32_t>(spec.exports.size()));
+    base::StoreLittleEndian<std::uint32_t>(pe_u8 + k_pe_exp_rva + 28U, k_funcs_rva);
+    base::StoreLittleEndian<std::uint32_t>(pe_u8 + k_pe_exp_rva + 32U, k_names_rva);
+    base::StoreLittleEndian<std::uint32_t>(pe_u8 + k_pe_exp_rva + 36U, k_ords_rva);
+    for (std::size_t i = 0U; i < spec.exports.size(); ++i) {
+      base::StoreLittleEndian<std::uint32_t>(pe_u8 + k_funcs_rva + (i * 4U), spec.exports[i].rva);
+      base::StoreLittleEndian<std::uint32_t>(pe_u8 + k_names_rva + (i * 4U), name_cursor);
+      base::StoreLittleEndian<std::uint16_t>(
+          pe_u8 + k_ords_rva + (i * 2U), static_cast<std::uint16_t>(spec.exports[i].ordinal - 1U));
+      std::memcpy(pe_u8 + name_cursor, spec.exports[i].name.c_str(),
+                  spec.exports[i].name.size() + 1U);
+      name_cursor += static_cast<std::uint32_t>(spec.exports[i].name.size() + 1U);
+    }
+  }
+
+  // 5. Optional PE32 DataDirectory[9] IMAGE_TLS_DIRECTORY32 (RVA 0x2600, AddressOfIndex in RO
+  // rdata).
+  if (spec.tls_index_rva != 0U || !spec.tls_callback_rvas.empty()) {
+    constexpr std::uint32_t k_tls_dir_rva = 0x2600U;
+    constexpr std::uint32_t k_tls_cbs_rva = 0x2640U;
+    base::StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 96U + (9U * 8U) + 0U, k_tls_dir_rva);
+    base::StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 96U + (9U * 8U) + 4U, 24U);
+    if (spec.tls_index_rva != 0U) {
+      base::StoreBigEndian<std::uint32_t>(pe_u8 + k_tls_dir_rva + 0x08U,
+                                          spec.base_address + spec.tls_index_rva);
+    }
+    if (!spec.tls_callback_rvas.empty()) {
+      base::StoreBigEndian<std::uint32_t>(pe_u8 + k_tls_dir_rva + 0x0CU,
+                                          spec.base_address + k_tls_cbs_rva);
+      for (std::size_t i = 0U; i < spec.tls_callback_rvas.size(); ++i) {
+        base::StoreBigEndian<std::uint32_t>(pe_u8 + k_tls_cbs_rva + (i * 4U),
+                                            spec.base_address + spec.tls_callback_rvas[i]);
+      }
+      base::StoreBigEndian<std::uint32_t>(
+          pe_u8 + k_tls_cbs_rva + (spec.tls_callback_rvas.size() * 4U), 0U);
+    }
+  }
+
+  // 6. Populate import records (IAT @ 0x2000 + i*4, thunk @ 0x1800 + i*16).
+  std::vector<std::string> unique_libs;
+  const auto get_lib_idx = [&](const std::string& lib) -> std::uint16_t {
+    for (std::size_t i = 0U; i < unique_libs.size(); ++i) {
+      if (unique_libs[i] == lib) {
+        return static_cast<std::uint16_t>(i);
+      }
+    }
+    unique_libs.push_back(lib);
+    return static_cast<std::uint16_t>(unique_libs.size() - 1U);
+  };
+  std::vector<std::vector<std::uint32_t>> records_by_lib;
+  std::uint32_t next_iat_rva = 0x2000U;
+  std::uint32_t next_thunk_rva = 0x1800U;
+  for (const auto& imp : spec.imports) {
+    const std::uint16_t lib_idx = get_lib_idx(imp.library);
+    if (records_by_lib.size() <= lib_idx) {
+      records_by_lib.resize(static_cast<std::size_t>(lib_idx) + 1U);
+    }
+    const std::uint32_t iat_va = spec.base_address + next_iat_rva;
+    const std::uint32_t thunk_va = spec.base_address + next_thunk_rva;
+    base::StoreBigEndian<std::uint32_t>(
+        pe_u8 + next_iat_rva,
+        (0x00U << 24U) | (static_cast<std::uint32_t>(lib_idx) << 16U) | imp.ordinal);
+    base::StoreBigEndian<std::uint32_t>(
+        pe_u8 + next_thunk_rva,
+        (0x01U << 24U) | (static_cast<std::uint32_t>(lib_idx) << 16U) | imp.ordinal);
+    records_by_lib[lib_idx].push_back(iat_va);
+    records_by_lib[lib_idx].push_back(thunk_va);
+    next_iat_rva += 4U;
+    next_thunk_rva += 16U;
+  }
+
+  // 7. Wrap PE inside a clean-room unencrypted, uncompressed XEX2 header.
+  std::vector<std::byte> hdr;
+  const auto append_zeros = [&](std::size_t n) -> std::size_t {
+    const std::size_t off = hdr.size();
+    hdr.resize(off + n, std::byte{0});
+    return off;
+  };
+  const auto align_hdr = [&](std::size_t align) {
+    hdr.resize(base::AlignUp<std::size_t>(hdr.size(), align), std::byte{0});
+  };
+
+  const std::uint32_t opt_count = spec.imports.empty() ? 6U : 7U;
+  (void)append_zeros(sizeof(kernel::Xex2RawHeader) +
+                     (opt_count * sizeof(kernel::Xex2RawOptHeader)));
+  std::vector<kernel::Xex2OptHeader> opts;
+  const auto add_opt = [&](kernel::Xex2OptHeaderKey key, std::uint32_t val) {
+    opts.push_back(kernel::Xex2OptHeader{.key = static_cast<std::uint32_t>(key), .value = val});
+  };
+
+  align_hdr(4U);
+  const auto fmt_off = static_cast<std::uint32_t>(hdr.size());
+  (void)append_zeros(8U);
+  base::StoreBigEndian<std::uint32_t>(hdr.data() + fmt_off + 0U, 8U);
+  base::StoreBigEndian<std::uint16_t>(
+      hdr.data() + fmt_off + 4U,
+      static_cast<std::uint16_t>(kernel::Xex2EncryptionType::kNotEncrypted));
+  base::StoreBigEndian<std::uint16_t>(
+      hdr.data() + fmt_off + 6U, static_cast<std::uint16_t>(kernel::Xex2CompressionType::kNone));
+  add_opt(kernel::Xex2OptHeaderKey::kBaseFileFormat, fmt_off);
+
+  add_opt(kernel::Xex2OptHeaderKey::kEntryPoint, spec.base_address + spec.entry_rva);
+  add_opt(kernel::Xex2OptHeaderKey::kImageBaseAddress, spec.base_address);
+  add_opt(kernel::Xex2OptHeaderKey::kDefaultStackSize, 0x10000U);
+
+  align_hdr(4U);
+  const auto exec_off = static_cast<std::uint32_t>(hdr.size());
+  (void)append_zeros(sizeof(kernel::Xex2RawExecutionInfo));
+  constexpr std::uint32_t k_ver_raw = (2U << 28U) | (17559U << 8U);
+  base::StoreBigEndian<std::uint32_t>(hdr.data() + exec_off + 0x00U, 0x10101010U);
+  base::StoreBigEndian<std::uint32_t>(hdr.data() + exec_off + 0x04U, k_ver_raw);
+  base::StoreBigEndian<std::uint32_t>(hdr.data() + exec_off + 0x08U, k_ver_raw);
+  base::StoreBigEndian<std::uint32_t>(hdr.data() + exec_off + 0x0CU, spec.title_id);
+  base::StoreBigEndian<std::uint32_t>(hdr.data() + exec_off + 0x14U, spec.title_id);
+  add_opt(kernel::Xex2OptHeaderKey::kExecutionInfo, exec_off);
+
+  align_hdr(4U);
+  const auto tls_off = static_cast<std::uint32_t>(hdr.size());
+  (void)append_zeros(sizeof(kernel::Xex2RawTlsInfo));
+  base::StoreBigEndian<std::uint32_t>(hdr.data() + tls_off + 0x00U, 8U);
+  base::StoreBigEndian<std::uint32_t>(hdr.data() + tls_off + 0x04U,
+                                      spec.base_address + spec.tls_template_rva);
+  base::StoreBigEndian<std::uint32_t>(hdr.data() + tls_off + 0x08U, 0x20U);
+  base::StoreBigEndian<std::uint32_t>(hdr.data() + tls_off + 0x0CU, 0x08U);
+  add_opt(kernel::Xex2OptHeaderKey::kTlsInfo, tls_off);
+
+  if (!spec.imports.empty()) {
+    align_hdr(4U);
+    const auto imp_off = static_cast<std::uint32_t>(hdr.size());
+    std::vector<std::byte> str_tbl;
+    for (const std::string& lib : unique_libs) {
+      const std::size_t off = str_tbl.size();
+      const auto padded = base::AlignUp<std::size_t>(lib.size() + 1U, 4U);
+      str_tbl.resize(off + padded, std::byte{0});
+      std::memcpy(str_tbl.data() + off, lib.c_str(), lib.size() + 1U);
+    }
+    std::vector<std::byte> lib_entries;
+    for (std::size_t li = 0U; li < unique_libs.size(); ++li) {
+      const auto& recs = records_by_lib[li];
+      const auto entry_sz = static_cast<std::uint32_t>(0x28U + (recs.size() * 4U));
+      const std::size_t off = lib_entries.size();
+      lib_entries.resize(off + entry_sz, std::byte{0});
+      base::StoreBigEndian<std::uint32_t>(lib_entries.data() + off + 0x00U, entry_sz);
+      base::StoreBigEndian<std::uint32_t>(lib_entries.data() + off + 0x18U,
+                                          static_cast<std::uint32_t>(li));
+      base::StoreBigEndian<std::uint32_t>(lib_entries.data() + off + 0x1CU, k_ver_raw);
+      base::StoreBigEndian<std::uint32_t>(lib_entries.data() + off + 0x20U, k_ver_raw);
+      base::StoreBigEndian<std::uint16_t>(lib_entries.data() + off + 0x24U,
+                                          static_cast<std::uint16_t>(li));
+      base::StoreBigEndian<std::uint16_t>(lib_entries.data() + off + 0x26U,
+                                          static_cast<std::uint16_t>(recs.size()));
+      for (std::size_t r = 0U; r < recs.size(); ++r) {
+        base::StoreBigEndian<std::uint32_t>(lib_entries.data() + off + 0x28U + (r * 4U), recs[r]);
+      }
+    }
+    const auto imp_total = static_cast<std::uint32_t>(12U + str_tbl.size() + lib_entries.size());
+    (void)append_zeros(imp_total);
+    base::StoreBigEndian<std::uint32_t>(hdr.data() + imp_off + 0U, imp_total);
+    base::StoreBigEndian<std::uint32_t>(hdr.data() + imp_off + 4U,
+                                        static_cast<std::uint32_t>(str_tbl.size()));
+    base::StoreBigEndian<std::uint32_t>(hdr.data() + imp_off + 8U,
+                                        static_cast<std::uint32_t>(unique_libs.size()));
+    std::memcpy(hdr.data() + imp_off + 12U, str_tbl.data(), str_tbl.size());
+    std::memcpy(hdr.data() + imp_off + 12U + str_tbl.size(), lib_entries.data(),
+                lib_entries.size());
+    add_opt(kernel::Xex2OptHeaderKey::kImportLibraries, imp_off);
+  }
+
+  align_hdr(16U);
+  const auto sec_off = static_cast<std::uint32_t>(hdr.size());
+  (void)append_zeros(sizeof(kernel::Xex2RawSecurityInfo));
+  base::StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x000U,
+                                      sizeof(kernel::Xex2RawSecurityInfo));
+  base::StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x004U, spec.image_size);
+  base::StoreBigEndian<std::uint32_t>(
+      hdr.data() + sec_off + 0x10CU,
+      static_cast<std::uint32_t>(kernel::Xex2ImageFlags::kPageSize4KB));
+  base::StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x110U, spec.base_address);
+  base::StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x128U,
+                                      static_cast<std::uint32_t>(unique_libs.size()));
+  base::StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x160U, xex_export_table_va);
+  base::StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x178U, 0xFFFFFFFFU);
+  base::StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x17CU, 0x000000FFU);
+
+  align_hdr(0x100U);
+  const auto pe_data_offset = static_cast<std::uint32_t>(hdr.size());
+  base::StoreBigEndian<std::uint32_t>(hdr.data() + 0x00U, kernel::kXex2Magic);
+  base::StoreBigEndian<std::uint32_t>(hdr.data() + 0x04U,
+                                      static_cast<std::uint32_t>(spec.module_flags));
+  base::StoreBigEndian<std::uint32_t>(hdr.data() + 0x08U, pe_data_offset);
+  base::StoreBigEndian<std::uint32_t>(hdr.data() + 0x10U, sec_off);
+  base::StoreBigEndian<std::uint32_t>(hdr.data() + 0x14U, opt_count);
+  for (std::size_t i = 0U; i < opts.size(); ++i) {
+    const std::size_t off = sizeof(kernel::Xex2RawHeader) + (i * sizeof(kernel::Xex2RawOptHeader));
+    base::StoreBigEndian<std::uint32_t>(hdr.data() + off + 0U, opts[i].key);
+    base::StoreBigEndian<std::uint32_t>(hdr.data() + off + 4U, opts[i].value);
+  }
+  hdr.insert(hdr.end(), pe.begin(), pe.end());
+  return hdr;
+}
+
+[[nodiscard]] bool RunSuiteKrnlDllTlsSeh(const toml::table& manifest,
+                                         HwGoldenSuiteResult* suite_res,
+                                         std::vector<std::uint32_t>* out_words, std::string* err) {
+  std::vector<std::uint32_t> default_main_tls_words;
+  std::vector<std::uint32_t> default_outer_seh_words;
+  std::vector<std::uint32_t> default_middle_seh_words;
+  std::vector<std::uint32_t> default_seh_handler_words;
+  std::vector<std::uint32_t> dll_main_words;
+  std::vector<std::uint32_t> dll_tls_cb_words;
+  std::vector<std::uint32_t> dll_math_add_tls_words;
+  std::vector<std::uint32_t> dll_trigger_unwind_words;
+  std::vector<std::uint32_t> dll_seh_handler_words;
+  std::vector<std::uint32_t> stripped_dll_main_words;
+  std::vector<std::uint32_t> stripped_ping_words;
+  if (!ParseRequiredU32Array(manifest, "default_main_tls_words", &default_main_tls_words, err) ||
+      !ParseRequiredU32Array(manifest, "default_outer_seh_words", &default_outer_seh_words, err) ||
+      !ParseRequiredU32Array(manifest, "default_middle_seh_words", &default_middle_seh_words,
+                             err) ||
+      !ParseRequiredU32Array(manifest, "default_seh_handler_words", &default_seh_handler_words,
+                             err) ||
+      !ParseRequiredU32Array(manifest, "dll_main_words", &dll_main_words, err) ||
+      !ParseRequiredU32Array(manifest, "dll_tls_cb_words", &dll_tls_cb_words, err) ||
+      !ParseRequiredU32Array(manifest, "dll_math_add_tls_words", &dll_math_add_tls_words, err) ||
+      !ParseRequiredU32Array(manifest, "dll_trigger_unwind_words", &dll_trigger_unwind_words,
+                             err) ||
+      !ParseRequiredU32Array(manifest, "dll_seh_handler_words", &dll_seh_handler_words, err) ||
+      !ParseRequiredU32Array(manifest, "stripped_dll_main_words", &stripped_dll_main_words, err) ||
+      !ParseRequiredU32Array(manifest, "stripped_ping_words", &stripped_ping_words, err)) {
+    return false;
+  }
+
+  constexpr std::uint32_t k_exe_base = 0x82000000U;
+  constexpr std::uint32_t k_dll_base = 0x83000000U;
+  constexpr std::uint32_t k_stripped_base = 0x83100000U;
+  constexpr std::uint32_t k_attach_log_va = k_dll_base + 0x3100U;
+  constexpr std::uint32_t k_unwind_log_va = k_exe_base + 0x3200U;
+  constexpr std::uint32_t k_dll_tls_index_va = k_dll_base + 0x2620U;
+
+  // Build 3 clean-room synthetic XEX2 binaries:
+  //   1. default.xex      (0x82000000): main title + .tls + .pdata + imports math_helper.xex
+  //   2. math_helper.xex  (0x83000000): DLL + PE/XEX exports + RO _tls_index + TLS cb + .pdata
+  //   3. tls_stripped.xex (0x83100000): dynamically loaded DLL with stripped PE DataDirectory[9]
+  const auto exe_xex = BuildGoldenSyntheticXex2(GoldenSyntheticXexSpec{
+      .base_address = k_exe_base,
+      .image_size = 0x5000U,
+      .module_flags = kernel::Xex2ModuleFlags::kTitle | kernel::Xex2ModuleFlags::kUserMode,
+      .entry_rva = 0x1000U,
+      .title_id = 0x584D0010U,
+      .tls_template_rva = 0x3000U,
+      .tls_init_words = {0x11223344U, 0x55667788U},
+      .tls_index_rva = 0U,
+      .tls_callback_rvas = {},
+      .code_blocks =
+          {
+              {.rva = 0x1000U, .words = default_main_tls_words},
+              {.rva = 0x1100U, .words = default_outer_seh_words},
+              {.rva = 0x1200U, .words = default_middle_seh_words},
+              {.rva = 0x1300U, .words = default_seh_handler_words},
+          },
+      .pdata_entries =
+          {
+              {
+                  .begin_rva = 0x1200U,
+                  .prolog_insns = 5U,
+                  .func_insns = static_cast<std::uint32_t>(default_middle_seh_words.size()),
+                  .has_exception_handler = true,
+                  .handler_va = k_exe_base + 0x1300U,
+                  .handler_data = 0xDEFA5E42U,
+              },
+          },
+      .exports = {},
+      .imports =
+          {
+              {.library = "math_helper.xex", .ordinal = 1U},
+              {.library = "math_helper.xex", .ordinal = 2U},
+          },
+  });
+
+  const auto math_dll_xex = BuildGoldenSyntheticXex2(GoldenSyntheticXexSpec{
+      .base_address = k_dll_base,
+      .image_size = 0x5000U,
+      .module_flags =
+          kernel::Xex2ModuleFlags::kDllModule | kernel::Xex2ModuleFlags::kExportsToTitle,
+      .entry_rva = 0x1000U,
+      .title_id = 0x584D0011U,
+      .tls_template_rva = 0x3000U,
+      .tls_init_words = {0xAABB0001U, 0xCCDD0002U},
+      .tls_index_rva = 0x2620U,
+      .tls_callback_rvas = {0x1080U},
+      .code_blocks =
+          {
+              {.rva = 0x1000U, .words = dll_main_words},
+              {.rva = 0x1080U, .words = dll_tls_cb_words},
+              {.rva = 0x1100U, .words = dll_math_add_tls_words},
+              {.rva = 0x1200U, .words = dll_trigger_unwind_words},
+              {.rva = 0x1300U, .words = dll_seh_handler_words},
+          },
+      .pdata_entries =
+          {
+              {
+                  .begin_rva = 0x1200U,
+                  .prolog_insns = 5U,
+                  .func_insns = static_cast<std::uint32_t>(dll_trigger_unwind_words.size()),
+                  .has_exception_handler = true,
+                  .handler_va = k_dll_base + 0x1300U,
+                  .handler_data = 0xD1105E41U,
+              },
+          },
+      .exports =
+          {
+              {.ordinal = 1U, .name = "MathAddTls", .rva = 0x1100U},
+              {.ordinal = 2U, .name = "MathTriggerUnwind", .rva = 0x1200U},
+          },
+      .imports =
+          {
+              {.library = "xboxkrnl.exe", .ordinal = 0x0147U},  // RtlUnwind
+          },
+  });
+
+  const auto stripped_dll_xex = BuildGoldenSyntheticXex2(GoldenSyntheticXexSpec{
+      .base_address = k_stripped_base,
+      .image_size = 0x5000U,
+      .module_flags =
+          kernel::Xex2ModuleFlags::kDllModule | kernel::Xex2ModuleFlags::kExportsToTitle,
+      .entry_rva = 0x1000U,
+      .title_id = 0x584D0012U,
+      .tls_template_rva = 0x3000U,
+      .tls_init_words = {0x55AA1234U, 0x99887766U},
+      .tls_index_rva = 0U,  // Intentionally stripped PE DataDirectory[9]!
+      .tls_callback_rvas = {},
+      .code_blocks =
+          {
+              {.rva = 0x1000U, .words = stripped_dll_main_words},
+              {.rva = 0x1100U, .words = stripped_ping_words},
+          },
+      .pdata_entries = {},
+      .exports =
+          {
+              {.ordinal = 1U, .name = "StrippedPing", .rva = 0x1100U},
+          },
+      .imports = {},
+  });
+
+  const auto run_kernel_tier = [&](bool use_tier2_aot, std::string_view tier_name,
+                                   std::array<std::uint32_t, 20U>* out_results) -> bool {
+    memory::Memory mem;
+    if (!mem.Initialize(memory::MemoryConfig{.protect_zero = true})) {
+      *err = std::string(tier_name) + ": failed to initialize Memory";
+      return false;
+    }
+    cpu::a64::A64Backend backend;
+    cpu::a64::A64BackendConfig bcfg{};
+    bcfg.code_cache_size = 8ULL * 1024ULL * 1024ULL;
+    bcfg.install_exception_handler = !use_tier2_aot;
+    if (!backend.Initialize(&mem, bcfg)) {
+      *err = std::string(tier_name) + ": failed to initialize A64Backend";
+      return false;
+    }
+    kernel::KernelState ks;
+    kernel::KernelConfig kcfg{};
+    kcfg.memory = &mem;
+    kcfg.a64_backend = &backend;
+    if (!ks.Initialize(kcfg)) {
+      backend.Shutdown();
+      *err = std::string(tier_name) + ": failed to initialize KernelState";
+      return false;
+    }
+    kernel::xboxkrnl::RegisterXboxkrnlExports(ks);
+
+    kernel::XexKeyRing keys{};
+    kernel::XexLoadResult exe_res{};
+    kernel::XexModule* exe_mod =
+        ks.module_manager().LoadModuleFromBuffer("default.xex", exe_xex, keys, &exe_res);
+    kernel::XexLoadResult math_res{};
+    kernel::XexModule* math_mod =
+        ks.module_manager().LoadModuleFromBuffer("math_helper.xex", math_dll_xex, keys, &math_res);
+    if (exe_mod == nullptr || !exe_res.ok() || math_mod == nullptr || !math_res.ok()) {
+      kernel::xboxkrnl::ShutdownXboxkrnlExports(ks);
+      ks.Shutdown();
+      backend.Shutdown();
+      *err = std::string(tier_name) + ": failed to load synthetic default.xex / math_helper.xex";
+      return false;
+    }
+    ks.set_executable_module(exe_mod);
+
+    const kernel::ImportResolutionReport math_imp =
+        ks.module_manager().ResolveImports(*math_mod, nullptr, &keys);
+    const kernel::ImportResolutionReport exe_imp =
+        ks.module_manager().ResolveImports(*exe_mod, nullptr, &keys);
+    const std::uint32_t imp_counts =
+        (static_cast<std::uint32_t>(exe_imp.resolved_guest_dll) << 16U) |
+        (static_cast<std::uint32_t>(math_imp.resolved_hle + exe_imp.resolved_hle) << 8U) |
+        static_cast<std::uint32_t>(math_imp.unresolved + exe_imp.unresolved);
+
+    // Verify math_helper.xex's _tls_index lives on a strictly read-only .rdata page before sync,
+    // gets patched to slot 1, and preserves PageAccess::kReadOnly afterwards (Field Note #24/28)!
+    if (math_mod->tls_index_guest_addr() != k_dll_tls_index_va ||
+        mem.shadow_page_table().LoadAddress(k_dll_tls_index_va).Access() !=
+            memory::PageAccess::kReadOnly) {
+      kernel::xboxkrnl::ShutdownXboxkrnlExports(ks);
+      ks.Shutdown();
+      backend.Shutdown();
+      *err = std::string(tier_name) + ": math_helper _tls_index not on read-only page";
+      return false;
+    }
+    ks.SyncModuleTlsAcrossThreads(math_mod);
+    const auto math_tls_idx = mem.Read<std::uint32_t>(k_dll_tls_index_va);
+    const bool ro_preserved = (mem.shadow_page_table().LoadAddress(k_dll_tls_index_va).Access() ==
+                               memory::PageAccess::kReadOnly);
+
+    // Stage stripped_dll_xex in guest RAM for real XexLoadImageFromMemory loading!
+    const std::uint32_t scratch_va =
+        mem.AllocateVirtual(0x10000U, 0x1000U, memory::PageAccess::kReadWrite);
+    if (scratch_va == 0U) {
+      kernel::xboxkrnl::ShutdownXboxkrnlExports(ks);
+      ks.Shutdown();
+      backend.Shutdown();
+      *err = std::string(tier_name) + ": failed to allocate scratch guest region";
+      return false;
+    }
+    mem.ZeroGuest(scratch_va, 0x10000U);
+    const std::uint32_t stripped_buf_va = scratch_va + 0x0000U;
+    const std::uint32_t str_math_name_va = scratch_va + 0x8000U;
+    const std::uint32_t str_stripped_name_va = scratch_va + 0x8040U;
+    const std::uint32_t str_exp_add_va = scratch_va + 0x8080U;
+    const std::uint32_t str_exp_ping_va = scratch_va + 0x80C0U;
+    const std::uint32_t out_handle_math_va = scratch_va + 0x8100U;
+    const std::uint32_t out_handle_stripped_va = scratch_va + 0x8104U;
+    const std::uint32_t out_proc_va = scratch_va + 0x8108U;
+    const std::uint32_t out_t0_va = scratch_va + 0x8200U;
+    const std::uint32_t out_t1_va = scratch_va + 0x8300U;
+
+    mem.CopyToGuest(stripped_buf_va, stripped_dll_xex.data(), stripped_dll_xex.size());
+    (void)kernel::WriteGuestString(mem, str_math_name_va, "math_helper.xex", 32U);
+    (void)kernel::WriteGuestString(mem, str_stripped_name_va, "tls_stripped.xex", 32U);
+    (void)kernel::WriteGuestString(mem, str_exp_add_va, "MathAddTls", 32U);
+    (void)kernel::WriteGuestString(mem, str_exp_ping_va, "StrippedPing", 32U);
+
+    // Pre-compile all guest functions under Tier-1 MAP_JIT or Tier-2 .xlaot AOT!
+    const auto make_fn = [](std::uint32_t start, std::uint32_t end) {
+      cpu::aot::AotBatchFunctionInput f{};
+      f.start_addr = start;
+      f.end_addr = end;
+      return f;
+    };
+    const std::vector<cpu::aot::AotBatchFunctionInput> mapped_funcs = {
+        make_fn(
+            k_exe_base + 0x1000U,
+            k_exe_base + 0x1000U + static_cast<std::uint32_t>(default_main_tls_words.size() * 4U)),
+        make_fn(
+            k_exe_base + 0x1100U,
+            k_exe_base + 0x1100U + static_cast<std::uint32_t>(default_outer_seh_words.size() * 4U)),
+        make_fn(k_exe_base + 0x1200U,
+                k_exe_base + 0x1200U +
+                    static_cast<std::uint32_t>(default_middle_seh_words.size() * 4U)),
+        make_fn(k_exe_base + 0x1300U,
+                k_exe_base + 0x1300U +
+                    static_cast<std::uint32_t>(default_seh_handler_words.size() * 4U)),
+        make_fn(k_exe_base + 0x1800U, k_exe_base + 0x1810U),
+        make_fn(k_exe_base + 0x1810U, k_exe_base + 0x1820U),
+        make_fn(k_dll_base + 0x1000U,
+                k_dll_base + 0x1000U + static_cast<std::uint32_t>(dll_main_words.size() * 4U)),
+        make_fn(k_dll_base + 0x1080U,
+                k_dll_base + 0x1080U + static_cast<std::uint32_t>(dll_tls_cb_words.size() * 4U)),
+        make_fn(
+            k_dll_base + 0x1100U,
+            k_dll_base + 0x1100U + static_cast<std::uint32_t>(dll_math_add_tls_words.size() * 4U)),
+        make_fn(k_dll_base + 0x1200U,
+                k_dll_base + 0x1200U +
+                    static_cast<std::uint32_t>(dll_trigger_unwind_words.size() * 4U)),
+        make_fn(
+            k_dll_base + 0x1300U,
+            k_dll_base + 0x1300U + static_cast<std::uint32_t>(dll_seh_handler_words.size() * 4U)),
+        make_fn(k_dll_base + 0x1800U, k_dll_base + 0x1810U),
+    };
+
+    cpu::aot::AotLoader aot_loader;
+    if (!use_tier2_aot) {
+      for (const auto& fn : mapped_funcs) {
+        cpu::hir::HIRBuilder hb;
+        cpu::ppc::PpcFrontendOptions fe_opts{};
+        fe_opts.optimize = true;
+        fe_opts.validate_hir = true;
+        const auto tr =
+            cpu::ppc::PpcFrontend::TranslateFunction(mem, fn.start_addr, fn.end_addr, hb, fe_opts);
+        if (!tr.ok || !backend.CompileHIR(hb.Module(), fn.start_addr, "s10_krnl_t1").ok) {
+          kernel::xboxkrnl::ShutdownXboxkrnlExports(ks);
+          ks.Shutdown();
+          backend.Shutdown();
+          *err = std::string(tier_name) + ": Tier-1 CompileHIR failed at " +
+                 FormatHex32(fn.start_addr);
+          return false;
+        }
+      }
+    } else {
+      cpu::aot::AotCompileOptions aot_opts{};
+      aot_opts.validate_hir = true;
+      aot_opts.guest_code_base = backend.code_cache().guest_code_base();
+      aot_opts.guest_code_size = backend.code_cache().guest_code_size();
+      cpu::aot::AotCompiler compiler(backend.features(), aot_opts);
+
+      const auto batch = compiler.CompileGuestFunctionBatch(mem, mapped_funcs);
+      const auto aot_smain =
+          compiler.CompileInstructionSlice(stripped_dll_main_words, k_stripped_base + 0x1000U);
+      const auto aot_sping =
+          compiler.CompileInstructionSlice(stripped_ping_words, k_stripped_base + 0x1100U);
+
+      cpu::aot::AotArchive archive{};
+      const std::span<const std::uint8_t> hash_seed(
+          reinterpret_cast<const std::uint8_t*>(default_main_tls_words.data()),
+          default_main_tls_words.size() * sizeof(std::uint32_t));
+      archive.xex_sha256 = cpu::aot::ComputeSha256(hash_seed);
+      archive.cpu_feature_mask = cpu::aot::ComputeCpuFeatureMask(backend.features());
+      for (const auto& r : batch.results) {
+        if (!r.ok || !r.audit_report.IsClean()) {
+          kernel::xboxkrnl::ShutdownXboxkrnlExports(ks);
+          ks.Shutdown();
+          backend.Shutdown();
+          *err = std::string(tier_name) + ": AotCompiler batch failed: " + r.error;
+          return false;
+        }
+        archive.functions.push_back(r.function);
+      }
+      if (!aot_smain.ok || !aot_smain.audit_report.IsClean() || !aot_sping.ok ||
+          !aot_sping.audit_report.IsClean()) {
+        kernel::xboxkrnl::ShutdownXboxkrnlExports(ks);
+        ks.Shutdown();
+        backend.Shutdown();
+        *err = std::string(tier_name) + ": AotCompiler failed on tls_stripped.xex functions";
+        return false;
+      }
+      archive.functions.push_back(aot_smain.function);
+      archive.functions.push_back(aot_sping.function);
+
+      std::vector<std::uint8_t> xlaot_bytes;
+      if (cpu::aot::SerializeArchive(archive, xlaot_bytes) != cpu::aot::AotFormatStatus::kOk) {
+        kernel::xboxkrnl::ShutdownXboxkrnlExports(ks);
+        ks.Shutdown();
+        backend.Shutdown();
+        *err = std::string(tier_name) + ": SerializeArchive failed";
+        return false;
+      }
+      cpu::aot::AotArchive decoded{};
+      if (cpu::aot::DeserializeArchive(xlaot_bytes, archive.xex_sha256, archive.cpu_feature_mask,
+                                       decoded) != cpu::aot::AotFormatStatus::kOk) {
+        kernel::xboxkrnl::ShutdownXboxkrnlExports(ks);
+        ks.Shutdown();
+        backend.Shutdown();
+        *err = std::string(tier_name) + ": DeserializeArchive failed";
+        return false;
+      }
+      const auto load_res = aot_loader.LoadArchive(
+          decoded, cpu::aot::AotRuntimeSymbols::FromBackend(backend), backend.code_cache(),
+          &mem.shadow_page_table(), &backend.symbol_table());
+      if (!load_res.ok || !load_res.audit_report.IsClean() ||
+          load_res.loaded_function_count != archive.functions.size()) {
+        aot_loader.Unload();
+        kernel::xboxkrnl::ShutdownXboxkrnlExports(ks);
+        ks.Shutdown();
+        backend.Shutdown();
+        *err = std::string(tier_name) + ": AotLoader::LoadArchive failed: " + load_res.error;
+        return false;
+      }
+      for (const auto& fn : archive.functions) {
+        void* const entry = aot_loader.LookupAotEntry(fn.guest_addr);
+        if (entry == nullptr || backend.code_cache().LookupCompiledEntry(fn.guest_addr) != entry) {
+          aot_loader.Unload();
+          kernel::xboxkrnl::ShutdownXboxkrnlExports(ks);
+          ks.Shutdown();
+          backend.Shutdown();
+          *err = std::string(tier_name) + ": .xlaot entry did not bind at " +
+                 FormatHex32(fn.guest_addr);
+          return false;
+        }
+      }
+    }
+
+    // Run DLL attach, XexLoadImageFromMemory, XexGetProcedureAddress, dynamic KeTlsAlloc,
+    // 2-thread isolated per-module TLS execution, nested cross-module .pdata RtlUnwind, and
+    // XexUnloadImage inside real XHostThread guest threads!
+    std::uint32_t stripped_tls_idx = 0U;
+    std::uint32_t dyn_slot = 0U;
+    std::uint32_t proc_flags = 0U;
+    std::uint32_t attach_order_word = 0U;
+    std::uint32_t stripped_ping_ret = 0U;
+    std::uint32_t detach_log_word = 0U;
+    bool workload_ok = true;
+    std::string workload_err;
+
+    auto make_hle_ctx = [&](std::initializer_list<std::uint64_t> args) {
+      cpu::ppc::PPCContext ctx{};
+      ctx.virtual_membase = mem.virtual_membase();
+      ctx.physical_membase = mem.physical_ram_backing_rw();
+      ctx.dirty_table_base = mem.dirty_table_base();
+      ctx.kernel_state = &ks;
+      std::size_t idx = 0U;
+      for (const std::uint64_t a : args) {
+        ctx.r[3U + idx] = a;
+        ++idx;
+      }
+      return ctx;
+    };
+
+    // Main guest driver thread: exercises XexLoadImage + XexLoadImageFromMemory +
+    // XexGetProcedureAddress (ordinal & ANSI name) + nested cross-module .pdata RtlUnwind!
+    std::uint32_t stripped_handle = 0U;
+    auto driver_thr = kernel::MakeObject<kernel::XHostThread>(
+        &ks, "s10-golden-driver", [&](kernel::XHostThread& self) -> std::uint32_t {
+          // 1. XexLoadImage("math_helper.xex") invokes TlsCallback(0x11) -> DllMain(0x31).
+          auto c1 = make_hle_ctx({str_math_name_va, 0x8U, 0U, out_handle_math_va});
+          kernel::xboxkrnl::XexLoadImage(ks, c1);
+          const auto math_handle = mem.Read<std::uint32_t>(out_handle_math_va);
+          if (static_cast<std::uint32_t>(c1.r[3]) != kernel::x_status_success ||
+              math_handle == 0U) {
+            workload_ok = false;
+            workload_err = "XexLoadImage(math_helper.xex) failed";
+            return 1U;
+          }
+
+          // 2. XexLoadImageFromMemory("tls_stripped.xex") invokes StrippedDllMain(0x51) and
+          //    assigns fresh negative-offset TLS slot 2 despite stripped PE DataDirectory[9]!
+          auto c2 =
+              make_hle_ctx({stripped_buf_va, static_cast<std::uint32_t>(stripped_dll_xex.size()),
+                            str_stripped_name_va, 0x8U, 0U, out_handle_stripped_va});
+          kernel::xboxkrnl::XexLoadImageFromMemory(ks, c2);
+          stripped_handle = mem.Read<std::uint32_t>(out_handle_stripped_va);
+          kernel::XexModule* stripped_mod = ks.module_manager().FindModule("tls_stripped.xex");
+          if (static_cast<std::uint32_t>(c2.r[3]) != kernel::x_status_success ||
+              stripped_handle == 0U || stripped_mod == nullptr ||
+              stripped_mod->tls_index_guest_addr() != 0U) {
+            workload_ok = false;
+            workload_err = "XexLoadImageFromMemory(tls_stripped.xex) failed";
+            return 1U;
+          }
+          stripped_tls_idx = ks.GetOrAssignModuleTlsIndex(stripped_mod);
+          dyn_slot = ks.tls_allocator().AllocateSlot();
+
+          const auto attach_cnt = mem.Read<std::uint32_t>(k_attach_log_va + 0U);
+          attach_order_word = ((attach_cnt & 0xFFU) << 24U) |
+                              ((mem.Read<std::uint32_t>(k_attach_log_va + 4U) & 0xFFU) << 16U) |
+                              ((mem.Read<std::uint32_t>(k_attach_log_va + 8U) & 0xFFU) << 8U) |
+                              (mem.Read<std::uint32_t>(k_attach_log_va + 12U) & 0xFFU);
+
+          // 3. XexGetProcedureAddress(handle, ordinal_or_name, out_addr) across both DLLs.
+          auto check_proc = [&](std::uint32_t h, std::uint32_t ord, std::uint32_t name_va,
+                                std::uint32_t expected_va) -> bool {
+            mem.Write<std::uint32_t>(out_proc_va, 0U);
+            auto cp_ctx = make_hle_ctx({h, (name_va != 0U) ? name_va : ord, out_proc_va});
+            kernel::xboxkrnl::XexGetProcedureAddress(ks, cp_ctx);
+            return static_cast<std::uint32_t>(cp_ctx.r[3]) == kernel::x_status_success &&
+                   mem.Read<std::uint32_t>(out_proc_va) == expected_va;
+          };
+          if (check_proc(math_handle, 1U, 0U, k_dll_base + 0x1100U)) {
+            proc_flags |= 1U;
+          }
+          if (check_proc(math_handle, 0U, str_exp_add_va, k_dll_base + 0x1100U)) {
+            proc_flags |= 2U;
+          }
+          if (check_proc(math_handle, 2U, 0U, k_dll_base + 0x1200U)) {
+            proc_flags |= 4U;
+          }
+          if (check_proc(stripped_handle, 1U, 0U, k_stripped_base + 0x1100U)) {
+            proc_flags |= 8U;
+          }
+          if (check_proc(stripped_handle, 0U, str_exp_ping_va, k_stripped_base + 0x1100U)) {
+            proc_flags |= 16U;
+          }
+          stripped_ping_ret =
+              static_cast<std::uint32_t>(self.ExecuteGuestCallback(k_stripped_base + 0x1100U));
+
+          // 4. Nested cross-module .pdata SEH RtlUnwind:
+          //    default.xex::outer_seh_entry -> default.xex::middle_seh_frame (.pdata)
+          //      -> math_helper.xex::MathTriggerUnwind (.pdata) -> xboxkrnl.exe!RtlUnwind
+          (void)self.ExecuteGuestCallback(k_exe_base + 0x1100U, k_unwind_log_va);
+          return 0U;
+        });
+    if (!driver_thr->Create(/*register_in_kernel=*/true)) {
+      aot_loader.Unload();
+      kernel::xboxkrnl::ShutdownXboxkrnlExports(ks);
+      ks.Shutdown();
+      backend.Shutdown();
+      *err = std::string(tier_name) + ": failed to create driver XHostThread";
+      return false;
+    }
+    driver_thr->Join();
+    if (!workload_ok) {
+      aot_loader.Unload();
+      kernel::xboxkrnl::ShutdownXboxkrnlExports(ks);
+      ks.Shutdown();
+      backend.Shutdown();
+      *err = std::string(tier_name) + ": " + workload_err;
+      return false;
+    }
+
+    // 5. Two concurrent guest threads verifying per-module KPCR+0x00 & negative-offset TLS
+    //    isolation across default.xex, math_helper.xex (slot 1), tls_stripped.xex (slot 2),
+    //    and dynamic KeTlsAlloc (slot 3)!
+    std::promise<void> t0_done_mutate;
+    std::promise<void> t1_done_mutate;
+    auto t0_mut_f = t0_done_mutate.get_future();
+    auto t1_mut_f = t1_done_mutate.get_future();
+    std::atomic<bool> tls_iso_ok{true};
+
+    auto run_tls_thread =
+        [&](std::uint32_t tid_idx, std::uint32_t out_va, std::uint32_t dyn_val,
+            std::promise<void>& my_done,
+            std::future<void>& peer_done) -> kernel::ObjectRef<kernel::XHostThread> {
+      return kernel::MakeObject<kernel::XHostThread>(
+          &ks, tid_idx == 0U ? "s10-tls-t0" : "s10-tls-t1",
+          [&, tid_idx, out_va, dyn_val](kernel::XHostThread& self) -> std::uint32_t {
+            if (!self.SetTlsValue(dyn_slot, dyn_val)) {
+              tls_iso_ok.store(false, std::memory_order_release);
+            }
+            (void)self.ExecuteGuestCallback(k_exe_base + 0x1000U, tid_idx, out_va, dyn_slot,
+                                            stripped_tls_idx);
+            my_done.set_value();
+            peer_done.wait();
+            // After peer thread mutated its own default.xex + math_helper.xex TLS, verify ours
+            // remained 100% isolated!
+            const auto my_tls_base = mem.Read<std::uint32_t>(self.kpcr_guest_addr());
+            const auto my_def_tls2 = mem.Read<std::uint32_t>(my_tls_base + 8U);
+            const auto my_math_ptr = mem.Read<std::uint32_t>(my_tls_base - 4U);
+            const auto my_math_tls0 = mem.Read<std::uint32_t>(my_math_ptr);
+            const std::uint32_t expected_def_tls2 = 0xA0001234U | (tid_idx << 16U);
+            const std::uint32_t expected_math_tls0 = 0xAABB0001U + tid_idx + 1U;
+            if (my_def_tls2 != expected_def_tls2 || my_math_tls0 != expected_math_tls0 ||
+                self.GetTlsValue(dyn_slot) != dyn_val) {
+              tls_iso_ok.store(false, std::memory_order_release);
+            }
+            return 0U;
+          });
+    };
+
+    auto t0 = run_tls_thread(0U, out_t0_va, 0x3000BEEFU, t0_done_mutate, t1_mut_f);
+    auto t1 = run_tls_thread(1U, out_t1_va, 0x3001CAFEU, t1_done_mutate, t0_mut_f);
+    const bool t0_ok = t0->Create(/*register_in_kernel=*/true);
+    const bool t1_ok = t0_ok && t1->Create(/*register_in_kernel=*/true);
+    if (!t0_ok || !t1_ok) {
+      if (t0_ok) {
+        t1_done_mutate.set_value();
+        t0->Join();
+      }
+      if (t1_ok) {
+        t0_done_mutate.set_value();
+        t1->Join();
+      }
+      aot_loader.Unload();
+      kernel::xboxkrnl::ShutdownXboxkrnlExports(ks);
+      ks.Shutdown();
+      backend.Shutdown();
+      *err = std::string(tier_name) + ": failed to create TLS isolation worker threads";
+      return false;
+    }
+    t0->Join();
+    t1->Join();
+
+    // 6. Detach tls_stripped.xex via XexUnloadImage (verifying DLL_PROCESS_DETACH callback 0x50).
+    auto unload_thr = kernel::MakeObject<kernel::XHostThread>(
+        &ks, "s10-golden-unload", [&](kernel::XHostThread& /*self*/) -> std::uint32_t {
+          auto cu = make_hle_ctx({stripped_handle});
+          kernel::xboxkrnl::XexUnloadImage(ks, cu);
+          const auto cnt = mem.Read<std::uint32_t>(k_attach_log_va + 0U);
+          if (cnt >= 4U) {
+            detach_log_word = mem.Read<std::uint32_t>(k_attach_log_va + (cnt * 4U));
+          }
+          return 0U;
+        });
+    if (!unload_thr->Create(/*register_in_kernel=*/true)) {
+      aot_loader.Unload();
+      kernel::xboxkrnl::ShutdownXboxkrnlExports(ks);
+      ks.Shutdown();
+      backend.Shutdown();
+      *err = std::string(tier_name) + ": failed to create unload thread";
+      return false;
+    }
+    unload_thr->Join();
+
+    const auto t0_def0 = mem.Read<std::uint32_t>(out_t0_va + 0U);
+    const auto t0_def2 = mem.Read<std::uint32_t>(out_t0_va + 4U);
+    const auto t0_dyn = mem.Read<std::uint32_t>(out_t0_va + 8U);
+    const auto t0_strip = mem.Read<std::uint32_t>(out_t0_va + 12U);
+    const auto t0_math = mem.Read<std::uint32_t>(out_t0_va + 16U);
+
+    const auto t1_def2 = mem.Read<std::uint32_t>(out_t1_va + 4U);
+    const auto t1_dyn = mem.Read<std::uint32_t>(out_t1_va + 8U);
+    const auto t1_math = mem.Read<std::uint32_t>(out_t1_va + 16U);
+
+    const auto seh_cnt = mem.Read<std::uint32_t>(k_unwind_log_va + 0x00U);
+    const auto inner_flags = mem.Read<std::uint32_t>(k_unwind_log_va + 0x04U);
+    const auto inner_data = mem.Read<std::uint32_t>(k_unwind_log_va + 0x08U);
+    const auto inner_base = mem.Read<std::uint32_t>(k_unwind_log_va + 0x0CU);
+    const auto outer_flags = mem.Read<std::uint32_t>(k_unwind_log_va + 0x10U);
+    const auto outer_data = mem.Read<std::uint32_t>(k_unwind_log_va + 0x14U);
+    const auto outer_base = mem.Read<std::uint32_t>(k_unwind_log_va + 0x18U);
+    const auto seh_ret = mem.Read<std::uint32_t>(k_unwind_log_va + 0x40U);
+    const auto seh_r30 = mem.Read<std::uint32_t>(k_unwind_log_va + 0x44U);
+    const auto seh_r31 = mem.Read<std::uint32_t>(k_unwind_log_va + 0x48U);
+    const auto seh_sp_delta = mem.Read<std::uint32_t>(k_unwind_log_va + 0x4CU);
+
+    const std::uint64_t gameplay_wx = use_tier2_aot ? aot_loader.gameplay_wx_toggles() : 0U;
+    const bool t1_audit_clean =
+        use_tier2_aot || backend.code_cache().AuditAllCommittedCode().IsClean();
+
+    // Release thread refs before checking ActiveHandleCount() == 0 and tearing down!
+    driver_thr.Reset();
+    t0.Reset();
+    t1.Reset();
+    unload_thr.Reset();
+    const auto active_handles = static_cast<std::uint32_t>(ks.object_table().ActiveHandleCount());
+
+    aot_loader.Unload();
+    kernel::xboxkrnl::ShutdownXboxkrnlExports(ks);
+    ks.Shutdown();
+    backend.Shutdown();
+
+    if (!tls_iso_ok.load(std::memory_order_acquire)) {
+      *err = std::string(tier_name) + ": cross-thread or cross-module TLS isolation violated";
+      return false;
+    }
+    if (!t1_audit_clean) {
+      *err = std::string(tier_name) + ": A64CodeCache audit failed";
+      return false;
+    }
+    if (use_tier2_aot && gameplay_wx != 0U) {
+      *err = "Tier-2 .xlaot execution triggered non-zero gameplay MAP_JIT W^X toggles";
+      return false;
+    }
+
+    const std::array<std::uint32_t, 4U> tail_words = {
+        inner_data,
+        outer_data,
+        detach_log_word,
+        active_handles,
+    };
+    const std::uint32_t tail_crc = ComputeBigEndianWordsCrc32(tail_words);
+
+    *out_results = {
+        imp_counts,
+        ((math_tls_idx & 0xFFFFU) << 16U) | ((stripped_tls_idx & 0xFFU) << 8U) |
+            (ro_preserved ? 1U : 0U),
+        ((dyn_slot & 0xFFFFU) << 16U) | (proc_flags & 0xFFFFU),
+        attach_order_word,
+        stripped_ping_ret,
+        t0_def0,
+        t0_def2,
+        t0_dyn,
+        t0_strip,
+        t0_math,
+        t1_def2,
+        t1_dyn,
+        t1_math,
+        seh_ret,
+        seh_r30,
+        seh_r31,
+        ((seh_cnt & 0xFFFFU) << 16U) | (seh_sp_delta & 0xFFFFU),
+        ((inner_flags & 0xFFFFU) << 16U) | ((inner_base >> 16U) & 0xFFFFU),
+        ((outer_flags & 0xFFFFU) << 16U) | ((outer_base >> 16U) & 0xFFFFU),
+        tail_crc,
+    };
+    return true;
+  };
+
+  // --- Tier-1 Baseline MAP_JIT Execution ---
+  std::array<std::uint32_t, 20U> tier1_results{};
+  if (!run_kernel_tier(/*use_tier2_aot=*/false, "Tier-1 JIT", &tier1_results)) {
+    return false;
+  }
+
+  // --- Tier-2 Optimizing .xlaot AOT Parity Execution ---
+  if (suite_res != nullptr) {
+    suite_res->tier2_aot_parity_checked = true;
+    suite_res->tier2_aot_parity_passed = false;
+  }
+  std::array<std::uint32_t, 20U> tier2_results{};
+  if (!run_kernel_tier(/*use_tier2_aot=*/true, "Tier-2 .xlaot AOT", &tier2_results)) {
+    return false;
+  }
+
+  const std::uint32_t tier1_crc = ComputeBigEndianWordsCrc32(tier1_results);
+  const std::uint32_t tier2_crc = ComputeBigEndianWordsCrc32(tier2_results);
+  if (tier2_results != tier1_results || tier2_crc != tier1_crc) {
+    *err = "Tier-1 JIT vs Tier-2 .xlaot AOT CRC32 parity mismatch on hw_krnl_dll_tls_seh (Tier-1=" +
+           FormatHex32(tier1_crc) + ", Tier-2=" + FormatHex32(tier2_crc) + ")";
+    return false;
+  }
+  if (suite_res != nullptr) {
+    suite_res->tier2_aot_parity_passed = true;
+  }
+
+  out_words->assign(tier1_results.begin(), tier1_results.end());
+  return true;
+}
+
 [[nodiscard]] HwGoldenSuiteResult ExecuteSingleHwSuite(std::string_view suite_id,
                                                        const HwGoldenVerifyOptions& options) {
   const auto t0 = std::chrono::steady_clock::now();
@@ -9411,6 +12344,14 @@ void WriteXmaPacketBits(std::array<std::uint8_t, apu::xma_packet_size_bytes>* pk
                                         &res, &actual_words, &err);
   } else if (suite_id == "hw_xma2_loop_straddle") {
     run_ok = RunSuiteXma2LoopStraddle(tbl, &actual_words, &err);
+  } else if (suite_id == "hw_xenos_tess_patches") {
+    run_ok = RunSuiteXenosTessPatches(tbl, options.try_live_metal4, options.require_live_metal4,
+                                      &res, &actual_words, &err);
+  } else if (suite_id == "hw_xenos_cube_array_resolve") {
+    run_ok = RunSuiteXenosCubeArrayResolve(tbl, options.try_live_metal4,
+                                           options.require_live_metal4, &res, &actual_words, &err);
+  } else if (suite_id == "hw_krnl_dll_tls_seh") {
+    run_ok = RunSuiteKrnlDllTlsSeh(tbl, &res, &actual_words, &err);
   } else {
     err = "Unknown hardware golden suite '" + std::string(suite_id) + "'";
   }
@@ -9567,11 +12508,14 @@ std::string HwGoldenVerifier::FormatTableReport(const HwGoldenVerifySummary& sum
     return os.str();
   }
 
-  os << "+--------------------------+--------------------------+---------+------------+------------"
+  os << "+------------------------------+--------------------------+---------+------------+--------"
+        "----"
         "+---------+--------+\n";
-  os << "| Suite                    | Subsystem                | Checks  | Exp CRC32  | Cmp CRC32  "
+  os << "| Suite                        | Subsystem                | Checks  | Exp CRC32  | Cmp "
+        "CRC32  "
         "| Time ms | Status |\n";
-  os << "+--------------------------+--------------------------+---------+------------+------------"
+  os << "+------------------------------+--------------------------+---------+------------+--------"
+        "----"
         "+---------+--------+\n";
   for (const auto& s : summary.suites) {
     std::string checks_col = std::to_string(s.checks_passed) + "/" + std::to_string(s.checks_total);
@@ -9579,13 +12523,14 @@ std::string HwGoldenVerifier::FormatTableReport(const HwGoldenVerifySummary& sum
     if (sub.size() > 24U) {
       sub.resize(24U);
     }
-    os << "| " << std::left << std::setw(24) << s.suite_id << " | " << std::setw(24) << sub << " | "
+    os << "| " << std::left << std::setw(28) << s.suite_id << " | " << std::setw(24) << sub << " | "
        << std::right << std::setw(7) << checks_col << " | " << std::setw(10)
        << FormatHex32(s.expected_crc32) << " | " << std::setw(10) << FormatHex32(s.computed_crc32)
        << " | " << std::setw(7) << std::fixed << std::setprecision(2) << s.elapsed_ms << " | "
        << std::left << std::setw(6) << (s.passed ? "PASS" : "FAIL") << " |\n";
   }
-  os << "+--------------------------+--------------------------+---------+------------+------------"
+  os << "+------------------------------+--------------------------+---------+------------+--------"
+        "----"
         "+---------+--------+\n";
   os << "Result: " << summary.suites_passed << "/" << summary.suites_requested << " suites "
      << (summary.passed ? "PASSED" : "FAILED") << " in " << std::fixed << std::setprecision(2)
@@ -9623,8 +12568,8 @@ std::string HwGoldenVerifier::FormatTableReport(const HwGoldenVerifySummary& sum
          << gpu_checked << (gpu_passed == gpu_checked ? " PASS" : " FAIL");
     }
     if (gpu_skipped > 0U) {
-      os << ((aot_checked > 0U || gpu_checked > 0U) ? " |" : "")
-         << " Suites 3-6 (NullGraphicsSystem — GPU draw verification skipped)";
+      os << ((aot_checked > 0U || gpu_checked > 0U) ? " |" : "") << " " << gpu_skipped
+         << " GPU suites (NullGraphicsSystem — GPU draw verification skipped)";
     }
     os << "\n";
   }
@@ -9639,6 +12584,10 @@ std::string HwGoldenVerifier::FormatTableReport(const HwGoldenVerifySummary& sum
   for (const auto& s : summary.suites) {
     if (!s.passed && !s.error_message.empty()) {
       os << "  [FAIL] " << s.suite_id << ": " << s.error_message << "\n";
+      for (const auto& fc : s.failed_checks) {
+        os << "         word[" << fc.word_index << "] " << fc.name << ": expected "
+           << FormatHex32(fc.expected_u32) << ", got " << FormatHex32(fc.actual_u32) << "\n";
+      }
     }
   }
   return os.str();

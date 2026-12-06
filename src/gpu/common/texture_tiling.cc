@@ -268,10 +268,14 @@ const TextureFormatInfo& GetTextureFormatInfo(TextureFormat format) noexcept {
 
 std::uint32_t GetPackedMipLevel(std::uint32_t width, std::uint32_t height,
                                 std::uint32_t depth) noexcept {
-  const std::uint32_t max_dim = std::max({1U, width, height, depth});
-  const std::uint32_t pow2_max = std::bit_ceil(max_dim);
-  const auto log2_max = static_cast<std::uint32_t>(std::countr_zero(pow2_max));
-  return (log2_max > 4U) ? (log2_max - 4U) : 0U;
+  // Xenos R500 hardware packs 2D/Cube mip tails once the *shorter* power-of-two edge drops to
+  // <= 16 texels (e.g. 128x8, 16x16, 8x8 pack starting at level 0; 128x32 and 32x128 pack
+  // starting at level 1). 3D volumes pack once all three axes fit inside the 16-texel tail.
+  const std::uint32_t ref_dim = (depth > 1U) ? std::max({1U, width, height, depth})
+                                             : std::min(std::max(1U, width), std::max(1U, height));
+  const std::uint32_t pow2_ref = std::bit_ceil(ref_dim);
+  const auto log2_ref = static_cast<std::uint32_t>(std::countr_zero(pow2_ref));
+  return (log2_ref > 4U) ? (log2_ref - 4U) : 0U;
 }
 
 PackedMipBlockOffset GetPackedMipOffset(std::uint32_t width, std::uint32_t height,
@@ -281,45 +285,70 @@ PackedMipBlockOffset GetPackedMipOffset(std::uint32_t width, std::uint32_t heigh
   const std::uint32_t bw = fmt_info.block_width;
   const std::uint32_t bh = fmt_info.block_height;
 
-  const std::uint32_t max_dim = std::max({1U, width, height, depth});
-  const std::uint32_t pow2_max = std::bit_ceil(max_dim);
-  const std::uint32_t mip_major = (mip_level < 31U) ? std::max(1U, pow2_max >> mip_level) : 1U;
-
   // S7-GPU-05: For 3D volume textures where Z is the dominant axis (depth > max(width, height)),
   // place mip_major >= 4 at disjoint Z offsets z_off = mip_major (e.g. 16 -> [16..31], 8 ->
   // [8..15], 4 -> [4..7]) and mip_major in {2, 1} at z = 0, x_off = mip_major so packed levels
   // NEVER overlap.
-  if (depth > 1U && depth > std::max(width, height)) {
-    const std::uint32_t z_off = (mip_major >= 4U) ? mip_major : 0U;
-    const std::uint32_t x_off = (mip_major < 4U) ? mip_major : 0U;
-    return PackedMipBlockOffset{.x_blocks = x_off, .y_blocks = 0U, .z_slices = z_off};
+  if (depth > 1U) {
+    const std::uint32_t max_dim = std::max({1U, width, height, depth});
+    const std::uint32_t pow2_max = std::bit_ceil(max_dim);
+    const std::uint32_t mip_major = (mip_level < 31U) ? std::max(1U, pow2_max >> mip_level) : 1U;
+    if (depth > std::max(width, height)) {
+      const std::uint32_t z_off = (mip_major >= 4U) ? mip_major : 0U;
+      const std::uint32_t x_off = (mip_major < 4U) ? mip_major : 0U;
+      return PackedMipBlockOffset{.x_blocks = x_off, .y_blocks = 0U, .z_slices = z_off};
+    }
+    const bool wide_or_square = width >= height;
+    const std::uint32_t block_major = wide_or_square ? bw : bh;
+    const std::uint32_t major_blocks = (mip_major >= 4U) ? CeilDiv(mip_major, block_major) : 0U;
+    const std::uint32_t minor_blocks = (mip_major < 4U) ? mip_major : 0U;
+    return wide_or_square ? PackedMipBlockOffset{.x_blocks = major_blocks,
+                                                 .y_blocks = minor_blocks,
+                                                 .z_slices = 0U}
+                          : PackedMipBlockOffset{
+                                .x_blocks = minor_blocks, .y_blocks = major_blocks, .z_slices = 0U};
   }
 
-  // Standard 2D/Cube Xenos packed mip-tail layout inside a 32x32 texel tile:
-  //   major_dim in {16, 8, 4} -> placed along the major axis at offset = major_dim / block_size.
-  //   major_dim in {2, 1}     -> placed along the minor axis at block offset = major_dim
-  //                              (prevents 4x4 BC block collisions at (0,0)).
-  std::uint32_t major_blocks = 0U;
-  std::uint32_t minor_blocks = 0U;
-  const bool wide_or_square = width >= height;
-  const std::uint32_t block_major = wide_or_square ? bw : bh;
+  // Exact Xenos R500 2D/Cube packed mip-tail layout inside a 32x32-block macro-tile (verified
+  // directly against 27 retail Xbox 360 DXT1/DXT2_3/DXT4_5 shapes: 8x8, 16x16, 32x32, 32x128,
+  // 64x64, 64x128, 128x8, 128x32, 256x32, 256x64, 256x256):
+  //   - `tile_offset = 16 >> (mip_level - packed_mip_level)` (16, 8, 4, 2, 1 texels).
+  //   - For `tile_offset >= 4` (deltas 0, 1, 2): pack along the *shorter* axis (`X` when
+  //     `width <= height`, `Y` when `width > height`) at `CeilDiv(tile_offset, block_short)` so
+  //     elongated mips (e.g. 128x8 at y=4, 64x4 at y=2; 16x64 at x=4, 8x32 at x=2) never collide.
+  //   - For `tile_offset < 4` (deltas >= 3: 2x2 and 1x1 mips): pack along the perpendicular axis.
+  const std::uint32_t safe_w = std::max(1U, width);
+  const std::uint32_t safe_h = std::max(1U, height);
+  const std::uint32_t packed_level = GetPackedMipLevel(safe_w, safe_h, 1U);
+  const std::uint32_t delta = (mip_level >= packed_level) ? (mip_level - packed_level) : 0U;
+  const std::uint32_t tile_offset = (delta < 31U) ? (16U >> delta) : 0U;
 
-  if (mip_major >= 4U) {
-    major_blocks = CeilDiv(mip_major, block_major);
+  const bool pack_along_x = (safe_w <= safe_h);
+  const std::uint32_t block_short = pack_along_x ? bw : bh;
+  const std::uint32_t block_long = pack_along_x ? bh : bw;
+
+  std::uint32_t short_blocks = 0U;
+  std::uint32_t long_blocks = 0U;
+  if (tile_offset >= 4U) {
+    short_blocks = CeilDiv(tile_offset, block_short);
   } else {
-    minor_blocks = mip_major;
+    const std::uint32_t long_pow2 = std::bit_ceil(std::max(safe_w, safe_h));
+    const std::uint32_t long_mip = (mip_level < 31U) ? std::max(1U, long_pow2 >> mip_level) : 1U;
+    const std::uint32_t long_from_mip =
+        (long_mip >= 4U) ? CeilDiv(long_mip, block_long) : ((block_long == 1U) ? long_mip : 0U);
+    long_blocks = std::max(tile_offset, long_from_mip);
   }
 
-  if (wide_or_square) {
+  if (pack_along_x) {
     return PackedMipBlockOffset{
-        .x_blocks = major_blocks,
-        .y_blocks = minor_blocks,
+        .x_blocks = short_blocks,
+        .y_blocks = long_blocks,
         .z_slices = 0U,
     };
   }
   return PackedMipBlockOffset{
-      .x_blocks = minor_blocks,
-      .y_blocks = major_blocks,
+      .x_blocks = long_blocks,
+      .y_blocks = short_blocks,
       .z_slices = 0U,
   };
 }
@@ -356,10 +385,10 @@ TextureMipLayout CalculateTextureMipLayout(const TextureLayoutDesc& desc) noexce
   if (can_pack) {
     const std::uint32_t raw_packed =
         GetPackedMipLevel(base_w, base_h, (desc.dimension == TextureDimension::k3D) ? base_d : 1U);
-    // Level 0 resides at base_address; packed mip-tail lives in the mip chain starting at >= 1.
-    const std::uint32_t chain_packed = std::max(1U, raw_packed);
-    if (chain_packed < mip_count) {
-      layout.packed_mip_level = chain_packed;
+    // When min(w, h) <= 16 (2D/Cube) or max(w, h, d) <= 16 (3D), raw_packed == 0 and ALL mip
+    // levels (including level 0) are packed inside base_address with mip_chain_bytes == 0.
+    if (raw_packed < mip_count) {
+      layout.packed_mip_level = raw_packed;
     }
   }
 
@@ -385,14 +414,6 @@ TextureMipLayout CalculateTextureMipLayout(const TextureLayoutDesc& desc) noexce
     lv.width_blocks = CeilDiv(lv.width_texels, fmt_info.block_width);
     lv.height_blocks = CeilDiv(lv.height_texels, fmt_info.block_height);
 
-    if (level == 0U) {
-      ComputeLevelStorage(lv, fmt_info, desc.dimension, desc.tiled, lv.width_texels,
-                          lv.height_texels, lv.depth_slices, desc.pitch_override_blocks);
-      lv.byte_offset = 0U;
-      layout.base_level_bytes = lv.byte_size;
-      continue;
-    }
-
     const bool is_packed =
         (layout.packed_mip_level != texture_no_packed_mip) && (level >= layout.packed_mip_level);
     if (is_packed) {
@@ -402,9 +423,8 @@ TextureMipLayout CalculateTextureMipLayout(const TextureLayoutDesc& desc) noexce
                                             desc.format, level);
 
       if (!packed_tail_allocated) {
-        // S7-GPU-05: Compute the exact bounding box across every packed mip level so 3D packed
-        // tails (both Z-dominant and isotropic 16-slice tails) allocate enough Z slices aligned to
-        // texture_3d_macro_tile_depth (4) with zero out-of-bounds writes or voxel collisions.
+        // S7-GPU-05: Compute the exact bounding box across every packed mip level so 2D/Cube/3D
+        // packed tails allocate enough blocks/slices with zero out-of-bounds reads or collisions.
         std::uint32_t max_tail_x_blocks = texture_macro_tile_width;
         std::uint32_t max_tail_y_blocks = (desc.dimension == TextureDimension::k3D)
                                               ? texture_3d_macro_tile_height
@@ -434,17 +454,27 @@ TextureMipLayout CalculateTextureMipLayout(const TextureLayoutDesc& desc) noexce
             (desc.dimension == TextureDimension::k3D)
                 ? xello::base::AlignUp(max_tail_z, texture_3d_macro_tile_depth)
                 : base_d;
+        const std::uint32_t tail_pitch_override =
+            (level == 0U && desc.pitch_override_blocks > max_tail_x_blocks)
+                ? desc.pitch_override_blocks
+                : 0U;
 
         ComputeLevelStorage(lv, fmt_info, desc.dimension, true, tail_w_texels, tail_h_texels,
-                            tail_d, 0U);
-        packed_tail_offset = mip_chain_cursor;
+                            tail_d, tail_pitch_override);
         packed_tail_bytes = lv.byte_size;
         packed_tail_row_pitch = lv.row_pitch_bytes;
         packed_tail_slice_pitch = lv.slice_pitch_bytes;
         packed_tail_storage_w = lv.storage_width_blocks;
         packed_tail_storage_h = lv.storage_height_blocks;
         packed_tail_storage_d = lv.storage_depth;
-        mip_chain_cursor += packed_tail_bytes;
+        if (layout.packed_mip_level == 0U) {
+          // Level 0..N-1 are all packed inside base_address (mip_address == 0 on Xenos).
+          packed_tail_offset = 0U;
+          layout.base_level_bytes = packed_tail_bytes;
+        } else {
+          packed_tail_offset = mip_chain_cursor;
+          mip_chain_cursor += packed_tail_bytes;
+        }
         packed_tail_allocated = true;
       } else {
         lv.storage_width_blocks = packed_tail_storage_w;
@@ -455,6 +485,11 @@ TextureMipLayout CalculateTextureMipLayout(const TextureLayoutDesc& desc) noexce
         lv.byte_size = packed_tail_bytes;
       }
       lv.byte_offset = packed_tail_offset;
+    } else if (level == 0U) {
+      ComputeLevelStorage(lv, fmt_info, desc.dimension, desc.tiled, lv.width_texels,
+                          lv.height_texels, lv.depth_slices, desc.pitch_override_blocks);
+      lv.byte_offset = 0U;
+      layout.base_level_bytes = lv.byte_size;
     } else {
       // Mip levels >= 1 on tiled Xenos surfaces compute storage alignment from next-pow2 dims.
       const std::uint32_t storage_w = desc.tiled ? std::max(1U, pow2_w >> level) : lv.width_texels;

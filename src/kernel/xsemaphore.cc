@@ -13,11 +13,21 @@ bool XSemaphore::Initialize(std::int32_t initial_count, std::int32_t maximum_cou
     return false;
   }
   WaitCoordinator& coord = wait_coordinator();
-  std::scoped_lock lock(coord.mutex());
-  count_ = initial_count;
-  maximum_count_ = maximum_count;
-  if (count_ > 0) {
-    coord.NotifyAllLocked();
+  WaitCoordinator::WakeBatch wake_batch;
+  {
+    std::scoped_lock lock(coord.mutex());
+    count_ = initial_count;
+    maximum_count_ = maximum_count;
+    const std::uint64_t desired_lower =
+        k_fast_sem_init_bit | static_cast<std::uint64_t>(static_cast<std::uint32_t>(initial_count));
+    std::uint64_t cur = fast_state_.load(std::memory_order_relaxed);
+    while (!fast_state_.compare_exchange_weak(cur, (cur & k_fast_pin_mask) | desired_lower,
+                                              std::memory_order_acq_rel,
+                                              std::memory_order_relaxed)) {
+    }
+    if (initial_count > 0 && HasWaitersLocked()) {
+      (void)coord.WakeObjectLocked(this, static_cast<std::uint32_t>(initial_count), &wake_batch);
+    }
   }
   return true;
 }
@@ -26,44 +36,121 @@ std::uint32_t XSemaphore::Release(std::int32_t release_count, std::int32_t* out_
   if (release_count <= 0) {
     return x_status_invalid_parameter;
   }
+
+  // Lock-free uncontended fast path (zero mutexes, zero wakeups when slow_pins == 0).
+  std::uint64_t cur = fast_state_.load(std::memory_order_acquire);
+  while ((cur & k_fast_sem_init_bit) != 0ULL && (cur & k_fast_pin_mask) == 0ULL) {
+    const auto cur_count = static_cast<std::int32_t>(cur & k_fast_sem_count_mask);
+    const std::int64_t next = static_cast<std::int64_t>(cur_count) + release_count;
+    if (next > maximum_count_) {
+      if (out_previous_count != nullptr) {
+        *out_previous_count = cur_count;
+      }
+      return x_status_semaphore_limit_exceeded;
+    }
+    const std::uint64_t desired = (cur & ~k_fast_sem_count_mask) |
+                                  static_cast<std::uint64_t>(static_cast<std::uint32_t>(next));
+    if (fast_state_.compare_exchange_weak(cur, desired, std::memory_order_acq_rel,
+                                          std::memory_order_acquire)) {
+      if (out_previous_count != nullptr) {
+        *out_previous_count = cur_count;
+      }
+      return x_status_success;
+    }
+  }
+
   WaitCoordinator& coord = wait_coordinator();
-  std::scoped_lock lock(coord.mutex());
-  if (out_previous_count != nullptr) {
-    *out_previous_count = count_;
+  WaitCoordinator::WakeBatch wake_batch;
+  {
+    std::scoped_lock lock(coord.mutex());
+    std::uint64_t locked_cur = fast_state_.load(std::memory_order_acquire);
+    while (true) {
+      const std::int32_t cur_count =
+          ((locked_cur & k_fast_sem_init_bit) != 0ULL)
+              ? static_cast<std::int32_t>(locked_cur & k_fast_sem_count_mask)
+              : count_;
+      if (out_previous_count != nullptr) {
+        *out_previous_count = cur_count;
+      }
+      const std::int64_t next = static_cast<std::int64_t>(cur_count) + release_count;
+      if (next > maximum_count_) {
+        return x_status_semaphore_limit_exceeded;
+      }
+      const std::uint64_t desired = (locked_cur & ~k_fast_sem_count_mask) |
+                                    static_cast<std::uint64_t>(static_cast<std::uint32_t>(next));
+      if (fast_state_.compare_exchange_weak(locked_cur, desired, std::memory_order_acq_rel,
+                                            std::memory_order_acquire)) {
+        count_ = static_cast<std::int32_t>(next);
+        break;
+      }
+    }
+    if (HasWaitersLocked()) {
+      (void)coord.WakeObjectLocked(this, static_cast<std::uint32_t>(release_count), &wake_batch);
+    }
   }
-  const std::int64_t next = static_cast<std::int64_t>(count_) + release_count;
-  if (next > maximum_count_) {
-    return x_status_semaphore_limit_exceeded;
-  }
-  count_ = static_cast<std::int32_t>(next);
-  coord.NotifyAllLocked();
   return x_status_success;
 }
 
 std::int32_t XSemaphore::current_count() const noexcept {
+  const std::uint64_t cur = fast_state_.load(std::memory_order_acquire);
+  if ((cur & k_fast_sem_init_bit) != 0ULL) {
+    return static_cast<std::int32_t>(cur & k_fast_sem_count_mask);
+  }
   WaitCoordinator& coord = wait_coordinator();
   std::scoped_lock lock(coord.mutex());
   return count_;
 }
 
 std::uint32_t XSemaphore::SignalForWaitLocked() noexcept {
-  const std::int64_t next = static_cast<std::int64_t>(count_) + 1;
-  if (next > maximum_count_) {
-    return x_status_semaphore_limit_exceeded;
+  std::uint64_t cur = fast_state_.load(std::memory_order_acquire);
+  while (true) {
+    const std::int32_t cur_count = ((cur & k_fast_sem_init_bit) != 0ULL)
+                                       ? static_cast<std::int32_t>(cur & k_fast_sem_count_mask)
+                                       : count_;
+    const std::int64_t next = static_cast<std::int64_t>(cur_count) + 1;
+    if (next > maximum_count_) {
+      return x_status_semaphore_limit_exceeded;
+    }
+    const std::uint64_t desired = (cur & ~k_fast_sem_count_mask) |
+                                  static_cast<std::uint64_t>(static_cast<std::uint32_t>(next));
+    if (fast_state_.compare_exchange_weak(cur, desired, std::memory_order_acq_rel,
+                                          std::memory_order_acquire)) {
+      count_ = static_cast<std::int32_t>(next);
+      break;
+    }
   }
-  count_ = static_cast<std::int32_t>(next);
-  wait_coordinator().NotifyAllLocked();
+  if (HasWaitersLocked()) {
+    (void)wait_coordinator().WakeObjectUsingActiveBatchLocked(this, 1U);
+  }
   return x_status_success;
 }
 
 bool XSemaphore::IsSignaledLocked(std::uint32_t /*waiter_thread_id*/, bool /*entered_wait*/,
                                   std::uint64_t /*wait_start_pulse_epoch*/) const noexcept {
+  const std::uint64_t cur = fast_state_.load(std::memory_order_acquire);
+  if ((cur & k_fast_sem_init_bit) != 0ULL) {
+    return (cur & k_fast_sem_count_mask) > 0ULL;
+  }
   return count_ > 0;
 }
 
 WaitAcquireResult XSemaphore::TryAcquireLocked(std::uint32_t /*waiter_thread_id*/,
                                                bool /*entered_wait*/,
                                                std::uint64_t /*wait_start_pulse_epoch*/) noexcept {
+  std::uint64_t cur = fast_state_.load(std::memory_order_acquire);
+  if ((cur & k_fast_sem_init_bit) != 0ULL) {
+    while (true) {
+      const auto cur_count = static_cast<std::uint32_t>(cur & k_fast_sem_count_mask);
+      if (cur_count == 0U) {
+        return WaitAcquireResult::kNotSignaled;
+      }
+      if (fast_state_.compare_exchange_weak(cur, cur - 1ULL, std::memory_order_acq_rel,
+                                            std::memory_order_acquire)) {
+        count_ = static_cast<std::int32_t>(cur_count - 1U);
+        return WaitAcquireResult::kAcquired;
+      }
+    }
+  }
   if (count_ <= 0) {
     return WaitAcquireResult::kNotSignaled;
   }

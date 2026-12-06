@@ -95,6 +95,17 @@ class ICommandBackend {
   virtual void OnResolve(const ResolveInfo& info) = 0;
   virtual void OnMemoryWrite(std::uint32_t physical_addr, std::uint64_t value, bool is_64bit,
                              Endian endian) = 0;
+  // Optional async GPU-timeline memory write (e.g., PM4_MEM_WRITE / PM4_EVENT_WRITE_{SHD,EXT}).
+  // Returning true transfers ownership of endian-swapping and writing raw_words to guest physical
+  // RAM on the GPU timeline in strict command order, skipping the blocking CPU fallback.
+  virtual bool OnDeferredMemoryWrite(std::uint32_t physical_addr,
+                                     std::span<const std::uint32_t> raw_words, Endian endian) {
+    (void)physical_addr;
+    (void)raw_words;
+    (void)endian;
+    return false;
+  }
+  virtual void OnRingIdle() {}
   virtual void OnEventWrite(std::uint32_t event_type) = 0;
   virtual void OnSwap(std::uint32_t frontbuffer_ptr, std::uint32_t width, std::uint32_t height) = 0;
   // Full-fidelity PM4_XE_SWAP delivery (frontbuffer + optional SQ_TEX fetch constant). Defaults to

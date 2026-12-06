@@ -1,0 +1,177 @@
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+# Clean-room hardware-derived micro-test ROM & deterministic golden manifest.
+# Zero proprietary code, firmware, keys, or retail assets; zero GPL/libxenon code.
+
+suite_id = "hw_krnl_dll_tls_seh"
+subsystem = "kernel + cpu-a64 (DLL + TLS + SEH)"
+description = "Clean-room multi-module synthetic XEX2/DLL loading (XexLoadImage/XexLoadImageFromMemory/XexGetProcedureAddress/XexUnloadImage), KPCR+0x00 & negative-offset per-module TLS isolation across 2 threads (including RO _tls_index & stripped DataDirectory[9]), and nested cross-module .pdata RtlUnwind under Tier-1 MAP_JIT and Tier-2 .xlaot AOT parity"
+output_word_count = 20
+expected_crc32 = "0x3CB259ED"
+
+default_main_tls_words = [
+  "0x7C0802A6", "0x9001FFF8", "0xFB81FFD8", "0xFBA1FFE0", "0xFBC1FFE8", "0xFBE1FFF0",
+  "0x9421FFB0", "0x7C7C1B78", "0x7C9D2378", "0x7CBE2B78", "0x7CDF3378", "0x80ED0000",
+  "0x81070000", "0x911D0000", "0x3D00A000", "0x61081234", "0x5789801E", "0x7D084B78",
+  "0x91070008", "0x81070008", "0x911D0004", "0x57C9103A", "0x7D293850", "0x81090000",
+  "0x911D0008", "0x57E9103A", "0x7D293850", "0x81290000", "0x81090000", "0x911D000C",
+  "0x387C0001", "0x48000785", "0x907D0010", "0x38210050", "0x8001FFF8", "0x7C0803A6",
+  "0xEB81FFD8", "0xEBA1FFE0", "0xEBC1FFE8", "0xEBE1FFF0", "0x38600000", "0x4E800020",
+]
+
+default_outer_seh_words = [
+  "0x7C0802A6", "0x9001FFF8", "0xFBA1FFE0", "0xFBC1FFE8", "0xFBE1FFF0", "0x9421FFC0",
+  "0x90210020", "0x3FC03030", "0x63DEA5A5", "0x3FE03131", "0x63FF5A5A", "0x7C230B78",
+  "0x3C808200", "0x6084113C", "0x480000C9", "0x3D208200", "0x61293200", "0x90690040",
+  "0x93C90044", "0x93E90048", "0x81410020", "0x7D4A0850", "0x9149004C", "0x38210040",
+  "0x8001FFF8", "0x7C0803A6", "0xEBA1FFE0", "0xEBC1FFE8", "0xEBE1FFF0", "0x4E800020",
+]
+
+default_middle_seh_words = [
+  "0x7D8802A6", "0x9181FFF8", "0xFBC1FFE8", "0xFBE1FFF0", "0x9421FFC0", "0x3FC0DEAD",
+  "0x63DE1111", "0x3FE0DEAD", "0x63FF2222", "0x480005ED", "0x3C60BAD0", "0x60630001",
+  "0x38210040", "0x8181FFF8", "0x7D8803A6", "0xEBC1FFE8", "0xEBE1FFF0", "0x4E800020",
+]
+
+default_seh_handler_words = [
+  "0x3D208200", "0x61293200", "0x81490000", "0x394A0001", "0x91490000", "0x81430004",
+  "0x91490010", "0x81460010", "0x91490014", "0x81460014", "0x91490018", "0x38600001",
+  "0x4E800020",
+]
+
+dll_main_words = [
+  "0x3D208300", "0x61293100", "0x81490000", "0x394A0001", "0x91490000", "0x554B103A",
+  "0x7D695A14", "0x7088000F", "0x61080030", "0x910B0000", "0x38600001", "0x4E800020",
+]
+
+dll_tls_cb_words = [
+  "0x3D208300", "0x61293100", "0x81490000", "0x394A0001", "0x91490000", "0x554B103A",
+  "0x7D695A14", "0x7088000F", "0x61080010", "0x910B0000", "0x38600000", "0x4E800020",
+]
+
+dll_math_add_tls_words = [
+  "0x3D208300", "0x61292620", "0x81490000", "0x554A103A", "0x816D0000", "0x7D6A5850",
+  "0x816B0000", "0x810B0000", "0x7D081A14", "0x910B0000", "0x7D034378", "0x4E800020",
+]
+
+dll_trigger_unwind_words = [
+  "0x7D8802A6", "0x9181FFF8", "0xFBC1FFE8", "0xFBE1FFF0", "0x9421FFC0", "0x3FC0BEEF",
+  "0x63DE3333", "0x3FE0BEEF", "0x63FF4444", "0x38A00000", "0x3CC05E41", "0x60C60077",
+  "0x480005D1", "0x3C60BAD0", "0x60630002", "0x38210040", "0x8181FFF8", "0x7D8803A6",
+  "0xEBC1FFE8", "0xEBE1FFF0", "0x4E800020",
+]
+
+dll_seh_handler_words = [
+  "0x3D208200", "0x61293200", "0x81490000", "0x394A0001", "0x91490000", "0x81430004",
+  "0x91490004", "0x81460010", "0x91490008", "0x81460014", "0x9149000C", "0x38600001",
+  "0x4E800020",
+]
+
+stripped_dll_main_words = [
+  "0x3D208300", "0x61293100", "0x81490000", "0x394A0001", "0x91490000", "0x554B103A",
+  "0x7D695A14", "0x7088000F", "0x61080050", "0x910B0000", "0x38600001", "0x4E800020",
+]
+
+stripped_ping_words = [
+  "0x3C605719", "0x6063C0DE", "0x4E800020",
+]
+
+[[checks]]
+word_index = 0
+name = "xex_import_resolution_guest_dll_hle_unresolved"
+expected = "0x00020100"
+
+[[checks]]
+word_index = 1
+name = "module_tls_indices_and_ro_page_preserved"
+expected = "0x00010201"
+
+[[checks]]
+word_index = 2
+name = "ketls_dyn_slot_and_getprocaddr_flags"
+expected = "0x0003001F"
+
+[[checks]]
+word_index = 3
+name = "dll_attach_order_tlscb_dllmain_stripped"
+expected = "0x03113151"
+
+[[checks]]
+word_index = 4
+name = "stripped_dll_export_ping_return"
+expected = "0x5719C0DE"
+
+[[checks]]
+word_index = 5
+name = "t0_default_xex_static_tls0_template"
+expected = "0x11223344"
+
+[[checks]]
+word_index = 6
+name = "t0_default_xex_static_tls2_mutated"
+expected = "0xA0001234"
+
+[[checks]]
+word_index = 7
+name = "t0_dynamic_ketls_negative_slot_val"
+expected = "0x3000BEEF"
+
+[[checks]]
+word_index = 8
+name = "t0_stripped_dll_static_tls0_template"
+expected = "0x55AA1234"
+
+[[checks]]
+word_index = 9
+name = "t0_math_dll_tls0_after_add1"
+expected = "0xAABB0002"
+
+[[checks]]
+word_index = 10
+name = "t1_default_xex_static_tls2_mutated"
+expected = "0xA0011234"
+
+[[checks]]
+word_index = 11
+name = "t1_dynamic_ketls_negative_slot_val"
+expected = "0x3001CAFE"
+
+[[checks]]
+word_index = 12
+name = "t1_math_dll_tls0_after_add2"
+expected = "0xAABB0003"
+
+[[checks]]
+word_index = 13
+name = "seh_rtlunwind_return_value"
+expected = "0x5E410077"
+
+[[checks]]
+word_index = 14
+name = "seh_restored_callee_saved_r30"
+expected = "0x3030A5A5"
+
+[[checks]]
+word_index = 15
+name = "seh_restored_callee_saved_r31"
+expected = "0x31315A5A"
+
+[[checks]]
+word_index = 16
+name = "seh_nested_handler_count_and_sp_delta"
+expected = "0x00020000"
+
+[[checks]]
+word_index = 17
+name = "seh_inner_dll_flags_and_image_base_hi"
+expected = "0x00028300"
+
+[[checks]]
+word_index = 18
+name = "seh_outer_exe_target_flags_and_image_base_hi"
+expected = "0x00228200"
+
+[[checks]]
+word_index = 19
+name = "seh_handler_data_detach_and_handles_crc32"
+expected = "0xAFD53D83"

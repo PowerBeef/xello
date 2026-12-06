@@ -52,11 +52,16 @@ Parsed natively by `xello::runtime::LoadReferenceSpecFromFile()` (`include/xello
   - `allow_dynamic_sky_particles`: Marks whether dynamic skyboxes/weather/particles are expected to vary frame-to-frame (`true`).
 - **`[[sources]]`**: Verified real Xbox 360 capture & technical analysis entries (`kind = "hardware_longplay" | "technical_analysis"`, `url`, `channel_or_site`, `verified_hardware = "Xbox 360"`, `notes`).
 - **`[[checkpoints]]`**: 4–5 playtest checkpoints matching playtest script `capture` labels (`title_screen`, `main_menu`, `opening_scene`, `early_gameplay`, `heavy_lighting_stress`), each defining:
-  - `id`: Matches the `label` in `.playtest.toml` `[[steps]]` (`action = "capture"`).
+  - `id`: Matches the `label` in `.playtest.toml` `[[steps]]` (`action = "capture"`, exact or longest-prefix match).
   - `expected_menu_inputs`: Xbox 360 controller sequence to reach the checkpoint.
   - `local_reference_png`: Relative path under `.local-baselines/playtest/<TITLE_ID>/reference/<id>.png`.
   - `visual_expectations`: Concrete real-hardware rendering invariants (palette/LUT, HUD anchors, lighting/bloom, shadows, reflections, fonts/logos).
   - `known_emulation_glitches_to_watch`: Specific visual/audio failure modes known for that engine & title.
+  - **`[[checkpoints.ui_rois]]`** *(optional)*: Title- and engine-agnostic UI rendering, chroma/fill, and layout/positioning assertions evaluated automatically by `PlaytestHarness` whenever a capture label matches `checkpoints[].id` (exact or prefix match). Shares the exact schema of `.playtest.toml` `[[steps.roi]]`:
+    - Geometry: `name`, `x0`, `y0`, `x1`, `y1` (`0.0 <= x0 < x1 <= 1.0`, `0.0 <= y0 < y1 <= 1.0`).
+    - Coverage / detail / luma: `min_non_black_ratio`, `max_non_black_ratio`, `min_edge_energy`, `max_edge_energy`, `max_dominant_color_ratio`, `min_unique_colors_5bit`, `min_mean_luma`, `max_mean_luma`.
+    - Chroma / fill / occlusion: `min_r_mean`, `max_r_mean`, `min_g_mean`, `max_g_mean`, `min_b_mean`, `max_b_mean` (`[0, 255]`), `min_saturation`, `max_saturation` (`[0, 1]`), `dominant_channel` (`"red" | "green" | "blue" | "neutral"`), `min_channel_dominance_ratio` (`>= 0`), `max_flat_occlusion_band_ratio` (`[0, 1]`).
+    - Positioning / alignment / clipping: `min_centroid_x`, `max_centroid_x`, `min_centroid_y`, `max_centroid_y` (evaluates `edge_centroid_norm` when `edge_energy > 0.002`, else `luma_centroid_norm`), `max_border_clip_ratio` (ceiling across all 4 1px edges), `max_horizontal_asymmetry` (`[0, 1]`).
 
 ---
 

@@ -78,15 +78,67 @@ known_emulation_glitches_to_watch = "Missing or exploded kPointList background m
 id = "opening_scene"
 expected_menu_inputs = "Select 'START GAME' (A) -> create/choose Crusader or Barbarian -> wait past Act I arrival cinematic onto Old Tristram Road"
 local_reference_png = ".local-baselines/playtest/394F07D4/reference/opening_scene.png"
-visual_expectations = "Isometric dusk-blue and earthy-brown painterly environment along Old Tristram Road, warm flickering orange lantern/torch pools contrasting with cool moonlight, grounded soft character/tree shadows, and crisp bottom-left red Health globe + resource globe + skill bar HUD."
-known_emulation_glitches_to_watch = "Missing warm torch point-light pools or broken additive glow sprites, severe shader-compilation stutter on first zone entry, incorrect gamma crushing dark cobblestone/foliage detail into flat black, or corrupted minimap overlay in top-right corner."
+visual_expectations = "Isometric dusk-blue and earthy-brown painterly environment along Old Tristram Road, warm flickering orange lantern/torch pools contrasting with cool moonlight, grounded soft character/tree shadows, and crisp bottom-left red Health bar + class resource orb + skill bar HUD."
+known_emulation_glitches_to_watch = "Missing warm torch point-light pools or broken additive glow sprites, severe shader-compilation stutter on first zone entry, incorrect gamma crushing dark cobblestone/foliage detail into flat black, empty/blackened red health bar fill, hard-cut dark bottom occlusion band, or corrupted minimap overlay in top-right corner."
+
+  [[checkpoints.ui_rois]]
+  name = "health_bar"
+  x0 = 0.105
+  y0 = 0.852
+  x1 = 0.282
+  y1 = 0.870
+  min_non_black_ratio = 0.50
+  dominant_channel = "red"
+  min_channel_dominance_ratio = 1.5
+  min_saturation = 0.25
+  min_centroid_x = 0.25
+  max_centroid_x = 0.75
+
+  [[checkpoints.ui_rois]]
+  name = "spirit_orb"
+  x0 = 0.035
+  y0 = 0.775
+  x1 = 0.105
+  y1 = 0.895
+  min_non_black_ratio = 0.50
+  min_centroid_x = 0.30
+  max_centroid_x = 0.70
+  min_centroid_y = 0.30
+  max_centroid_y = 0.70
+  max_horizontal_asymmetry = 0.25
 
 [[checkpoints]]
 id = "early_gameplay"
 expected_menu_inputs = "Push LS up-right toward New Tristram gates -> trigger primary attack (A) and secondary skill (RT/X) against Risen zombies at the gate"
 local_reference_png = ".local-baselines/playtest/394F07D4/reference/early_gameplay.png"
-visual_expectations = "Fluid 50-60 fps isometric Xbox 360 combat upscaled from native 1120x584 MSAA to 1280x720 output with native-720p UI overlay, visible floating damage numbers and glowing item labels, clean kPointList blood/magic impact bursts and weapon swing trails, smooth kQuadList bridge/stone paving normals without diagonal facet seams, crisp red/blue HUD globes with active cooldown sweeps, and intact New Tristram wooden gate and guard NPCs."
-known_emulation_glitches_to_watch = "Invisible or oversized full-screen broken kPointList spell/impact sprites (Metal 4 Object+Mesh point-size bug), diagonal flat-shaded quad facets across stone bridges (kQuadList provoking-vertex or SQ_INTERPOLATOR_CNTL mismatch), missing weapon swing ribbon alpha, account.dat autosave corruption/hang when entering New Tristram checkpoint, or choppy XMA2 combat audio."
+visual_expectations = "Fluid 50-60 fps isometric Xbox 360 combat upscaled from native 1120x584 MSAA to 1280x720 output with native-720p UI overlay, visible floating damage numbers and glowing item labels, clean kPointList blood/magic impact bursts and weapon swing trails, smooth kQuadList bridge/stone paving normals without diagonal facet seams, crisp red health bar and centered resource orb with active cooldown sweeps, and intact New Tristram wooden gate and guard NPCs."
+known_emulation_glitches_to_watch = "Invisible or oversized full-screen broken kPointList spell/impact sprites (Metal 4 Object+Mesh point-size bug), diagonal flat-shaded quad facets across stone bridges (kQuadList provoking-vertex or SQ_INTERPOLATOR_CNTL mismatch), missing weapon swing ribbon alpha, empty/shifted health bar or resource orb, hard-cut horizontal occlusion band, account.dat autosave corruption/hang when entering New Tristram checkpoint, or choppy XMA2 combat audio."
+
+  [[checkpoints.ui_rois]]
+  name = "health_bar"
+  x0 = 0.105
+  y0 = 0.852
+  x1 = 0.282
+  y1 = 0.870
+  min_non_black_ratio = 0.50
+  dominant_channel = "red"
+  min_channel_dominance_ratio = 1.5
+  min_saturation = 0.25
+  min_centroid_x = 0.25
+  max_centroid_x = 0.75
+
+  [[checkpoints.ui_rois]]
+  name = "spirit_orb"
+  x0 = 0.035
+  y0 = 0.775
+  x1 = 0.105
+  y1 = 0.895
+  min_non_black_ratio = 0.50
+  min_centroid_x = 0.30
+  max_centroid_x = 0.70
+  min_centroid_y = 0.30
+  max_centroid_y = 0.70
+  max_horizontal_asymmetry = 0.25
 
 [[checkpoints]]
 id = "heavy_lighting_stress"

@@ -1054,8 +1054,10 @@ struct TextureCache::Impl {
 
     for (std::uint32_t level = 0U; level < entry.layout.mip_count; ++level) {
       const TextureMipLevelLayout& lv = entry.layout.levels[level];
+      const bool level_in_base =
+          (level == 0U) || (lv.is_packed_tail && entry.layout.packed_mip_level == 0U);
       const std::uint32_t level_base =
-          (level == 0U) ? entry.key.base_address
+          level_in_base ? entry.key.base_address
                         : ((mip_base + lv.byte_offset) & xello::memory::physical_address_mask);
 
       for (std::uint32_t slice = 0U; slice < slice_count; ++slice) {

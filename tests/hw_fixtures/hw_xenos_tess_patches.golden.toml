@@ -1,0 +1,122 @@
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+# Clean-room hardware-derived micro-test ROM & deterministic golden manifest.
+# Zero proprietary code, firmware, keys, or retail assets; zero GPL/libxenon code.
+
+suite_id = "hw_xenos_tess_patches"
+subsystem = "gpu-common + gpu-metal4 (Tess + Mesh)"
+description = "Xenos VGT_HOS_* DISCRETE/CONTINUOUS/ADAPTIVE tessellation across triangle, quad, and line patches, barycentric/UV domain invariance, MTL4MeshRenderPipelineDescriptor MSL 4.1 emission, and live Metal 4.1 PM4 mesh draws"
+output_word_count = 20
+expected_crc32 = "0x40506FE0"
+
+domain_vs_words = [
+  "0x00000000", "0x1002C200", "0x10000000", "0x00000000", "0x1003C400", "0x20000000",
+  "0x000F803E", "0x00000000", "0xA0000000", "0x000F8000", "0x00000000", "0xE2000000",
+]
+
+pm4_words = [
+  "0x000321F0", "0x00000000", "0x40800000", "0x3F800000", "0x00000010", "0xC0003600",
+  "0x00030098", "0x000321F0", "0x00000001", "0x40B00000", "0x3F800000", "0x00000010",
+  "0xC0003600", "0x00040099", "0x000321F0", "0x00000002", "0x41000000", "0x40000000",
+  "0x00000010", "0xC0003600", "0x00020097",
+]
+
+[[checks]]
+word_index = 0
+name = "vgt_hos_cntl_modes_disc_cont_adap_masked"
+expected = "0x00010202"
+
+[[checks]]
+word_index = 1
+name = "tess_discrete_segments_lo_mid_hi_nan"
+expected = "0x01030803"
+
+[[checks]]
+word_index = 2
+name = "tess_discrete_mid_clamped_f32_bits"
+expected = "0x407CCCCD"
+
+[[checks]]
+word_index = 3
+name = "tess_continuous_even_segments_1_105_201_55"
+expected = "0x01020406"
+
+[[checks]]
+word_index = 4
+name = "tess_adaptive_even_segments_25_40_45_152"
+expected = "0x04040610"
+
+[[checks]]
+word_index = 5
+name = "tess_c0_spacing_curves_symmetry_crc32"
+expected = "0xD54F3422"
+
+[[checks]]
+word_index = 6
+name = "tess_tri_bary_and_quad_uv_invariance_crc32"
+expected = "0xD4843330"
+
+[[checks]]
+word_index = 7
+name = "topo_tri_discrete_n4_v_p_tg"
+expected = "0x000F1001"
+
+[[checks]]
+word_index = 8
+name = "topo_tri_discrete_n16_v_p_tg"
+expected = "0x00991002"
+
+[[checks]]
+word_index = 9
+name = "topo_quad_discrete_n8_v_p_tg"
+expected = "0x00510801"
+
+[[checks]]
+word_index = 10
+name = "topo_quad_discrete_n16_tiled_v_p_tg"
+expected = "0x01212004"
+
+[[checks]]
+word_index = 11
+name = "topo_line_disc6_and_cont55_v_p"
+expected = "0x07060706"
+
+[[checks]]
+word_index = 12
+name = "topo_adaptive_tri_ring_2_4_6_in4_v_p_tg"
+expected = "0x000F1004"
+
+[[checks]]
+word_index = 13
+name = "topo_adaptive_quad_2_4_6_8_in4_v_p_tg"
+expected = "0x001D2405"
+
+[[checks]]
+word_index = 14
+name = "mtl4_mesh_domain_callable_msl4_flags"
+expected = "0x00000007"
+
+[[checks]]
+word_index = 15
+name = "pm4_patch_draws_count_and_tri_quad_line"
+expected = "0x03181917"
+
+[[checks]]
+word_index = 16
+name = "pm4_final_vgt_hos_cntl_adaptive"
+expected = "0x00000002"
+
+[[checks]]
+word_index = 17
+name = "pm4_final_vgt_hos_max_tess_level_8_0"
+expected = "0x41000000"
+
+[[checks]]
+word_index = 18
+name = "pm4_final_vgt_hos_min_tess_level_2_0"
+expected = "0x40000000"
+
+[[checks]]
+word_index = 19
+name = "pm4_final_vgt_hos_reuse_depth_16"
+expected = "0x00000010"

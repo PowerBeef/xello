@@ -706,7 +706,8 @@ TEST_CASE("TextureFormatInfo covers all 64 Xenos formats and TextureMipLayout co
     }
   }
 
-  // Tall texture (128x256): packed tail aligns along major Y axis.
+  // Tall texture (128x256): Xenos starts packed tail when min(w, h) <= 16 (level 3 = 16x32)
+  // and packs along the shorter X axis for tile_offset >= 4, then along Y for tile_offset < 4.
   const TextureMipLayout tall_layout = CalculateTextureMipLayout(TextureLayoutDesc{
       .format = TextureFormat::k_8_8_8_8,
       .dimension = TextureDimension::k2D,
@@ -716,10 +717,131 @@ TEST_CASE("TextureFormatInfo covers all 64 Xenos formats and TextureMipLayout co
       .tiled = true,
       .packed_mips = true,
   });
+  CHECK(tall_layout.packed_mip_level == 3U);
+  CHECK(tall_layout.levels[3].packed_offset ==
+        PackedMipBlockOffset{.x_blocks = 16U, .y_blocks = 0U, .z_slices = 0U});
   CHECK(tall_layout.levels[4].packed_offset ==
-        PackedMipBlockOffset{.x_blocks = 0U, .y_blocks = 16U, .z_slices = 0U});
+        PackedMipBlockOffset{.x_blocks = 8U, .y_blocks = 0U, .z_slices = 0U});
+  CHECK(tall_layout.levels[5].packed_offset ==
+        PackedMipBlockOffset{.x_blocks = 4U, .y_blocks = 0U, .z_slices = 0U});
+  CHECK(tall_layout.levels[6].packed_offset ==
+        PackedMipBlockOffset{.x_blocks = 0U, .y_blocks = 4U, .z_slices = 0U});
   CHECK(tall_layout.levels[7].packed_offset ==
-        PackedMipBlockOffset{.x_blocks = 2U, .y_blocks = 0U, .z_slices = 0U});
+        PackedMipBlockOffset{.x_blocks = 0U, .y_blocks = 2U, .z_slices = 0U});
+  CHECK(tall_layout.levels[8].packed_offset ==
+        PackedMipBlockOffset{.x_blocks = 0U, .y_blocks = 1U, .z_slices = 0U});
+
+  // Retail-verified Xenos Level-0 and non-square packed mip tails (8x8, 16x16, 128x8, 32x128,
+  // 128x32, 64x128, 256x32 DXT1/DXT2_3/DXT4_5).
+  {
+    const TextureMipLayout tex16 = CalculateTextureMipLayout(TextureLayoutDesc{
+        .format = TextureFormat::k_DXT1,
+        .dimension = TextureDimension::k2D,
+        .width = 16U,
+        .height = 16U,
+        .mip_levels = 3U,
+        .tiled = true,
+        .packed_mips = true,
+    });
+    CHECK(tex16.packed_mip_level == 0U);
+    CHECK(tex16.mip_chain_bytes == 0U);
+    CHECK(tex16.base_level_bytes == 8192U);
+    CHECK(tex16.levels[0].is_packed_tail);
+    CHECK(tex16.levels[0].packed_offset ==
+          PackedMipBlockOffset{.x_blocks = 4U, .y_blocks = 0U, .z_slices = 0U});
+    CHECK(tex16.levels[1].packed_offset ==
+          PackedMipBlockOffset{.x_blocks = 2U, .y_blocks = 0U, .z_slices = 0U});
+    CHECK(tex16.levels[2].packed_offset ==
+          PackedMipBlockOffset{.x_blocks = 1U, .y_blocks = 0U, .z_slices = 0U});
+
+    const TextureMipLayout tex8 = CalculateTextureMipLayout(TextureLayoutDesc{
+        .format = TextureFormat::k_DXT1,
+        .dimension = TextureDimension::k2D,
+        .width = 8U,
+        .height = 8U,
+        .mip_levels = 2U,
+        .tiled = true,
+        .packed_mips = true,
+    });
+    CHECK(tex8.packed_mip_level == 0U);
+    CHECK(tex8.mip_chain_bytes == 0U);
+    CHECK(tex8.levels[0].packed_offset ==
+          PackedMipBlockOffset{.x_blocks = 4U, .y_blocks = 0U, .z_slices = 0U});
+    CHECK(tex8.levels[1].packed_offset ==
+          PackedMipBlockOffset{.x_blocks = 2U, .y_blocks = 0U, .z_slices = 0U});
+
+    const TextureMipLayout wide128x8 = CalculateTextureMipLayout(TextureLayoutDesc{
+        .format = TextureFormat::k_DXT1,
+        .dimension = TextureDimension::k2D,
+        .width = 128U,
+        .height = 8U,
+        .mip_levels = 2U,
+        .tiled = true,
+        .packed_mips = true,
+    });
+    CHECK(wide128x8.packed_mip_level == 0U);
+    CHECK(wide128x8.mip_chain_bytes == 0U);
+    CHECK(wide128x8.levels[0].packed_offset ==
+          PackedMipBlockOffset{.x_blocks = 0U, .y_blocks = 4U, .z_slices = 0U});
+    CHECK(wide128x8.levels[1].packed_offset ==
+          PackedMipBlockOffset{.x_blocks = 0U, .y_blocks = 2U, .z_slices = 0U});
+
+    const TextureMipLayout tall32x128 = CalculateTextureMipLayout(TextureLayoutDesc{
+        .format = TextureFormat::k_DXT4_5,
+        .dimension = TextureDimension::k2D,
+        .width = 32U,
+        .height = 128U,
+        .mip_levels = 4U,
+        .tiled = true,
+        .packed_mips = true,
+    });
+    CHECK(tall32x128.packed_mip_level == 1U);
+    CHECK_FALSE(tall32x128.levels[0].is_packed_tail);
+    CHECK(tall32x128.levels[1].is_packed_tail);
+    CHECK(tall32x128.levels[1].byte_offset == 0U);
+    CHECK(tall32x128.levels[1].packed_offset ==
+          PackedMipBlockOffset{.x_blocks = 4U, .y_blocks = 0U, .z_slices = 0U});
+    CHECK(tall32x128.levels[2].packed_offset ==
+          PackedMipBlockOffset{.x_blocks = 2U, .y_blocks = 0U, .z_slices = 0U});
+    CHECK(tall32x128.levels[3].packed_offset ==
+          PackedMipBlockOffset{.x_blocks = 1U, .y_blocks = 0U, .z_slices = 0U});
+
+    const TextureMipLayout wide256x32 = CalculateTextureMipLayout(TextureLayoutDesc{
+        .format = TextureFormat::k_DXT4_5,
+        .dimension = TextureDimension::k2D,
+        .width = 256U,
+        .height = 32U,
+        .mip_levels = 4U,
+        .tiled = true,
+        .packed_mips = true,
+    });
+    CHECK(wide256x32.packed_mip_level == 1U);
+    CHECK(wide256x32.levels[1].byte_offset == 0U);
+    CHECK(wide256x32.levels[1].packed_offset ==
+          PackedMipBlockOffset{.x_blocks = 0U, .y_blocks = 4U, .z_slices = 0U});
+    CHECK(wide256x32.levels[2].packed_offset ==
+          PackedMipBlockOffset{.x_blocks = 0U, .y_blocks = 2U, .z_slices = 0U});
+    CHECK(wide256x32.levels[3].packed_offset ==
+          PackedMipBlockOffset{.x_blocks = 0U, .y_blocks = 1U, .z_slices = 0U});
+
+    const TextureMipLayout tall64x128 = CalculateTextureMipLayout(TextureLayoutDesc{
+        .format = TextureFormat::k_DXT1,
+        .dimension = TextureDimension::k2D,
+        .width = 64U,
+        .height = 128U,
+        .mip_levels = 5U,
+        .tiled = true,
+        .packed_mips = true,
+    });
+    CHECK(tall64x128.packed_mip_level == 2U);
+    CHECK(tall64x128.levels[2].byte_offset == 8192U);
+    CHECK(tall64x128.levels[2].packed_offset ==
+          PackedMipBlockOffset{.x_blocks = 4U, .y_blocks = 0U, .z_slices = 0U});
+    CHECK(tall64x128.levels[3].packed_offset ==
+          PackedMipBlockOffset{.x_blocks = 2U, .y_blocks = 0U, .z_slices = 0U});
+    CHECK(tall64x128.levels[4].packed_offset ==
+          PackedMipBlockOffset{.x_blocks = 1U, .y_blocks = 0U, .z_slices = 0U});
+  }
 
   // Unpacked mips, linear 2D (256-byte row pitch alignment), 1D, Cube, and 3D volume layouts.
   const TextureMipLayout linear_layout = CalculateTextureMipLayout(TextureLayoutDesc{

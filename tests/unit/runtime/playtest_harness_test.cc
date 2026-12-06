@@ -2133,27 +2133,28 @@ TEST_CASE("PlaytestScript::CreateSwapCheckpointProbe builds monotonic multi-swap
   CHECK(valid_snapshots.load(std::memory_order_relaxed) > 0U);
 }
 
-TEST_CASE("HwGoldenVerifier passes all 7 clean-room hardware ROM suites and detects tampering",
-          "[runtime][playtest][hw_golden][sprint5]") {
+TEST_CASE("HwGoldenVerifier passes all 10 clean-room hardware ROM suites and detects tampering",
+          "[runtime][playtest][hw_golden][sprint5][sprint10]") {
   const fs::path repo_root =
       fs::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
   const fs::path fixtures_dir = repo_root / "tests" / "hw_fixtures";
   REQUIRE(fs::is_directory(fixtures_dir));
 
   const auto canonical_ids = HwGoldenVerifier::CanonicalSuiteIds();
-  REQUIRE(canonical_ids.size() == 7U);
+  REQUIRE(canonical_ids.size() == 10U);
 
-  // 1. Full 7/7 offline verification across CPU/VMX128, LL/SC+UMA, Xenos eDRAM/MSAA/UCODE, & XMA2.
+  // 1. Full 10/10 offline verification across CPU/VMX128, LL/SC+UMA, Xenos eDRAM/MSAA/UCODE/
+  //    MemExport/Tess/Cube+Array+LOD, XMA2, and multi-module Kernel DLL/TLS/SEH.
   HwGoldenVerifyOptions opts{};
   opts.fixtures_dir = fixtures_dir;
   const HwGoldenVerifySummary summary = HwGoldenVerifier::Verify(opts);
   INFO(HwGoldenVerifier::FormatTableReport(summary));
   REQUIRE(summary.ok);
   CHECK(summary.passed);
-  CHECK(summary.suites_requested == 7U);
-  CHECK(summary.suites_passed == 7U);
+  CHECK(summary.suites_requested == 10U);
+  CHECK(summary.suites_passed == 10U);
   CHECK(summary.suites_failed == 0U);
-  REQUIRE(summary.suites.size() == 7U);
+  REQUIRE(summary.suites.size() == 10U);
   for (const auto& s : summary.suites) {
     INFO("Suite: " << s.suite_id << " err=" << s.error_message);
     CHECK(s.ok);
@@ -2162,7 +2163,8 @@ TEST_CASE("HwGoldenVerifier passes all 7 clean-room hardware ROM suites and dete
     CHECK(s.checks_passed == s.checks_total);
     CHECK(s.computed_crc32 != 0U);
     CHECK(s.computed_crc32 == s.expected_crc32);
-    if (s.suite_id == "hw_vmx128_d3d_pack" || s.suite_id == "hw_ppc_llsc_mem") {
+    if (s.suite_id == "hw_vmx128_d3d_pack" || s.suite_id == "hw_ppc_llsc_mem" ||
+        s.suite_id == "hw_krnl_dll_tls_seh") {
       CHECK(s.tier2_aot_parity_checked);
       CHECK(s.tier2_aot_parity_passed);
     } else {
@@ -2172,27 +2174,32 @@ TEST_CASE("HwGoldenVerifier passes all 7 clean-room hardware ROM suites and dete
 
   // Verify table & JSON report formatters.
   const std::string table_txt = HwGoldenVerifier::FormatTableReport(summary);
-  CHECK(table_txt.find("7/7 suites PASSED") != std::string::npos);
-  CHECK(table_txt.find("Tier-2 .xlaot AOT 2/2 PASS") != std::string::npos);
-  CHECK(table_txt.find("(NullGraphicsSystem — GPU draw verification skipped)") !=
+  CHECK(table_txt.find("10/10 suites PASSED") != std::string::npos);
+  CHECK(table_txt.find("Tier-2 .xlaot AOT 3/3 PASS") != std::string::npos);
+  CHECK(table_txt.find("6 GPU suites (NullGraphicsSystem — GPU draw verification skipped)") !=
         std::string::npos);
   CHECK(table_txt.find("[SKIP-GPU] hw_xenos_edram_alias") != std::string::npos);
   CHECK(table_txt.find("[SKIP-GPU] hw_xenos_memexport_tess") != std::string::npos);
+  CHECK(table_txt.find("[SKIP-GPU] hw_xenos_tess_patches") != std::string::npos);
+  CHECK(table_txt.find("[SKIP-GPU] hw_xenos_cube_array_resolve") != std::string::npos);
   const std::string json_txt = HwGoldenVerifier::SerializeJsonReport(summary);
   CHECK(json_txt.find(R"("passed": true)") != std::string::npos);
-  CHECK(json_txt.find(R"("suites_passed": 7)") != std::string::npos);
+  CHECK(json_txt.find(R"("suites_passed": 10)") != std::string::npos);
   CHECK(json_txt.find(R"("tier2_aot_parity_checked": true)") != std::string::npos);
   CHECK(json_txt.find(R"("tier2_aot_parity_passed": true)") != std::string::npos);
 
-  // 2. Single-suite filter + unknown suite error handling.
-  HwGoldenVerifyOptions single_opts{};
-  single_opts.fixtures_dir = fixtures_dir;
-  single_opts.suite_filter = "hw_vmx128_d3d_pack";
-  const HwGoldenVerifySummary single_sum = HwGoldenVerifier::Verify(single_opts);
-  REQUIRE(single_sum.ok);
-  CHECK(single_sum.passed);
-  CHECK(single_sum.suites_requested == 1U);
-  CHECK(single_sum.suites_passed == 1U);
+  // 2. Single-suite filter (including Sprint #10 suites 8-10) + unknown suite error handling.
+  for (const std::string_view suite_id : {"hw_vmx128_d3d_pack", "hw_xenos_tess_patches",
+                                          "hw_xenos_cube_array_resolve", "hw_krnl_dll_tls_seh"}) {
+    HwGoldenVerifyOptions single_opts{};
+    single_opts.fixtures_dir = fixtures_dir;
+    single_opts.suite_filter = std::string(suite_id);
+    const HwGoldenVerifySummary single_sum = HwGoldenVerifier::Verify(single_opts);
+    REQUIRE(single_sum.ok);
+    CHECK(single_sum.passed);
+    CHECK(single_sum.suites_requested == 1U);
+    CHECK(single_sum.suites_passed == 1U);
+  }
 
   HwGoldenVerifyOptions bad_opts{};
   bad_opts.fixtures_dir = fixtures_dir;
@@ -2250,7 +2257,7 @@ TEST_CASE("HwGoldenVerifier passes all 7 clean-room hardware ROM suites and dete
         REQUIRE(WIFEXITED(wait_status));
         CHECK(WEXITSTATUS(wait_status) == 0);
         CHECK(cli_out.find(R"("passed": true)") != std::string::npos);
-        CHECK(cli_out.find(R"("suites_passed": 7)") != std::string::npos);
+        CHECK(cli_out.find(R"("suites_passed": 10)") != std::string::npos);
       }
     }
   }
@@ -2994,25 +3001,23 @@ duration_ms = 200
 }
 
 TEST_CASE(
-    "HwGoldenVerifier enforces Tier-2 .xlaot AOT parity & real Metal 4.1 PM4 gating across Suites "
-    "3-6",
-    "[runtime][playtest][hw_golden][sprint7]") {
+    "HwGoldenVerifier enforces Tier-2 .xlaot AOT parity & real Metal 4.1 PM4 gating across all 6 "
+    "GPU suites",
+    "[runtime][playtest][hw_golden][sprint7][sprint10]") {
   const fs::path repo_root =
       fs::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
   const fs::path fixtures_dir = repo_root / "tests" / "hw_fixtures";
   REQUIRE(fs::is_directory(fixtures_dir));
 
   const bool has_live_metal4 = xello::gpu::metal4::ProbeMetal4Capabilities().MeetsMinimumFloor();
-  constexpr std::array<std::string_view, 4U> k_gpu_suites = {
-      "hw_xenos_edram_alias",
-      "hw_xenos_msaa_centroid",
-      "hw_xenos_alu_cube_kill",
-      "hw_xenos_memexport_tess",
+  constexpr std::array<std::string_view, 6U> k_gpu_suites = {
+      "hw_xenos_edram_alias",    "hw_xenos_msaa_centroid", "hw_xenos_alu_cube_kill",
+      "hw_xenos_memexport_tess", "hw_xenos_tess_patches",  "hw_xenos_cube_array_resolve",
   };
 
   // 1. Optional live GPU mode (try_live_metal4=true, require_live_metal4=false):
-  //    Passes 7/7 in both host Metal 4.1 (checking all 4 GPU suites live) and offline sandboxed CI
-  //    (cleanly skipping live GPU parity without fabricating fake Metal results).
+  //    Passes 10/10 in both host Metal 4.1 (checking all 6 GPU suites live) and offline sandboxed
+  //    CI (cleanly skipping live GPU parity without fabricating fake Metal results).
   HwGoldenVerifyOptions opt_gpu{};
   opt_gpu.fixtures_dir = fixtures_dir;
   opt_gpu.try_live_metal4 = true;
@@ -3021,9 +3026,10 @@ TEST_CASE(
   INFO(HwGoldenVerifier::FormatTableReport(opt_summary));
   REQUIRE(opt_summary.ok);
   CHECK(opt_summary.passed);
-  CHECK(opt_summary.suites_passed == 7U);
+  CHECK(opt_summary.suites_passed == 10U);
   for (const auto& s : opt_summary.suites) {
-    if (s.suite_id == "hw_vmx128_d3d_pack" || s.suite_id == "hw_ppc_llsc_mem") {
+    if (s.suite_id == "hw_vmx128_d3d_pack" || s.suite_id == "hw_ppc_llsc_mem" ||
+        s.suite_id == "hw_krnl_dll_tls_seh") {
       CHECK(s.tier2_aot_parity_checked);
       CHECK(s.tier2_aot_parity_passed);
     } else if (std::ranges::find(k_gpu_suites, s.suite_id) != k_gpu_suites.end()) {
@@ -3036,9 +3042,9 @@ TEST_CASE(
   }
 
   // 2. Strict live GPU mode (try_live_metal4=true, require_live_metal4=true):
-  //    On live Apple9 + Metal 4.1 hardware, all 4 GPU suites must execute real PM4 command buffers
+  //    On live Apple9 + Metal 4.1 hardware, all 6 GPU suites must execute real PM4 command buffers
   //    against Metal4GraphicsSystem and produce non-zero resolved CRCs. In sandboxed CI without a
-  //    GPU, all 4 GPU suites must fail explicitly (never fake a Metal pass).
+  //    GPU, all 6 GPU suites must fail explicitly (never fake a Metal pass).
   for (const std::string_view suite_id : k_gpu_suites) {
     HwGoldenVerifyOptions req_gpu{};
     req_gpu.fixtures_dir = fixtures_dir;
@@ -5273,4 +5279,693 @@ TEST_CASE(
     }
     CHECK(slope_gates >= 3U);
   }
+}
+
+// ============================================================================
+// 15. Sprint #10 Wave 2: Engine-Agnostic UI Chroma/Fill, Layout/Positioning,
+//     Border Clipping, Hard-Cut Flat Occlusion Bands & [[checkpoints.ui_rois]]
+// ============================================================================
+
+TEST_CASE(
+    "FrameQualityAnalyzer UI ROI assertions catch empty health bar, shifted widgets, and "
+    "border-clipped text",
+    "[runtime][playtest][roi][ui_layout][sprint10]") {
+  // Build a 320x180 dark game HUD canvas with:
+  //   - Red health bar inside ROI [0.10, 0.80, 0.40, 0.90] (px x=[32..128], y=[144..162])
+  //   - Centered circular orb widget inside ROI [0.40, 0.15, 0.60, 0.45] (px x=[128..192],
+  //   y=[27..81])
+  //   - Properly inset text glyphs inside ROI [0.65, 0.15, 0.95, 0.45] (px x=[208..304],
+  //   y=[27..81])
+  RgbaImage good_hud = MakeSolidImage(320U, 180U, 6U, 6U, 8U, 255U);
+
+  // 1. Vibrant red horizontal health bar centered in [32..128, 144..162].
+  for (std::uint32_t y = 147U; y < 159U; ++y) {
+    for (std::uint32_t x = 36U; x < 124U; ++x) {
+      const std::size_t off = (static_cast<std::size_t>(y) * 320U + x) * 4U;
+      good_hud.rgba[off + 0U] = 215U;
+      good_hud.rgba[off + 1U] = 28U;
+      good_hud.rgba[off + 2U] = 24U;
+    }
+  }
+
+  // 2. Symmetrically centered glowing orb in [128..192, 27..81] (center at x=160, y=54).
+  for (std::uint32_t y = 27U; y < 81U; ++y) {
+    for (std::uint32_t x = 128U; x < 192U; ++x) {
+      const double dx = (static_cast<double>(x) + 0.5) - 160.0;
+      const double dy = (static_cast<double>(y) + 0.5) - 54.0;
+      const double r2 = dx * dx + dy * dy;
+      if (r2 <= 18.0 * 18.0) {
+        const double falloff = 1.0 - std::sqrt(r2) / 22.0;
+        const std::size_t off = (static_cast<std::size_t>(y) * 320U + x) * 4U;
+        good_hud.rgba[off + 0U] = static_cast<std::uint8_t>(220.0 * falloff);
+        good_hud.rgba[off + 1U] = static_cast<std::uint8_t>(205.0 * falloff);
+        good_hud.rgba[off + 2U] = static_cast<std::uint8_t>(160.0 * falloff);
+      }
+    }
+  }
+
+  // 3. Cleanly inset text banner in [208..304, 27..81] (6 px margin on every side -> 0% clip).
+  for (std::uint32_t y = 38U; y < 70U; ++y) {
+    for (std::uint32_t x = 220U; x < 292U; ++x) {
+      if ((((x - 220U) / 6U) % 2U) == 0U && (((y - 38U) / 5U) % 2U) == 0U) {
+        const std::size_t off = (static_cast<std::size_t>(y) * 320U + x) * 4U;
+        good_hud.rgba[off + 0U] = 235U;
+        good_hud.rgba[off + 1U] = 235U;
+        good_hud.rgba[off + 2U] = 240U;
+      }
+    }
+  }
+
+  PlaytestRoiAssertion health_roi{};
+  health_roi.name = "health_bar";
+  health_roi.x0 = 0.10;
+  health_roi.y0 = 0.80;
+  health_roi.x1 = 0.40;
+  health_roi.y1 = 0.90;
+  health_roi.dominant_channel = "red";
+  health_roi.min_channel_dominance_ratio = 2.0;
+  health_roi.min_r_mean = 80.0;
+  health_roi.max_g_mean = 40.0;
+  health_roi.max_b_mean = 40.0;
+  health_roi.min_saturation = 0.40;
+  health_roi.min_centroid_x = 0.35;
+  health_roi.max_centroid_x = 0.65;
+
+  PlaytestRoiAssertion orb_roi{};
+  orb_roi.name = "center_orb";
+  orb_roi.x0 = 0.40;
+  orb_roi.y0 = 0.15;
+  orb_roi.x1 = 0.60;
+  orb_roi.y1 = 0.45;
+  orb_roi.min_centroid_x = 0.40;
+  orb_roi.max_centroid_x = 0.60;
+  orb_roi.min_centroid_y = 0.40;
+  orb_roi.max_centroid_y = 0.60;
+  orb_roi.max_horizontal_asymmetry = 0.05;
+
+  PlaytestRoiAssertion text_roi{};
+  text_roi.name = "hud_text_box";
+  text_roi.x0 = 0.65;
+  text_roi.y0 = 0.15;
+  text_roi.x1 = 0.95;
+  text_roi.y1 = 0.45;
+  text_roi.max_border_clip_ratio = 0.05;
+
+  const std::vector<PlaytestRoiAssertion> all_rois = {health_roi, orb_roi, text_roi};
+
+  // Baseline healthy HUD passes all chroma, positioning, symmetry & border-clip assertions.
+  const auto baseline_issues =
+      FrameQualityAnalyzer::EvaluateRoiAssertions(good_hud, all_rois, 0U, 1U);
+  CHECK(baseline_issues.empty());
+
+  // Verify direct FrameVisualMetrics fields on cropped ROIs.
+  const FrameVisualMetrics health_m = FrameQualityAnalyzer::Analyze(
+      FrameQualityAnalyzer::CropNormalizedRoi(good_hud, 0.10, 0.80, 0.40, 0.90));
+  CHECK(health_m.dominant_channel == "red");
+  CHECK(health_m.channel_dominance_ratio > 3.0);
+  CHECK(health_m.mean_saturation > 0.45);
+  CHECK(health_m.active_bbox_norm[0] > 0.01);
+  CHECK(health_m.active_bbox_norm[2] < 0.99);
+
+  const FrameVisualMetrics orb_m = FrameQualityAnalyzer::Analyze(
+      FrameQualityAnalyzer::CropNormalizedRoi(good_hud, 0.40, 0.15, 0.60, 0.45));
+  CHECK(orb_m.luma_centroid_norm[0] == Catch::Approx(0.50).margin(0.03));
+  CHECK(orb_m.luma_centroid_norm[1] == Catch::Approx(0.50).margin(0.03));
+  CHECK(orb_m.edge_centroid_norm[0] == Catch::Approx(0.50).margin(0.05));
+  CHECK(orb_m.horizontal_asymmetry < 0.02);
+
+  // (a) Empty / blackened health bar fails dominant_channel="red", min_channel_dominance_ratio,
+  //     min_r_mean, and min_saturation!
+  RgbaImage empty_health = good_hud;
+  for (std::uint32_t y = 144U; y < 162U; ++y) {
+    for (std::uint32_t x = 32U; x < 128U; ++x) {
+      const std::size_t off = (static_cast<std::size_t>(y) * 320U + x) * 4U;
+      empty_health.rgba[off + 0U] = 10U;
+      empty_health.rgba[off + 1U] = 10U;
+      empty_health.rgba[off + 2U] = 10U;
+    }
+  }
+  const auto empty_issues =
+      FrameQualityAnalyzer::EvaluateRoiAssertions(empty_health, all_rois, 1U, 2U);
+  bool saw_dom_ch = false;
+  bool saw_dom_ratio = false;
+  bool saw_min_r = false;
+  bool saw_min_sat = false;
+  for (const auto& iss : empty_issues) {
+    CHECK(iss.severity == IssueSeverity::kError);
+    CHECK(iss.category == IssueCategory::kAssertionFailed);
+    if (iss.diagnosis.find("roi 'health_bar' dominant_channel") != std::string::npos) {
+      saw_dom_ch = true;
+    }
+    if (iss.diagnosis.find("roi 'health_bar' min_channel_dominance_ratio") != std::string::npos) {
+      saw_dom_ratio = true;
+    }
+    if (iss.diagnosis.find("roi 'health_bar' min_r_mean") != std::string::npos) {
+      saw_min_r = true;
+    }
+    if (iss.diagnosis.find("roi 'health_bar' min_saturation") != std::string::npos) {
+      saw_min_sat = true;
+    }
+  }
+  CHECK(saw_dom_ch);
+  CHECK(saw_dom_ratio);
+  CHECK(saw_min_r);
+  CHECK(saw_min_sat);
+
+  // (b) Shifted UI widget (orb shifted far right inside its ROI) fails max_centroid_x &
+  //     max_horizontal_asymmetry; shifted far left fails min_centroid_x!
+  RgbaImage shifted_right = good_hud;
+  for (std::uint32_t y = 27U; y < 81U; ++y) {
+    for (std::uint32_t x = 128U; x < 192U; ++x) {
+      const std::size_t off = (static_cast<std::size_t>(y) * 320U + x) * 4U;
+      shifted_right.rgba[off + 0U] = 6U;
+      shifted_right.rgba[off + 1U] = 6U;
+      shifted_right.rgba[off + 2U] = 8U;
+      const double dx = (static_cast<double>(x) + 0.5) - 180.0;
+      const double dy = (static_cast<double>(y) + 0.5) - 54.0;
+      if (dx * dx + dy * dy <= 11.0 * 11.0) {
+        shifted_right.rgba[off + 0U] = 225U;
+        shifted_right.rgba[off + 1U] = 210U;
+        shifted_right.rgba[off + 2U] = 170U;
+      }
+    }
+  }
+  const auto shift_r_issues =
+      FrameQualityAnalyzer::EvaluateRoiAssertions(shifted_right, all_rois, 2U, 3U);
+  bool saw_max_cx = false;
+  bool saw_asym = false;
+  for (const auto& iss : shift_r_issues) {
+    if (iss.diagnosis.find("roi 'center_orb' max_centroid_x") != std::string::npos) {
+      saw_max_cx = true;
+    }
+    if (iss.diagnosis.find("roi 'center_orb' max_horizontal_asymmetry") != std::string::npos) {
+      saw_asym = true;
+    }
+  }
+  CHECK(saw_max_cx);
+  CHECK(saw_asym);
+
+  RgbaImage shifted_left = good_hud;
+  for (std::uint32_t y = 27U; y < 81U; ++y) {
+    for (std::uint32_t x = 128U; x < 192U; ++x) {
+      const std::size_t off = (static_cast<std::size_t>(y) * 320U + x) * 4U;
+      shifted_left.rgba[off + 0U] = 6U;
+      shifted_left.rgba[off + 1U] = 6U;
+      shifted_left.rgba[off + 2U] = 8U;
+      const double dx = (static_cast<double>(x) + 0.5) - 140.0;
+      const double dy = (static_cast<double>(y) + 0.5) - 54.0;
+      if (dx * dx + dy * dy <= 11.0 * 11.0) {
+        shifted_left.rgba[off + 0U] = 225U;
+        shifted_left.rgba[off + 1U] = 210U;
+        shifted_left.rgba[off + 2U] = 170U;
+      }
+    }
+  }
+  const auto shift_l_issues =
+      FrameQualityAnalyzer::EvaluateRoiAssertions(shifted_left, all_rois, 3U, 4U);
+  bool saw_min_cx = false;
+  for (const auto& iss : shift_l_issues) {
+    if (iss.diagnosis.find("roi 'center_orb' min_centroid_x") != std::string::npos) {
+      saw_min_cx = true;
+    }
+  }
+  CHECK(saw_min_cx);
+
+  // (c) Clipped UI text colliding with the right/top borders fails max_border_clip_ratio!
+  RgbaImage clipped_text = good_hud;
+  for (std::uint32_t y = 27U; y < 75U; ++y) {
+    for (std::uint32_t x = 290U; x < 304U; ++x) {
+      const std::size_t off = (static_cast<std::size_t>(y) * 320U + x) * 4U;
+      clipped_text.rgba[off + 0U] = 240U;
+      clipped_text.rgba[off + 1U] = 240U;
+      clipped_text.rgba[off + 2U] = 245U;
+    }
+  }
+  const auto clip_issues =
+      FrameQualityAnalyzer::EvaluateRoiAssertions(clipped_text, all_rois, 4U, 5U);
+  bool saw_border_clip = false;
+  for (const auto& iss : clip_issues) {
+    if (iss.diagnosis.find("roi 'hud_text_box' max_border_clip_ratio") != std::string::npos) {
+      saw_border_clip = true;
+    }
+  }
+  CHECK(saw_border_clip);
+
+  // Verify luma_centroid_norm fallback when edge_energy <= 0.002 (very smooth low-edge gradient).
+  RgbaImage gentle_grad = MakeSolidImage(64U, 64U, 0U, 0U, 0U, 255U);
+  for (std::uint32_t y = 0U; y < 64U; ++y) {
+    for (std::uint32_t x = 0U; x < 64U; ++x) {
+      const auto v = static_cast<std::uint8_t>((x * 10U) / 63U);
+      const std::size_t off = (static_cast<std::size_t>(y) * 64U + x) * 4U;
+      gentle_grad.rgba[off + 0U] = v;
+      gentle_grad.rgba[off + 1U] = v;
+      gentle_grad.rgba[off + 2U] = v;
+    }
+  }
+  const FrameVisualMetrics gentle_m = FrameQualityAnalyzer::Analyze(gentle_grad);
+  CHECK(gentle_m.edge_energy <= 0.002);
+  CHECK(gentle_m.luma_centroid_norm[0] > 0.60);
+  PlaytestRoiAssertion grad_roi{};
+  grad_roi.name = "gentle_grad";
+  grad_roi.max_centroid_x = 0.55;
+  const auto grad_issues =
+      FrameQualityAnalyzer::EvaluateRoiAssertions(gentle_grad, std::span(&grad_roi, 1U));
+  REQUIRE(grad_issues.size() == 1U);
+  CHECK(grad_issues[0].diagnosis.find("max_centroid_x") != std::string::npos);
+}
+
+TEST_CASE(
+    "FrameQualityAnalyzer detects hard-cut flat occlusion bands with zero false positives on "
+    "letterbox, pillarbox, and monochrome logos",
+    "[runtime][playtest][visual][flat_occlusion][sprint10]") {
+  const VisualAnalyzerThresholds thr{};
+  CHECK(static_cast<std::uint8_t>(IssueCategory::kFlatOcclusionBand) == 15U);
+  CHECK(ToString(IssueCategory::kFlatOcclusionBand) == "flat_occlusion_band");
+  CHECK(thr.max_flat_occlusion_band_ratio == Catch::Approx(0.08));
+
+  // Helper: rich textured 3D-like scene with high unique_colors_5bit (>= 200) and zero occlusion.
+  const auto make_rich_scene = [](std::uint32_t w, std::uint32_t h) -> RgbaImage {
+    RgbaImage img = MakeTextured3dRoadSceneImage(w, h);
+    // Warm orange torch glow in the mid-frame to ensure diverse 5-bit color palette.
+    for (std::uint32_t y = h / 4U; y < (h * 3U) / 4U; ++y) {
+      for (std::uint32_t x = w / 5U; x < (w * 4U) / 5U; ++x) {
+        const std::size_t off = (static_cast<std::size_t>(y) * w + x) * 4U;
+        const double wave = 0.5 + 0.5 * std::sin(static_cast<double>(x) * 0.07) *
+                                      std::cos(static_cast<double>(y) * 0.09);
+        img.rgba[off + 0U] = static_cast<std::uint8_t>(std::clamp(
+            static_cast<int>(img.rgba[off + 0U]) + static_cast<int>(55.0 * wave), 0, 255));
+      }
+    }
+    return img;
+  };
+
+  // 1. Clean rich textured 3D scene has 0.0 flat occlusion band ratio.
+  const RgbaImage clean_3d = make_rich_scene(320U, 180U);
+  const FrameVisualMetrics clean_m = FrameQualityAnalyzer::Analyze(clean_3d);
+  CHECK(clean_m.unique_colors_5bit >= 48U);
+  CHECK(clean_m.flat_occlusion_band_ratio == Catch::Approx(0.0));
+  CHECK(clean_m.flat_occlusion_band_orientation == "none");
+  CHECK_FALSE(HasIssueCategory(
+      FrameQualityAnalyzer::DetectVisualAnomalies(clean_m, 0U, 1U, "clean_3d.png", "", thr),
+      IssueCategory::kFlatOcclusionBand));
+
+  // 2. POSITIVE (Horizontal): Hard-cut dark occlusion band across bottom 28% (y in [0.72..1.0],
+  //    x in [0.35..1.0]) mirrors real Overlook Road scissor/overlay regression!
+  RgbaImage horiz_occluded = clean_3d;
+  for (std::uint32_t y = 130U; y < 180U; ++y) {
+    for (std::uint32_t x = 112U; x < 320U; ++x) {
+      const std::size_t off = (static_cast<std::size_t>(y) * 320U + x) * 4U;
+      horiz_occluded.rgba[off + 0U] = 22U;
+      horiz_occluded.rgba[off + 1U] = 22U;
+      horiz_occluded.rgba[off + 2U] = 28U;
+    }
+  }
+  const FrameVisualMetrics h_occ_m = FrameQualityAnalyzer::Analyze(horiz_occluded);
+  INFO("h_occ ratio=" << h_occ_m.flat_occlusion_band_ratio
+                      << " orient=" << h_occ_m.flat_occlusion_band_orientation);
+  CHECK(h_occ_m.flat_occlusion_band_ratio > thr.max_flat_occlusion_band_ratio);
+  CHECK(h_occ_m.max_abrupt_edge_run_ratio >= 0.60);
+  CHECK(h_occ_m.flat_occlusion_band_orientation == "horizontal");
+  CHECK(h_occ_m.flat_occlusion_band_bounds_norm[1] > 0.68);
+  CHECK(h_occ_m.flat_occlusion_band_bounds_norm[3] == Catch::Approx(1.0));
+  const auto h_occ_issues =
+      FrameQualityAnalyzer::DetectVisualAnomalies(h_occ_m, 1U, 2U, "h_occ.png", "", thr);
+  REQUIRE(HasIssueCategory(h_occ_issues, IssueCategory::kFlatOcclusionBand));
+  for (const auto& iss : h_occ_issues) {
+    if (iss.category == IssueCategory::kFlatOcclusionBand) {
+      CHECK(iss.severity == IssueSeverity::kWarning);
+      CHECK(iss.suggested_subsystem ==
+            "xello-gpu-metal4 / xello-gpu-ucode (scissor / eDRAM resolve height / overlay draw)");
+    }
+  }
+
+  // 3. POSITIVE (Vertical): Hard-cut dark occlusion band across right 25% of frame!
+  RgbaImage vert_occluded = clean_3d;
+  for (std::uint32_t y = 0U; y < 180U; ++y) {
+    for (std::uint32_t x = 240U; x < 320U; ++x) {
+      const std::size_t off = (static_cast<std::size_t>(y) * 320U + x) * 4U;
+      vert_occluded.rgba[off + 0U] = 18U;
+      vert_occluded.rgba[off + 1U] = 20U;
+      vert_occluded.rgba[off + 2U] = 24U;
+    }
+  }
+  const FrameVisualMetrics v_occ_m = FrameQualityAnalyzer::Analyze(vert_occluded);
+  CHECK(v_occ_m.flat_occlusion_band_ratio > thr.max_flat_occlusion_band_ratio);
+  CHECK(v_occ_m.flat_occlusion_band_orientation == "vertical");
+  CHECK(HasIssueCategory(
+      FrameQualityAnalyzer::DetectVisualAnomalies(v_occ_m, 2U, 3U, "v_occ.png", "", thr),
+      IssueCategory::kFlatOcclusionBand));
+
+  // 4. NEGATIVE A: Symmetric pure-black 2.35:1 cinematic letterbox bars MUST score 0.0!
+  RgbaImage letterbox = clean_3d;
+  for (std::uint32_t y = 0U; y < 26U; ++y) {
+    for (std::uint32_t x = 0U; x < 320U; ++x) {
+      const std::size_t top_off = (static_cast<std::size_t>(y) * 320U + x) * 4U;
+      const std::size_t bot_off = (static_cast<std::size_t>(180U - 1U - y) * 320U + x) * 4U;
+      letterbox.rgba[top_off + 0U] = 0U;
+      letterbox.rgba[top_off + 1U] = 0U;
+      letterbox.rgba[top_off + 2U] = 0U;
+      letterbox.rgba[bot_off + 0U] = 0U;
+      letterbox.rgba[bot_off + 1U] = 0U;
+      letterbox.rgba[bot_off + 2U] = 0U;
+    }
+  }
+  const FrameVisualMetrics lb_m = FrameQualityAnalyzer::Analyze(letterbox);
+  CHECK(lb_m.unique_colors_5bit >= 48U);
+  CHECK(lb_m.flat_occlusion_band_ratio == Catch::Approx(0.0));
+  CHECK(lb_m.flat_occlusion_band_orientation == "none");
+  CHECK_FALSE(HasIssueCategory(
+      FrameQualityAnalyzer::DetectVisualAnomalies(lb_m, 3U, 4U, "letterbox.png", "", thr),
+      IssueCategory::kFlatOcclusionBand));
+
+  // 5. NEGATIVE B: Symmetric pure-black 4:3 pillarbox bars MUST score 0.0!
+  RgbaImage pillarbox = MakeCleanSceneImage(320U, 180U);
+  for (std::uint32_t y = 0U; y < 180U; ++y) {
+    for (std::uint32_t x = 0U; x < 44U; ++x) {
+      const std::size_t l_off = (static_cast<std::size_t>(y) * 320U + x) * 4U;
+      const std::size_t r_off = (static_cast<std::size_t>(y) * 320U + (320U - 1U - x)) * 4U;
+      pillarbox.rgba[l_off + 0U] = 0U;
+      pillarbox.rgba[l_off + 1U] = 0U;
+      pillarbox.rgba[l_off + 2U] = 0U;
+      pillarbox.rgba[r_off + 0U] = 0U;
+      pillarbox.rgba[r_off + 1U] = 0U;
+      pillarbox.rgba[r_off + 2U] = 0U;
+    }
+  }
+  const FrameVisualMetrics pb_m = FrameQualityAnalyzer::Analyze(pillarbox);
+  CHECK(pb_m.flat_occlusion_band_ratio == Catch::Approx(0.0));
+  CHECK_FALSE(HasIssueCategory(
+      FrameQualityAnalyzer::DetectVisualAnomalies(pb_m, 4U, 5U, "pillarbox.png", "", thr),
+      IssueCategory::kFlatOcclusionBand));
+
+  // 6. NEGATIVE C: Sparse / monochrome logo canvas (`unique_colors_5bit < 48`) MUST score 0.0!
+  RgbaImage mono_logo = MakeSolidImage(320U, 180U, 12U, 12U, 12U, 255U);
+  for (std::uint32_t y = 50U; y < 120U; ++y) {
+    for (std::uint32_t x = 60U; x < 260U; ++x) {
+      const std::size_t off = (static_cast<std::size_t>(y) * 320U + x) * 4U;
+      mono_logo.rgba[off + 0U] = 230U;
+      mono_logo.rgba[off + 1U] = 230U;
+      mono_logo.rgba[off + 2U] = 230U;
+    }
+  }
+  const FrameVisualMetrics logo_m = FrameQualityAnalyzer::Analyze(mono_logo);
+  CHECK(logo_m.unique_colors_5bit < 48U);
+  CHECK(logo_m.flat_occlusion_band_ratio == Catch::Approx(0.0));
+  CHECK_FALSE(HasIssueCategory(
+      FrameQualityAnalyzer::DetectVisualAnomalies(logo_m, 5U, 6U, "mono_logo.png", "", thr),
+      IssueCategory::kFlatOcclusionBand));
+
+  // 7. ROI-level max_flat_occlusion_band_ratio catches the band inside an ROI check too!
+  PlaytestRoiAssertion full_roi{};
+  full_roi.name = "viewport";
+  full_roi.max_flat_occlusion_band_ratio = 0.08;
+  const auto roi_occ_issues =
+      FrameQualityAnalyzer::EvaluateRoiAssertions(horiz_occluded, std::span(&full_roi, 1U));
+  REQUIRE(roi_occ_issues.size() == 1U);
+  CHECK(roi_occ_issues[0].diagnosis.find("max_flat_occlusion_band_ratio") != std::string::npos);
+}
+
+TEST_CASE(
+    "TOML parsing for extended [[steps.roi]], [[checkpoints.ui_rois]], 394F07D4 spec, JSON "
+    "serialization & live reference_spec ui_rois auto-evaluation",
+    "[runtime][playtest][toml][refspec][ui_layout][sprint10]") {
+  // 1. Parse all extended [[steps.roi]] fields and step-level flat_occlusion_band controls.
+  constexpr std::string_view k_script_toml = R"(
+name = "ui_layout_full_parse"
+default_max_ms = 5000
+
+[[steps]]
+action = "capture"
+label = "hud_frame"
+forbid_flat_occlusion_band = true
+max_flat_occlusion_band_ratio = 0.06
+
+  [[steps.roi]]
+  name = "health_bar"
+  x0 = 0.10
+  y0 = 0.84
+  x1 = 0.29
+  y1 = 0.88
+  min_r_mean = 70.0
+  max_r_mean = 245.0
+  min_g_mean = 0.0
+  max_g_mean = 65.0
+  min_b_mean = 0.0
+  max_b_mean = 65.0
+  min_saturation = 0.25
+  max_saturation = 1.0
+  dominant_channel = "RED"
+  min_channel_dominance_ratio = 1.5
+  max_flat_occlusion_band_ratio = 0.05
+  min_centroid_x = 0.25
+  max_centroid_x = 0.75
+  min_centroid_y = 0.20
+  max_centroid_y = 0.80
+  max_border_clip_ratio = 0.20
+  max_horizontal_asymmetry = 0.30
+)";
+  const auto script_res = PlaytestScript::LoadFromString(k_script_toml);
+  INFO("err=" << script_res.error_message);
+  REQUIRE(script_res.ok);
+  REQUIRE(script_res.script->steps.size() == 1U);
+  const PlaytestStep& st = script_res.script->steps[0];
+  CHECK(st.forbid_flat_occlusion_band == true);
+  CHECK(st.max_flat_occlusion_band_ratio.value_or(-1.0) == Catch::Approx(0.06));
+  REQUIRE(st.rois.size() == 1U);
+  const PlaytestRoiAssertion& r = st.rois[0];
+  CHECK(r.name == "health_bar");
+  CHECK(r.min_r_mean.value_or(-1.0) == Catch::Approx(70.0));
+  CHECK(r.max_r_mean.value_or(-1.0) == Catch::Approx(245.0));
+  CHECK(r.max_g_mean.value_or(-1.0) == Catch::Approx(65.0));
+  CHECK(r.max_b_mean.value_or(-1.0) == Catch::Approx(65.0));
+  CHECK(r.min_saturation.value_or(-1.0) == Catch::Approx(0.25));
+  CHECK(r.max_saturation.value_or(-1.0) == Catch::Approx(1.0));
+  CHECK(r.dominant_channel.value_or("") == "red");  // Normalized lowercase.
+  CHECK(r.min_channel_dominance_ratio.value_or(-1.0) == Catch::Approx(1.5));
+  CHECK(r.max_flat_occlusion_band_ratio.value_or(-1.0) == Catch::Approx(0.05));
+  CHECK(r.min_centroid_x.value_or(-1.0) == Catch::Approx(0.25));
+  CHECK(r.max_centroid_x.value_or(-1.0) == Catch::Approx(0.75));
+  CHECK(r.min_centroid_y.value_or(-1.0) == Catch::Approx(0.20));
+  CHECK(r.max_centroid_y.value_or(-1.0) == Catch::Approx(0.80));
+  CHECK(r.max_border_clip_ratio.value_or(-1.0) == Catch::Approx(0.20));
+  CHECK(r.max_horizontal_asymmetry.value_or(-1.0) == Catch::Approx(0.30));
+
+  // Reject malformed UI ROI & flat-band values.
+  CHECK_FALSE(PlaytestScript::LoadFromString(
+                  "[[steps]]\naction = 'capture'\nmax_flat_occlusion_band_ratio = 1.5\n")
+                  .ok);
+  CHECK_FALSE(PlaytestScript::LoadFromString(
+                  "[[steps]]\naction = 'capture'\n[[steps.roi]]\ndominant_channel = 'purple'\n")
+                  .ok);
+  CHECK_FALSE(
+      PlaytestScript::LoadFromString(
+          "[[steps]]\naction = 'capture'\n[[steps.roi]]\nmin_r_mean = 200\nmax_r_mean = 50\n")
+          .ok);
+  CHECK_FALSE(
+      PlaytestScript::LoadFromString("[[steps]]\naction = 'capture'\n[[steps.roi]]\nmin_centroid_x "
+                                     "= 0.8\nmax_centroid_x = 0.2\n")
+          .ok);
+  CHECK_FALSE(PlaytestScript::LoadFromString(
+                  "[[steps]]\naction = 'capture'\n[[steps.roi]]\nmin_r_mean = 300.0\n")
+                  .ok);
+
+  // 2. Parse [[checkpoints.ui_rois]] in LoadReferenceSpecFromString & reject invalid ones.
+  constexpr std::string_view k_ref_with_rois = R"(
+[title]
+title_id = "584D0009"
+name = "Synthetic UI Ref Title"
+engine = "GenericEngine"
+
+[hardware_spec]
+native_width = 1280
+native_height = 720
+target_fps = 60
+
+[[checkpoints]]
+id = "early_gameplay"
+local_reference_png = ".local-baselines/playtest/584D0009/reference/early_gameplay.png"
+
+  [[checkpoints.ui_rois]]
+  name = "primary_meter"
+  x0 = 0.10
+  y0 = 0.80
+  x1 = 0.30
+  y1 = 0.90
+  dominant_channel = "blue"
+  min_channel_dominance_ratio = 1.25
+  min_saturation = 0.20
+  min_centroid_x = 0.20
+  max_centroid_x = 0.80
+  max_border_clip_ratio = 1.0
+  max_horizontal_asymmetry = 0.50
+)";
+  const auto ref_ok = LoadReferenceSpecFromString(k_ref_with_rois);
+  INFO("err=" << ref_ok.error_message);
+  REQUIRE(ref_ok.ok);
+  const ReferenceCheckpoint* cp = ref_ok.spec.FindCheckpoint("early_gameplay");
+  REQUIRE(cp != nullptr);
+  REQUIRE(cp->ui_rois.size() == 1U);
+  CHECK(cp->ui_rois[0].name == "primary_meter");
+  CHECK(cp->ui_rois[0].dominant_channel.value_or("") == "blue");
+  CHECK(cp->ui_rois[0].min_channel_dominance_ratio.value_or(0.0) == Catch::Approx(1.25));
+
+  CHECK_FALSE(LoadReferenceSpecFromString(R"(
+[title]
+title_id = "584D0009"
+name = "Bad UI ROI"
+[[checkpoints]]
+id = "opening_scene"
+  [[checkpoints.ui_rois]]
+  name = "bad_dom"
+  dominant_channel = "cyan"
+)")
+                  .ok);
+
+  // 3. Audit shipped 394F07D4.reference.toml `[[checkpoints.ui_rois]]` on opening_scene &
+  //    early_gameplay.
+  const fs::path d3_spec_path = fs::path(__FILE__).parent_path().parent_path().parent_path() /
+                                "playtest" / "reference_specs" / "394F07D4.reference.toml";
+  const auto d3_loaded = LoadReferenceSpecFromFile(d3_spec_path);
+  INFO("err=" << d3_loaded.error_message);
+  REQUIRE(d3_loaded.ok);
+  for (const std::string_view cp_id : {"opening_scene", "early_gameplay"}) {
+    const ReferenceCheckpoint* d3_cp = d3_loaded.spec.FindCheckpoint(cp_id);
+    REQUIRE(d3_cp != nullptr);
+    REQUIRE(d3_cp->ui_rois.size() >= 2U);
+    CHECK(d3_cp->ui_rois[0].name == "health_bar");
+    CHECK(d3_cp->ui_rois[0].dominant_channel.value_or("") == "red");
+    CHECK(d3_cp->ui_rois[0].min_channel_dominance_ratio.value_or(0.0) == Catch::Approx(1.5));
+    CHECK(d3_cp->ui_rois[0].min_saturation.value_or(0.0) == Catch::Approx(0.25));
+    CHECK(d3_cp->ui_rois[0].min_centroid_x.value_or(0.0) == Catch::Approx(0.25));
+    CHECK(d3_cp->ui_rois[0].max_centroid_x.value_or(0.0) == Catch::Approx(0.75));
+    CHECK(d3_cp->ui_rois[1].name == "spirit_orb");
+    CHECK(d3_cp->ui_rois[1].min_centroid_x.has_value());
+    CHECK(d3_cp->ui_rois[1].max_centroid_x.has_value());
+  }
+
+  // 4. Verify SerializeReportJson emits all 12 new FrameVisualMetrics fields & flat_occlusion_band.
+  {
+    PlaytestReport rep{};
+    rep.ok = true;
+    rep.passed = true;
+    PlaytestCapturedFrame cf{};
+    cf.capture_index = 1U;
+    cf.label = "ui_json_check";
+    cf.metrics.width = 320U;
+    cf.metrics.height = 180U;
+    cf.metrics.mean_saturation = 0.625;
+    cf.metrics.dominant_channel = "red";
+    cf.metrics.channel_dominance_ratio = 3.25;
+    cf.metrics.luma_centroid_norm = {0.48, 0.52};
+    cf.metrics.edge_centroid_norm = {0.49, 0.51};
+    cf.metrics.active_bbox_norm = {0.10, 0.20, 0.90, 0.80};
+    cf.metrics.border_clip_ratios = {0.0, 0.05, 0.0, 0.125};
+    cf.metrics.horizontal_asymmetry = 0.042;
+    cf.metrics.flat_occlusion_band_ratio = 0.185;
+    cf.metrics.max_abrupt_edge_run_ratio = 0.75;
+    cf.metrics.flat_occlusion_band_orientation = "horizontal";
+    cf.metrics.flat_occlusion_band_bounds_norm = {0.25, 0.72, 1.0, 1.0};
+    rep.frames.push_back(cf);
+    rep.issues.push_back(PlaytestIssue{
+        .severity = IssueSeverity::kWarning,
+        .category = IssueCategory::kFlatOcclusionBand,
+        .diagnosis = "hard-cut horizontal occlusion band",
+    });
+
+    const std::string json = PlaytestHarness::SerializeReportJson(rep);
+    CHECK(json.find(R"("mean_saturation": 0.62500)") != std::string::npos);
+    CHECK(json.find(R"("dominant_channel": "red")") != std::string::npos);
+    CHECK(json.find(R"("channel_dominance_ratio": 3.2500)") != std::string::npos);
+    CHECK(json.find(R"("luma_centroid_norm": [0.4800, 0.5200])") != std::string::npos);
+    CHECK(json.find(R"("edge_centroid_norm": [0.4900, 0.5100])") != std::string::npos);
+    CHECK(json.find(R"("active_bbox_norm": [0.1000, 0.2000, 0.9000, 0.8000])") !=
+          std::string::npos);
+    CHECK(json.find(R"("border_clip_ratios": [0.0000, 0.0500, 0.0000, 0.1250])") !=
+          std::string::npos);
+    CHECK(json.find(R"("horizontal_asymmetry": 0.04200)") != std::string::npos);
+    CHECK(json.find(R"("flat_occlusion_band_ratio": 0.18500)") != std::string::npos);
+    CHECK(json.find(R"("max_abrupt_edge_run_ratio": 0.75000)") != std::string::npos);
+    CHECK(json.find(R"("flat_occlusion_band_orientation": "horizontal")") != std::string::npos);
+    CHECK(json.find(R"("flat_occlusion_band_bounds_norm": [0.2500, 0.7200, 1.0000, 1.0000])") !=
+          std::string::npos);
+    CHECK(json.find(R"("code": "flat_occlusion_band")") != std::string::npos);
+  }
+
+  // 5. Live E2E: PlaytestHarness automatically evaluates `run_config.reference_spec`
+  //    `[[checkpoints.ui_rois]]` on exact AND prefix-matched capture labels!
+  const fs::path scratch_root = fs::temp_directory_path() / "xello_s10_ref_ui_rois_e2e";
+  std::error_code ec;
+  fs::remove_all(scratch_root, ec);
+
+  const std::vector<std::byte> guest_xex = BuildInteractivePlaytestGuestXex2();
+  EmulatorConfig emu_cfg{};
+  emu_cfg.gpu_backend = GpuBackendKind::kNull;
+  emu_cfg.audio_backend = AudioBackendKind::kNull;
+  emu_cfg.input_backend = InputBackendKind::kNull;
+  emu_cfg.enable_aot_cache = false;
+  emu_cfg.enable_vblank_thread = true;
+  emu_cfg.enable_audio_pump = false;
+
+  // Scene 0 of BuildInteractivePlaytestGuestXex2 renders a deep sky-blue base (0x2060B8FF -> blue
+  // dominant). Prefix-matched label `early_gameplay_probe` hits `early_gameplay` checkpoint!
+  const auto probe_script = PlaytestScript::LoadFromString(R"(
+name = "ref_ui_rois_prefix_e2e"
+default_max_ms = 3000
+
+[[steps]]
+action = "wait"
+duration_ms = 600
+wait_swaps = 2
+
+[[steps]]
+action = "capture"
+label = "early_gameplay_probe"
+)");
+  REQUIRE(probe_script.ok);
+
+  // 5a. Matching blue-dominant ROI passes automatically via prefix match.
+  {
+    PlaytestRunConfig run_cfg{};
+    run_cfg.output_dir = scratch_root / "pass_run";
+    run_cfg.reference_spec = ref_ok.spec;
+    run_cfg.max_ms = 3000U;
+    run_cfg.emit_auto_issues = false;
+
+    const PlaytestReport pass_rep = PlaytestHarness::RunXexBuffer(
+        "ui_rois_pass.xex", guest_xex, emu_cfg, *probe_script.script, run_cfg);
+    INFO("summary=" << pass_rep.summary);
+    REQUIRE(pass_rep.boot.ok);
+    CHECK(pass_rep.passed);
+    CHECK(pass_rep.error_count == 0U);
+  }
+
+  // 5b. Requiring dominant_channel="red" on the blue scene fails automatically via prefix match!
+  {
+    ReferenceSpec fail_spec = ref_ok.spec;
+    fail_spec.checkpoints[0].ui_rois[0].dominant_channel = "red";
+
+    PlaytestRunConfig run_cfg{};
+    run_cfg.output_dir = scratch_root / "fail_run";
+    run_cfg.reference_spec = fail_spec;
+    run_cfg.max_ms = 3000U;
+    run_cfg.emit_auto_issues = false;
+
+    const PlaytestReport fail_rep = PlaytestHarness::RunXexBuffer(
+        "ui_rois_fail.xex", guest_xex, emu_cfg, *probe_script.script, run_cfg);
+    REQUIRE(fail_rep.boot.ok);
+    CHECK_FALSE(fail_rep.passed);
+    CHECK(fail_rep.error_count >= 1U);
+    REQUIRE(fail_rep.steps.size() == 2U);
+    CHECK_FALSE(fail_rep.steps[1].passed);
+    CHECK(fail_rep.steps[1].detail.find("ref_ui_roi failed") != std::string::npos);
+    bool saw_red_fail = false;
+    for (const auto& iss : fail_rep.issues) {
+      if (iss.diagnosis.find("roi 'primary_meter' dominant_channel") != std::string::npos) {
+        saw_red_fail = true;
+      }
+    }
+    CHECK(saw_red_fail);
+  }
+
+  fs::remove_all(scratch_root, ec);
 }

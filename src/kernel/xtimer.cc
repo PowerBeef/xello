@@ -229,6 +229,13 @@ bool XTimer::Initialize(TimerType timer_type, TimerWheel* timer_wheel) {
   timer_type_ = timer_type;
   timer_wheel_ = timer_wheel;
   signaled_ = false;
+  const std::uint64_t desired_lower =
+      k_fast_init_bit |
+      ((timer_type == TimerType::kNotificationTimer) ? k_fast_manual_reset_bit : 0ULL);
+  std::uint64_t cur = fast_state_.load(std::memory_order_relaxed);
+  while (!fast_state_.compare_exchange_weak(cur, (cur & k_fast_pin_mask) | desired_lower,
+                                            std::memory_order_acq_rel, std::memory_order_relaxed)) {
+  }
   armed_ = false;
   period_ms_ = 0U;
   dpc_routine_ = 0U;
@@ -255,6 +262,7 @@ bool XTimer::SetTimer(std::int64_t due_time_100ns, std::uint32_t period_ms,
     std::scoped_lock lock(coord.mutex());
     was_armed = armed_;
     signaled_ = false;
+    (void)fast_state_.fetch_and(~k_fast_signaled_bit, std::memory_order_acq_rel);
     armed_ = true;
     ++schedule_token_;
     const std::uint64_t token = schedule_token_;
@@ -289,6 +297,7 @@ bool XTimer::SetTimerApc(std::int64_t due_time_100ns, std::uint32_t period_ms,
     std::scoped_lock lock(coord.mutex());
     was_armed = armed_;
     signaled_ = false;
+    (void)fast_state_.fetch_and(~k_fast_signaled_bit, std::memory_order_acq_rel);
     armed_ = true;
     ++schedule_token_;
     const std::uint64_t token = schedule_token_;
@@ -370,29 +379,38 @@ void XTimer::OnTimerFired(std::uint64_t token,
 
   {
     WaitCoordinator& coord = wait_coordinator();
-    std::scoped_lock lock(coord.mutex());
-    if (!armed_ || token != schedule_token_) {
-      return;
-    }
+    WaitCoordinator::WakeBatch wake_batch;
+    {
+      std::scoped_lock lock(coord.mutex());
+      if (!armed_ || token != schedule_token_) {
+        return;
+      }
 
-    signaled_ = true;
-    ++fire_count_;
-    dpc_routine = dpc_routine_;
-    dpc_context = dpc_context_;
-    dpc_arg1 = dpc_arg1_;
-    dpc_arg2 = dpc_arg2_;
-    dpc_arg3 = dpc_arg3_;
-    apc_thread_id = apc_thread_id_;
-    apc_routine = apc_routine_;
-    apc_context = apc_context_;
-    period = period_ms_;
-    host_cb = host_callback_;
-    wheel = ResolveTimerWheel();
+      signaled_ = true;
+      (void)fast_state_.fetch_or(k_fast_signaled_bit, std::memory_order_acq_rel);
+      ++fire_count_;
+      dpc_routine = dpc_routine_;
+      dpc_context = dpc_context_;
+      dpc_arg1 = dpc_arg1_;
+      dpc_arg2 = dpc_arg2_;
+      dpc_arg3 = dpc_arg3_;
+      apc_thread_id = apc_thread_id_;
+      apc_routine = apc_routine_;
+      apc_context = apc_context_;
+      period = period_ms_;
+      host_cb = host_callback_;
+      wheel = ResolveTimerWheel();
 
-    if (period == 0U) {
-      armed_ = false;
+      if (period == 0U) {
+        armed_ = false;
+      }
+      if (HasWaitersLocked()) {
+        const std::uint32_t max_wake = (timer_type_ == TimerType::kNotificationTimer)
+                                           ? std::numeric_limits<std::uint32_t>::max()
+                                           : 1U;
+        (void)coord.WakeObjectLocked(this, max_wake, &wake_batch);
+      }
     }
-    coord.NotifyAllLocked();
   }
 
   if (apc_routine != 0U && apc_thread_id != 0U && kernel_state_ != nullptr) {
@@ -435,16 +453,25 @@ void XTimer::OnAllHandlesClosed() {
 
 bool XTimer::IsSignaledLocked(std::uint32_t /*waiter_thread_id*/, bool /*entered_wait*/,
                               std::uint64_t /*wait_start_pulse_epoch*/) const noexcept {
+  const std::uint64_t cur = fast_state_.load(std::memory_order_acquire);
+  if ((cur & k_fast_init_bit) != 0ULL) {
+    return (cur & k_fast_signaled_bit) != 0ULL;
+  }
   return signaled_;
 }
 
 WaitAcquireResult XTimer::TryAcquireLocked(std::uint32_t /*waiter_thread_id*/,
                                            bool /*entered_wait*/,
                                            std::uint64_t /*wait_start_pulse_epoch*/) noexcept {
-  if (!signaled_) {
+  const bool is_sig =
+      ((fast_state_.load(std::memory_order_acquire) & k_fast_init_bit) != 0ULL)
+          ? ((fast_state_.load(std::memory_order_acquire) & k_fast_signaled_bit) != 0ULL)
+          : signaled_;
+  if (!is_sig) {
     return WaitAcquireResult::kNotSignaled;
   }
   if (timer_type_ == TimerType::kSynchronizationTimer) {
+    (void)fast_state_.fetch_and(~k_fast_signaled_bit, std::memory_order_acq_rel);
     signaled_ = false;
   }
   return WaitAcquireResult::kAcquired;

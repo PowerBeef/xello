@@ -345,8 +345,20 @@ class alignas(cache_line_bytes) DirtyTracker {
     const auto first_page = static_cast<std::uint32_t>(start >> page_shift);
     const auto last_page = static_cast<std::uint32_t>((end - 1ULL) >> page_shift);
 
+    const std::uint8_t bit = DirtyConsumerBit(consumer);
     std::uint32_t consumed = 0U;
-    for (std::uint32_t page = first_page; page <= last_page; ++page) {
+    if ((last_page - first_page) < 8U) {
+      for (std::uint32_t page = first_page; page <= last_page; ++page) {
+        if (ConsumeDirtyPage(page, consumer)) {
+          callback(page);
+          ++consumed;
+        }
+      }
+      return consumed;
+    }
+
+    for (std::uint32_t page = FindNextDirtyPage(first_page, last_page, bit); page <= last_page;
+         page = FindNextDirtyPage(page + 1U, last_page, bit)) {
       if (ConsumeDirtyPage(page, consumer)) {
         callback(page);
         ++consumed;
@@ -375,6 +387,11 @@ class alignas(cache_line_bytes) DirtyTracker {
                                                 std::uint32_t seed = 0U) noexcept;
 
  private:
+  // NEON 64-byte / 16-byte vectorized fast-skip returning the lowest page in [first_page,
+  // last_page] whose active-low `bit` is 0 (dirty), or `last_page + 1U` if all pages are clean.
+  [[nodiscard]] std::uint32_t FindNextDirtyPage(std::uint32_t first_page, std::uint32_t last_page,
+                                                std::uint8_t bit) const noexcept;
+
   static_assert(sizeof(std::atomic<std::uint8_t>) == 1U,
                 "DirtyTracker byte entries must be 1 byte each");
   static_assert(alignof(std::atomic<std::uint8_t>) == 1U,

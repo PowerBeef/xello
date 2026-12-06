@@ -104,6 +104,28 @@ constexpr float k_max_frame_latency = 3.0F;
   return val;
 }
 
+// Snaps `desired_hz` to an exact integer divisor of `max_display_hz` (on 120 Hz ProMotion:
+// 120 / {1,2,3,4,5,...} -> 120 / 60 / 40 / 30 / 24 Hz) without ever exceeding `desired_hz`, so
+// 30 FPS physics titles stay strictly locked to their authentic VBlank interval without 3:2
+// judder or fast-forward speedup.
+[[nodiscard]] float SnapToIntegerDivisorHz(float desired_hz, float max_display_hz) noexcept {
+  const float hi = std::clamp(SanitizePositiveFinite(max_display_hz, 120.0F), k_min_supported_hz,
+                              k_max_supported_hz);
+  const float desired = std::clamp(SanitizePositiveFinite(desired_hz, hi), k_min_supported_hz, hi);
+  const float divisor = std::max(1.0F, std::ceil((hi / desired) - 1e-4F));
+  return std::clamp(hi / divisor, k_min_supported_hz, hi);
+}
+
+[[nodiscard]] CAFrameRateRange MakeLockedCaFrameRateRange(
+    const FrameRateRangeConfig& range) noexcept {
+  // Clamp live CAMetalDisplayLink maximum to preferred_hz when an explicit integer-divisor cadence
+  // (30 / 40 / 60 Hz on a 120 Hz ProMotion panel) is active so CoreAnimation never boosts
+  // callbacks to 120 Hz during cursor/UI interaction and speeds up 30 FPS physics titles.
+  const float locked_max = std::min(range.maximum_hz, range.preferred_hz);
+  const float locked_min = std::min(range.minimum_hz, locked_max);
+  return CAFrameRateRangeMake(locked_min, locked_max, range.preferred_hz);
+}
+
 std::atomic<float> g_cached_max_edr_headroom{1.0F};
 
 [[nodiscard]] bool IsAppKitMainLoopRunning() noexcept {
@@ -254,11 +276,11 @@ FrameRateRangeConfig FrameRateRangeConfig::ClampedForTargetFps(std::uint32_t tar
         .preferred_hz = hi,
     };
   }
-  const auto desired = static_cast<float>(target_fps);
-  // If target FPS is below the nominal VRR floor (e.g., 24 Hz), lower the floor cleanly so
+  const float snapped = SnapToIntegerDivisorHz(static_cast<float>(target_fps), hi);
+  // If snapped target FPS is below the nominal VRR floor (e.g., 24 Hz), lower the floor cleanly so
   // minimum <= preferred <= maximum always holds.
-  const float eff_lo = std::clamp(std::min(lo, desired), k_min_supported_hz, hi);
-  const float eff_pref = std::clamp(desired, eff_lo, hi);
+  const float eff_lo = std::clamp(std::min(lo, snapped), k_min_supported_hz, hi);
+  const float eff_pref = std::clamp(snapped, eff_lo, hi);
   return FrameRateRangeConfig{
       .minimum_hz = eff_lo,
       .maximum_hz = hi,
@@ -512,15 +534,49 @@ struct Metal4DisplayLink::Impl final : public DisplayLinkDelegateBridge {
   mutable std::mutex stats_mutex;
   DisplayLinkStats stats{};
   std::uint64_t next_frame_index = 1U;
+  double last_presented_timestamp_s = 0.0;
 
   void DeliverUpdate(DisplayLinkUpdate update) {
     DisplayLinkCallback cb_copy;
+    FrameRateRangeConfig active_range{};
+    {
+      std::scoped_lock lock(state_mutex);
+      active_range = link_config.frame_rate_range;
+    }
     {
       std::scoped_lock lock(callback_mutex);
       cb_copy = callback;
     }
+
+    const bool cadence_locked = (active_range.preferred_hz >= k_min_supported_hz) &&
+                                (active_range.preferred_hz < active_range.maximum_hz - 0.5F);
+    const double locked_period_s =
+        cadence_locked ? (1.0 / static_cast<double>(active_range.preferred_hz)) : 0.0;
+    const double display_tick_s = (active_range.maximum_hz >= k_min_supported_hz)
+                                      ? (1.0 / static_cast<double>(active_range.maximum_hz))
+                                      : (1.0 / 120.0);
+    const double jitter_tolerance_s = 0.25 * display_tick_s;
+
     {
       std::scoped_lock lock(stats_mutex);
+      // Enforce integer-divisor VRR cadence gate when locked (e.g. 30 / 40 / 60 Hz on a 120 Hz
+      // ProMotion display) so premature 120 Hz system wakeups never fast-forward VdSwap pacing.
+      if (cadence_locked && stats.last_target_timestamp_s > 0.0 &&
+          update.target_timestamp_s > stats.last_target_timestamp_s) {
+        const double dt_s = update.target_timestamp_s - stats.last_target_timestamp_s;
+        if (dt_s + jitter_tolerance_s < locked_period_s) {
+          return;
+        }
+      }
+
+      if (cadence_locked && stats.last_target_presentation_timestamp_s > 0.0 &&
+          update.target_presentation_timestamp_s > 0.0 &&
+          update.target_presentation_timestamp_s + jitter_tolerance_s <
+              stats.last_target_presentation_timestamp_s + locked_period_s) {
+        update.target_presentation_timestamp_s =
+            stats.last_target_presentation_timestamp_s + locked_period_s;
+      }
+
       if (update.frame_index == 0U) {
         update.frame_index = next_frame_index++;
       } else {
@@ -596,6 +652,10 @@ bool Metal4DisplayLink::AttachToMetalLayer(void* ca_metal_layer, Metal4Context* 
     desired_h = impl_->desired_drawable_height;
     keep_1x = impl_->keep_layer_backing_at_1x;
     impl_->layer = (ca_metal_layer != nullptr) ? (__bridge CAMetalLayer*)ca_metal_layer : nil;
+  }
+  {
+    std::scoped_lock slock(impl_->stats_mutex);
+    impl_->last_presented_timestamp_s = 0.0;
   }
   impl_->paused.store(sanitized_link.start_paused, std::memory_order_release);
   impl_->effective_edr_headroom.store(resolved.effective_max_edr_headroom,
@@ -696,8 +756,7 @@ bool Metal4DisplayLink::AttachToMetalLayer(void* ca_metal_layer, Metal4Context* 
       }
 
       link.delegate = proxy;
-      link.preferredFrameRateRange = CAFrameRateRangeMake(
-          rate_range.minimum_hz, rate_range.maximum_hz, rate_range.preferred_hz);
+      link.preferredFrameRateRange = MakeLockedCaFrameRateRange(rate_range);
       link.preferredFrameLatency = pref_latency;
       link.paused = start_paused ? YES : NO;
 
@@ -728,6 +787,10 @@ void Metal4DisplayLink::Detach() {
   impl_->attach_generation.fetch_add(1U, std::memory_order_acq_rel);
   impl_->attached.store(false, std::memory_order_release);
   impl_->display_link_active.store(false, std::memory_order_release);
+  {
+    std::scoped_lock slock(impl_->stats_mutex);
+    impl_->last_presented_timestamp_s = 0.0;
+  }
 
   @autoreleasepool {
     XelloDisplayLinkDelegateProxy* proxy_to_clear = nil;
@@ -824,8 +887,7 @@ void Metal4DisplayLink::SetFrameRateRange(const FrameRateRangeConfig& range) {
       link = strong_impl->display_link;
     }
     if (link != nil) {
-      link.preferredFrameRateRange =
-          CAFrameRateRangeMake(sanitized.minimum_hz, sanitized.maximum_hz, sanitized.preferred_hz);
+      link.preferredFrameRateRange = MakeLockedCaFrameRateRange(sanitized);
     }
   });
 }
@@ -964,17 +1026,37 @@ PresentResult Metal4DisplayLink::PresentFrame(void* mtl4_command_buffer, void* c
   }
 
   Metal4Context* ctx = nullptr;
+  FrameRateRangeConfig active_range{};
   {
     std::scoped_lock lock(impl_->state_mutex);
     ctx = impl_->context;
+    active_range = impl_->link_config.frame_rate_range;
   }
+
+  double effective_present_ts = target_presentation_timestamp_s;
+  const bool cadence_locked = (active_range.preferred_hz >= k_min_supported_hz) &&
+                              (active_range.preferred_hz < active_range.maximum_hz - 0.5F);
+  if (cadence_locked && std::isfinite(effective_present_ts) && effective_present_ts > 0.0) {
+    const double locked_period_s = 1.0 / static_cast<double>(active_range.preferred_hz);
+    const double display_tick_s = (active_range.maximum_hz >= k_min_supported_hz)
+                                      ? (1.0 / static_cast<double>(active_range.maximum_hz))
+                                      : (1.0 / 120.0);
+    std::scoped_lock slock(impl_->stats_mutex);
+    if (impl_->last_presented_timestamp_s > 0.0 &&
+        effective_present_ts + (0.25 * display_tick_s) <
+            impl_->last_presented_timestamp_s + locked_period_s) {
+      effective_present_ts = impl_->last_presented_timestamp_s + locked_period_s;
+    }
+  }
+
   PresentResult res =
-      PresentDrawable(ctx, mtl4_command_buffer, ca_metal_drawable, target_presentation_timestamp_s);
+      PresentDrawable(ctx, mtl4_command_buffer, ca_metal_drawable, effective_present_ts);
   if (res.ok) {
     std::scoped_lock lock(impl_->stats_mutex);
     ++impl_->stats.frames_presented;
     if (res.used_present_at_time) {
       ++impl_->stats.present_at_time_count;
+      impl_->last_presented_timestamp_s = res.target_presentation_timestamp_s;
     } else {
       ++impl_->stats.present_immediate_count;
     }

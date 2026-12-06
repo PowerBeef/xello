@@ -100,6 +100,27 @@ struct PlaytestRoiAssertion {
   std::optional<std::uint32_t> min_unique_colors_5bit;
   std::optional<double> min_mean_luma;
   std::optional<double> max_mean_luma;
+
+  // Chroma / fill UI rendering checks (engine- and title-agnostic).
+  std::optional<double> min_r_mean;
+  std::optional<double> max_r_mean;
+  std::optional<double> min_g_mean;
+  std::optional<double> max_g_mean;
+  std::optional<double> min_b_mean;
+  std::optional<double> max_b_mean;
+  std::optional<double> min_saturation;
+  std::optional<double> max_saturation;
+  std::optional<std::string> dominant_channel;
+  std::optional<double> min_channel_dominance_ratio;
+  std::optional<double> max_flat_occlusion_band_ratio;
+
+  // Positioning / layout / alignment / clipping checks (engine- and title-agnostic).
+  std::optional<double> min_centroid_x;
+  std::optional<double> max_centroid_x;
+  std::optional<double> min_centroid_y;
+  std::optional<double> max_centroid_y;
+  std::optional<double> max_border_clip_ratio;
+  std::optional<double> max_horizontal_asymmetry;
 };
 
 struct PlaytestStep {
@@ -141,6 +162,8 @@ struct PlaytestStep {
   std::optional<double> min_golden_ssim;
   std::optional<bool> forbid_geometry_explosion;
   std::optional<double> max_geometry_explosion_span_ratio;
+  std::optional<bool> forbid_flat_occlusion_band;
+  std::optional<double> max_flat_occlusion_band_ratio;
   std::vector<PlaytestRoiAssertion> rois;
 
   // Performance assertions.
@@ -203,6 +226,20 @@ struct FrameVisualMetrics {
   double tile_seam_score = 0.0;
   double geometry_explosion_flat_span_ratio = 0.0;
 
+  // Engine-agnostic UI rendering, chroma, layout, clipping & hard-cut occlusion band metrics.
+  double mean_saturation = 0.0;
+  std::string dominant_channel = "neutral";
+  double channel_dominance_ratio = 1.0;
+  std::array<double, 2U> luma_centroid_norm = {0.5, 0.5};
+  std::array<double, 2U> edge_centroid_norm = {0.5, 0.5};
+  std::array<double, 4U> active_bbox_norm = {0.0, 0.0, 0.0, 0.0};
+  std::array<double, 4U> border_clip_ratios = {0.0, 0.0, 0.0, 0.0};
+  double horizontal_asymmetry = 0.0;
+  double flat_occlusion_band_ratio = 0.0;
+  double max_abrupt_edge_run_ratio = 0.0;
+  std::string flat_occlusion_band_orientation = "none";
+  std::array<double, 4U> flat_occlusion_band_bounds_norm = {0.0, 0.0, 0.0, 0.0};
+
   bool has_prev_comparison = false;
   double frame_diff_mad = 0.0;
   double consecutive_ssim = 1.0;
@@ -257,6 +294,7 @@ struct ReferenceCheckpoint {
   std::string local_reference_png;
   std::string visual_expectations;
   std::string known_emulation_glitches_to_watch;
+  std::vector<PlaytestRoiAssertion> ui_rois;
 };
 
 struct ReferenceSpec {
@@ -305,6 +343,7 @@ struct VisualAnalyzerThresholds {
   double max_tile_seam_score = 1.25;
   double max_magenta_ratio = 0.02;
   double max_geometry_explosion_span_ratio = 0.58;
+  double max_flat_occlusion_band_ratio = 0.08;
   double default_min_golden_ssim = 0.95;
   double min_ref_structural_ssim = 0.0;
   double max_ref_color_hist_distance = 1.0;
@@ -338,6 +377,7 @@ enum class IssueCategory : std::uint8_t {
   kAssertionFailed = 12U,
   kDeadColorChannel = 13U,
   kGeometryExplosionSuspect = 14U,
+  kFlatOcclusionBand = 15U,
 };
 
 [[nodiscard]] std::string_view ToString(IssueSeverity severity) noexcept;
@@ -696,7 +736,7 @@ class PlaytestHarness {
 };
 
 // ============================================================================
-// P2-1: 7-Suite Clean-Room Hardware Micro-Test ROM & Golden Verifier
+// P2-1 / Sprint #10: 10-Suite Clean-Room Hardware Micro-Test ROM & Golden Verifier
 // ============================================================================
 
 struct HwGoldenCaseCheck {
@@ -731,7 +771,7 @@ struct HwGoldenSuiteResult {
 
 struct HwGoldenVerifyOptions {
   std::filesystem::path fixtures_dir = std::filesystem::path("tests") / "hw_fixtures";
-  std::string suite_filter;  // Empty or "all" => run all 7 canonical suites
+  std::string suite_filter;  // Empty or "all" => run all 10 canonical suites
   bool try_live_metal4 = false;
   bool require_live_metal4 = false;
 };

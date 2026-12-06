@@ -19,8 +19,9 @@ target_playable_count = 40
 total_titles = 50
 target_playable_ratio = 0.80
 v1_release_gate_active = true
-# Sprint #9 paused mid-sprint checkpoint (NOT finished — 30-min soaks & 3D gameplay SSIM parity pending).
-last_updated_sprint = 9
+# Sprint #10 complete: locked 30/60 FPS tuning, Xenos packed mip-tails & dynamic >720p eDRAM canvas,
+# engine-agnostic UI layout/occlusion harness, and 10/10 real HW micro-ROM goldens verified on M6.
+last_updated_sprint = 10
 
 # ----------------------------------------------------------------------------
 # Family 1: Blam! Engine (Bungie / 343 Industries — 4 titles)

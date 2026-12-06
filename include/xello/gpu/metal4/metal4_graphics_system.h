@@ -63,6 +63,22 @@ enum class FastClearRemapMode : std::uint8_t {
     const EdramTileTracker* tile_tracker = nullptr, std::uint32_t vfetch0_stride_dwords = 0U,
     std::uint32_t vfetch0_offset_dwords = 0U) noexcept;
 
+// Classification of draws that unconditionally overwrite 100% of every pixel in an active eDRAM
+// surface (`[0..vp_w) x [0..eff_edram_h)`), allowing stale prior-pass tiles to be released cleanly
+// without spurious Tier-B ROV escalations while preserving partial/blended/aliased passes.
+enum class FullSurfaceOverwriteKind : std::uint8_t {
+  kNone = 0U,
+  kScreenSpaceClear = 1U,        // 4x-MSAA remapped or 1x/2x-MSAA full-surface kRectangleList clear
+  kOpaqueFullscreenPostFx = 2U,  // Fullscreen opaque post-FX quad/triangle overwrite (no Z/S/blend)
+};
+
+[[nodiscard]] FullSurfaceOverwriteKind DetectXenosFullSurfaceOverwrite(
+    const DrawCallInfo* info, const RegisterFile& regs, std::uint32_t rt_width,
+    std::uint32_t rt_height, MsaaSamples eff_msaa, std::uint32_t eff_pitch_px,
+    std::uint32_t eff_edram_h, FastClearRemapMode fast_clear_remap, bool ps_uses_kill,
+    const xello::memory::Memory* memory = nullptr, std::uint32_t vfetch_slot = 0U,
+    std::uint32_t vfetch_stride_dwords = 0U, std::uint32_t vfetch_offset_dwords = 0U) noexcept;
+
 // P0-6: 3-Mode Zero-Copy Apple Silicon UMA GPU-to-CPU readback policy (`gpu.readback_mode`).
 enum class ReadbackMode : std::uint8_t {
   kAuto = 0U,  // Resolve per-TitleID profile (defaults to kFast zero-stall UMA resolve)
@@ -138,6 +154,7 @@ struct Metal4GraphicsStats {
   std::uint64_t event_writes = 0U;
   std::uint64_t viz_queries_resolved = 0U;
   std::uint64_t zpd_events_resolved = 0U;
+  std::uint64_t zpd_zero_draw_skips = 0U;
   std::uint64_t front_and_back_culled_draws = 0U;
   std::uint64_t strip_index_promotions = 0U;
   std::uint64_t shader_loads = 0U;
@@ -234,6 +251,9 @@ class Metal4GraphicsSystem final : public xello::gpu::IGraphicsSystem,
   void OnResolve(const ResolveInfo& info) override;
   void OnMemoryWrite(std::uint32_t physical_addr, std::uint64_t value, bool is_64bit,
                      Endian endian) override;
+  bool OnDeferredMemoryWrite(std::uint32_t physical_addr, std::span<const std::uint32_t> raw_words,
+                             Endian endian) override;
+  void OnRingIdle() override;
   void OnEventWrite(std::uint32_t event_type) override;
   void OnVizQuery(const VizQueryInfo& info) override;
   void OnEventWriteZpd(std::uint32_t event_type, std::uint32_t guest_addr) override;

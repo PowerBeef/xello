@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <mach/mach_time.h>
 #include <system_error>
 #include <utility>
 
@@ -244,7 +245,7 @@ void NullGraphicsSystem::StartVBlankThread() {
   }
   vblank_stop_requested_ = false;
   vblank_running_ = true;
-  vblank_thread_ = xello::base::SpawnThread(xello::base::ThreadRole::kBackgroundIo,
+  vblank_thread_ = xello::base::SpawnThread(xello::base::ThreadRole::kGpuCommand,
                                             "xello-null-vblank", [this]() { VBlankThreadMain(); });
 }
 
@@ -322,23 +323,65 @@ void NullGraphicsSystem::WriteBackReadPointerLocked(std::uint32_t rptr) noexcept
 }
 
 void NullGraphicsSystem::VBlankThreadMain() {
-  const auto interval = std::chrono::microseconds(config_.vblank_interval_us);
-  auto next_tick = std::chrono::steady_clock::now() + interval;
+  mach_timebase_info_data_t tb{};
+  (void)::mach_timebase_info(&tb);
+  if (tb.numer == 0U || tb.denom == 0U) {
+    tb.numer = 1U;
+    tb.denom = 1U;
+  }
+
+  const auto ns_to_mach = [tb](std::uint64_t ns) noexcept -> std::uint64_t {
+    return static_cast<std::uint64_t>((static_cast<__uint128_t>(ns) * tb.denom) / tb.numer);
+  };
+  const auto mach_to_ns = [tb](std::uint64_t ticks) noexcept -> std::uint64_t {
+    return static_cast<std::uint64_t>((static_cast<__uint128_t>(ticks) * tb.numer) / tb.denom);
+  };
+
+  const std::uint64_t interval_ns =
+      static_cast<std::uint64_t>(config_.vblank_interval_us) * 1000ULL;
+  const std::uint64_t interval_mach = std::max<std::uint64_t>(1ULL, ns_to_mach(interval_ns));
+  const std::uint64_t fine_window_mach = ns_to_mach(1'500'000ULL);    // 1.5 ms
+  const std::uint64_t coarse_margin_mach = ns_to_mach(1'000'000ULL);  // 1.0 ms
+
+  std::uint64_t next_tick_mach = ::mach_absolute_time() + interval_mach;
 
   for (;;) {
     {
       std::unique_lock lock(vblank_mutex_);
-      if (vblank_cv_.wait_until(lock, next_tick, [this]() { return vblank_stop_requested_; })) {
+      if (vblank_stop_requested_) {
+        return;
+      }
+      const std::uint64_t now_mach = ::mach_absolute_time();
+      if (next_tick_mach > now_mach + fine_window_mach) {
+        const std::uint64_t coarse_ticks = (next_tick_mach - coarse_margin_mach) - now_mach;
+        const std::uint64_t coarse_ns = mach_to_ns(coarse_ticks);
+        const auto coarse_deadline = std::chrono::steady_clock::now() +
+                                     std::chrono::nanoseconds(static_cast<std::int64_t>(coarse_ns));
+        if (vblank_cv_.wait_until(lock, coarse_deadline,
+                                  [this]() { return vblank_stop_requested_; })) {
+          return;
+        }
+      }
+    }
+
+    const std::uint64_t now_after_coarse = ::mach_absolute_time();
+    if (next_tick_mach > now_after_coarse) {
+      (void)::mach_wait_until(next_tick_mach);
+    }
+
+    {
+      std::scoped_lock lock(vblank_mutex_);
+      if (vblank_stop_requested_) {
         return;
       }
     }
 
     TriggerVBlank();
 
-    const auto now = std::chrono::steady_clock::now();
-    next_tick += interval;
-    if (next_tick < now) {
-      next_tick = now + interval;
+    const std::uint64_t after_tick = ::mach_absolute_time();
+    next_tick_mach += interval_mach;
+    if (after_tick > next_tick_mach + (interval_mach * 2ULL)) {
+      next_tick_mach = after_tick + interval_mach;
     }
   }
 }

@@ -38,8 +38,10 @@ constexpr std::uint32_t xam_state_anchor_key = 0xFFFFFFFCU;
 constexpr std::uint32_t x_e_out_of_memory = 0x8007000EU;
 constexpr std::uint32_t x_e_invalid_arg = 0x80070057U;
 constexpr std::uint32_t x_e_not_impl = 0x80004001U;
+constexpr std::uint32_t xparty_e_not_in_party = 0x807D0003U;
 constexpr std::uint32_t x_app_id_xmp = 0x000000FAU;
 constexpr std::uint32_t x_app_id_xam = 0x000000FEU;
+constexpr std::uint32_t xam_msg_content_query_volume_device_type = 0x00020021U;
 constexpr std::uint32_t xam_msg_enable_inactivity_processing = 0x00021012U;
 constexpr std::uint32_t xmp_msg_override_bg_music = 0x00070002U;
 constexpr std::uint32_t xmp_msg_restore_bg_music = 0x00070003U;
@@ -723,6 +725,77 @@ void XamIsUIActive_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   ReturnBool(ctx, xam != nullptr && xam->IsSystemUiActive());
 }
 
+// Ordinal 0x0305 (773): DWORD XamShowPartyUI(user_index)
+void XamShowPartyUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  UiDialogRequest req{};
+  req.kind = UiDialogKind::kGamerCard;
+  req.user_index = ArgU32(ctx, 0U);
+  ExecuteSystemUiDialog(ks, ctx, req, /*overlapped_ptr=*/0U);
+}
+
+// Ordinal 0x030B (779): DWORD XamShowCommunitySessionsUI(user_index, flags)
+void XamShowCommunitySessionsUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  UiDialogRequest req{};
+  req.kind = UiDialogKind::kGamerCard;
+  req.user_index = ArgU32(ctx, 0U);
+  req.flags = ArgU32(ctx, 1U);
+  ExecuteSystemUiDialog(ks, ctx, req, /*overlapped_ptr=*/0U);
+}
+
+// ============================================================================
+// Xbox LIVE Party Ordinals (0x0AFF, 0x0B00, 0x0B0B, 0x0B10)
+// ============================================================================
+
+// Ordinal 0x0AFF (2815): HRESULT XamPartyGetUserList(version_or_flags, out_user_list_ptr)
+// Dynamically resolved by XNA RuntimeHost.xex (XPartyGetUserList passes version=1, pUserList).
+// Offline consoles are not in an Xbox LIVE party: zero dwUserCount and return
+// XPARTY_E_NOT_IN_PARTY.
+void XamPartyGetUserList_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t out_user_list_ptr = ArgGuestAddr(ctx, 1U);
+  if (out_user_list_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized() ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), out_user_list_ptr, sizeof(std::uint32_t),
+                                      /*require_write=*/true)) {
+    ReturnHResult(ctx, x_e_invalid_arg);
+    return;
+  }
+  ks.memory()->Write<std::uint32_t>(out_user_list_ptr, 0U);
+  ReturnHResult(ctx, xparty_e_not_in_party);
+}
+
+// Ordinal 0x0B00 (2816): DWORD XamPartySendGameInvites(version, user_index, flags, overlapped_ptr)
+void XamPartySendGameInvites_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 3U);
+  if (overlapped_ptr != 0U) {
+    if (ks.memory() == nullptr ||
+        !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                        /*require_write=*/true)) {
+      ReturnU32(ctx, x_error_invalid_parameter);
+      return;
+    }
+    CompleteOverlapped(ks, overlapped_ptr, xparty_e_not_in_party, xparty_e_not_in_party, 0U);
+    ReturnU32(ctx, x_error_io_pending);
+    return;
+  }
+  ReturnHResult(ctx, xparty_e_not_in_party);
+}
+
+// Ordinal 0x0B0B (2827): HRESULT XamPartySetCustomData(version, user_index, flags, data_ptr,
+//                                                      data_size)
+void XamPartySetCustomData_Shim(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+  ReturnHResult(ctx, xparty_e_not_in_party);
+}
+
+// Ordinal 0x0B10 (2832): HRESULT XamPartyGetBandwidth(version, out_bandwidth_ptr)
+void XamPartyGetBandwidth_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t out_bandwidth_ptr = ArgGuestAddr(ctx, 1U);
+  if (out_bandwidth_ptr != 0U && ks.memory() != nullptr && ks.memory()->IsInitialized() &&
+      detail::IsGuestRangeAccessible(*ks.memory(), out_bandwidth_ptr, sizeof(std::uint32_t),
+                                     /*require_write=*/true)) {
+    ks.memory()->Write<std::uint32_t>(out_bandwidth_ptr, 0U);
+  }
+  ReturnHResult(ctx, xparty_e_not_in_party);
+}
+
 // ============================================================================
 // Overlapped Result, Memory, ExecutionId, Locale/Language, Loader & Tasks
 // ============================================================================
@@ -851,10 +924,38 @@ void XMsgStartIORequest_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t app_id = ArgU32(ctx, 0U);
   const std::uint32_t message = ArgU32(ctx, 1U);
   const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 2U);
+  const std::uint32_t buffer_ptr = ArgGuestAddr(ctx, 3U);
   const std::uint32_t buffer_len = ArgU32(ctx, 4U);
   XELLO_LOG_DEBUG(base::LogCategory::kKernel,
                   "XMsgStartIORequest(app=0x{:X}, msg=0x{:08X}, ov=0x{:08X}, len={})", app_id,
                   message, overlapped_ptr, buffer_len);
+
+  // XContentQueryVolumeDeviceType (app=0xFE, msg=0x00020021):
+  //   0x00..0x3F: char root_name[64]
+  //   0x40:       uint32_t process_type_flag
+  //   0x44:       uint32_t out_device_type_ptr (XCONTENTDEVICETYPE_HDD=1, MU=2)
+  //   0x48:       uint32_t overlapped_ptr
+  if (app_id == x_app_id_xam && message == xam_msg_content_query_volume_device_type &&
+      ks.memory() != nullptr && ks.memory()->IsInitialized() && buffer_ptr != 0U &&
+      buffer_len >= 0x48U &&
+      detail::IsGuestRangeAccessible(*ks.memory(), buffer_ptr, 0x48U, /*require_write=*/false)) {
+    const std::string root_name = ReadGuestString(*ks.memory(), buffer_ptr, 64U);
+    const auto out_type_ptr = ks.memory()->Read<std::uint32_t>(buffer_ptr + 0x44U);
+    if (out_type_ptr != 0U &&
+        detail::IsGuestRangeAccessible(*ks.memory(), out_type_ptr, sizeof(std::uint32_t),
+                                       /*require_write=*/true)) {
+      std::uint32_t device_type = storage_device_type_hdd;
+      if (root_name.size() >= 2U && (root_name[0] == 'm' || root_name[0] == 'M') &&
+          (root_name[1] == 'u' || root_name[1] == 'U')) {
+        device_type = storage_device_type_mu;
+      }
+      ks.memory()->Write<std::uint32_t>(out_type_ptr, device_type);
+      XELLO_LOG_DEBUG(base::LogCategory::kKernel,
+                      "XContentQueryVolumeDeviceType(root='{}') -> device_type={}", root_name,
+                      device_type);
+    }
+  }
+
   if (overlapped_ptr != 0U) {
     if (ks.memory() == nullptr ||
         !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
@@ -1992,6 +2093,9 @@ std::size_t RegisterXamMiscExports(KernelState& ks) {
   detail::RegisterHleOrdinal(ks, lib, 0x02DCU, "XamShowMessageBoxUIEx",
                              &XamShowMessageBoxUIEx_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x02ECU, "XamIsUIActive", &XamIsUIActive_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0305U, "XamShowPartyUI", &XamShowPartyUI_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x030BU, "XamShowCommunitySessionsUI",
+                             &XamShowCommunitySessionsUI_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x030CU, "XamVoiceCreate", &XamVoiceCreate_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x030DU, "XamVoiceHeadsetPresent",
                              &XamVoiceHeadsetPresent_Shim);
@@ -2019,7 +2123,13 @@ std::size_t RegisterXamMiscExports(KernelState& ks) {
                                GetXamState(state).set_background_download_mode(ArgU32(ctx, 0U));
                                ReturnU32(ctx, x_error_success);
                              });
-  return 61U;
+  detail::RegisterHleOrdinal(ks, lib, 0x0AFFU, "XamPartyGetUserList", &XamPartyGetUserList_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0B00U, "XamPartySendGameInvites",
+                             &XamPartySendGameInvites_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0B0BU, "XamPartySetCustomData",
+                             &XamPartySetCustomData_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0B10U, "XamPartyGetBandwidth", &XamPartyGetBandwidth_Shim);
+  return 67U;
 }
 
 std::size_t RegisterXamExports(KernelState& ks, const XamConfig& config) {

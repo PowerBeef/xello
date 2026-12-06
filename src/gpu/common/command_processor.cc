@@ -510,6 +510,13 @@ void CommandProcessor::WorkerThreadMain() {
     }
 
     const std::size_t executed = ProcessRingBufferOnce();
+    if (!stop_requested_.load(std::memory_order_acquire) &&
+        read_pointer_.load(std::memory_order_acquire) ==
+            write_pointer_.load(std::memory_order_acquire)) {
+      if (ICommandBackend* backend = backend_.load(std::memory_order_acquire); backend != nullptr) {
+        backend->OnRingIdle();
+      }
+    }
     {
       std::scoped_lock lock(ring_mutex_);
       worker_busy_ = false;
@@ -1584,12 +1591,18 @@ void CommandProcessor::ExecuteMemWrite(std::span<const std::uint32_t> payload) {
     return;
   }
 
+  const auto words = payload.subspan(1U);
+  ICommandBackend* backend = backend_.load(std::memory_order_acquire);
+  if (backend != nullptr && backend->OnDeferredMemoryWrite(phys_addr, words, endian)) {
+    return;
+  }
+
   const bool is_64bit = payload.size() >= 3U;
   const std::uint64_t value = is_64bit ? (static_cast<std::uint64_t>(payload[1]) |
                                           (static_cast<std::uint64_t>(payload[2]) << 32U))
                                        : static_cast<std::uint64_t>(payload[1]);
 
-  if (ICommandBackend* backend = backend_.load(std::memory_order_acquire); backend != nullptr) {
+  if (backend != nullptr) {
     backend->OnMemoryWrite(phys_addr, value, is_64bit, endian);
   }
 
@@ -1643,6 +1656,10 @@ void CommandProcessor::ExecuteEventWriteShd(std::span<const std::uint32_t> paylo
 
   std::uint32_t phys_addr = 0U;
   if (NormalizePhysicalAddress(payload[1] & ~0x3U, &phys_addr)) {
+    const std::array<std::uint32_t, 1U> words = {value};
+    if (backend != nullptr && backend->OnDeferredMemoryWrite(phys_addr, words, endian)) {
+      return;
+    }
     if (backend != nullptr) {
       backend->OnMemoryWrite(phys_addr, value, false, endian);
     }
@@ -1668,6 +1685,11 @@ void CommandProcessor::ExecuteEventWriteExt(std::span<const std::uint32_t> paylo
 
   std::uint32_t phys_addr = 0U;
   if (NormalizePhysicalAddress(payload[1] & ~0x3U, &phys_addr)) {
+    const std::span<const std::uint32_t> words =
+        is_64bit ? payload.subspan(2U, 2U) : payload.subspan(2U, 1U);
+    if (backend != nullptr && backend->OnDeferredMemoryWrite(phys_addr, words, endian)) {
+      return;
+    }
     if (backend != nullptr) {
       backend->OnMemoryWrite(phys_addr, value, is_64bit, endian);
     }

@@ -5635,7 +5635,7 @@ TEST_CASE(
     ctx = fx.MakeCtx({fh, iosb_va, data_va, 128U, x_file_name_information});
     NtQueryInformationFile(fx.ks, ctx);
     REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
-    const std::uint32_t qlen = fx.mem.Read<std::uint32_t>(data_va);
+    const auto qlen = fx.mem.Read<std::uint32_t>(data_va);
     std::string queried_name(qlen, '\0');
     fx.mem.CopyFromGuest(queried_name.data(), data_va + 4U, qlen);
     CHECK(queried_name == R"(\Device\S8Rw\existing.sav)");
@@ -6144,7 +6144,7 @@ TEST_CASE(
                       x_file_overwrite_if, x_file_synchronous_io_nonalert});
     NtCreateFile(fx.ks, ctx);
     REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
-    const std::uint32_t fh = fx.mem.Read<std::uint32_t>(fh_va);
+    const auto fh = fx.mem.Read<std::uint32_t>(fh_va);
 
     const std::uint32_t p0 =
         fx.mem.AllocateVirtual(0x2000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
@@ -6255,7 +6255,7 @@ TEST_CASE(
           {xex_buf_va, static_cast<std::uint32_t>(dll_bytes.size()), name_va, 0x8U, 0U, handle_va});
       XexLoadImageFromMemory(fx.ks, ctx);
       REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
-      const std::uint32_t h = fx.mem.Read<std::uint32_t>(handle_va);
+      const auto h = fx.mem.Read<std::uint32_t>(handle_va);
       REQUIRE(h != 0U);
 
       ctx = fx.MakeCtx({h});
@@ -6426,7 +6426,7 @@ TEST_CASE(
       CHECK((t->stack_base() - t->stack_limit()) >= 0x40000U);
       CHECK((t->stack_limit() & 0xFFFFU) == 0U);
       CHECK((t->stack_base() & 0xFFFFU) == 0U);
-      const std::uint32_t sp = static_cast<std::uint32_t>(t->context()->r[1]);
+      const auto sp = static_cast<std::uint32_t>(t->context()->r[1]);
       const std::uint32_t xna_probe_limit = (sp & 0xFFFF0000U) + 0x4080U;
       CHECK(sp > 0x4000U);
       CHECK((sp - 0x4000U) > xna_probe_limit);
@@ -6485,7 +6485,7 @@ TEST_CASE(
       tls_set_ok = self.SetTlsValue(3U, 0xCAFEBABEU);
       tls_val = self.GetTlsValue(3U);
       self.YieldExecution();
-      delay0_status = self.DelayExecution(0, /*alertable=*/false);
+      delay0_status = self.DelayExecution(/*alertable=*/false, 0);
 
       const std::uint32_t path_va = fx.scratch + 0x200U;
       const std::uint32_t ansi_va = fx.scratch + 0x280U;
@@ -7008,6 +7008,352 @@ TEST_CASE("Sprint 9 Wave 3 NT self-suspend, remote PASSIVE_LEVEL suspend, and XU
       CHECK(dispatch_krnl(ord, ctx) == 0x0000048FU);
     }
     CHECK(fx.ks.hle_dispatcher().UniqueUnimplementedCount() == 0U);
+  }
+
+  CHECK(fx.ks.object_table().ActiveHandleCount() == 0U);
+}
+
+TEST_CASE("Sprint10 WaitCoordinator 32-thread thundering-herd elimination & lock-free fast paths",
+          "[kernel][xboxkrnl][sync][sprint10]") {
+  XboxkrnlFixture fx;
+  WaitCoordinator& coord = fx.ks.wait_coordinator();
+
+  // 1. Lock-free uncontended fast paths (0 broadcasts, 0 targeted wakes).
+  {
+    auto ev_auto = MakeObject<XEvent>(&fx.ks);
+    auto ev_manual = MakeObject<XEvent>(&fx.ks);
+    auto sem = MakeObject<XSemaphore>(&fx.ks);
+    auto mut = MakeObject<XMutant>(&fx.ks);
+    REQUIRE(ev_auto->Initialize(EventType::kSynchronizationEvent, false));
+    REQUIRE(ev_manual->Initialize(EventType::kNotificationEvent, false));
+    REQUIRE(sem->Initialize(0, 16));
+    REQUIRE(mut->Initialize(false));
+
+    coord.ResetStatsForTesting();
+    for (int i = 0; i < 2000; ++i) {
+      CHECK(ev_auto->Wait(0ULL) == x_status_timeout);
+      CHECK(ev_auto->Set() == 0);
+      CHECK(ev_auto->Set() == 1);
+      CHECK(ev_auto->Wait(0ULL) == x_status_wait_0);
+      CHECK(ev_auto->Wait(0ULL) == x_status_timeout);
+
+      CHECK(ev_manual->Set() == 0);
+      CHECK(ev_manual->Wait(0ULL) == x_status_wait_0);
+      CHECK(ev_manual->Wait(0ULL) == x_status_wait_0);
+      CHECK(ev_manual->Reset() == 1);
+      CHECK(ev_manual->Reset() == 0);
+
+      std::int32_t prev = -1;
+      CHECK(sem->Wait(0ULL) == x_status_timeout);
+      CHECK(sem->Release(2, &prev) == x_status_success);
+      CHECK(prev == 0);
+      CHECK(sem->Wait(0ULL) == x_status_wait_0);
+      CHECK(sem->Wait(0ULL) == x_status_wait_0);
+      CHECK(sem->Wait(0ULL) == x_status_timeout);
+
+      CHECK(mut->Wait(0ULL) == x_status_wait_0);
+      CHECK(mut->Wait(0ULL) == x_status_wait_0);  // recursive
+      CHECK(mut->ReleaseMutant(0U, false, false, &prev) == x_status_success);
+      CHECK(prev == -1);
+      CHECK(mut->ReleaseMutant(0U, false, false, &prev) == x_status_success);
+      CHECK(prev == 0);
+    }
+    CHECK(coord.broadcast_wake_count() == 0U);
+    CHECK(coord.targeted_wake_count() == 0U);
+  }
+
+  // 2. 32-thread thundering-herd test:
+  //    - 30 sleeping threads each blocked on their own distinct auto-reset XEvent
+  //    - 1 registered XHostThread sleeping in DelayExecution(500 ms)
+  //    - 1 active worker thread ping-ponging 300 times on active_ev <-> ack_ev
+  //    Verify 0 global broadcasts and strictly targeted wakeups (~600, NOT 31 * 600 = 18,600)!
+  {
+    constexpr std::size_t k_idle_waiters = 30U;
+    std::vector<ObjectRef<XEvent>> idle_events;
+    idle_events.reserve(k_idle_waiters);
+    for (std::size_t i = 0U; i < k_idle_waiters; ++i) {
+      auto ev = MakeObject<XEvent>(&fx.ks);
+      REQUIRE(ev->Initialize(EventType::kSynchronizationEvent, false));
+      idle_events.push_back(std::move(ev));
+    }
+
+    auto active_ev = MakeObject<XEvent>(&fx.ks);
+    auto ack_ev = MakeObject<XEvent>(&fx.ks);
+    REQUIRE(active_ev->Initialize(EventType::kSynchronizationEvent, false));
+    REQUIRE(ack_ev->Initialize(EventType::kSynchronizationEvent, false));
+
+    std::atomic<std::uint32_t> ready_count{0U};
+    std::vector<std::thread> idle_threads;
+    idle_threads.reserve(k_idle_waiters);
+    for (std::size_t i = 0U; i < k_idle_waiters; ++i) {
+      idle_threads.emplace_back([&, i]() {
+        ready_count.fetch_add(1U, std::memory_order_release);
+        const std::uint32_t st = idle_events[i]->Wait();
+        CHECK(st == x_status_wait_0);
+      });
+    }
+
+    std::atomic<bool> sleeper_entered{false};
+    auto sleeper_thread = MakeObject<XHostThread>(
+        &fx.ks, "s10-delay-sleeper", [&](XHostThread& self) -> std::uint32_t {
+          sleeper_entered.store(true, std::memory_order_release);
+          // 500 ms relative NT interval (interrupted cleanly via Terminate() at end of test).
+          return self.DelayExecution(/*alertable=*/true, -5'000'000LL);
+        });
+    REQUIRE(sleeper_thread->Create(/*register_in_kernel=*/true));
+
+    constexpr std::uint32_t k_ping_pongs = 300U;
+    std::atomic<bool> ping_pong_ready{false};
+    std::thread active_worker([&]() {
+      ping_pong_ready.store(true, std::memory_order_release);
+      for (std::uint32_t i = 0U; i < k_ping_pongs; ++i) {
+        const std::uint32_t st = active_ev->Wait();
+        REQUIRE(st == x_status_wait_0);
+        (void)ack_ev->Set();
+      }
+    });
+
+    while (ready_count.load(std::memory_order_acquire) < k_idle_waiters ||
+           !sleeper_entered.load(std::memory_order_acquire) ||
+           !ping_pong_ready.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    // Give all 31 sleeping threads a moment to park inside their WaiterParkStates.
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+    coord.ResetStatsForTesting();
+    for (std::uint32_t i = 0U; i < k_ping_pongs; ++i) {
+      (void)active_ev->Set();
+      REQUIRE(ack_ev->Wait() == x_status_wait_0);
+    }
+
+    const std::uint64_t broadcasts = coord.broadcast_wake_count();
+    const std::uint64_t targeted = coord.targeted_wake_count();
+    CAPTURE(broadcasts, targeted);
+    CHECK(broadcasts == 0U);
+    // At most 2 targeted wakes per ping-pong (1 for active_ev + 1 for ack_ev), ZERO wakes of
+    // the 30 idle waiters or the DelayExecution sleeper!
+    CHECK(targeted <= static_cast<std::uint64_t>(k_ping_pongs) * 2U + 4U);
+
+    active_worker.join();
+    sleeper_thread->Terminate(0U);
+    sleeper_thread->Join();
+    sleeper_thread->MarkDetached();
+    for (auto& ev : idle_events) {
+      (void)ev->Set();
+    }
+    for (auto& thr : idle_threads) {
+      thr.join();
+    }
+  }
+
+  CHECK(fx.ks.object_table().ActiveHandleCount() == 0U);
+}
+
+TEST_CASE("Sprint10 6-thread contention stress across WaitAll/WaitAny relay, Sem, Mutant, CS, RW",
+          "[kernel][xboxkrnl][sync][sprint10]") {
+  XboxkrnlFixture fx;
+  WaitCoordinator& coord = fx.ks.wait_coordinator();
+  coord.ResetStatsForTesting();
+
+  // 1. WaitAll + WaitAny coexistence & Wake-One relay on auto-reset events (zero starvation).
+  {
+    auto ev_a = MakeObject<XEvent>(&fx.ks);
+    auto ev_b = MakeObject<XEvent>(&fx.ks);
+    REQUIRE(ev_a->Initialize(EventType::kSynchronizationEvent, false));
+    REQUIRE(ev_b->Initialize(EventType::kSynchronizationEvent, false));
+
+    std::atomic<bool> wait_all_done{false};
+    std::atomic<bool> wait_any_done{false};
+
+    // WaitAll parks FIRST on ev_a (with ev_b unsignaled), WaitAny parks SECOND on ev_a.
+    std::thread t_all([&]() {
+      XObject* objs[2] = {ev_a.Get(), ev_b.Get()};
+      const std::uint32_t st = XObject::WaitMultiple(objs, /*wait_all=*/true, 2'000'000'000ULL);
+      CHECK(st == x_status_wait_0);
+      wait_all_done.store(true, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    std::thread t_any([&]() {
+      const std::uint32_t st = ev_a->Wait(2'000'000'000ULL);
+      CHECK(st == x_status_wait_0);
+      wait_any_done.store(true, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    // Signaling ONLY ev_a must still wake t_any even though t_all sits at the head of ev_a's list!
+    (void)ev_a->Set();
+    const auto start = std::chrono::steady_clock::now();
+    while (!wait_any_done.load(std::memory_order_acquire) &&
+           (std::chrono::steady_clock::now() - start) < std::chrono::seconds(2)) {
+      std::this_thread::yield();
+    }
+    REQUIRE(wait_any_done.load(std::memory_order_acquire));
+    CHECK_FALSE(wait_all_done.load(std::memory_order_acquire));
+
+    // Now signal BOTH ev_a and ev_b so t_all completes cleanly!
+    (void)ev_a->Set();
+    (void)ev_b->Set();
+    t_any.join();
+    t_all.join();
+    REQUIRE(wait_all_done.load(std::memory_order_acquire));
+  }
+
+  // 2. 6-thread semaphore producer/consumer + mutant mutual exclusion + CS + RWLock stress.
+  {
+    constexpr std::uint32_t k_threads = 6U;
+    constexpr std::uint32_t k_iters = 400U;
+
+    auto sem = MakeObject<XSemaphore>(&fx.ks);
+    auto mut = MakeObject<XMutant>(&fx.ks);
+    REQUIRE(sem->Initialize(0, static_cast<std::int32_t>(k_threads * k_iters)));
+    REQUIRE(mut->Initialize(false));
+
+    const std::uint32_t cs_ptr = fx.scratch + 0x200U;
+    const std::uint32_t rw_ptr = fx.scratch + 0x280U;
+    const std::uint32_t spin_ptr = fx.scratch + 0x2C0U;
+    fx.mem.Write<std::uint32_t>(spin_ptr, 0U);
+    {
+      auto init_cs_ctx = fx.MakeCtx({cs_ptr});
+      RtlInitializeCriticalSection(fx.ks, init_cs_ctx);
+      auto init_rw_ctx = fx.MakeCtx({rw_ptr});
+      ExInitializeReadWriteLock(fx.ks, init_rw_ctx);
+    }
+
+    std::uint64_t mut_counter = 0ULL;
+    std::uint64_t cs_counter = 0ULL;
+    std::uint64_t rw_counter = 0ULL;
+    std::uint64_t spin_counter = 0ULL;
+    std::atomic<std::uint64_t> sem_consumed{0ULL};
+
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+    for (std::uint32_t tid = 0U; tid < k_threads; ++tid) {
+      workers.emplace_back([&, tid]() {
+        for (std::uint32_t i = 0U; i < k_iters; ++i) {
+          // Mutant mutual exclusion + recursion.
+          REQUIRE(mut->Wait() == x_status_wait_0);
+          REQUIRE(mut->Wait() == x_status_wait_0);
+          ++mut_counter;
+          REQUIRE(mut->ReleaseMutant() == x_status_success);
+          REQUIRE(mut->ReleaseMutant() == x_status_success);
+
+          // Critical section mutual exclusion (reset r3 since Enter overwrites r3 with status).
+          auto enter_cs_ctx = fx.MakeCtx({cs_ptr});
+          RtlEnterCriticalSection(fx.ks, enter_cs_ctx);
+          ++cs_counter;
+          auto leave_cs_ctx = fx.MakeCtx({cs_ptr});
+          RtlLeaveCriticalSection(fx.ks, leave_cs_ctx);
+
+          // RW lock (writers on even tid, readers on odd tid).
+          if ((tid & 1U) == 0U) {
+            auto acq_rw_ctx = fx.MakeCtx({rw_ptr});
+            ExAcquireReadWriteLockExclusive(fx.ks, acq_rw_ctx);
+            ++rw_counter;
+            auto rel_rw_ctx = fx.MakeCtx({rw_ptr});
+            ExReleaseReadWriteLock(fx.ks, rel_rw_ctx);
+          } else {
+            auto acq_rw_ctx = fx.MakeCtx({rw_ptr});
+            ExAcquireReadWriteLockShared(fx.ks, acq_rw_ctx);
+            const std::uint64_t snap = rw_counter;
+            (void)snap;
+            auto rel_rw_ctx = fx.MakeCtx({rw_ptr});
+            ExReleaseReadWriteLock(fx.ks, rel_rw_ctx);
+          }
+
+          // Adaptive guest spinlock.
+          auto acq_spin_ctx = fx.MakeCtx({spin_ptr});
+          KeAcquireSpinLockAtRaisedIrql(fx.ks, acq_spin_ctx);
+          ++spin_counter;
+          auto rel_spin_ctx = fx.MakeCtx({spin_ptr});
+          KeReleaseSpinLockFromRaisedIrql(fx.ks, rel_spin_ctx);
+
+          // Semaphore producer/consumer token conservation.
+          if ((tid & 1U) == 0U) {
+            REQUIRE(sem->Release(1) == x_status_success);
+          } else {
+            REQUIRE(sem->Wait() == x_status_wait_0);
+            sem_consumed.fetch_add(1ULL, std::memory_order_relaxed);
+          }
+        }
+      });
+    }
+    for (auto& w : workers) {
+      w.join();
+    }
+
+    CHECK(mut_counter == static_cast<std::uint64_t>(k_threads) * k_iters);
+    CHECK(cs_counter == static_cast<std::uint64_t>(k_threads) * k_iters);
+    CHECK(rw_counter == static_cast<std::uint64_t>(k_threads / 2U) * k_iters);
+    CHECK(spin_counter == static_cast<std::uint64_t>(k_threads) * k_iters);
+    CHECK(sem_consumed.load() == static_cast<std::uint64_t>(k_threads / 2U) * k_iters);
+    CHECK(sem->current_count() == 0);
+    CHECK(coord.broadcast_wake_count() == 0U);
+  }
+
+  // 3. Verify Special vs Normal Kernel APC delivery on LeaveGuardedRegion, KfReleaseSpinLock,
+  //    and KeLeaveCriticalRegion with HasPendingApcsFast() fast path intact (`Field Note #24` /
+  //    `KRN-NEW-04`).
+  {
+    const std::uint32_t apc_spin_ptr = fx.scratch + 0x300U;
+    const std::uint32_t kapc_ptr = fx.scratch + 0x320U;
+    fx.mem.Write<std::uint32_t>(apc_spin_ptr, 0U);
+    fx.mem.Write<std::uint8_t>(kapc_ptr + 1U, 1U);
+
+    std::atomic<int> special_apc_hits{0};
+    auto thr = MakeObject<XHostThread>(
+        &fx.ks, "s10-apc-leave-cr", [&](XHostThread& self) -> std::uint32_t {
+          auto ctx = fx.MakeCtx({});
+          // Fast path when pending_apc_count == 0.
+          CHECK_FALSE(self.HasPendingApcsFast());
+          KeEnterCriticalRegion(fx.ks, ctx);
+          KeLeaveCriticalRegion(fx.ks, ctx);
+
+          // Special Kernel APC (routine == 0, apc_mode == 0): blocked by EnterGuardedRegion(),
+          // delivered immediately by LeaveGuardedRegion().
+          self.EnterGuardedRegion();
+          self.EnqueueHostApc([&]() { special_apc_hits.fetch_add(1, std::memory_order_acq_rel); },
+                              /*apc_mode=*/0U);
+          CHECK(self.HasPendingApcsFast());
+          CHECK(self.DeliverPendingApcs(/*include_user_apcs=*/false) == 0U);
+          CHECK(special_apc_hits.load(std::memory_order_acquire) == 0);
+          self.LeaveGuardedRegion();
+          CHECK(special_apc_hits.load(std::memory_order_acquire) == 1);
+          CHECK_FALSE(self.HasPendingApcsFast());
+
+          // Special Kernel APC blocked at DISPATCH_LEVEL (IRQL 2 via KfAcquireSpinLock),
+          // delivered immediately when KfReleaseSpinLock lowers IRQL back to 0.
+          auto spin_ctx = fx.MakeCtx({apc_spin_ptr});
+          KfAcquireSpinLock(fx.ks, spin_ctx);
+          const auto old_irql = static_cast<std::uint8_t>(spin_ctx.r[3]);
+          CHECK(self.CurrentIrql() == 2U);
+          self.EnqueueHostApc([&]() { special_apc_hits.fetch_add(1, std::memory_order_acq_rel); },
+                              /*apc_mode=*/0U);
+          CHECK(self.DeliverPendingApcs(/*include_user_apcs=*/false) == 0U);
+          CHECK(special_apc_hits.load(std::memory_order_acquire) == 1);
+          auto rel_ctx = fx.MakeCtx({apc_spin_ptr, old_irql});
+          KfReleaseSpinLock(fx.ks, rel_ctx);
+          CHECK(self.CurrentIrql() == 0U);
+          CHECK(special_apc_hits.load(std::memory_order_acquire) == 2);
+
+          // Normal Kernel APC (routine != 0, apc_mode == 0): blocked by KeEnterCriticalRegion(),
+          // popped & KAPC.enqueued cleared immediately by KeLeaveCriticalRegion().
+          KeEnterCriticalRegion(fx.ks, ctx);
+          self.EnqueueApc(/*routine=*/0x82000100U, 0U, 0U, 0U, /*kernel_routine=*/0U, kapc_ptr,
+                          /*apc_mode=*/0U);
+          CHECK(self.HasPendingApcsFast());
+          CHECK(self.DeliverPendingApcs(/*include_user_apcs=*/false) == 0U);
+          CHECK(fx.mem.Read<std::uint8_t>(kapc_ptr + 1U) == 1U);
+          KeLeaveCriticalRegion(fx.ks, ctx);
+          CHECK_FALSE(self.HasPendingApcsFast());
+          CHECK(fx.mem.Read<std::uint8_t>(kapc_ptr + 1U) == 0U);
+          return 0U;
+        });
+    REQUIRE(thr->Create(/*register_in_kernel=*/true));
+    thr->Join();
+    thr->MarkDetached();
+    CHECK(special_apc_hits.load(std::memory_order_acquire) == 2);
   }
 
   CHECK(fx.ks.object_table().ActiveHandleCount() == 0U);

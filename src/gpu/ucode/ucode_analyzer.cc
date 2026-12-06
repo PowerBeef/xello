@@ -358,6 +358,9 @@ void LiftAluInstruction(const ClauseInstruction& ci, LiftContext& ctx, ShaderBlo
       //   operand 0 (a) = float const c[raw src3_reg[7:0]] using src3_swiz[3] (W lane)
       //   operand 1 (b) = temp GPR r[(opc & 1) | (src3_sel << 1) | (src3_swiz & 0x3C)]
       //                   using src3_swiz[0] (X lane)
+      // On R500 hardware, `src3_reg_negate` (w1[24]) negates both operands for `subsc0/1`
+      // (`(-c) - (-r) = r - c`, matching `subs`), whereas `mulsc0/1` negates only the constant
+      // (`(-c) * r = -(c * r)`).
       ir.scalar_operand_count = 2U;
       IrOperand c_op{};
       c_op.kind = IrOperandKind::kFloatConst;
@@ -378,6 +381,10 @@ void LiftAluInstruction(const ClauseInstruction& ci, LiftContext& ctx, ShaderBlo
       r_op.kind = IrOperandKind::kGpr;
       r_op.index = temp_reg;
       r_op.rel_reg = alu.relative_addressing;
+      if (alu.scalar_opc == AluScalarOpcode::kSubConst0 ||
+          alu.scalar_opc == AluScalarOpcode::kSubConst1) {
+        r_op.negate = alu.src_negate[2];
+      }
       ir.scalar_operands[1] = SplatChannel(r_op, src3_swiz[0]);
     } else if (alu.scalar_opc == AluScalarOpcode::kAddPrev ||
                alu.scalar_opc == AluScalarOpcode::kMulPrev ||

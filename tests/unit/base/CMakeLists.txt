@@ -10,6 +10,7 @@ target_sources(xello-tests PRIVATE
   endian_bitops_crc32_test.cc
   hardening_base_test.cc
   logging_profiling_test.cc
+  sprint10_vblank_cadence_test.cc
   threading_test.cc
 )
 

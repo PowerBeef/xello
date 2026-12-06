@@ -134,6 +134,54 @@ std::uint32_t CoreTopology::RecommendedBackgroundIoThreads() const noexcept {
   return std::clamp(total_physical_cpus / 4U, 1U, 2U);
 }
 
+GuestSpinBackoffPolicy CoreTopology::RecommendedGuestSpinBackoff() const noexcept {
+  const std::uint32_t hp_cores = HighPerformanceCoreCount();
+
+  // Constrained 2-tier Apple9 (e.g. 8/10-core M3/M4 with 4P + 4E/6E): fewer HP cores than Xbox
+  // 360's 6 hardware threads + GPU/VBlank/audio threads. Yield HP cores sooner so spinning guest
+  // threads never starve active rendering or VBlank/audio cadence.
+  if (!IsThreeTier() && hp_cores > 0U && hp_cores < 6U) {
+    return GuestSpinBackoffPolicy{
+        .spinlock_pause_iters = 8U,
+        .fast_yield_quanta = 4U,
+        .tier2_streak = 16U,
+        .tier3_streak = 64U,
+        .tier1_sleep_us = 75U,
+        .tier2_sleep_us = 200U,
+        .tier3_sleep_us = 500U,
+        .streak_window_ns = 500'000ULL,
+    };
+  }
+
+  // High core-count Pro/Max/Ultra (>= 10 HP cores): ample HP core headroom allows slightly wider
+  // zero-latency spin quanta while still bounding runaway Sleep(0) spin-waits.
+  if (hp_cores >= 10U) {
+    return GuestSpinBackoffPolicy{
+        .spinlock_pause_iters = 32U,
+        .fast_yield_quanta = 12U,
+        .tier2_streak = 48U,
+        .tier3_streak = 160U,
+        .tier1_sleep_us = 25U,
+        .tier2_sleep_us = 100U,
+        .tier3_sleep_us = 200U,
+        .streak_window_ns = 500'000ULL,
+    };
+  }
+
+  // Balanced 6-8 HP-core tier (e.g. 12-core Apple M6 2S+4P+6E matching 6 Xenon HW threads 1:1):
+  // keep short cooperative yields zero-latency and back off smoothly on sustained spin streaks.
+  return GuestSpinBackoffPolicy{
+      .spinlock_pause_iters = 16U,
+      .fast_yield_quanta = 8U,
+      .tier2_streak = 32U,
+      .tier3_streak = 128U,
+      .tier1_sleep_us = 50U,
+      .tier2_sleep_us = 125U,
+      .tier3_sleep_us = 250U,
+      .streak_window_ns = 500'000ULL,
+  };
+}
+
 CoreTopology BuildCoreTopologyFromLevels(std::vector<PerfLevelInfo> levels,
                                          std::uint32_t cache_line_bytes,
                                          std::uint32_t page_size_bytes) {
