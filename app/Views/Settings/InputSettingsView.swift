@@ -21,7 +21,15 @@ struct InputSettingsView: View {
           spacing: DesignTokens.Spacing.md
         ) {
           ForEach(0..<4, id: \.self) { index in
-            ControllerSlotCardView(slot: session.controllerSlots[index], index: index)
+            ControllerSlotCardView(
+              slot: session.controllerSlots[index],
+              index: index,
+              isPrimaryRumbleSlot: index == firstConnectedSlotIndex,
+              rumbleEnabled: session.preferences.rumbleEnabled,
+              onTestRumble: {
+                _ = session.testControllerRumble(userIndex: UInt32(index))
+              }
+            )
           }
         }
         .padding(.vertical, DesignTokens.Spacing.xs)
@@ -36,6 +44,13 @@ struct InputSettingsView: View {
           )
         )
         .accessibilityIdentifier(AccessibilityID.settingsRumbleToggle)
+
+        if let rumbleFeedback = session.rumbleTestFeedback, !rumbleFeedback.isEmpty {
+          Label(rumbleFeedback, systemImage: "waveform.path")
+            .font(.caption)
+            .foregroundStyle(DesignTokens.statusInfo(for: colorScheme))
+            .fixedSize(horizontal: false, vertical: true)
+        }
       }
 
       Section("macOS 27 Xbox Guide Button") {
@@ -87,6 +102,13 @@ struct InputSettingsView: View {
     .accessibilityIdentifier(AccessibilityID.settingsPaneInput)
   }
 
+  private var firstConnectedSlotIndex: Int {
+    for idx in 0..<4 where session.controllerSlots[idx].connected {
+      return idx
+    }
+    return 0
+  }
+
   private var guideStatusColor: Color {
     switch session.guideButtonAction {
     case .deferToApp:
@@ -102,18 +124,45 @@ struct InputSettingsView: View {
 private struct ControllerSlotCardView: View {
   let slot: ControllerSlotInfo
   let index: Int
+  let isPrimaryRumbleSlot: Bool
+  let rumbleEnabled: Bool
+  let onTestRumble: () -> Void
 
   @Environment(\.colorScheme) private var colorScheme
   @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
   var body: some View {
     VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-      headerRow
-      Text(slot.displayTitle)
-        .font(.callout)
-        .foregroundStyle(slot.connected ? .primary : .secondary)
-        .lineLimit(1)
-      capabilityRow
+      VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+        headerRow
+        Text(slot.displayTitle)
+          .font(.callout)
+          .foregroundStyle(slot.connected ? .primary : .secondary)
+          .lineLimit(1)
+        capabilityRow
+      }
+      .accessibilityElement(children: .combine)
+      .accessibilityIdentifier(AccessibilityID.settingsControllerSlot(index))
+      .accessibilityLabel("Controller Slot \(index + 1)")
+      .accessibilityValue(slot.accessibilitySummary)
+
+      if slot.connected {
+        HStack {
+          Spacer()
+          Button("Test Rumble", action: onTestRumble)
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .disabled(!rumbleEnabled)
+            .accessibilityIdentifier(
+              isPrimaryRumbleSlot
+                ? AccessibilityID.settingsTestRumbleButton
+                : AccessibilityID.settingsTestRumbleButton(slot: index)
+            )
+            .accessibilityLabel("Test Rumble Player \(index + 1)")
+            .accessibilityHint("Sends a 250 millisecond dual-motor rumble test pulse")
+        }
+        .padding(.top, 2)
+      }
     }
     .padding(10)
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -128,10 +177,6 @@ private struct ControllerSlotCardView: View {
           lineWidth: 0.75
         )
     )
-    .accessibilityElement(children: .combine)
-    .accessibilityIdentifier(AccessibilityID.settingsControllerSlot(index))
-    .accessibilityLabel("Controller Slot \(index + 1)")
-    .accessibilityValue(slot.accessibilitySummary)
   }
 
   private var headerRow: some View {

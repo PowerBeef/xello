@@ -10,6 +10,7 @@ final class AppPreferences {
   private enum Key {
     static let upscalerMode = "xello.graphics.upscalerMode"
     static let frameInterpolation = "xello.graphics.frameInterpolation"
+    static let neuralOpticalFlow = "xello.graphics.neuralOpticalFlow"
     static let hdrEdr = "xello.graphics.hdrEdr"
     static let targetFps = "xello.graphics.targetFps"
     static let edramMode = "xello.graphics.edramMode"
@@ -34,6 +35,10 @@ final class AppPreferences {
 
   var frameInterpolationEnabled: Bool {
     didSet { defaults.set(frameInterpolationEnabled, forKey: Key.frameInterpolation) }
+  }
+
+  var neuralOpticalFlowEnabled: Bool {
+    didSet { defaults.set(neuralOpticalFlowEnabled, forKey: Key.neuralOpticalFlow) }
   }
 
   var hdrEdrEnabled: Bool {
@@ -104,6 +109,7 @@ final class AppPreferences {
     upscalerMode =
       defaults.string(forKey: Key.upscalerMode).flatMap(UpscalerMode.init(rawValue:)) ?? .spatial
     frameInterpolationEnabled = defaults.bool(forKey: Key.frameInterpolation)
+    neuralOpticalFlowEnabled = defaults.bool(forKey: Key.neuralOpticalFlow)
     hdrEdrEnabled = defaults.object(forKey: Key.hdrEdr) as? Bool ?? true
     let rawFps = defaults.object(forKey: Key.targetFps) as? Int
     targetFps =
@@ -143,6 +149,7 @@ final class AppPreferences {
 
   var hasExplicitUpscalerMode: Bool { defaults.object(forKey: Key.upscalerMode) != nil }
   var hasExplicitFrameInterpolation: Bool { defaults.object(forKey: Key.frameInterpolation) != nil }
+  var hasExplicitNeuralOpticalFlow: Bool { defaults.object(forKey: Key.neuralOpticalFlow) != nil }
   var hasExplicitHdrEdr: Bool { defaults.object(forKey: Key.hdrEdr) != nil }
   var hasExplicitTargetFps: Bool { defaults.object(forKey: Key.targetFps) != nil }
   var hasExplicitEdramMode: Bool { defaults.object(forKey: Key.edramMode) != nil }
@@ -162,6 +169,9 @@ final class AppPreferences {
     }
     if hasExplicitFrameInterpolation {
       handle.setFrameInterpolation(frameInterpolationEnabled, isRuntimeOverride: isRuntime)
+    }
+    if hasExplicitNeuralOpticalFlow {
+      handle.setNeuralOpticalFlow(neuralOpticalFlowEnabled, isRuntimeOverride: isRuntime)
     }
     if hasExplicitHdrEdr {
       handle.setHdrEdr(hdrEdrEnabled, isRuntimeOverride: isRuntime)

@@ -2602,3 +2602,102 @@ TEST_CASE(
     xello_engine_destroy(engine);
   }
 }
+
+TEST_CASE(
+    "Sprint 12 Bridge: XelloNetworkTelemetry, neural optical flow CVar/ABI, and teardown-safe "
+    "xello_engine_test_controller_rumble",
+    "[runtime][bridge][sprint12]") {
+  // 1. Null and out-of-range guards for all Sprint #12 C99 bridge APIs.
+  XelloNetworkTelemetry net_t{};
+  CHECK(xello_engine_get_network_telemetry(nullptr, &net_t) != 0);
+  CHECK(xello_engine_set_neural_optical_flow(nullptr, 1U) != 0);
+  CHECK(xello_engine_set_neural_optical_flow_with_source(nullptr, 1U,
+                                                         XELLO_CVAR_SOURCE_GLOBAL_CONFIG) != 0);
+  CHECK(xello_engine_set_neural_optical_flow_ex(nullptr, 1U, 1U) != 0);
+  CHECK(xello_engine_get_neural_optical_flow(nullptr) == 0U);
+  CHECK(xello_engine_test_controller_rumble(nullptr, 0U) != 0);
+
+  XelloEngine* engine = xello_engine_create();
+  REQUIRE(engine != nullptr);
+
+  CHECK(xello_engine_get_network_telemetry(engine, nullptr) != 0);
+  CHECK(xello_engine_test_controller_rumble(engine, 4U) != 0);
+  CHECK(xello_engine_test_controller_rumble(engine, 99U) != 0);
+
+  // 2. Neural optical flow C99 ABI + XelloPerformanceTelemetry fields + CVar round-trip.
+  REQUIRE(xello_engine_set_neural_optical_flow(engine, 0U) == 0);
+  CHECK(xello_engine_get_neural_optical_flow(engine) == 0U);
+
+  XelloPerformanceTelemetry perf{};
+  REQUIRE(xello_engine_get_performance_telemetry(engine, &perf) == 0);
+  CHECK(perf.neural_optical_flow_enabled == 0U);
+  CHECK(perf.neural_optical_flow_active == 0U);
+  CHECK(perf.metalfx_optical_flow_passes == 0ULL);
+  CHECK(perf.metalfx_last_optical_flow_gpu_ms == 0.0);
+
+  REQUIRE(xello_engine_set_neural_optical_flow_ex(engine, 1U, 1U) == 0);
+  CHECK(xello_engine_get_neural_optical_flow(engine) == 1U);
+  CHECK(xello::base::CVarRegistry::Instance().Get<bool>("gpu.neural_optical_flow").value_or(false));
+  REQUIRE(xello_engine_get_performance_telemetry(engine, &perf) == 0);
+  CHECK(perf.neural_optical_flow_enabled == 1U);
+
+  // Global reset back to false (opt-in default) and stop resets runtime overrides cleanly.
+  REQUIRE(xello_engine_set_neural_optical_flow_with_source(engine, 0U,
+                                                           XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+  CHECK(xello_engine_get_neural_optical_flow(engine) == 0U);
+  REQUIRE(xello_engine_stop(engine) == 0);
+
+  // 3. XelloNetworkTelemetry idle Offline vs idle System Link modes.
+  REQUIRE(xello_engine_set_network_mode(engine, XELLO_NETWORK_MODE_OFFLINE) == 0);
+  REQUIRE(xello_engine_get_network_telemetry(engine, &net_t) == 0);
+  CHECK(net_t.mode == XELLO_NETWORK_MODE_OFFLINE);
+  CHECK(net_t.initialized == 0U);
+  CHECK(net_t.bonjour_active == 0U);
+  CHECK(net_t.system_link_port == xello::net::default_system_link_port);
+  CHECK(net_t.local_virtual_ipv4 == xello::net::inaddr_loopback);
+  CHECK(std::string_view(net_t.local_ipv4_text) == "127.0.0.1");
+  CHECK(std::string_view(net_t.service_type) == "_xello-syslink._udp");
+  CHECK(net_t.discovered_peer_count == 0U);
+
+  REQUIRE(xello_engine_set_network_mode(engine, XELLO_NETWORK_MODE_SYSTEM_LINK) == 0);
+  REQUIRE(xello_engine_get_network_telemetry(engine, &net_t) == 0);
+  CHECK(net_t.mode == XELLO_NETWORK_MODE_SYSTEM_LINK);
+  CHECK(net_t.initialized == 0U);
+  CHECK(net_t.system_link_port == xello::net::default_system_link_port);
+  CHECK(std::string_view(net_t.service_type) == "_xello-syslink._udp");
+
+  // Live session network telemetry verification (Offline mode avoids host mDNS sockets in sandbox).
+  ScopedTempDir tmp("sprint12_net");
+  const fs::path loop_xex = tmp.path() / "sprint12_loop.xex";
+  WriteBinaryFile(loop_xex, BuildSyntheticPhase9Xex(/*loop_forever=*/true));
+  REQUIRE(xello_engine_set_network_mode(engine, XELLO_NETWORK_MODE_OFFLINE) == 0);
+  REQUIRE(xello_engine_launch_title_async(engine, loop_xex.c_str(), nullptr, nullptr) == 0);
+  REQUIRE(WaitForState(engine, XELLO_SESSION_RUNNING, std::chrono::milliseconds(5000)));
+  REQUIRE(xello_engine_get_network_telemetry(engine, &net_t) == 0);
+  CHECK(net_t.mode == XELLO_NETWORK_MODE_OFFLINE);
+  CHECK(net_t.initialized == 1U);
+  CHECK(net_t.bonjour_active == 0U);
+  CHECK(std::string_view(net_t.local_ipv4_text) == "127.0.0.1");
+  CHECK(std::string_view(net_t.service_type) == "_xello-syslink._udp");
+  REQUIRE(xello_engine_stop(engine) == 0);
+  CHECK(xello_engine_get_session_state(engine) == XELLO_SESSION_IDLE);
+
+  // 4. Dual-motor rumble test pulse on connected slot 0 (auto-zeroes after 250 ms).
+  REQUIRE(xello_engine_test_controller_rumble(engine, 0U) == 0);
+  // Repeated trigger refreshes deadline cleanly without spawning duplicate workers.
+  REQUIRE(xello_engine_test_controller_rumble(engine, 0U) == 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  xello_engine_destroy(engine);
+
+  // 5. Teardown safety under ASan: destroy engine immediately while a 250 ms rumble pulse is
+  //    in flight — must cancel/join cleanly in << 250 ms with zero UAF or leaked threads.
+  XelloEngine* short_lived = xello_engine_create();
+  REQUIRE(short_lived != nullptr);
+  REQUIRE(xello_engine_test_controller_rumble(short_lived, 0U) == 0);
+  const auto t0 = std::chrono::steady_clock::now();
+  xello_engine_destroy(short_lived);
+  const auto destroy_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+          .count();
+  CHECK(destroy_ms < 200);
+}

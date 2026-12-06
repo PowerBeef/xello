@@ -9,6 +9,25 @@ nonisolated struct GameDiscEntry: Identifiable, Equatable, Hashable, Sendable {
   let discNumber: UInt32
   let packageFormat: String
   let fileSizeBytes: UInt64
+  let formattedSize: String
+
+  init(
+    id: String,
+    path: String,
+    discNumber: UInt32,
+    packageFormat: String,
+    fileSizeBytes: UInt64
+  ) {
+    self.id = id
+    self.path = path
+    self.discNumber = discNumber
+    self.packageFormat = packageFormat
+    self.fileSizeBytes = fileSizeBytes
+    self.formattedSize = ByteCountFormatter.string(
+      fromByteCount: Int64(clamping: fileSizeBytes),
+      countStyle: .file
+    )
+  }
 
   var displayLabel: String {
     if discNumber > 0 {
@@ -59,16 +78,53 @@ nonisolated struct LibraryGameItem: Identifiable, Equatable, Hashable, Sendable 
   let hasUserOverride: Bool
   let pdataFunctionCount: UInt32
   let totalSizeBytes: UInt64
+  let formattedSize: String
   let discs: [GameDiscEntry]
   let sourceFolderPath: String
   let lastPlayedDate: Date?
 
-  var isMultiDisc: Bool {
-    discs.count > 1
+  init(
+    id: String,
+    titleID: UInt32,
+    titleIDHex: String,
+    mediaIDHex: String,
+    titleName: String,
+    primaryPath: String,
+    packageFormat: String,
+    engineFamily: String,
+    defaultEdramMode: String,
+    hasProfile: Bool,
+    hasUserOverride: Bool,
+    pdataFunctionCount: UInt32,
+    totalSizeBytes: UInt64,
+    discs: [GameDiscEntry],
+    sourceFolderPath: String,
+    lastPlayedDate: Date?
+  ) {
+    self.id = id
+    self.titleID = titleID
+    self.titleIDHex = titleIDHex
+    self.mediaIDHex = mediaIDHex
+    self.titleName = titleName
+    self.primaryPath = primaryPath
+    self.packageFormat = packageFormat
+    self.engineFamily = engineFamily
+    self.defaultEdramMode = defaultEdramMode
+    self.hasProfile = hasProfile
+    self.hasUserOverride = hasUserOverride
+    self.pdataFunctionCount = pdataFunctionCount
+    self.totalSizeBytes = totalSizeBytes
+    self.formattedSize = ByteCountFormatter.string(
+      fromByteCount: Int64(clamping: totalSizeBytes),
+      countStyle: .file
+    )
+    self.discs = discs
+    self.sourceFolderPath = sourceFolderPath
+    self.lastPlayedDate = lastPlayedDate
   }
 
-  var formattedSize: String {
-    ByteCountFormatter.string(fromByteCount: Int64(totalSizeBytes), countStyle: .file)
+  var isMultiDisc: Bool {
+    discs.count > 1
   }
 
   var shortFormatTag: String {
@@ -107,6 +163,7 @@ nonisolated enum LibraryCollection: Hashable, Identifiable, Sendable {
   case recentlyPlayed
   case multiDisc
   case customOverrides
+  case compatibility(CompatibilityStatus)
   case folder(String)
 
   var id: String {
@@ -119,6 +176,8 @@ nonisolated enum LibraryCollection: Hashable, Identifiable, Sendable {
       return "collection.multidisc"
     case .customOverrides:
       return "collection.overrides"
+    case .compatibility(let status):
+      return "compat.\(status.rawValue)"
     case .folder(let path):
       return "folder.\(path)"
     }
@@ -134,6 +193,8 @@ nonisolated enum LibraryCollection: Hashable, Identifiable, Sendable {
       return "Multi-Disc"
     case .customOverrides:
       return "Custom Overrides"
+    case .compatibility(let status):
+      return status.displayLabel
     case .folder(let path):
       return URL(fileURLWithPath: path).lastPathComponent
     }
@@ -149,6 +210,8 @@ nonisolated enum LibraryCollection: Hashable, Identifiable, Sendable {
       return "opticaldisc"
     case .customOverrides:
       return "slider.horizontal.3"
+    case .compatibility(let status):
+      return status.symbolName
     case .folder:
       return "folder"
     }

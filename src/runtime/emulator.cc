@@ -694,6 +694,7 @@ bool Emulator::InitializeLocked(const EmulatorConfig& config) {
     std::scoped_lock lock(presentation_mutex_);
     upscaler_mode_ = gpu::metal4::ParseUpscalerMode(fx_cvars.upscaler);
     frame_interpolation_enabled_ = fx_cvars.frame_interpolation;
+    neural_optical_flow_enabled_ = fx_cvars.neural_optical_flow;
     hdr_edr_enabled_ = fx_cvars.hdr_edr;
     target_fps_ = (fx_cvars.target_fps <= 0) ? 0U : static_cast<std::uint32_t>(fx_cvars.target_fps);
     resolution_scale_ = static_cast<std::uint32_t>(std::clamp<std::int64_t>(res_scale, 1, 3));
@@ -2277,6 +2278,7 @@ void Emulator::SyncRuntimeCVarsToSubsystems(bool sync_explicit_readback) {
   const gpu::metal4::MetalFxCVarSettings fx_cvars = gpu::metal4::GetMetalFxCVarSettings();
   const gpu::metal4::UpscalerMode upscaler = gpu::metal4::ParseUpscalerMode(fx_cvars.upscaler);
   const bool frame_interp = fx_cvars.frame_interpolation;
+  const bool neural_flow = fx_cvars.neural_optical_flow;
   const bool hdr_edr = fx_cvars.hdr_edr;
   const std::uint32_t target_fps =
       (fx_cvars.target_fps <= 0) ? 0U : static_cast<std::uint32_t>(fx_cvars.target_fps);
@@ -2391,6 +2393,7 @@ void Emulator::SyncRuntimeCVarsToSubsystems(bool sync_explicit_readback) {
     std::scoped_lock lock(presentation_mutex_);
     upscaler_mode_ = upscaler;
     frame_interpolation_enabled_ = frame_interp;
+    neural_optical_flow_enabled_ = neural_flow;
     hdr_edr_enabled_ = hdr_edr;
     target_fps_ = target_fps;
     resolution_scale_ = res_scale;
@@ -2407,6 +2410,7 @@ void Emulator::SyncRuntimeCVarsToSubsystems(bool sync_explicit_readback) {
       metal4 != nullptr) {
     metal4->SetUpscalerMode(upscaler);
     metal4->SetFrameInterpolationEnabled(frame_interp);
+    metal4->SetNeuralOpticalFlowEnabled(neural_flow);
     if (on_main) {
       metal4->SetHdrEdrEnabled(hdr_edr);
       metal4->SetTargetFps(target_fps);
@@ -2538,6 +2542,29 @@ bool Emulator::IsFrameInterpolationEnabled() const noexcept {
   }
   std::scoped_lock lock(presentation_mutex_);
   return frame_interpolation_enabled_;
+}
+
+void Emulator::SetNeuralOpticalFlowEnabled(bool enabled) {
+  SharedLifecycleLock lifecycle_lock(*this);
+  {
+    std::scoped_lock lock(presentation_mutex_);
+    neural_optical_flow_enabled_ = enabled;
+  }
+  if (auto* metal4 = dynamic_cast<gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
+      metal4 != nullptr) {
+    metal4->SetNeuralOpticalFlowEnabled(enabled);
+  }
+}
+
+bool Emulator::IsNeuralOpticalFlowEnabled() const noexcept {
+  SharedLifecycleLock lifecycle_lock(*this);
+  if (const auto* metal4 =
+          dynamic_cast<const gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
+      metal4 != nullptr) {
+    return metal4->IsNeuralOpticalFlowEnabled();
+  }
+  std::scoped_lock lock(presentation_mutex_);
+  return neural_optical_flow_enabled_;
 }
 
 void Emulator::SetHdrEdrEnabled(bool enabled) {
@@ -2723,6 +2750,8 @@ TelemetrySnapshot Emulator::CaptureTelemetry() const noexcept {
     std::scoped_lock lock(presentation_mutex_);
     snap.upscaler_mode = static_cast<std::uint8_t>(upscaler_mode_);
     snap.frame_interpolation_enabled = frame_interpolation_enabled_;
+    snap.neural_optical_flow_enabled = neural_optical_flow_enabled_;
+    snap.neural_optical_flow_active = false;
     snap.hdr_edr_enabled = hdr_edr_enabled_;
     snap.hdr_edr_active = hdr_edr_active_;
     snap.layer_attached = layer_attached_;

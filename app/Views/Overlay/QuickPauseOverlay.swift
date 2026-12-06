@@ -6,8 +6,8 @@ import SwiftUI
 /// Summonable Liquid Glass Quick Pause / Xbox Guide overlay (`viewport.pauseHud`).
 ///
 /// Strictly mounted inside `if session.isPausedOverlayMounted` so active unpaused gameplay
-/// incurs 0% WindowServer Liquid Glass compositing overhead. Uses `GlassEffectContainer(spacing: 16)`,
-/// `@Namespace`, `.glassEffectID(_:in:)`, `.glassEffectUnion(id:namespace:)`, `.glassEffectTransition(_:)`,
+/// incurs 0% WindowServer Liquid Glass compositing overhead. Uses `GlassEffectContainer(spacing: 8)`,
+/// `@Namespace`, `.glassEffectID(_:in:)`, `.glassEffectTransition(_:)`,
 /// `.buttonStyle(.glassProminent)`, and `.buttonStyle(.glass)` with full Reduce Transparency and
 /// Reduce Motion fallbacks.
 struct QuickPauseOverlay: View {
@@ -35,11 +35,11 @@ struct QuickPauseOverlay: View {
       .frame(width: 0, height: 0)
       .accessibilityHidden(true)
 
-      GlassEffectContainer(spacing: 16) {
+      GlassEffectContainer(spacing: 8) {
         VStack(spacing: DesignTokens.Spacing.lg) {
           headerAndTelemetryPanel
             .glassEffect(
-              reduceTransparency ? Glass.identity : Glass.regular.interactive(),
+              reduceTransparency ? Glass.identity : Glass.regular,
               in: .rect(cornerRadius: DesignTokens.Radius.lg)
             )
             .glassEffectID("pauseInfoPanel", in: pauseHudNamespace)
@@ -48,7 +48,7 @@ struct QuickPauseOverlay: View {
           actionButtonCluster
             .glassEffectTransition(reduceMotion ? .identity : .matchedGeometry)
         }
-        .frame(maxWidth: 480)
+        .frame(maxWidth: isMultiDiscSession ? 600 : 480)
       }
       .padding(DesignTokens.Spacing.xl)
     }
@@ -58,6 +58,10 @@ struct QuickPauseOverlay: View {
     .accessibilityElement(children: .contain)
     .accessibilityIdentifier(AccessibilityID.viewportPauseHud)
     .accessibilityLabel("Quick Pause Overlay")
+  }
+
+  private var isMultiDiscSession: Bool {
+    session.activeGame?.isMultiDisc == true
   }
 
   private var headerAndTelemetryPanel: some View {
@@ -70,6 +74,10 @@ struct QuickPauseOverlay: View {
 
         Spacer(minLength: DesignTokens.Spacing.sm)
 
+        if session.networkTelemetry.mode == .systemLink {
+          systemLinkPeerPill
+        }
+
         Text(session.activeTitleIDHex)
           .font(DesignTokens.monoTelemetryFont)
           .monospacedDigit()
@@ -80,6 +88,28 @@ struct QuickPauseOverlay: View {
             .font(DesignTokens.monoTelemetryFont)
             .monospacedDigit()
             .foregroundStyle(.secondary)
+        }
+      }
+
+      if let activeGame = session.activeGame, activeGame.isMultiDisc {
+        HStack(spacing: DesignTokens.Spacing.sm) {
+          Label(
+            "Disc \(session.activeDiscNumber) of \(activeGame.discs.count)",
+            systemImage: "opticaldisc"
+          )
+          .font(DesignTokens.monoTelemetryFont)
+          .monospacedDigit()
+          .foregroundStyle(.primary)
+
+          Text("·")
+            .foregroundStyle(.secondary)
+
+          Text("Swaps: \(session.observedDiscSwapGeneration)")
+            .font(DesignTokens.monoTelemetryFont)
+            .monospacedDigit()
+            .foregroundStyle(.secondary)
+
+          Spacer()
         }
       }
 
@@ -147,8 +177,22 @@ struct QuickPauseOverlay: View {
       .controlSize(.large)
       .keyboardShortcut(.defaultAction)
       .glassEffectID("hudResume", in: pauseHudNamespace)
-      .glassEffectUnion(id: "hudPrimaryActions", namespace: pauseHudNamespace)
       .accessibilityIdentifier(AccessibilityID.hudResumeButton)
+
+      if isMultiDiscSession {
+        Button {
+          session.promptAndSwapDisc()
+        } label: {
+          Label("Swap Disc…", systemImage: "opticaldisc")
+        }
+        .buttonStyle(.glass)
+        .controlSize(.large)
+        .glassEffectID("hudSwapDisc", in: pauseHudNamespace)
+        .accessibilityIdentifier(AccessibilityID.hudSwapDiscButton)
+        .accessibilityValue(
+          "Disc \(session.activeDiscNumber), swap generation \(session.observedDiscSwapGeneration)"
+        )
+      }
 
       Button {
         session.reset()
@@ -158,7 +202,6 @@ struct QuickPauseOverlay: View {
       .buttonStyle(.glass)
       .controlSize(.large)
       .glassEffectID("hudReset", in: pauseHudNamespace)
-      .glassEffectUnion(id: "hudPrimaryActions", namespace: pauseHudNamespace)
       .accessibilityIdentifier(AccessibilityID.hudResetButton)
 
       Button {
@@ -169,7 +212,6 @@ struct QuickPauseOverlay: View {
       .buttonStyle(.glass)
       .controlSize(.large)
       .glassEffectID("hudSettings", in: pauseHudNamespace)
-      .glassEffectUnion(id: "hudPrimaryActions", namespace: pauseHudNamespace)
       .accessibilityIdentifier(AccessibilityID.hudSettingsButton)
 
       Button(role: .destructive) {
@@ -180,7 +222,6 @@ struct QuickPauseOverlay: View {
       .buttonStyle(.glass)
       .controlSize(.large)
       .glassEffectID("hudStop", in: pauseHudNamespace)
-      .glassEffectUnion(id: "hudPrimaryActions", namespace: pauseHudNamespace)
       .accessibilityIdentifier(AccessibilityID.hudStopButton)
     }
   }
@@ -198,6 +239,20 @@ struct QuickPauseOverlay: View {
       .controlSize(.large)
       .keyboardShortcut(.defaultAction)
       .accessibilityIdentifier(AccessibilityID.hudResumeButton)
+
+      if isMultiDiscSession {
+        Button {
+          session.promptAndSwapDisc()
+        } label: {
+          Label("Swap Disc…", systemImage: "opticaldisc")
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.large)
+        .accessibilityIdentifier(AccessibilityID.hudSwapDiscButton)
+        .accessibilityValue(
+          "Disc \(session.activeDiscNumber), swap generation \(session.observedDiscSwapGeneration)"
+        )
+      }
 
       Button {
         session.reset()
@@ -238,6 +293,49 @@ struct QuickPauseOverlay: View {
             )
         )
     }
+  }
+
+  private var systemLinkPeerPill: some View {
+    let net = session.networkTelemetry
+    let tint =
+      net.bonjourActive
+      ? DesignTokens.statusSuccess(for: colorScheme, contrast: colorSchemeContrast)
+      : DesignTokens.statusInfo(for: colorScheme, contrast: colorSchemeContrast)
+    let tintOpacity = DesignTokens.statusPillTintOpacity(
+      for: colorScheme,
+      contrast: colorSchemeContrast
+    )
+    return HStack(spacing: 4) {
+      Circle()
+        .fill(tint)
+        .frame(width: 6, height: 6)
+      Text("LAN · \(net.peerCountLabel)")
+        .font(DesignTokens.monoTelemetryFont)
+        .monospacedDigit()
+        .foregroundStyle(tint)
+    }
+    .padding(.horizontal, 8)
+    .padding(.vertical, 3)
+    .background {
+      ZStack {
+        Capsule()
+          .fill(DesignTokens.statusPillBase(for: colorScheme))
+        if tintOpacity > 0 {
+          Capsule()
+            .fill(tint.opacity(tintOpacity))
+        }
+      }
+    }
+    .overlay(
+      Capsule()
+        .strokeBorder(
+          tint.opacity(colorSchemeContrast == .increased ? 0.85 : 0.35),
+          lineWidth: colorSchemeContrast == .increased ? 1.0 : 0.75
+        )
+    )
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel("System Link LAN Peers")
+    .accessibilityValue(net.compactSummary)
   }
 
   private func telemetryMetric(label: String, value: String) -> some View {

@@ -387,6 +387,7 @@ HostTierDefaults RecommendHostTierDefaults(const HostCapabilityProbe& probe,
   out.edram_mode = "auto";
   out.hdr_edr = !constrained_8gib;
   out.frame_interpolation = false;
+  out.neural_optical_flow = false;
   out.aot_enabled = true;
 
   // Tier-specific GPU presentation & compiler concurrency defaults.
@@ -459,6 +460,12 @@ HostTierDefaults RecommendHostTierDefaults(const HostCapabilityProbe& probe,
       if (const auto* bval = std::get_if<bool>(prof_fi)) {
         out.frame_interpolation = *bval;
         out.frame_interpolation_overridden = true;
+      }
+    }
+    if (const auto* prof_nof = profile->FindCVar("gpu.neural_optical_flow")) {
+      if (const auto* bval = std::get_if<bool>(prof_nof)) {
+        out.neural_optical_flow = *bval;
+        out.neural_optical_flow_overridden = true;
       }
     }
     if (const auto* prof_up = profile->FindCVar("gpu.upscaler")) {
@@ -555,6 +562,12 @@ HostTierDefaults RecommendHostTierDefaults(const HostCapabilityProbe& probe,
       out.frame_interpolation = std::get<bool>(snap->value);
       out.frame_interpolation_overridden = true;
     }
+    if (const auto snap = registry->Find("gpu.neural_optical_flow");
+        snap.has_value() && snap->type == xello::base::CVarType::kBool &&
+        should_apply_reg(snap->source, out.neural_optical_flow_overridden)) {
+      out.neural_optical_flow = std::get<bool>(snap->value);
+      out.neural_optical_flow_overridden = true;
+    }
     if (const auto snap = registry->Find("gpu.upscaler");
         snap.has_value() && snap->type == xello::base::CVarType::kString &&
         should_apply_reg(snap->source, out.upscaler_overridden)) {
@@ -633,6 +646,8 @@ std::size_t ApplyHostTierDefaults(xello::base::CVarRegistry& registry,
   apply_if_default("gpu.hdr_edr", defaults.hdr_edr_overridden, defaults.hdr_edr);
   apply_if_default("gpu.frame_interpolation", defaults.frame_interpolation_overridden,
                    defaults.frame_interpolation);
+  // Note: gpu.neural_optical_flow is strictly opt-in (default false on all Apple Silicon tiers)
+  // and is only enabled by explicit user config or TitleProfile overrides.
   apply_if_default("gpu.upscaler", defaults.upscaler_overridden, defaults.upscaler);
   apply_if_default("cpu.aot_enabled", defaults.aot_enabled_overridden, defaults.aot_enabled);
   apply_if_default("gpu.target_fps", defaults.target_fps_overridden, defaults.target_fps);

@@ -29,6 +29,7 @@
 #include "xello/kernel/xex_module.h"
 #include "xello/kernel/xthread.h"
 #include "xello/memory/memory.h"
+#include "xello/net/mac_network_system.h"
 #include "xello/net/network_system.h"
 #include "xello/runtime/emulator.h"
 #include "xello/runtime/patcher.h"
@@ -255,6 +256,146 @@ struct LayerGate {
   float last_edr_headroom = 1.0F;
 };
 
+// Teardown-safe timer controller for short dual-motor controller rumble test pulses so
+// xello_engine_destroy() and subsystem transitions never race detached threads under ASan/TSan.
+class RumblePulseController {
+ public:
+  void ScheduleStop(std::shared_ptr<xello::runtime::Emulator> emu,
+                    std::shared_ptr<xello::hid::MacInputSystem> idle_input,
+                    xello::hid::IInputSystem* input, std::uint32_t user_index,
+                    std::chrono::milliseconds duration) {
+    if (input == nullptr) {
+      return;
+    }
+    std::scoped_lock lock(mutex_);
+    if (shutting_down_) {
+      return;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + duration;
+    bool updated = false;
+    for (ActivePulse& pulse : pending_) {
+      if (pulse.input == input && pulse.user_index == user_index) {
+        pulse.emu = emu;
+        pulse.idle_input = idle_input;
+        pulse.stop_at = deadline;
+        updated = true;
+        break;
+      }
+    }
+    if (!updated) {
+      pending_.push_back(ActivePulse{
+          .emu = std::move(emu),
+          .idle_input = std::move(idle_input),
+          .input = input,
+          .user_index = user_index,
+          .stop_at = deadline,
+      });
+    }
+    if (!worker_.joinable()) {
+      worker_ = std::thread([this]() { WorkerLoop(); });
+    }
+    cv_.notify_all();
+  }
+
+  void CancelPending() {
+    std::vector<ActivePulse> to_zero;
+    {
+      std::unique_lock lock(mutex_);
+      to_zero.swap(pending_);
+      cv_.notify_all();
+      drain_cv_.wait(lock, [this]() { return in_flight_stops_ == 0U; });
+    }
+    ZeroMotors(to_zero);
+  }
+
+  void CancelAllAndJoin() {
+    std::vector<ActivePulse> to_zero;
+    {
+      std::scoped_lock lock(mutex_);
+      shutting_down_ = true;
+      to_zero.swap(pending_);
+    }
+    cv_.notify_all();
+    if (worker_.joinable()) {
+      worker_.join();
+    }
+    ZeroMotors(to_zero);
+  }
+
+ private:
+  struct ActivePulse {
+    std::shared_ptr<xello::runtime::Emulator> emu;
+    std::shared_ptr<xello::hid::MacInputSystem> idle_input;
+    xello::hid::IInputSystem* input = nullptr;
+    std::uint32_t user_index = 0U;
+    std::chrono::steady_clock::time_point stop_at{};
+  };
+
+  static void ZeroMotors(std::vector<ActivePulse>& pulses) {
+    const xello::hid::XInputVibration zero{.left_motor_speed = 0U, .right_motor_speed = 0U};
+    for (ActivePulse& pulse : pulses) {
+      if (pulse.input != nullptr) {
+        (void)pulse.input->SetState(pulse.user_index, zero);
+      }
+    }
+    pulses.clear();
+  }
+
+  void WorkerLoop() {
+    std::unique_lock lock(mutex_);
+    while (!shutting_down_) {
+      if (pending_.empty()) {
+        cv_.wait(lock, [this]() { return shutting_down_ || !pending_.empty(); });
+        continue;
+      }
+      auto next_deadline = pending_.front().stop_at;
+      for (const ActivePulse& pulse : pending_) {
+        if (pulse.stop_at < next_deadline) {
+          next_deadline = pulse.stop_at;
+        }
+      }
+      (void)cv_.wait_until(lock, next_deadline, [this, next_deadline]() {
+        if (shutting_down_ || pending_.empty()) {
+          return true;
+        }
+        return std::ranges::any_of(
+            pending_, [next_deadline](const ActivePulse& p) { return p.stop_at < next_deadline; });
+      });
+      if (shutting_down_) {
+        break;
+      }
+      const auto now = std::chrono::steady_clock::now();
+      std::vector<ActivePulse> expired;
+      for (auto it = pending_.begin(); it != pending_.end();) {
+        if (it->stop_at <= now) {
+          expired.push_back(std::move(*it));
+          it = pending_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      if (!expired.empty()) {
+        ++in_flight_stops_;
+        lock.unlock();
+        ZeroMotors(expired);
+        lock.lock();
+        --in_flight_stops_;
+        if (in_flight_stops_ == 0U) {
+          drain_cv_.notify_all();
+        }
+      }
+    }
+  }
+
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::condition_variable drain_cv_;
+  std::vector<ActivePulse> pending_;
+  std::thread worker_;
+  std::size_t in_flight_stops_ = 0U;
+  bool shutting_down_ = false;
+};
+
 }  // namespace
 
 struct XelloEngine {
@@ -270,6 +411,7 @@ struct XelloEngine {
   std::shared_ptr<CallbackHub> callbacks = std::make_shared<CallbackHub>();
   std::shared_ptr<FrameTimingHub> frame_timing = std::make_shared<FrameTimingHub>();
   std::shared_ptr<LayerGate> layer_gate = std::make_shared<LayerGate>();
+  mutable RumblePulseController rumble_pulses;
 
   std::thread session_thread;
   std::mutex state_mutex;
@@ -315,6 +457,9 @@ struct XelloEngine {
   bool frame_interpolation_enabled = false;
   bool frame_interpolation_is_configured = false;
   bool frame_interpolation_is_runtime_override = false;
+  bool neural_optical_flow_enabled = false;
+  bool neural_optical_flow_is_configured = false;
+  bool neural_optical_flow_is_runtime_override = false;
   bool hdr_edr_enabled = true;
   bool hdr_edr_is_configured = false;
   bool hdr_edr_is_runtime_override = false;
@@ -411,12 +556,83 @@ void ForwardResolutionScale(EmuT* emu, std::uint32_t scale) noexcept {
   }
 }
 
+template <typename EmuT>
+void ForwardNeuralOpticalFlow(EmuT* emu, bool enabled) noexcept {
+  if (emu == nullptr) {
+    return;
+  }
+  if constexpr (requires { emu->SetNeuralOpticalFlowEnabled(enabled); }) {
+    emu->SetNeuralOpticalFlowEnabled(enabled);
+  }
+}
+
+template <typename EmuT>
+[[nodiscard]] std::optional<bool> QueryEmulatorNeuralOpticalFlow(const EmuT* emu) noexcept {
+  if (emu == nullptr) {
+    return std::nullopt;
+  }
+  if constexpr (requires { emu->IsNeuralOpticalFlowEnabled(); }) {
+    return emu->IsNeuralOpticalFlowEnabled();
+  }
+  return std::nullopt;
+}
+
+template <typename SnapT>
+void PopulateNeuralOpticalFlowTelemetry(const SnapT& snap, XelloPerformanceTelemetry* out,
+                                        bool fallback_enabled) noexcept {
+  if constexpr (requires { snap.metalfx_last_optical_flow_gpu_ms; }) {
+    out->metalfx_last_optical_flow_gpu_ms = snap.metalfx_last_optical_flow_gpu_ms;
+  }
+  if constexpr (requires { snap.metalfx_optical_flow_passes; }) {
+    out->metalfx_optical_flow_passes = snap.metalfx_optical_flow_passes;
+  }
+  if constexpr (requires { snap.neural_optical_flow_enabled; }) {
+    out->neural_optical_flow_enabled = snap.neural_optical_flow_enabled ? 1U : 0U;
+  } else {
+    out->neural_optical_flow_enabled = fallback_enabled ? 1U : 0U;
+  }
+  if constexpr (requires { snap.neural_optical_flow_active; }) {
+    out->neural_optical_flow_active = snap.neural_optical_flow_active ? 1U : 0U;
+  }
+}
+
+template <typename NetT>
+[[nodiscard]] std::uint32_t QueryMacNetworkActiveSocketCount(const NetT* net) noexcept {
+  if (net == nullptr) {
+    return 0U;
+  }
+  if constexpr (requires { net->ActiveSocketCount(); }) {
+    return static_cast<std::uint32_t>(net->ActiveSocketCount());
+  }
+  return 0U;
+}
+
 void RegisterResolutionScaleCVar() {
   auto& reg = xello::base::CVarRegistry::Instance();
   if (!reg.Find("gpu.resolution_scale").has_value()) {
     (void)reg.Register<std::int64_t>("gpu", "resolution_scale", 1,
                                      "Internal resolution multiplier (1 = 720p, 2 = 1440p, "
                                      "3 = 2160p)");
+  }
+}
+
+void RegisterNeuralOpticalFlowCVar() {
+  auto& reg = xello::base::CVarRegistry::Instance();
+  if (!reg.Find("gpu.neural_optical_flow").has_value()) {
+    (void)reg.Register<bool>(
+        "gpu", "neural_optical_flow", false,
+        "Enable opt-in Apple10+ (M5/M6) Metal 4.1 neural optical flow motion estimation");
+  }
+}
+
+[[nodiscard]] bool QueryNeuralOpticalFlowCVar() noexcept {
+  try {
+    RegisterNeuralOpticalFlowCVar();
+    return xello::base::CVarRegistry::Instance()
+        .Get<bool>("gpu.neural_optical_flow")
+        .value_or(false);
+  } catch (...) {
+    return false;
   }
 }
 
@@ -434,6 +650,7 @@ void EnsureBridgeAndCoreCVarsRegistered() {
   xello::gpu::metal4::RegisterTextureCacheCVars();
   xello::gpu::metal4::RegisterShaderCacheCVars();
   RegisterResolutionScaleCVar();
+  RegisterNeuralOpticalFlowCVar();
   (void)xello::apu::RegisterApuCVars();
   xello::hid::EnsureHidCVarsRegistered();
   xello::net::RegisterNetworkCVars();
@@ -988,6 +1205,7 @@ void ShutdownAndReleaseIdleInput(const XelloEngine* engine) {
   if (engine == nullptr) {
     return;
   }
+  engine->rumble_pulses.CancelPending();
   std::shared_ptr<xello::hid::MacInputSystem> old_idle;
   {
     std::scoped_lock lock(engine->idle_input_mutex);
@@ -1032,6 +1250,7 @@ void ShutdownAndReleaseCurrentEmulator(XelloEngine* engine, bool honor_stop_requ
   if (engine == nullptr) {
     return;
   }
+  engine->rumble_pulses.CancelPending();
   std::shared_ptr<xello::runtime::Emulator> old_emu;
   {
     std::unique_lock emu_lock(engine->emulator_rw_mutex);
@@ -1151,6 +1370,9 @@ void SyncGlobalCVarsBeforeTitleLaunch(const XelloEngine* engine) {
   bool frame_interp = false;
   bool frame_interp_cfg = false;
   bool frame_interp_rt = false;
+  bool neural_optflow = false;
+  bool neural_optflow_cfg = false;
+  bool neural_optflow_rt = false;
   bool hdr_edr = true;
   bool hdr_edr_cfg = false;
   bool hdr_edr_rt = false;
@@ -1195,6 +1417,9 @@ void SyncGlobalCVarsBeforeTitleLaunch(const XelloEngine* engine) {
     frame_interp = engine->frame_interpolation_enabled;
     frame_interp_cfg = engine->frame_interpolation_is_configured;
     frame_interp_rt = engine->frame_interpolation_is_runtime_override;
+    neural_optflow = engine->neural_optical_flow_enabled;
+    neural_optflow_cfg = engine->neural_optical_flow_is_configured;
+    neural_optflow_rt = engine->neural_optical_flow_is_runtime_override;
     hdr_edr = engine->hdr_edr_enabled;
     hdr_edr_cfg = engine->hdr_edr_is_configured;
     hdr_edr_rt = engine->hdr_edr_is_runtime_override;
@@ -1255,6 +1480,10 @@ void SyncGlobalCVarsBeforeTitleLaunch(const XelloEngine* engine) {
     (void)SetBridgeCVar<bool>("gpu", "frame_interpolation", false, frame_interp,
                               src_for(frame_interp_rt));
   }
+  if (neural_optflow_cfg || neural_optflow_rt) {
+    (void)SetBridgeCVar<bool>("gpu", "neural_optical_flow", false, neural_optflow,
+                              src_for(neural_optflow_rt));
+  }
   if (hdr_edr_cfg || hdr_edr_rt) {
     (void)SetBridgeCVar<bool>("gpu", "hdr_edr", true, hdr_edr, src_for(hdr_edr_rt));
   }
@@ -1305,6 +1534,8 @@ void ApplyNonLayerPreferencesToEmulator(const XelloEngine* engine, xello::runtim
   std::uint32_t license_mask = xello::kernel::xam::default_offline_license_mask;
   bool frame_interp = false;
   bool frame_interp_rt = false;
+  bool neural_optflow = false;
+  bool neural_optflow_rt = false;
   std::uint32_t target_fps = 120U;
   bool target_fps_rt = false;
   std::uint32_t res_scale = 1U;
@@ -1326,6 +1557,8 @@ void ApplyNonLayerPreferencesToEmulator(const XelloEngine* engine, xello::runtim
     license_mask = engine->license_mask;
     frame_interp = engine->frame_interpolation_enabled;
     frame_interp_rt = engine->frame_interpolation_is_runtime_override;
+    neural_optflow = engine->neural_optical_flow_enabled;
+    neural_optflow_rt = engine->neural_optical_flow_is_runtime_override;
     target_fps = engine->target_fps;
     target_fps_rt = engine->target_fps_is_runtime_override;
     res_scale = engine->resolution_scale;
@@ -1345,6 +1578,7 @@ void ApplyNonLayerPreferencesToEmulator(const XelloEngine* engine, xello::runtim
   const xello::gpu::metal4::UpscalerMode eff_upscaler =
       upscaler_rt ? upscaler : xello::gpu::metal4::ParseUpscalerMode(fx_cvars.upscaler);
   const bool eff_frame_interp = frame_interp_rt ? frame_interp : fx_cvars.frame_interpolation;
+  const bool eff_neural_optflow = neural_optflow_rt ? neural_optflow : QueryNeuralOpticalFlowCVar();
   const std::uint32_t eff_target_fps =
       target_fps_rt
           ? target_fps
@@ -1357,6 +1591,7 @@ void ApplyNonLayerPreferencesToEmulator(const XelloEngine* engine, xello::runtim
 
   emu->SetUpscalerMode(eff_upscaler);
   emu->SetFrameInterpolationEnabled(eff_frame_interp);
+  ForwardNeuralOpticalFlow(emu, eff_neural_optflow);
   // Safe off-main because emu has no CAMetalLayer attached yet.
   emu->SetTargetFps(eff_target_fps);
   ForwardResolutionScale(emu, eff_res_scale);
@@ -2124,8 +2359,9 @@ void xello_engine_destroy(XelloEngine* engine) {
   }
 
   // CRIT-2: Drain all in-flight callbacks FIRST so no background thread can invoke user callbacks
-  // after teardown begins.
+  // after teardown begins. Also cancel/join any active rumble test pulse BEFORE releasing HID.
   engine->callbacks->ShutdownAndDrain();
+  engine->rumble_pulses.CancelAllAndJoin();
   ShutdownAndReleaseIdleInput(engine);
 
   void* layer_to_release = nullptr;
@@ -2464,6 +2700,7 @@ int32_t xello_engine_get_performance_telemetry(const XelloEngine* engine,
     bool shader_enabled = true;
     xello::gpu::metal4::UpscalerMode upscaler = xello::gpu::metal4::UpscalerMode::kSpatial;
     bool frame_interp = false;
+    bool neural_optflow = false;
     bool hdr_edr = true;
     std::uint32_t target_fps = 120U;
     {
@@ -2472,6 +2709,7 @@ int32_t xello_engine_get_performance_telemetry(const XelloEngine* engine,
       shader_enabled = engine->shader_cache_enabled;
       upscaler = engine->upscaler_mode;
       frame_interp = engine->frame_interpolation_enabled;
+      neural_optflow = engine->neural_optical_flow_enabled;
       hdr_edr = engine->hdr_edr_enabled;
       target_fps = engine->target_fps;
     }
@@ -2492,10 +2730,17 @@ int32_t xello_engine_get_performance_telemetry(const XelloEngine* engine,
     out_telemetry->hdr_edr_enabled = hdr_edr ? 1U : 0U;
     out_telemetry->supports_neural_accelerators = k_supports_neural_accelerators ? 1U : 0U;
     out_telemetry->layer_attached = has_layer ? 1U : 0U;
+    out_telemetry->neural_optical_flow_enabled = neural_optflow ? 1U : 0U;
+    out_telemetry->neural_optical_flow_active = 0U;
     return 0;
   }
 
   const xello::runtime::TelemetrySnapshot snap = emu->CaptureTelemetry();
+  bool fallback_neural_optflow = false;
+  {
+    std::scoped_lock meta_lock(engine->meta_mutex);
+    fallback_neural_optflow = engine->neural_optical_flow_enabled;
+  }
   out_telemetry->aot_warm_load_ms = snap.aot_warm_load_ms;
   out_telemetry->shader_archive_load_ms = snap.shader_archive_load_ms;
   out_telemetry->metalfx_last_spatial_gpu_ms = snap.metalfx_last_spatial_gpu_ms;
@@ -2529,6 +2774,7 @@ int32_t xello_engine_get_performance_telemetry(const XelloEngine* engine,
   out_telemetry->hdr_edr_active = snap.hdr_edr_active ? 1U : 0U;
   out_telemetry->supports_neural_accelerators = snap.supports_neural_accelerators ? 1U : 0U;
   out_telemetry->layer_attached = snap.layer_attached ? 1U : 0U;
+  PopulateNeuralOpticalFlowTelemetry(snap, out_telemetry, fallback_neural_optflow);
   return 0;
 }
 
@@ -2621,6 +2867,55 @@ int32_t xello_engine_set_frame_interpolation_ex(XelloEngine* engine, uint8_t ena
 int32_t xello_engine_set_frame_interpolation(XelloEngine* engine, uint8_t enabled) {
   return xello_engine_set_frame_interpolation_with_source(engine, enabled,
                                                           XELLO_CVAR_SOURCE_GLOBAL_CONFIG);
+}
+
+int32_t xello_engine_set_neural_optical_flow_with_source(XelloEngine* engine, uint8_t enabled,
+                                                         XelloCVarSource source) {
+  if (engine == nullptr) {
+    return -1;
+  }
+  const bool flag = (enabled != 0U);
+  const xello::base::CVarSource cpp_src = ToCppCVarSource(source);
+  const bool is_rt = (cpp_src == xello::base::CVarSource::kRuntimeOverride);
+  RegisterNeuralOpticalFlowCVar();
+  if (!SetBridgeCVar<bool>("gpu", "neural_optical_flow", false, flag, cpp_src,
+                           IsEngineSessionActive(engine))) {
+    return -1;
+  }
+  {
+    std::scoped_lock meta_lock(engine->meta_mutex);
+    engine->neural_optical_flow_enabled = flag;
+    engine->neural_optical_flow_is_configured = true;
+    engine->neural_optical_flow_is_runtime_override = is_rt;
+  }
+  if (const auto emu = AcquireEmulator(engine); emu != nullptr) {
+    const bool eff_flag = is_rt ? flag : QueryNeuralOpticalFlowCVar();
+    ForwardNeuralOpticalFlow(emu.get(), eff_flag);
+  }
+  return 0;
+}
+
+int32_t xello_engine_set_neural_optical_flow_ex(XelloEngine* engine, uint8_t enabled,
+                                                uint8_t is_runtime_override) {
+  return xello_engine_set_neural_optical_flow_with_source(engine, enabled,
+                                                          ToBridgeCVarSource(is_runtime_override));
+}
+
+int32_t xello_engine_set_neural_optical_flow(XelloEngine* engine, uint8_t enabled) {
+  return xello_engine_set_neural_optical_flow_with_source(engine, enabled,
+                                                          XELLO_CVAR_SOURCE_GLOBAL_CONFIG);
+}
+
+uint8_t xello_engine_get_neural_optical_flow(const XelloEngine* engine) {
+  if (engine == nullptr) {
+    return 0U;
+  }
+  if (const auto emu = AcquireEmulator(engine); emu != nullptr) {
+    if (const auto live = QueryEmulatorNeuralOpticalFlow(emu.get()); live.has_value()) {
+      return *live ? 1U : 0U;
+    }
+  }
+  return QueryNeuralOpticalFlowCVar() ? 1U : 0U;
 }
 
 int32_t xello_engine_set_hdr_edr_with_source(XelloEngine* engine, uint8_t enabled,
@@ -2826,6 +3121,36 @@ uint8_t xello_engine_get_rumble_enabled(const XelloEngine* engine) {
   }
   xello::hid::EnsureHidCVarsRegistered();
   return xello::base::CVarRegistry::Instance().Get<bool>("hid.rumble").value_or(true) ? 1U : 0U;
+}
+
+int32_t xello_engine_test_controller_rumble(XelloEngine* engine, uint32_t user_index) {
+  if (engine == nullptr || user_index >= xello::hid::max_input_users) {
+    return -1;
+  }
+  ActiveMacInputRef input_ref = AcquireActiveMacInput(engine);
+  xello::hid::IInputSystem* target_input = input_ref.input;
+  std::shared_ptr<xello::runtime::Emulator> fallback_emu;
+  if (target_input == nullptr) {
+    fallback_emu = AcquireEmulator(engine);
+    if (fallback_emu != nullptr) {
+      target_input = fallback_emu->input_system();
+    }
+  }
+  if (target_input == nullptr) {
+    return -1;
+  }
+  constexpr xello::hid::XInputVibration k_test_pulse{
+      .left_motor_speed = 32000U,
+      .right_motor_speed = 24000U,
+  };
+  if (target_input->SetState(user_index, k_test_pulse) != xello::hid::InputResult::kSuccess) {
+    return -1;
+  }
+  std::shared_ptr<xello::runtime::Emulator> retained_emu =
+      (input_ref.emu != nullptr) ? std::move(input_ref.emu) : std::move(fallback_emu);
+  engine->rumble_pulses.ScheduleStop(std::move(retained_emu), std::move(input_ref.idle_input),
+                                     target_input, user_index, std::chrono::milliseconds(250));
+  return 0;
 }
 
 int32_t xello_engine_set_aot_cache_enabled_with_source(XelloEngine* engine, uint8_t enabled,
@@ -3335,6 +3660,7 @@ int32_t xello_engine_stop(XelloEngine* engine) {
       engine->readback_mode_is_runtime_override = false;
       engine->license_mask_is_runtime_override = false;
       engine->frame_interpolation_is_runtime_override = false;
+      engine->neural_optical_flow_is_runtime_override = false;
       engine->hdr_edr_is_runtime_override = false;
       engine->target_fps_is_runtime_override = false;
       engine->resolution_scale_is_runtime_override = false;
@@ -4079,6 +4405,69 @@ XelloNetworkMode xello_engine_get_network_mode(const XelloEngine* engine) {
   return (xello::net::ParseNetworkMode(settings.mode) != xello::net::NetworkMode::kOffline)
              ? XELLO_NETWORK_MODE_SYSTEM_LINK
              : XELLO_NETWORK_MODE_OFFLINE;
+}
+
+int32_t xello_engine_get_network_telemetry(const XelloEngine* engine,
+                                           XelloNetworkTelemetry* out_telemetry) {
+  if (engine == nullptr || out_telemetry == nullptr) {
+    return -1;
+  }
+  std::memset(out_telemetry, 0, sizeof(*out_telemetry));
+  CopyCStringBounded(out_telemetry->service_type, sizeof(out_telemetry->service_type),
+                     xello::net::bonjour_service_type);
+
+  xello::net::RegisterNetworkCVars();
+  const xello::net::NetworkCVarSettings cvar_settings = xello::net::GetNetworkCVarSettings();
+
+  if (const auto emu = AcquireEmulator(engine); emu != nullptr) {
+    if (const auto net = emu->network_system_shared(); net != nullptr) {
+      const xello::net::NetworkMode live_mode = net->mode();
+      out_telemetry->mode = (live_mode != xello::net::NetworkMode::kOffline)
+                                ? XELLO_NETWORK_MODE_SYSTEM_LINK
+                                : XELLO_NETWORK_MODE_OFFLINE;
+      out_telemetry->initialized = net->IsInitialized() ? 1U : 0U;
+
+      xello::net::XnAddr xnaddr{};
+      (void)net->GetTitleXnAddr(&xnaddr);
+      out_telemetry->local_virtual_ipv4 = xnaddr.ina;
+      CopyCStringBounded(out_telemetry->local_ipv4_text, sizeof(out_telemetry->local_ipv4_text),
+                         xello::net::FormatIpv4Address(xnaddr.ina));
+
+      const std::vector<xello::net::SystemLinkPeer> peers = net->DiscoverSystemLinkPeers();
+      out_telemetry->discovered_peer_count = static_cast<uint32_t>(peers.size());
+
+      if (const auto* mac_net = dynamic_cast<const xello::net::MacNetworkSystem*>(net.get());
+          mac_net != nullptr) {
+        out_telemetry->bonjour_active = mac_net->is_bonjour_active() ? 1U : 0U;
+        out_telemetry->system_link_port = mac_net->system_link_port();
+        out_telemetry->active_socket_count = QueryMacNetworkActiveSocketCount(mac_net);
+      } else {
+        out_telemetry->bonjour_active = 0U;
+        out_telemetry->system_link_port = cvar_settings.system_link_port;
+        out_telemetry->active_socket_count = 0U;
+      }
+      return 0;
+    }
+  }
+
+  const xello::net::NetworkMode cfg_mode = xello::net::ParseNetworkMode(cvar_settings.mode);
+  out_telemetry->mode = (cfg_mode != xello::net::NetworkMode::kOffline)
+                            ? XELLO_NETWORK_MODE_SYSTEM_LINK
+                            : XELLO_NETWORK_MODE_OFFLINE;
+  out_telemetry->initialized = 0U;
+  out_telemetry->bonjour_active = 0U;
+  out_telemetry->system_link_port = cvar_settings.system_link_port;
+  out_telemetry->discovered_peer_count = 0U;
+  out_telemetry->active_socket_count = 0U;
+  if (out_telemetry->mode == XELLO_NETWORK_MODE_OFFLINE) {
+    out_telemetry->local_virtual_ipv4 = xello::net::inaddr_loopback;
+    CopyCStringBounded(out_telemetry->local_ipv4_text, sizeof(out_telemetry->local_ipv4_text),
+                       xello::net::FormatIpv4Address(xello::net::inaddr_loopback));
+  } else {
+    out_telemetry->local_virtual_ipv4 = 0U;
+    out_telemetry->local_ipv4_text[0] = '\0';
+  }
+  return 0;
 }
 
 }  // extern "C"

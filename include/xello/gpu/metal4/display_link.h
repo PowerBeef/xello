@@ -33,6 +33,12 @@ struct FrameRateRangeConfig {
   [[nodiscard]] static FrameRateRangeConfig ClampedForTargetFps(
       std::uint32_t target_fps, float min_vrr_hz = 30.0F, float max_display_hz = 120.0F) noexcept;
 
+  // Computes the ProMotion VRR cadence for opt-in frame interpolation (30 -> 60 Hz, 60 -> 120 Hz)
+  // while preserving exact ClampedForTargetFps behavior when interpolation is disabled.
+  [[nodiscard]] static FrameRateRangeConfig ForFrameInterpolation(
+      std::uint32_t target_fps, bool frame_interpolation_enabled, float min_vrr_hz = 30.0F,
+      float max_display_hz = 120.0F) noexcept;
+
   // Normalizes arbitrary min/max/preferred values into a monotonic finite range.
   [[nodiscard]] static FrameRateRangeConfig Sanitize(float minimum_hz, float maximum_hz,
                                                      float preferred_hz) noexcept;
@@ -230,6 +236,8 @@ class Metal4DisplayLink {
 
   void SetTargetFps(std::uint32_t target_fps, float min_vrr_hz = 30.0F,
                     float max_display_hz = 120.0F);
+  void SetFrameInterpolationPacing(bool enabled);
+  [[nodiscard]] bool IsFrameInterpolationPacingEnabled() const noexcept;
 
   void SetPreferredFrameLatency(float latency);
   [[nodiscard]] float PreferredFrameLatency() const noexcept;

@@ -606,4 +606,51 @@ TEST_CASE("Track 4 hardening: CRIT-07 DisplayLink lifecycle & HIGH-04 Presenter 
   }
 }
 
+TEST_CASE(
+    "Sprint 12: Live CAMetalDisplayLink ReconfigureLayer never throws setMaximumDrawableCount",
+    "[gpu][metal4][metalfx][live]") {
+  if (!RequireLiveMetal4Device()) {
+    SUCCEED("No live Metal 4.1 device available inside sandbox; skipping live GPU test.");
+    return;
+  }
+
+  Metal4Context ctx;
+  REQUIRE(ctx.Initialize(nullptr));
+
+  @autoreleasepool {
+    CAMetalLayer* layer = [CAMetalLayer layer];
+    layer.bounds = CGRectMake(0.0, 0.0, 640.0, 360.0);
+    layer.drawableSize = CGSizeMake(640.0, 360.0);
+
+    Metal4DisplayLink link;
+    DisplayLayerConfig attach_cfg{};
+    attach_cfg.request_hdr_edr = false;
+    attach_cfg.display_max_edr_headroom = 1.0F;
+    attach_cfg.max_drawable_count = 3U;
+
+    REQUIRE(link.AttachToMetalLayer((__bridge void*)layer, &ctx, DisplayLinkConfig{}, attach_cfg));
+
+    // Reproduces MetalViewportNSView.viewDidMoveToWindow() -> attachLayerIfNeeded() ->
+    // notifyBackingPropertiesChanged() -> ReconfigureLayer() while CAMetalDisplayLink is active.
+    DisplayLayerConfig reconfig_sdr{};
+    reconfig_sdr.request_hdr_edr = false;
+    reconfig_sdr.display_max_edr_headroom = 1.0F;
+    reconfig_sdr.max_drawable_count = 3U;
+    const auto resolved_sdr = link.ReconfigureLayer(reconfig_sdr);
+    CHECK(!resolved_sdr.edr_active);
+
+    DisplayLayerConfig reconfig_edr{};
+    reconfig_edr.request_hdr_edr = true;
+    reconfig_edr.display_max_edr_headroom = 2.0F;
+    reconfig_edr.max_drawable_count = 2U;  // Explicitly differs while display link is attached.
+    const auto resolved_edr = link.ReconfigureLayer(reconfig_edr);
+    CHECK(resolved_edr.edr_active);
+    CHECK(layer.wantsExtendedDynamicRangeContent == YES);
+
+    link.Detach();
+  }
+
+  ctx.Shutdown();
+}
+
 }  // namespace xello::gpu::metal4

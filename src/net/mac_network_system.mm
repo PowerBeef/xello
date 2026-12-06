@@ -541,7 +541,9 @@ struct MacNetworkSystem::Impl : public std::enable_shared_from_this<MacNetworkSy
 
   void EnsureIoQueueLocked() {
     if (io_queue == nil) {
-      io_queue = dispatch_queue_create("com.xello.emulator.net.io", DISPATCH_QUEUE_SERIAL);
+      dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_autorelease_frequency(
+          DISPATCH_QUEUE_SERIAL, DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM);
+      io_queue = dispatch_queue_create("com.xello.emulator.net.io", attr);
       if (io_queue != nil) {
         dispatch_queue_set_specific(io_queue, &g_io_queue_specific_key, &g_io_queue_specific_key,
                                     nullptr);
@@ -1398,6 +1400,14 @@ struct MacNetworkSystem::Impl : public std::enable_shared_from_this<MacNetworkSy
     return true;
   }
 
+  void EnsureNwQueueLocked() {
+    if (nw_queue == nil) {
+      dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_autorelease_frequency(
+          DISPATCH_QUEUE_SERIAL, DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM);
+      nw_queue = dispatch_queue_create("com.xello.emulator.net.bonjour", attr);
+    }
+  }
+
   void StartBonjourBrowserLocked() {
     if (!config.enable_host_sockets || !bonjour_enabled.load(std::memory_order_acquire) ||
         active_mode.load(std::memory_order_acquire) == NetworkMode::kOffline) {
@@ -1406,127 +1416,133 @@ struct MacNetworkSystem::Impl : public std::enable_shared_from_this<MacNetworkSy
     if (nw_browser != nil) {
       return;
     }
-    if (nw_queue == nil) {
-      nw_queue = dispatch_queue_create("com.xello.emulator.net.bonjour", DISPATCH_QUEUE_SERIAL);
-    }
-    nw_browse_descriptor_t desc =
-        nw_browse_descriptor_create_bonjour_service("_xello-syslink._udp", "local.");
-    if (desc == nil) {
-      return;
-    }
-    nw_browse_descriptor_set_include_txt_record(desc, true);
-    nw_parameters_t params = nw_parameters_create();
-    nw_browser_t browser = nw_browser_create(desc, params);
-    if (browser == nil) {
-      return;
-    }
-
-    dispatch_semaphore_t cancel_sem = dispatch_semaphore_create(0);
-    std::weak_ptr<Impl> weak_self = weak_from_this();
-
-    nw_browser_set_queue(browser, nw_queue);
-    nw_browser_set_state_changed_handler(browser, ^(nw_browser_state_t state, nw_error_t /*err*/) {
-      if (state == nw_browser_state_cancelled) {
-        dispatch_semaphore_signal(cancel_sem);
+    @autoreleasepool {
+      EnsureNwQueueLocked();
+      nw_browse_descriptor_t desc =
+          nw_browse_descriptor_create_bonjour_service("_xello-syslink._udp", "local.");
+      if (desc == nil) {
         return;
       }
-      if (auto self = weak_self.lock(); self != nullptr) {
-        if (state == nw_browser_state_ready) {
-          self->bonjour_active.store(true, std::memory_order_release);
-        } else if (state == nw_browser_state_failed) {
-          self->bonjour_active.store(false, std::memory_order_release);
-        }
-      }
-    });
-
-    nw_browser_set_browse_results_changed_handler(browser, ^(nw_browse_result_t old_result,
-                                                             nw_browse_result_t new_result,
-                                                             bool /*batch_complete*/) {
-      auto self = weak_self.lock();
-      if (self == nullptr || !self->initialized.load(std::memory_order_acquire)) {
+      nw_browse_descriptor_set_include_txt_record(desc, true);
+      nw_parameters_t params = nw_parameters_create();
+      nw_browser_t browser = nw_browser_create(desc, params);
+      if (browser == nil) {
         return;
       }
-      const nw_browse_result_change_t changes =
-          nw_browse_result_get_changes(old_result, new_result);
-      if ((changes & nw_browse_result_change_result_removed) != 0U && old_result != nil) {
-        nw_endpoint_t ep = nw_browse_result_copy_endpoint(old_result);
-        const char* raw_name = (ep != nil) ? nw_endpoint_get_bonjour_service_name(ep) : nullptr;
-        if (raw_name != nullptr) {
-          std::scoped_lock lock(self->state_mutex);
-          self->bonjour_peers.erase(raw_name);
-        }
-      }
-      if (((changes & nw_browse_result_change_result_added) != 0U ||
-           (changes & nw_browse_result_change_txt_record_changed) != 0U) &&
-          new_result != nil) {
-        nw_endpoint_t ep = nw_browse_result_copy_endpoint(new_result);
-        const char* raw_name = (ep != nil) ? nw_endpoint_get_bonjour_service_name(ep) : nullptr;
-        if (raw_name == nullptr) {
-          return;
-        }
-        const std::string svc_name(raw_name);
-        nw_txt_record_t txt = nw_browse_result_copy_txt_record_object(new_result);
-        const std::string vip_txt = ReadTxtValue(txt, "vip");
-        const std::string legacy_ip_txt = ReadTxtValue(txt, "ip");
-        const std::string lan_txt = ReadTxtValue(txt, "lan");
-        const std::string vip_str = !vip_txt.empty() ? vip_txt : legacy_ip_txt;
-        const std::string port_str = ReadTxtValue(txt, "port");
-        const std::string qport_str = ReadTxtValue(txt, "qport");
-        const std::string mac_str = ReadTxtValue(txt, "mac");
-        const std::string tid_str = ReadTxtValue(txt, "tid");
 
-        std::scoped_lock lock(self->state_mutex);
-        if (svc_name == self->local_service_name) {
-          return;
-        }
-        SystemLinkPeer peer{};
-        peer.service_name = svc_name;
-        const std::uint32_t parsed_lan = ParseIpv4Address(lan_txt);
-        if (IsValidBonjourLanIpv4(parsed_lan)) {
-          peer.host_address = lan_txt;
-        } else {
-          const std::uint32_t parsed_legacy = ParseIpv4Address(legacy_ip_txt);
-          if (IsValidBonjourLanIpv4(parsed_legacy)) {
-            peer.host_address = legacy_ip_txt;
-          }
-        }
-        if (peer.host_address.empty()) {
-          self->bonjour_peers.erase(svc_name);
-          return;
-        }
-        peer.port = self->syslink_port.load(std::memory_order_acquire);
-        if (!port_str.empty()) {
-          const unsigned long parsed_port = std::strtoul(port_str.c_str(), nullptr, 10);
-          if (parsed_port >= 1UL && parsed_port <= 65535UL) {
-            peer.port = static_cast<std::uint16_t>(parsed_port);
-          }
-        }
-        if (!qport_str.empty()) {
-          const unsigned long parsed_qport = std::strtoul(qport_str.c_str(), nullptr, 10);
-          if (parsed_qport >= 1UL && parsed_qport <= 65535UL) {
-            peer.qos_port = static_cast<std::uint16_t>(parsed_qport);
-          }
-        }
-        if (!mac_str.empty()) {
-          (void)ParseMacHex(mac_str, &peer.xnaddr.ab_enet);
-        }
-        const std::uint32_t parsed_vip = ParseIpv4Address(vip_str);
-        peer.virtual_ipv4 = (parsed_vip != inaddr_none && IsVirtualSubnetIpv4(parsed_vip))
-                                ? parsed_vip
-                                : DeriveVirtualIpv4(peer.xnaddr.ab_enet);
-        peer.xnaddr.ina = peer.virtual_ipv4;
-        if (!tid_str.empty()) {
-          peer.title_id = static_cast<std::uint32_t>(std::strtoul(tid_str.c_str(), nullptr, 16));
-        }
-        peer.last_seen_ms = NowMonotonicMs();
-        peer.is_local_loopback = false;
-        self->bonjour_peers[svc_name] = std::move(peer);
-      }
-    });
+      dispatch_semaphore_t cancel_sem = dispatch_semaphore_create(0);
+      std::weak_ptr<Impl> weak_self = weak_from_this();
 
-    nw_browser = browser;
-    browser_cancel_sem = cancel_sem;
-    nw_browser_start(browser);
+      nw_browser_set_queue(browser, nw_queue);
+      nw_browser_set_state_changed_handler(
+          browser, ^(nw_browser_state_t state, nw_error_t /*err*/) {
+            @autoreleasepool {
+              if (state == nw_browser_state_cancelled) {
+                dispatch_semaphore_signal(cancel_sem);
+                return;
+              }
+              if (auto self = weak_self.lock(); self != nullptr) {
+                if (state == nw_browser_state_ready) {
+                  self->bonjour_active.store(true, std::memory_order_release);
+                } else if (state == nw_browser_state_failed) {
+                  self->bonjour_active.store(false, std::memory_order_release);
+                }
+              }
+            }
+          });
+
+      nw_browser_set_browse_results_changed_handler(browser, ^(nw_browse_result_t old_result,
+                                                               nw_browse_result_t new_result,
+                                                               bool /*batch_complete*/) {
+        @autoreleasepool {
+          auto self = weak_self.lock();
+          if (self == nullptr || !self->initialized.load(std::memory_order_acquire)) {
+            return;
+          }
+          const nw_browse_result_change_t changes =
+              nw_browse_result_get_changes(old_result, new_result);
+          if ((changes & nw_browse_result_change_result_removed) != 0U && old_result != nil) {
+            nw_endpoint_t ep = nw_browse_result_copy_endpoint(old_result);
+            const char* raw_name = (ep != nil) ? nw_endpoint_get_bonjour_service_name(ep) : nullptr;
+            if (raw_name != nullptr) {
+              std::scoped_lock lock(self->state_mutex);
+              self->bonjour_peers.erase(raw_name);
+            }
+          }
+          if (((changes & nw_browse_result_change_result_added) != 0U ||
+               (changes & nw_browse_result_change_txt_record_changed) != 0U) &&
+              new_result != nil) {
+            nw_endpoint_t ep = nw_browse_result_copy_endpoint(new_result);
+            const char* raw_name = (ep != nil) ? nw_endpoint_get_bonjour_service_name(ep) : nullptr;
+            if (raw_name == nullptr) {
+              return;
+            }
+            const std::string svc_name(raw_name);
+            nw_txt_record_t txt = nw_browse_result_copy_txt_record_object(new_result);
+            const std::string vip_txt = ReadTxtValue(txt, "vip");
+            const std::string legacy_ip_txt = ReadTxtValue(txt, "ip");
+            const std::string lan_txt = ReadTxtValue(txt, "lan");
+            const std::string vip_str = !vip_txt.empty() ? vip_txt : legacy_ip_txt;
+            const std::string port_str = ReadTxtValue(txt, "port");
+            const std::string qport_str = ReadTxtValue(txt, "qport");
+            const std::string mac_str = ReadTxtValue(txt, "mac");
+            const std::string tid_str = ReadTxtValue(txt, "tid");
+
+            std::scoped_lock lock(self->state_mutex);
+            if (svc_name == self->local_service_name) {
+              return;
+            }
+            SystemLinkPeer peer{};
+            peer.service_name = svc_name;
+            const std::uint32_t parsed_lan = ParseIpv4Address(lan_txt);
+            if (IsValidBonjourLanIpv4(parsed_lan)) {
+              peer.host_address = lan_txt;
+            } else {
+              const std::uint32_t parsed_legacy = ParseIpv4Address(legacy_ip_txt);
+              if (IsValidBonjourLanIpv4(parsed_legacy)) {
+                peer.host_address = legacy_ip_txt;
+              }
+            }
+            if (peer.host_address.empty()) {
+              self->bonjour_peers.erase(svc_name);
+              return;
+            }
+            peer.port = self->syslink_port.load(std::memory_order_acquire);
+            if (!port_str.empty()) {
+              const unsigned long parsed_port = std::strtoul(port_str.c_str(), nullptr, 10);
+              if (parsed_port >= 1UL && parsed_port <= 65535UL) {
+                peer.port = static_cast<std::uint16_t>(parsed_port);
+              }
+            }
+            if (!qport_str.empty()) {
+              const unsigned long parsed_qport = std::strtoul(qport_str.c_str(), nullptr, 10);
+              if (parsed_qport >= 1UL && parsed_qport <= 65535UL) {
+                peer.qos_port = static_cast<std::uint16_t>(parsed_qport);
+              }
+            }
+            if (!mac_str.empty()) {
+              (void)ParseMacHex(mac_str, &peer.xnaddr.ab_enet);
+            }
+            const std::uint32_t parsed_vip = ParseIpv4Address(vip_str);
+            peer.virtual_ipv4 = (parsed_vip != inaddr_none && IsVirtualSubnetIpv4(parsed_vip))
+                                    ? parsed_vip
+                                    : DeriveVirtualIpv4(peer.xnaddr.ab_enet);
+            peer.xnaddr.ina = peer.virtual_ipv4;
+            if (!tid_str.empty()) {
+              peer.title_id =
+                  static_cast<std::uint32_t>(std::strtoul(tid_str.c_str(), nullptr, 16));
+            }
+            peer.last_seen_ms = NowMonotonicMs();
+            peer.is_local_loopback = false;
+            self->bonjour_peers[svc_name] = std::move(peer);
+          }
+        }
+      });
+
+      nw_browser = browser;
+      browser_cancel_sem = cancel_sem;
+      nw_browser_start(browser);
+    }
   }
 
   void PublishBonjourServiceLocked(const std::string& svc_name, std::uint32_t title_id,
@@ -1535,147 +1551,153 @@ struct MacNetworkSystem::Impl : public std::enable_shared_from_this<MacNetworkSy
         active_mode.load(std::memory_order_acquire) == NetworkMode::kOffline) {
       return;
     }
-    if (nw_queue == nil) {
-      nw_queue = dispatch_queue_create("com.xello.emulator.net.bonjour", DISPATCH_QUEUE_SERIAL);
-    }
+    @autoreleasepool {
+      EnsureNwQueueLocked();
 
-    nw_advertise_descriptor_t adv = nw_advertise_descriptor_create_bonjour_service(
-        svc_name.c_str(), "_xello-syslink._udp", "local.");
-    if (adv == nil) {
-      return;
-    }
-
-    bool qos_active = false;
-    std::size_t qos_bytes = 0U;
-    for (const auto& [k, q] : qos_listeners) {
-      (void)k;
-      if (q.enabled) {
-        qos_active = true;
-        qos_bytes = std::max(qos_bytes, q.data.size());
+      nw_advertise_descriptor_t adv = nw_advertise_descriptor_create_bonjour_service(
+          svc_name.c_str(), "_xello-syslink._udp", "local.");
+      if (adv == nil) {
+        return;
       }
-    }
 
-    nw_txt_record_t txt = nw_txt_record_create_dictionary();
-    const std::string vip_str = FormatIpv4Address(local_virtual_ipv4);
-    const std::uint32_t lan_ip = local_host_ipv4.load(std::memory_order_acquire);
-    const std::string port_str = std::to_string(port);
-    const std::uint16_t qport_val = active_discovery_port.load(std::memory_order_acquire);
-    const std::string qport_str = std::to_string(qport_val);
-    const std::string qos_flag_str = qos_active ? "1" : "0";
-    const std::string qlen_str = std::to_string(qos_bytes);
-    const std::string mac_str = FormatMacHex(local_xnaddr.ab_enet);
-    char tid_buf[12];
-    std::snprintf(tid_buf, sizeof(tid_buf), "%08X", title_id);
-    const char* ver = "1";
-    (void)nw_txt_record_set_key(txt, "ver", reinterpret_cast<const uint8_t*>(ver), 1U);
-    (void)nw_txt_record_set_key(txt, "vip", reinterpret_cast<const uint8_t*>(vip_str.data()),
-                                vip_str.size());
-    if (IsValidBonjourLanIpv4(lan_ip)) {
-      const std::string lan_str = FormatIpv4Address(lan_ip);
-      (void)nw_txt_record_set_key(txt, "lan", reinterpret_cast<const uint8_t*>(lan_str.data()),
-                                  lan_str.size());
-    }
-    (void)nw_txt_record_set_key(txt, "ip", reinterpret_cast<const uint8_t*>(vip_str.data()),
-                                vip_str.size());
-    (void)nw_txt_record_set_key(txt, "port", reinterpret_cast<const uint8_t*>(port_str.data()),
-                                port_str.size());
-    if (qport_val != 0U) {
-      (void)nw_txt_record_set_key(txt, "qport", reinterpret_cast<const uint8_t*>(qport_str.data()),
-                                  qport_str.size());
-    }
-    (void)nw_txt_record_set_key(txt, "qos", reinterpret_cast<const uint8_t*>(qos_flag_str.data()),
-                                qos_flag_str.size());
-    (void)nw_txt_record_set_key(txt, "qlen", reinterpret_cast<const uint8_t*>(qlen_str.data()),
-                                qlen_str.size());
-    (void)nw_txt_record_set_key(txt, "mac", reinterpret_cast<const uint8_t*>(mac_str.data()),
-                                mac_str.size());
-    (void)nw_txt_record_set_key(txt, "tid", reinterpret_cast<const uint8_t*>(tid_buf),
-                                std::strlen(tid_buf));
-    nw_advertise_descriptor_set_txt_record_object(adv, txt);
+      bool qos_active = false;
+      std::size_t qos_bytes = 0U;
+      for (const auto& [k, q] : qos_listeners) {
+        (void)k;
+        if (q.enabled) {
+          qos_active = true;
+          qos_bytes = std::max(qos_bytes, q.data.size());
+        }
+      }
 
-    if (nw_listener != nil) {
-      nw_listener_set_advertise_descriptor(nw_listener, adv);
-      return;
+      nw_txt_record_t txt = nw_txt_record_create_dictionary();
+      const std::string vip_str = FormatIpv4Address(local_virtual_ipv4);
+      const std::uint32_t lan_ip = local_host_ipv4.load(std::memory_order_acquire);
+      const std::string port_str = std::to_string(port);
+      const std::uint16_t qport_val = active_discovery_port.load(std::memory_order_acquire);
+      const std::string qport_str = std::to_string(qport_val);
+      const std::string qos_flag_str = qos_active ? "1" : "0";
+      const std::string qlen_str = std::to_string(qos_bytes);
+      const std::string mac_str = FormatMacHex(local_xnaddr.ab_enet);
+      char tid_buf[12];
+      std::snprintf(tid_buf, sizeof(tid_buf), "%08X", title_id);
+      const char* ver = "1";
+      (void)nw_txt_record_set_key(txt, "ver", reinterpret_cast<const uint8_t*>(ver), 1U);
+      (void)nw_txt_record_set_key(txt, "vip", reinterpret_cast<const uint8_t*>(vip_str.data()),
+                                  vip_str.size());
+      if (IsValidBonjourLanIpv4(lan_ip)) {
+        const std::string lan_str = FormatIpv4Address(lan_ip);
+        (void)nw_txt_record_set_key(txt, "lan", reinterpret_cast<const uint8_t*>(lan_str.data()),
+                                    lan_str.size());
+      }
+      (void)nw_txt_record_set_key(txt, "ip", reinterpret_cast<const uint8_t*>(vip_str.data()),
+                                  vip_str.size());
+      (void)nw_txt_record_set_key(txt, "port", reinterpret_cast<const uint8_t*>(port_str.data()),
+                                  port_str.size());
+      if (qport_val != 0U) {
+        (void)nw_txt_record_set_key(
+            txt, "qport", reinterpret_cast<const uint8_t*>(qport_str.data()), qport_str.size());
+      }
+      (void)nw_txt_record_set_key(txt, "qos", reinterpret_cast<const uint8_t*>(qos_flag_str.data()),
+                                  qos_flag_str.size());
+      (void)nw_txt_record_set_key(txt, "qlen", reinterpret_cast<const uint8_t*>(qlen_str.data()),
+                                  qlen_str.size());
+      (void)nw_txt_record_set_key(txt, "mac", reinterpret_cast<const uint8_t*>(mac_str.data()),
+                                  mac_str.size());
+      (void)nw_txt_record_set_key(txt, "tid", reinterpret_cast<const uint8_t*>(tid_buf),
+                                  std::strlen(tid_buf));
+      nw_advertise_descriptor_set_txt_record_object(adv, txt);
+
+      if (nw_listener != nil) {
+        nw_listener_set_advertise_descriptor(nw_listener, adv);
+        return;
+      }
+
+      nw_parameters_t params = nw_parameters_create_secure_udp(NW_PARAMETERS_DISABLE_PROTOCOL,
+                                                               NW_PARAMETERS_DEFAULT_CONFIGURATION);
+      nw_listener_t listener = nw_listener_create(params);
+      if (listener == nil) {
+        return;
+      }
+
+      dispatch_semaphore_t cancel_sem = dispatch_semaphore_create(0);
+      nw_listener_set_queue(listener, nw_queue);
+      nw_listener_set_advertise_descriptor(listener, adv);
+      nw_listener_set_new_connection_handler(listener, ^(nw_connection_t conn) {
+        @autoreleasepool {
+          nw_connection_cancel(conn);
+        }
+      });
+      nw_listener_set_state_changed_handler(listener,
+                                            ^(nw_listener_state_t state, nw_error_t /*err*/) {
+                                              @autoreleasepool {
+                                                if (state == nw_listener_state_cancelled) {
+                                                  dispatch_semaphore_signal(cancel_sem);
+                                                }
+                                              }
+                                            });
+
+      nw_listener = listener;
+      listener_cancel_sem = cancel_sem;
+      bonjour_active.store(true, std::memory_order_release);
+      nw_listener_start(listener);
     }
-
-    nw_parameters_t params = nw_parameters_create_secure_udp(NW_PARAMETERS_DISABLE_PROTOCOL,
-                                                             NW_PARAMETERS_DEFAULT_CONFIGURATION);
-    nw_listener_t listener = nw_listener_create(params);
-    if (listener == nil) {
-      return;
-    }
-
-    dispatch_semaphore_t cancel_sem = dispatch_semaphore_create(0);
-    nw_listener_set_queue(listener, nw_queue);
-    nw_listener_set_advertise_descriptor(listener, adv);
-    nw_listener_set_new_connection_handler(listener, ^(nw_connection_t conn) {
-      nw_connection_cancel(conn);
-    });
-    nw_listener_set_state_changed_handler(listener,
-                                          ^(nw_listener_state_t state, nw_error_t /*err*/) {
-                                            if (state == nw_listener_state_cancelled) {
-                                              dispatch_semaphore_signal(cancel_sem);
-                                            }
-                                          });
-
-    nw_listener = listener;
-    listener_cancel_sem = cancel_sem;
-    bonjour_active.store(true, std::memory_order_release);
-    nw_listener_start(listener);
   }
 
   void StopBonjour() {
-    nw_browser_t browser_to_stop = nil;
-    nw_listener_t listener_to_stop = nil;
-    dispatch_semaphore_t browser_sem = nil;
-    dispatch_semaphore_t listener_sem = nil;
-    dispatch_queue_t queue_to_drain = nil;
+    @autoreleasepool {
+      nw_browser_t browser_to_stop = nil;
+      nw_listener_t listener_to_stop = nil;
+      dispatch_semaphore_t browser_sem = nil;
+      dispatch_semaphore_t listener_sem = nil;
+      dispatch_queue_t queue_to_drain = nil;
 
-    {
-      std::scoped_lock lock(state_mutex);
-      browser_to_stop = nw_browser;
-      listener_to_stop = nw_listener;
-      browser_sem = browser_cancel_sem;
-      listener_sem = listener_cancel_sem;
-      queue_to_drain = nw_queue;
+      {
+        std::scoped_lock lock(state_mutex);
+        browser_to_stop = nw_browser;
+        listener_to_stop = nw_listener;
+        browser_sem = browser_cancel_sem;
+        listener_sem = listener_cancel_sem;
+        queue_to_drain = nw_queue;
 
-      nw_browser = nil;
-      nw_listener = nil;
-      browser_cancel_sem = nil;
-      listener_cancel_sem = nil;
-      nw_queue = nil;
-      bonjour_peers.clear();
-    }
-
-    bonjour_active.store(false, std::memory_order_release);
-
-    if (browser_to_stop != nil) {
-      nw_browser_cancel(browser_to_stop);
-      if (browser_sem != nil) {
-        (void)dispatch_semaphore_wait(
-            browser_sem,
-            dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(250 * NSEC_PER_MSEC)));
+        nw_browser = nil;
+        nw_listener = nil;
+        browser_cancel_sem = nil;
+        listener_cancel_sem = nil;
+        nw_queue = nil;
+        bonjour_peers.clear();
       }
-      nw_browser_set_browse_results_changed_handler(browser_to_stop, nil);
-      nw_browser_set_state_changed_handler(browser_to_stop, nil);
-    }
 
-    if (listener_to_stop != nil) {
-      nw_listener_cancel(listener_to_stop);
-      if (listener_sem != nil) {
-        (void)dispatch_semaphore_wait(
-            listener_sem,
-            dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(250 * NSEC_PER_MSEC)));
+      bonjour_active.store(false, std::memory_order_release);
+
+      if (browser_to_stop != nil) {
+        nw_browser_cancel(browser_to_stop);
+        if (browser_sem != nil) {
+          (void)dispatch_semaphore_wait(
+              browser_sem,
+              dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(250 * NSEC_PER_MSEC)));
+        }
+        nw_browser_set_browse_results_changed_handler(browser_to_stop, nil);
+        nw_browser_set_state_changed_handler(browser_to_stop, nil);
       }
-      nw_listener_set_advertise_descriptor(listener_to_stop, nil);
-      nw_listener_set_new_connection_handler(listener_to_stop, nil);
-      nw_listener_set_state_changed_handler(listener_to_stop, nil);
-    }
 
-    if (queue_to_drain != nil) {
-      // Drain any already-scheduled callback block before releasing queue/objects.
-      dispatch_sync(queue_to_drain, ^{
-                    });
+      if (listener_to_stop != nil) {
+        nw_listener_cancel(listener_to_stop);
+        if (listener_sem != nil) {
+          (void)dispatch_semaphore_wait(
+              listener_sem,
+              dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(250 * NSEC_PER_MSEC)));
+        }
+        nw_listener_set_advertise_descriptor(listener_to_stop, nil);
+        nw_listener_set_new_connection_handler(listener_to_stop, nil);
+        nw_listener_set_state_changed_handler(listener_to_stop, nil);
+      }
+
+      if (queue_to_drain != nil) {
+        // Drain any already-scheduled callback block before releasing queue/objects.
+        dispatch_sync(queue_to_drain, ^{
+                      });
+      }
     }
   }
 };

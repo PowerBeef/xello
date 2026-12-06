@@ -25,13 +25,15 @@ class Metal4Context;
 struct MetalFxCVarSettings {
   std::string upscaler = "spatial";  // "spatial" | "temporal" | "none"
   bool frame_interpolation = false;
+  bool neural_optical_flow = false;
   bool hdr_edr = true;
   std::int64_t target_fps = 120;
 };
 
-// Registers Phase 8 presentation & MetalFX CVars in CVarRegistry::Instance():
+// Registers Phase 8/Sprint 12 presentation & MetalFX CVars in CVarRegistry::Instance():
 //   - gpu.upscaler            ("spatial" | "temporal" | "none", default "spatial")
 //   - gpu.frame_interpolation (bool, default false)
+//   - gpu.neural_optical_flow (bool, default false; opt-in Apple10+ M5/M6 neural flow)
 //   - gpu.hdr_edr             (bool, default true)
 //   - gpu.target_fps          (int64, default 120)
 // Safe to call idempotently (including after CVarRegistry::ResetForTesting()).
@@ -266,6 +268,7 @@ struct MetalFxPresenterConfig {
   UpscalerMode upscaler_mode = UpscalerMode::kSpatial;
   SpatialColorProcessingMode spatial_color_mode = SpatialColorProcessingMode::kHdr;
   bool enable_frame_interpolation = false;
+  bool enable_neural_optical_flow = false;
   bool enable_hdr_edr = true;
   ToneMapMode sdr_tone_map = ToneMapMode::kSdrAces;
   // Strictly false on default critical path.
@@ -276,11 +279,13 @@ struct MetalFxPresenterStats {
   std::uint64_t spatial_passes_encoded = 0U;
   std::uint64_t temporal_passes_encoded = 0U;
   std::uint64_t interpolation_passes_encoded = 0U;
+  std::uint64_t optical_flow_passes_encoded = 0U;
   std::uint64_t present_blits_encoded = 0U;
   std::uint64_t scaler_recreations = 0U;
   double last_spatial_gpu_ms = 0.0;
   double last_temporal_gpu_ms = 0.0;
   double last_interpolation_gpu_ms = 0.0;
+  double last_optical_flow_gpu_ms = 0.0;
 };
 
 struct SpatialBenchmarkResult {
@@ -337,6 +342,7 @@ class MetalFxPresenter {
   void SetConfig(const MetalFxPresenterConfig& config);
   [[nodiscard]] MetalFxPresenterStats Stats() const noexcept;
   void ResetStats() noexcept;
+  void RecordOpticalFlowPass(double gpu_ms = 0.0) noexcept;
 
   // Runtime-detected M5/M6 Apple10+ Neural Accelerator support.
   [[nodiscard]] bool supports_neural_accelerators() const noexcept;

@@ -300,12 +300,79 @@
     "settings.clearAotCacheButton",
     "settings.shaderCacheToggle",
     "settings.clearShaderCacheButton",
+    "settings.networkModePicker",
+    "settings.neuralOpticalFlowToggle",
+    "settings.systemLinkStatus",
+    "settings.testRumbleButton",
+    "hud.swapDiscButton",
+    "inspector.saveDataSection",
+    "inspector.dlcUpdatesSection",
+    "library.compatBadge",
     "settings.pane.graphics",
     "settings.pane.audio",
     "settings.pane.input",
     "settings.pane.system",
     "diagnostics.closeButton",
     "hardware.unsupportedView"
+  ],
+  "sprint12_accessibility_identifiers": [
+    {
+      "id": "settings.neuralOpticalFlowToggle",
+      "surface": "Settings > Graphics",
+      "mode": "Operate",
+      "role": "toggle",
+      "match_mode": "exact",
+      "visibility_rule": "always_mounted"
+    },
+    {
+      "id": "settings.systemLinkStatus",
+      "surface": "Settings > System & Caches",
+      "mode": "Operate",
+      "role": "status_readout",
+      "match_mode": "exact",
+      "visibility_rule": "always_mounted"
+    },
+    {
+      "id": "settings.testRumbleButton",
+      "surface": "Settings > Input",
+      "mode": "Operate",
+      "role": "button",
+      "match_mode": "exact_or_prefix",
+      "visibility_rule": "when_controller_connected_or_visible"
+    },
+    {
+      "id": "hud.swapDiscButton",
+      "surface": "Quick Pause Overlay",
+      "mode": "Experience (Paused, Multi-Disc)",
+      "role": "button",
+      "match_mode": "exact",
+      "zero_gameplay_glass_guarded": true,
+      "visibility_rule": "when_multidisc_paused_absent_unpaused"
+    },
+    {
+      "id": "inspector.saveDataSection",
+      "surface": "Library / Game Inspector",
+      "mode": "Operate (Inspector Open)",
+      "role": "section",
+      "match_mode": "exact",
+      "visibility_rule": "when_game_selected_in_inspector"
+    },
+    {
+      "id": "inspector.dlcUpdatesSection",
+      "surface": "Library / Game Inspector",
+      "mode": "Operate (Inspector Open)",
+      "role": "section",
+      "match_mode": "exact",
+      "visibility_rule": "when_game_selected_in_inspector"
+    },
+    {
+      "id": "library.compatBadge",
+      "surface": "Library / Game Inspector",
+      "mode": "Operate",
+      "role": "badge",
+      "match_mode": "exact_or_prefix",
+      "visibility_rule": "when_library_populated_or_inspector_open"
+    }
   ],
   "scenarios": [
     {
@@ -341,10 +408,31 @@
           "present_if_grid_selected": [
             "library.launchButton"
           ],
+          "present_if_grid_populated": [
+            "library.compatBadge"
+          ],
+          "present_if_inspector_open": [
+            "inspector.saveDataSection",
+            "inspector.dlcUpdatesSection",
+            "library.compatBadge"
+          ],
           "absent_all": [
             "viewport.metalHost",
             "viewport.pauseHud",
+            "hud.swapDiscButton",
             "hardware.unsupportedView"
+          ]
+        },
+        {
+          "action": "probe_inspector_when_populated",
+          "non_destructive": true,
+          "restore_closed_if_opened": true,
+          "present_all_when_game_selected": [
+            "inspector.saveDataSection",
+            "inspector.dlcUpdatesSection"
+          ],
+          "present_any_prefix_when_game_selected": [
+            "library.compatBadge"
           ]
         }
       ]
@@ -415,7 +503,8 @@
             "settings.edramModePicker",
             "settings.readbackModePicker",
             "settings.resolutionScalePicker",
-            "settings.hdrToggle"
+            "settings.hdrToggle",
+            "settings.neuralOpticalFlowToggle"
           ]
         },
         {
@@ -440,6 +529,9 @@
             "settings.tab.input",
             "settings.rumbleToggle",
             "settings.guideButtonSettings"
+          ],
+          "present_if_controller_connected_or_visible": [
+            "settings.testRumbleButton"
           ]
         },
         {
@@ -453,7 +545,9 @@
             "settings.aotCacheToggle",
             "settings.shaderCacheToggle",
             "settings.licenseMaskPicker",
-            "settings.clearAotCacheButton"
+            "settings.clearAotCacheButton",
+            "settings.networkModePicker",
+            "settings.systemLinkStatus"
           ]
         },
         {
@@ -494,6 +588,7 @@
             "hud.resetButton",
             "hud.stopButton",
             "hud.settingsButton",
+            "hud.swapDiscButton",
             "viewport.perfHud"
           ]
         }
@@ -521,6 +616,9 @@
             "hud.resetButton",
             "hud.stopButton",
             "hud.settingsButton"
+          ],
+          "present_if_multidisc": [
+            "hud.swapDiscButton"
           ]
         },
         {
@@ -539,7 +637,8 @@
             "hud.resumeButton",
             "hud.resetButton",
             "hud.stopButton",
-            "hud.settingsButton"
+            "hud.settingsButton",
+            "hud.swapDiscButton"
           ]
         }
       ]
@@ -570,7 +669,8 @@
           ],
           "absent_all": [
             "viewport.metalHost",
-            "viewport.pauseHud"
+            "viewport.pauseHud",
+            "hud.swapDiscButton"
           ]
         },
         {

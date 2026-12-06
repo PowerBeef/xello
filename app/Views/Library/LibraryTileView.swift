@@ -7,6 +7,7 @@ import SwiftUI
 /// monogram fallback, monospace TitleID, container format chip, and hover/selection states.
 struct LibraryTileView: View {
   let game: LibraryGameItem
+  var compatibilityStatus: CompatibilityStatus = .untested
   let isSelected: Bool
   let onSelect: () -> Void
   let onLaunch: () -> Void
@@ -98,11 +99,12 @@ struct LibraryTileView: View {
     .onTapGesture {
       onSelect()
     }
-    .accessibilityElement(children: .combine)
+    .accessibilityElement(children: .contain)
     .accessibilityIdentifier(AccessibilityID.libraryItem(titleIDHex: game.titleIDHex))
     .accessibilityLabel(game.titleName)
     .accessibilityValue(
-      "Title ID \(game.titleIDHex), \(game.shortFormatTag), \(game.formattedSize)"
+      "Title ID \(game.titleIDHex), Compatibility \(compatibilityStatus.displayLabel), "
+        + "\(game.shortFormatTag), \(game.formattedSize)"
     )
     .accessibilityHint("Press Return or double-click to launch title")
     .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
@@ -122,7 +124,14 @@ struct LibraryTileView: View {
 
       // Subtle architectural grid watermark for typographic cover fallback
       VStack(spacing: 0) {
-        HStack {
+        HStack(spacing: 6) {
+          if compatibilityStatus.showsOnLibraryGrid {
+            CompatibilityStatusBadge(
+              status: compatibilityStatus,
+              compact: true,
+              accessibilityID: AccessibilityID.libraryCompatBadge(titleIDHex: game.titleIDHex)
+            )
+          }
           if game.isMultiDisc {
             Label("\(game.discs.count) Discs", systemImage: "opticaldisc")
               .font(.caption2.weight(.semibold))
@@ -142,6 +151,7 @@ struct LibraryTileView: View {
               .padding(6)
               .background(Circle().fill(Color.black.opacity(0.45)))
               .help("Custom TOML profile override active")
+              .accessibilityHidden(true)
           }
         }
         .padding(10)
@@ -152,6 +162,7 @@ struct LibraryTileView: View {
           .font(.system(size: 42, weight: .semibold, design: .default))
           .tracking(-0.02)
           .foregroundStyle(.white.opacity(0.92))
+          .accessibilityHidden(true)
 
         if !game.engineFamily.isEmpty {
           Text(game.engineFamily)
@@ -180,6 +191,7 @@ struct LibraryTileView: View {
             }
             .buttonStyle(.plain)
             .help("Launch \(game.titleName)")
+            .accessibilityLabel("Launch \(game.titleName)")
           }
         }
         .padding(10)

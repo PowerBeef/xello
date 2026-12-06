@@ -56,6 +56,12 @@ int32_t xello_engine_set_frame_interpolation_with_source(XelloEngine* engine, ui
                                                          XelloCVarSource source);
 int32_t xello_engine_set_frame_interpolation_ex(XelloEngine* engine, uint8_t enabled,
                                                 uint8_t is_runtime_override);
+int32_t xello_engine_set_neural_optical_flow(XelloEngine* engine, uint8_t enabled);
+int32_t xello_engine_set_neural_optical_flow_with_source(XelloEngine* engine, uint8_t enabled,
+                                                         XelloCVarSource source);
+int32_t xello_engine_set_neural_optical_flow_ex(XelloEngine* engine, uint8_t enabled,
+                                                uint8_t is_runtime_override);
+uint8_t xello_engine_get_neural_optical_flow(const XelloEngine* engine);
 int32_t xello_engine_set_hdr_edr(XelloEngine* engine, uint8_t enabled);
 int32_t xello_engine_set_hdr_edr_with_source(XelloEngine* engine, uint8_t enabled,
                                              XelloCVarSource source);
@@ -78,6 +84,7 @@ int32_t xello_engine_set_rumble_enabled_with_source(XelloEngine* engine, uint8_t
 int32_t xello_engine_set_rumble_enabled_ex(XelloEngine* engine, uint8_t enabled,
                                            uint8_t is_runtime_override);
 uint8_t xello_engine_get_rumble_enabled(const XelloEngine* engine);
+int32_t xello_engine_test_controller_rumble(XelloEngine* engine, uint32_t user_index);
 int32_t xello_engine_set_aot_cache_enabled(XelloEngine* engine, uint8_t enabled);
 int32_t xello_engine_set_aot_cache_enabled_with_source(XelloEngine* engine, uint8_t enabled,
                                                        XelloCVarSource source);
@@ -143,6 +150,8 @@ int32_t xello_engine_set_network_mode_with_source(XelloEngine* engine, XelloNetw
 int32_t xello_engine_set_network_mode_ex(XelloEngine* engine, XelloNetworkMode mode,
                                          uint8_t is_runtime_override);
 XelloNetworkMode xello_engine_get_network_mode(const XelloEngine* engine);
+int32_t xello_engine_get_network_telemetry(const XelloEngine* engine,
+                                           XelloNetworkTelemetry* out_telemetry);
 int32_t xello_engine_read_profile_toml(const char* profiles_dir, uint32_t title_id, char* out_buf,
                                        uint32_t buf_size);
 int32_t xello_engine_write_profile_toml(const char* profiles_dir, uint32_t title_id,

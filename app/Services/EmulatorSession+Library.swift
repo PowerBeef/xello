@@ -152,9 +152,11 @@ extension EmulatorSession {
       return
     }
     cacheStatusMessage = "Clearing selected caches…"
-    Task { [weak self] in
+    clearCacheTask?.cancel()
+    clearCacheTask = Task { [weak self] in
       let cleared = await box.runLifecycle { $0.clearCaches(aot: aot, shaders: shaders) } ?? false
-      guard let self else { return }
+      guard !Task.isCancelled, let self else { return }
+      self.clearCacheTask = nil
       if cleared {
         if aot && shaders {
           self.cacheStatusMessage = "Cleared Tier-2 AOT and Metal 4.1 shader caches."

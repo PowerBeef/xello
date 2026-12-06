@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 
@@ -166,15 +167,41 @@ void ApplyLayerConfigOnMainThread(CAMetalLayer* layer, id<MTLDevice> device,
   if (layer == nil) {
     return;
   }
-  if (device != nil) {
+  if (device != nil && layer.device != device) {
     layer.device = device;
   }
 
-  layer.maximumDrawableCount = resolved.max_drawable_count;
-  layer.displaySyncEnabled = resolved.display_sync_enabled ? YES : NO;
-  layer.framebufferOnly = resolved.framebuffer_only ? YES : NO;
-  layer.wantsExtendedDynamicRangeContent = resolved.edr_active ? YES : NO;
-  layer.pixelFormat = ToMtlLayerPixelFormat(resolved.pixel_format);
+  // QuartzCore throws NSInvalidArgumentException from -[CAMetalLayer setMaximumDrawableCount:]
+  // whenever a CAMetalDisplayLink is already attached or drawables have been allocated — even when
+  // reassigning the identical count. Only mutate when the value actually differs, and catch any
+  // late reconfiguration exception so live display/EDR updates never abort the process.
+  if (layer.maximumDrawableCount != resolved.max_drawable_count) {
+    @try {
+      layer.maximumDrawableCount = resolved.max_drawable_count;
+    } @catch (NSException* ex) {
+      XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                     "CAMetalLayer.maximumDrawableCount unchanged ({} -> {}): {}",
+                     static_cast<std::uint32_t>(layer.maximumDrawableCount),
+                     resolved.max_drawable_count,
+                     ex.reason != nil ? [ex.reason UTF8String] : "NSException");
+    }
+  }
+  const BOOL display_sync = resolved.display_sync_enabled ? YES : NO;
+  if (layer.displaySyncEnabled != display_sync) {
+    layer.displaySyncEnabled = display_sync;
+  }
+  const BOOL fb_only = resolved.framebuffer_only ? YES : NO;
+  if (layer.framebufferOnly != fb_only) {
+    layer.framebufferOnly = fb_only;
+  }
+  const BOOL wants_edr = resolved.edr_active ? YES : NO;
+  if (layer.wantsExtendedDynamicRangeContent != wants_edr) {
+    layer.wantsExtendedDynamicRangeContent = wants_edr;
+  }
+  const MTLPixelFormat target_fmt = ToMtlLayerPixelFormat(resolved.pixel_format);
+  if (layer.pixelFormat != target_fmt) {
+    layer.pixelFormat = target_fmt;
+  }
 
   CGColorSpaceRef cs = CGColorSpaceCreateWithName(ToCgColorSpaceName(resolved.color_space));
   if (cs != nullptr) {
@@ -286,6 +313,20 @@ FrameRateRangeConfig FrameRateRangeConfig::ClampedForTargetFps(std::uint32_t tar
       .maximum_hz = hi,
       .preferred_hz = eff_pref,
   };
+}
+
+FrameRateRangeConfig FrameRateRangeConfig::ForFrameInterpolation(std::uint32_t target_fps,
+                                                                 bool frame_interpolation_enabled,
+                                                                 float min_vrr_hz,
+                                                                 float max_display_hz) noexcept {
+  if (!frame_interpolation_enabled || target_fps == 0U) {
+    return ClampedForTargetFps(target_fps, min_vrr_hz, max_display_hz);
+  }
+  const float hi = std::clamp(SanitizePositiveFinite(max_display_hz, 120.0F), k_min_supported_hz,
+                              k_max_supported_hz);
+  const auto max_hz_u32 = static_cast<std::uint32_t>(std::lround(hi));
+  const std::uint32_t doubled = (target_fps > (max_hz_u32 / 2U)) ? max_hz_u32 : (target_fps * 2U);
+  return ClampedForTargetFps(doubled, min_vrr_hz, hi);
 }
 
 // =============================================================================
@@ -428,18 +469,29 @@ PresentResult PresentDrawable(Metal4Context* context, void* mtl4_command_buffer,
     auto cmd_buf = (__bridge id<MTL4CommandBuffer>)mtl4_command_buffer;
     auto drawable = (__bridge id<CAMetalDrawable>)ca_metal_drawable;
 
-    MTL4CommitOptions* opts = [[MTL4CommitOptions alloc] init];
-    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
-      if (feedback.error != nil) {
-        XELLO_LOG_ERROR(xello::base::LogCategory::kGpu, "PresentDrawable GPU feedback error: {}",
-                        feedback.error.localizedDescription.UTF8String);
-      }
-    }];
+    static const bool k_debug_commit_feedback = []() noexcept {
+      const char* env = std::getenv("XELLO_METAL4_COMMIT_FEEDBACK");
+      return env != nullptr && env[0] != '\0' && env[0] != '0';
+    }();
+
+    MTL4CommitOptions* opts = nil;
+    if (ctx_impl->capture_active || k_debug_commit_feedback) {
+      opts = [[MTL4CommitOptions alloc] init];
+      [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+        @autoreleasepool {
+          if (feedback.error != nil) {
+            XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                            "PresentDrawable GPU feedback error: {}",
+                            feedback.error.localizedDescription.UTF8String);
+          }
+        }
+      }];
+    }
 
     // Verified Metal 4 Presentation Order (serialized with concurrent queue submissions so
     // waitForDrawable -> commit -> signalDrawable -> signalEvent stay strictly monotonic):
     //   1. waitForDrawable
-    //   2. commit:count:options:
+    //   2. commit:count: (0 warm Obj-C allocs; commit:count:options: only during capture/debug)
     //   3. signalDrawable
     //   4. signalEvent (monotonic MTLSharedEvent fence)
     //   5. presentAtTime (when target_presentation_timestamp_s > 0) or present
@@ -450,7 +502,11 @@ PresentResult PresentDrawable(Metal4Context* context, void* mtl4_command_buffer,
       result.executed_steps[0] = PresentationStep::kWaitForDrawable;
 
       id<MTL4CommandBuffer> cbs[1] = {cmd_buf};
-      [queue commit:cbs count:1 options:opts];
+      if (opts != nil) {
+        [queue commit:cbs count:1 options:opts];
+      } else {
+        [queue commit:cbs count:1];
+      }
       result.executed_steps[1] = PresentationStep::kCommitCommandBuffer;
       ctx_impl->stat_command_buffers_committed.fetch_add(1U, std::memory_order_relaxed);
 
@@ -517,6 +573,10 @@ struct Metal4DisplayLink::Impl final : public DisplayLinkDelegateBridge {
 
   DisplayLinkConfig link_config{};
   ResolvedDisplayLayerConfig resolved_layer_config{};
+  std::uint32_t configured_target_fps = 120U;
+  float configured_min_vrr_hz = 30.0F;
+  float configured_max_display_hz = 120.0F;
+  bool frame_interpolation_pacing = false;
   std::uint32_t desired_drawable_width = 0U;
   std::uint32_t desired_drawable_height = 0U;
   bool keep_layer_backing_at_1x = true;
@@ -899,8 +959,40 @@ FrameRateRangeConfig Metal4DisplayLink::FrameRateRange() const noexcept {
 
 void Metal4DisplayLink::SetTargetFps(std::uint32_t target_fps, float min_vrr_hz,
                                      float max_display_hz) {
-  SetFrameRateRange(
-      FrameRateRangeConfig::ClampedForTargetFps(target_fps, min_vrr_hz, max_display_hz));
+  bool interp_pacing = false;
+  {
+    std::scoped_lock lock(impl_->state_mutex);
+    impl_->configured_target_fps = target_fps;
+    impl_->configured_min_vrr_hz = min_vrr_hz;
+    impl_->configured_max_display_hz = max_display_hz;
+    interp_pacing = impl_->frame_interpolation_pacing;
+  }
+  SetFrameRateRange(FrameRateRangeConfig::ForFrameInterpolation(target_fps, interp_pacing,
+                                                                min_vrr_hz, max_display_hz));
+}
+
+void Metal4DisplayLink::SetFrameInterpolationPacing(bool enabled) {
+  std::uint32_t target_fps = 120U;
+  float min_hz = 30.0F;
+  float max_hz = 120.0F;
+  bool changed = false;
+  {
+    std::scoped_lock lock(impl_->state_mutex);
+    changed = (impl_->frame_interpolation_pacing != enabled);
+    impl_->frame_interpolation_pacing = enabled;
+    target_fps = impl_->configured_target_fps;
+    min_hz = impl_->configured_min_vrr_hz;
+    max_hz = impl_->configured_max_display_hz;
+  }
+  if (changed) {
+    SetFrameRateRange(
+        FrameRateRangeConfig::ForFrameInterpolation(target_fps, enabled, min_hz, max_hz));
+  }
+}
+
+bool Metal4DisplayLink::IsFrameInterpolationPacingEnabled() const noexcept {
+  std::scoped_lock lock(impl_->state_mutex);
+  return impl_->frame_interpolation_pacing;
 }
 
 void Metal4DisplayLink::SetPreferredFrameLatency(float latency) {

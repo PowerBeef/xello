@@ -79,9 +79,11 @@ struct TelemetrySnapshot {
   std::uint64_t shader_archive_bytes_on_disk = 0U;
   std::uint64_t shader_archive_corrupt_recoveries = 0U;
 
-  // Live Phase 8 MetalFX 4.1, 120 Hz ProMotion VRR & Native EDR/HDR telemetry.
+  // Live Phase 8 & Sprint 12 MetalFX 4.1, Neural Optical Flow, ProMotion VRR & Native EDR/HDR.
   std::uint8_t upscaler_mode = 1U;  // 0=none, 1=spatial, 2=temporal
   bool frame_interpolation_enabled = false;
+  bool neural_optical_flow_enabled = false;
+  bool neural_optical_flow_active = false;
   bool hdr_edr_enabled = true;
   bool hdr_edr_active = false;
   bool supports_neural_accelerators = false;
@@ -91,9 +93,11 @@ struct TelemetrySnapshot {
   std::uint64_t metalfx_spatial_passes = 0U;
   std::uint64_t metalfx_temporal_passes = 0U;
   std::uint64_t metalfx_interpolation_passes = 0U;
+  std::uint64_t metalfx_optical_flow_passes = 0U;
   double metalfx_last_spatial_gpu_ms = 0.0;
   double metalfx_last_temporal_gpu_ms = 0.0;
   double metalfx_last_interpolation_gpu_ms = 0.0;
+  double metalfx_last_optical_flow_gpu_ms = 0.0;
   std::uint64_t display_link_callbacks = 0U;
   std::uint64_t display_link_frames_presented = 0U;
   double display_link_frame_interval_ms = 0.0;

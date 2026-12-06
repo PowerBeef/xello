@@ -76,6 +76,7 @@ final class MetalViewportNSView: NSView {
   private func configureMetalBacking() {
     wantsLayer = true
     layerContentsRedrawPolicy = .duringViewResize
+    setAccessibilityElement(true)
     setAccessibilityIdentifier(AccessibilityID.viewportMetalHost)
     setAccessibilityLabel("Metal 4.1 Emulation Viewport")
     setAccessibilityRole(.group)

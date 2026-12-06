@@ -161,6 +161,7 @@ nonisolated struct XelloEngineHandle: ~Copyable {
       metalfxLastSpatialGpuMs: raw.metalfx_last_spatial_gpu_ms,
       metalfxLastTemporalGpuMs: raw.metalfx_last_temporal_gpu_ms,
       metalfxLastInterpolationGpuMs: raw.metalfx_last_interpolation_gpu_ms,
+      metalfxLastOpticalFlowGpuMs: raw.metalfx_last_optical_flow_gpu_ms,
       displayLinkFrameIntervalMs: raw.display_link_frame_interval_ms,
       aotWarmLoadedFunctions: raw.aot_warm_loaded_functions,
       aotActiveFunctions: raw.aot_active_functions,
@@ -175,6 +176,7 @@ nonisolated struct XelloEngineHandle: ~Copyable {
       metalfxSpatialPasses: raw.metalfx_spatial_passes,
       metalfxTemporalPasses: raw.metalfx_temporal_passes,
       metalfxInterpolationPasses: raw.metalfx_interpolation_passes,
+      metalfxOpticalFlowPasses: raw.metalfx_optical_flow_passes,
       displayLinkCallbacks: raw.display_link_callbacks,
       displayLinkFramesPresented: raw.display_link_frames_presented,
       targetFps: raw.target_fps,
@@ -188,7 +190,9 @@ nonisolated struct XelloEngineHandle: ~Copyable {
       hdrEdrEnabled: raw.hdr_edr_enabled != 0,
       hdrEdrActive: raw.hdr_edr_active != 0,
       supportsNeuralAccelerators: raw.supports_neural_accelerators != 0,
-      layerAttached: raw.layer_attached != 0
+      layerAttached: raw.layer_attached != 0,
+      neuralOpticalFlowEnabled: raw.neural_optical_flow_enabled != 0,
+      neuralOpticalFlowActive: raw.neural_optical_flow_active != 0
     )
   }
 
@@ -321,7 +325,9 @@ nonisolated struct XelloEngineHandle: ~Copyable {
   @discardableResult
   func setEdramMode(_ mode: EdramMode, isRuntimeOverride: Bool = false) -> Bool {
     xello_engine_set_edram_mode_with_source(
-      rawPointer, mode.bridgeValue, Self.src(isRuntimeOverride)
+      rawPointer,
+      mode.bridgeValue,
+      Self.cvarSource(isRuntimeOverride)
     ) == 0
   }
 
@@ -424,172 +430,12 @@ nonisolated struct XelloEngineHandle: ~Copyable {
   func setPatchOverridesDir(_ dir: String?) -> Bool {
     Self.withOptionalCString(dir) { xello_engine_set_patch_overrides_dir(rawPointer, $0) == 0 }
   }
-}
 
-nonisolated extension XelloEngineHandle {
-  static func inspectPackageExecutables(
-    at containerPath: String,
-    maxEntries: Int = 32
-  ) -> [PackageExecutableEntry] {
-    guard !containerPath.isEmpty, maxEntries > 0 else { return [] }
-    var rawEntries = [XelloExecutableEntry](
-      repeating: XelloExecutableEntry(),
-      count: maxEntries
-    )
-    var count: UInt32 = 0
-    let status: Int32 = containerPath.withCString { pathPtr in
-      rawEntries.withUnsafeMutableBufferPointer { bufPtr in
-        guard let base = bufPtr.baseAddress else { return -1 }
-        return xello_inspect_package_executables(pathPtr, base, UInt32(bufPtr.count), &count)
-      }
-    }
-    guard status == 0, count > 0 else { return [] }
-    let validCount = min(Int(count), rawEntries.count)
-    return (0..<validCount).map { idx in
-      let entry = rawEntries[idx]
-      let relPath = Self.extractCString(from: entry.relative_path)
-      return PackageExecutableEntry(
-        relativePath: relPath,
-        titleID: entry.title_id,
-        isDefault: entry.is_default != 0
-      )
-    }
+  func withRawPointer<R>(_ body: (OpaquePointer) -> R) -> R {
+    body(rawPointer)
   }
 
-  func launchExecutableAsync(
-    containerPath: String,
-    xexRelativePath: String?,
-    profilesDir: String?,
-    patchesDir: String?
-  ) -> Bool {
-    let status: Int32 = containerPath.withCString { pathPtr in
-      Self.withOptionalCString(xexRelativePath) { xexPtr in
-        Self.withOptionalCString(profilesDir) { profPtr in
-          Self.withOptionalCString(patchesDir) { patchPtr in
-            xello_engine_launch_executable_async(rawPointer, pathPtr, xexPtr, profPtr, patchPtr)
-          }
-        }
-      }
-    }
-    return status == 0
-  }
-
-  private static func src(_ isRuntimeOverride: Bool) -> XelloCVarSource {
+  static func cvarSource(_ isRuntimeOverride: Bool) -> XelloCVarSource {
     isRuntimeOverride ? XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE : XELLO_CVAR_SOURCE_GLOBAL_CONFIG
-  }
-
-  @discardableResult
-  func setUpscalerMode(_ mode: UpscalerMode, isRuntimeOverride: Bool = false) -> Bool {
-    xello_engine_set_upscaler_mode_with_source(rawPointer, mode.bridgeValue, Self.src(isRuntimeOverride)) == 0
-  }
-
-  @discardableResult
-  func setFrameInterpolation(_ enabled: Bool, isRuntimeOverride: Bool = false) -> Bool {
-    xello_engine_set_frame_interpolation_with_source(rawPointer, enabled ? 1 : 0, Self.src(isRuntimeOverride)) == 0
-  }
-
-  @discardableResult
-  func setHdrEdr(_ enabled: Bool, isRuntimeOverride: Bool = false) -> Bool {
-    xello_engine_set_hdr_edr_with_source(rawPointer, enabled ? 1 : 0, Self.src(isRuntimeOverride)) == 0
-  }
-
-  @discardableResult
-  func setTargetFps(_ fps: UInt32, isRuntimeOverride: Bool = false) -> Bool {
-    xello_engine_set_target_fps_with_source(rawPointer, fps, Self.src(isRuntimeOverride)) == 0
-  }
-
-  @discardableResult
-  func setAudioMuted(_ muted: Bool, isRuntimeOverride: Bool = false) -> Bool {
-    xello_engine_set_audio_muted_with_source(rawPointer, muted ? 1 : 0, Self.src(isRuntimeOverride)) == 0
-  }
-
-  @discardableResult
-  func setAudioForceStereo(_ forceStereo: Bool, isRuntimeOverride: Bool = false) -> Bool {
-    xello_engine_set_audio_force_stereo_with_source(rawPointer, forceStereo ? 1 : 0, Self.src(isRuntimeOverride)) == 0
-  }
-
-  var readbackMode: ReadbackMode { ReadbackMode(bridgeValue: xello_engine_get_readback_mode(rawPointer)) }
-  var licenseMask: UInt32 { xello_engine_get_license_mask(rawPointer) }
-  var rumbleEnabled: Bool { xello_engine_get_rumble_enabled(rawPointer) != 0 }
-  var aotCacheEnabled: Bool { xello_engine_get_aot_cache_enabled(rawPointer) != 0 }
-  var shaderCacheEnabled: Bool { xello_engine_get_shader_cache_enabled(rawPointer) != 0 }
-  var networkMode: NetworkModeOption { NetworkModeOption(bridgeValue: xello_engine_get_network_mode(rawPointer)) }
-  var resolutionScale: ResolutionScaleOption {
-    ResolutionScaleOption(rawValue: Int(xello_engine_get_resolution_scale(rawPointer))) ?? .scale1x
-  }
-
-  @discardableResult
-  func setReadbackMode(_ mode: ReadbackMode, isRuntimeOverride: Bool = false) -> Bool {
-    xello_engine_set_readback_mode_with_source(rawPointer, mode.bridgeValue, Self.src(isRuntimeOverride)) == 0
-  }
-
-  @discardableResult
-  func setLicenseMask(_ mask: UInt32, isRuntimeOverride: Bool = false) -> Bool {
-    xello_engine_set_license_mask_with_source(rawPointer, mask, Self.src(isRuntimeOverride)) == 0
-  }
-
-  @discardableResult
-  func setResolutionScale(_ scale: ResolutionScaleOption, isRuntimeOverride: Bool = false) -> Bool {
-    xello_engine_set_resolution_scale_with_source(rawPointer, UInt32(scale.rawValue), Self.src(isRuntimeOverride)) == 0
-  }
-
-  @discardableResult
-  func setRumbleEnabled(_ enabled: Bool, isRuntimeOverride: Bool = false) -> Bool {
-    xello_engine_set_rumble_enabled_with_source(rawPointer, enabled ? 1 : 0, Self.src(isRuntimeOverride)) == 0
-  }
-
-  @discardableResult
-  func setAotCacheEnabled(_ enabled: Bool, isRuntimeOverride: Bool = false) -> Bool {
-    xello_engine_set_aot_cache_enabled_with_source(rawPointer, enabled ? 1 : 0, Self.src(isRuntimeOverride)) == 0
-  }
-
-  @discardableResult
-  func setShaderCacheEnabled(_ enabled: Bool, isRuntimeOverride: Bool = false) -> Bool {
-    xello_engine_set_shader_cache_enabled_with_source(rawPointer, enabled ? 1 : 0, Self.src(isRuntimeOverride)) == 0
-  }
-
-  @discardableResult
-  func setNetworkMode(_ mode: NetworkModeOption, isRuntimeOverride: Bool = false) -> Bool {
-    xello_engine_set_network_mode_with_source(rawPointer, mode.bridgeValue, Self.src(isRuntimeOverride)) == 0
-  }
-
-  @discardableResult
-  func setVirtualGamepad(userIndex: UInt32, gamepad: XelloVirtualGamepad) -> Bool {
-    var localPad = gamepad
-    return xello_engine_set_virtual_gamepad(rawPointer, userIndex, &localPad) == 0
-  }
-
-  @discardableResult
-  func clearVirtualGamepad(userIndex: UInt32) -> Bool {
-    xello_engine_clear_virtual_gamepad(rawPointer, userIndex) == 0
-  }
-
-  @discardableResult
-  func captureFramePng(to path: String) -> Bool {
-    guard !path.isEmpty else { return false }
-    return path.withCString { xello_engine_capture_frame_png(rawPointer, $0) == 0 }
-  }
-
-  var discSwapGeneration: UInt64 { xello_engine_get_disc_swap_generation(rawPointer) }
-
-  func swapDisc(path: String) throws {
-    guard !path.isEmpty else {
-      throw EngineBridgeError.bridgeCallFailed(
-        operation: "Swap Disc",
-        message: "Replacement disc path must not be empty."
-      )
-    }
-    let status = path.withCString { xello_engine_swap_disc(rawPointer, $0) }
-    guard status == 0 else {
-      let detail = runtimeSnapshot()?.lastError ?? ""
-      let message = detail.isEmpty ? "Unable to mount replacement disc at '\(path)'." : detail
-      throw EngineBridgeError.bridgeCallFailed(operation: "Swap Disc", message: message)
-    }
-  }
-
-  @discardableResult
-  func requestGpuTrace(to path: String) -> Bool {
-    guard !path.isEmpty else { return false }
-    return path.withCString { xello_engine_request_gpu_trace(rawPointer, $0) == 0 }
   }
 }

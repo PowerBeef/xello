@@ -106,6 +106,7 @@ typedef struct XelloPerformanceTelemetry {
   double metalfx_last_spatial_gpu_ms;
   double metalfx_last_temporal_gpu_ms;
   double metalfx_last_interpolation_gpu_ms;
+  double metalfx_last_optical_flow_gpu_ms;
   double display_link_frame_interval_ms;
   uint64_t aot_warm_loaded_functions;
   uint64_t aot_active_functions;
@@ -120,6 +121,7 @@ typedef struct XelloPerformanceTelemetry {
   uint64_t metalfx_spatial_passes;
   uint64_t metalfx_temporal_passes;
   uint64_t metalfx_interpolation_passes;
+  uint64_t metalfx_optical_flow_passes;
   uint64_t display_link_callbacks;
   uint64_t display_link_frames_presented;
   uint32_t target_fps;
@@ -134,7 +136,9 @@ typedef struct XelloPerformanceTelemetry {
   uint8_t hdr_edr_active;
   uint8_t supports_neural_accelerators;
   uint8_t layer_attached;
-  uint8_t reserved[6];
+  uint8_t neural_optical_flow_enabled;
+  uint8_t neural_optical_flow_active;
+  uint8_t reserved[4];
 } XelloPerformanceTelemetry;
 
 typedef enum XelloSessionState XELLO_ENUM_U32 {
@@ -163,6 +167,18 @@ typedef enum XelloNetworkMode XELLO_ENUM_U32 {
   XELLO_NETWORK_MODE_OFFLINE = 0,
   XELLO_NETWORK_MODE_SYSTEM_LINK = 1,
 } XelloNetworkMode;
+
+typedef struct XelloNetworkTelemetry {
+  XelloNetworkMode mode;
+  uint8_t initialized;
+  uint8_t bonjour_active;
+  uint16_t system_link_port;
+  uint32_t local_virtual_ipv4;
+  uint32_t discovered_peer_count;
+  uint32_t active_socket_count;
+  char local_ipv4_text[32];
+  char service_type[32];
+} XelloNetworkTelemetry;
 
 typedef enum XelloCVarSource XELLO_ENUM_U32 {
   XELLO_CVAR_SOURCE_GLOBAL_CONFIG = 1,

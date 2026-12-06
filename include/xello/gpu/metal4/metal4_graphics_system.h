@@ -12,6 +12,7 @@
 #include "xello/gpu/metal4/metal4_barrier_tracker.h"
 #include "xello/gpu/metal4/metal4_context.h"
 #include "xello/gpu/metal4/metalfx_presenter.h"
+#include "xello/gpu/metal4/neural_optical_flow.h"
 #include "xello/gpu/metal4/pipeline_cache.h"
 #include "xello/gpu/metal4/texture_cache.h"
 
@@ -188,6 +189,10 @@ struct Metal4GraphicsStats {
   DisplayLinkStats display_link{};
   UpscalerMode upscaler_mode = UpscalerMode::kSpatial;
   bool frame_interpolation_enabled = false;
+  bool neural_optical_flow_enabled = false;
+  bool neural_optical_flow_active = false;
+  std::uint64_t metalfx_optical_flow_passes = 0U;
+  double metalfx_last_optical_flow_gpu_ms = 0.0;
   bool hdr_edr_enabled = true;
   bool hdr_edr_active = false;
   bool supports_neural_accelerators = false;
@@ -287,6 +292,8 @@ class Metal4GraphicsSystem final : public xello::gpu::IGraphicsSystem,
   [[nodiscard]] const TextureCache* texture_cache() const noexcept;
   [[nodiscard]] MetalFxPresenter* metalfx_presenter() noexcept;
   [[nodiscard]] const MetalFxPresenter* metalfx_presenter() const noexcept;
+  [[nodiscard]] NeuralOpticalFlowEstimator* neural_optical_flow() noexcept;
+  [[nodiscard]] const NeuralOpticalFlowEstimator* neural_optical_flow() const noexcept;
   [[nodiscard]] Metal4DisplayLink* display_link() noexcept;
   [[nodiscard]] const Metal4DisplayLink* display_link() const noexcept;
 
@@ -305,6 +312,9 @@ class Metal4GraphicsSystem final : public xello::gpu::IGraphicsSystem,
   [[nodiscard]] UpscalerMode GetUpscalerMode() const noexcept;
   void SetFrameInterpolationEnabled(bool enabled);
   [[nodiscard]] bool IsFrameInterpolationEnabled() const noexcept;
+  void SetNeuralOpticalFlowEnabled(bool enabled);
+  [[nodiscard]] bool IsNeuralOpticalFlowEnabled() const noexcept;
+  [[nodiscard]] bool IsNeuralOpticalFlowActive() const noexcept;
   void SetHdrEdrEnabled(bool enabled);
   [[nodiscard]] bool IsHdrEdrEnabled() const noexcept;
   void SetTargetFps(std::uint32_t target_fps);

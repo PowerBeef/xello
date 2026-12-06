@@ -8,7 +8,7 @@ Automated, background-safe native macOS 27 GUI verification suite for **Xello** 
 
 | File | Role |
 | :--- | :--- |
-| [cua_qa_plan.json](./cua_qa_plan.json) | Machine-readable declarative QA contract specifying all **7 normative menu paths**, all **20 mandatory `accessibilityIdentifier`s**, hygiene invariants, and all **6 end-to-end QA scenarios**. |
+| [cua_qa_plan.json](./cua_qa_plan.json) | Machine-readable declarative QA contract specifying all **7 normative menu paths**, all **20 mandatory `accessibilityIdentifier`s**, **7 Sprint #12 UX `accessibilityIdentifier`s**, hygiene invariants, and all **6 end-to-end QA scenarios**. |
 | [run_cua_qa.sh](./run_cua_qa.sh) | Executable (`BSD-3-Clause`, `set -euo pipefail`) `cua-driver` runner supporting `--dry-run`, `--app`, `--recording-dir`, `--no-recording`, and `--help`, with isolated `1440x900` virtual `agent_display` management and guaranteed `trap` cleanup. |
 | [README.md](./README.md) | Usage, macOS TCC prerequisites, synthetic fixture behavior, and traceability to `docs/DESIGN.md`. |
 
@@ -77,16 +77,18 @@ Automated, background-safe native macOS 27 GUI verification suite for **Xello** 
 
 | # | Scenario ID | Mode Transition | Key Assertions |
 | :---: | :--- | :--- | :--- |
-| 1 | `01_cold_launch_operate_mode` | Cold -> `Operate` | `library.emptyState` or `library.grid`, `library.search`, `library.addFolderButton` **PRESENT**; `viewport.metalHost`, `viewport.pauseHud`, `hardware.unsupportedView` **ABSENT**. |
+| 1 | `01_cold_launch_operate_mode` | Cold -> `Operate` | `library.emptyState` or `library.grid`, `library.search`, `library.addFolderButton` **PRESENT**; `viewport.metalHost`, `viewport.pauseHud`, `hud.swapDiscButton`, `hardware.unsupportedView` **ABSENT**; when populated, non-destructive Inspector probe verifies `inspector.saveDataSection`, `inspector.dlcUpdatesSection`, and `library.compatBadge`. |
 | 2 | `02_hardware_diagnostics_sheet` | `Operate` | `invoke_menu(["View", "Show Hardware Diagnostics"])` -> `diagnostics.sheet` **PRESENT** -> `Esc` -> `diagnostics.sheet` **ABSENT**. |
-| 3 | `03_native_settings_window` | `Operate` | `⌘,` -> `settings.tab.graphics` (`settings.upscalerPicker`, `settings.edramModePicker`, `settings.hdrToggle`), `settings.tab.audio`, `settings.tab.input` (`settings.guideButtonSettings`), `settings.tab.system` -> `⌘W`. |
-| 4 | `04_synthetic_xex_experience_zero_glass` | `Operate` -> `Experience` | Launch read-only `/tmp` `synthetic_loop.xex` -> `viewport.metalHost` **PRESENT**; **`viewport.pauseHud`**, `hud.*`, and `viewport.perfHud` **ABSENT** (non-truncated AX tree proving the **0% Gameplay Liquid Glass** invariant!). |
-| 5 | `05_pause_hud_mount_unmount_cycle` | `Experience` (Paused -> Running) | `invoke_menu(["Emulation", "Pause / Resume"])` -> **`viewport.pauseHud`, `hud.resumeButton`, `hud.resetButton`, `hud.stopButton`, `hud.settingsButton` PRESENT** -> `run_steps` click `hud.resumeButton` (`element_token`) -> **`viewport.pauseHud` ABSENT**. |
-| 6 | `06_clean_session_teardown_and_quit` | `Experience` -> `Operate` -> Exit | `invoke_menu(["Emulation", "Stop"])` -> `viewport.metalHost` **ABSENT**, Library restored -> `⌘Q` -> zero remaining windows. |
+| 3 | `03_native_settings_window` | `Operate` | `⌘,` -> `settings.tab.graphics` (`settings.upscalerPicker`, `settings.edramModePicker`, `settings.hdrToggle`, `settings.neuralOpticalFlowToggle`), `settings.tab.audio`, `settings.tab.input` (`settings.guideButtonSettings`, `settings.testRumbleButton` when controller connected/visible), `settings.tab.system` (`settings.systemLinkStatus`) -> `⌘W`. |
+| 4 | `04_synthetic_xex_experience_zero_glass` | `Operate` -> `Experience` | Launch read-only `/tmp` `synthetic_loop.xex` -> `viewport.metalHost` **PRESENT**; **`viewport.pauseHud`**, `hud.*` (including `hud.swapDiscButton`), and `viewport.perfHud` **ABSENT** (non-truncated AX tree proving the **0% Gameplay Liquid Glass** invariant!). |
+| 5 | `05_pause_hud_mount_unmount_cycle` | `Experience` (Paused -> Running) | `invoke_menu(["Emulation", "Pause / Resume"])` -> **`viewport.pauseHud`, `hud.resumeButton`, `hud.resetButton`, `hud.stopButton`, `hud.settingsButton` PRESENT** (+ `hud.swapDiscButton` probe) -> `run_steps` click `hud.resumeButton` (`element_token`) -> **`viewport.pauseHud` and `hud.swapDiscButton` ABSENT**. |
+| 6 | `06_clean_session_teardown_and_quit` | `Experience` -> `Operate` -> Exit | `invoke_menu(["Emulation", "Stop"])` -> `viewport.metalHost`, `viewport.pauseHud`, `hud.swapDiscButton` **ABSENT**, Library restored -> `⌘Q` -> zero remaining windows and process exited. |
 
-### Normative Contract Coverage (100% Parity with `docs/DESIGN.md` Lines 319–355)
+### Normative Contract Coverage (100% Parity with `docs/DESIGN.md` Lines 319–355 + Sprint #12 UX)
 
 - **7 Normative Menu Paths:**
   `["File", "Open Game..."]`, `["File", "Add Games Folder..."]`, `["Emulation", "Pause / Resume"]`, `["Emulation", "Reset"]`, `["Emulation", "Stop"]`, `["Emulation", "Toggle Performance HUD"]`, `["View", "Show Hardware Diagnostics"]` (plus standard `["Xello", "Settings..."]`).
 - **20 Mandatory `accessibilityIdentifier`s:**
   `library.search`, `library.addFolderButton`, `library.grid`, `library.emptyState`, `library.launchButton`, `viewport.metalHost`, `viewport.pauseHud`, `hud.resumeButton`, `hud.resetButton`, `hud.stopButton`, `hud.settingsButton`, `settings.tab.graphics`, `settings.tab.audio`, `settings.tab.input`, `settings.tab.system`, `settings.guideButtonSettings`, `settings.upscalerPicker`, `settings.edramModePicker`, `settings.hdrToggle`, `diagnostics.sheet`.
+- **7 Sprint #12 UX Verification `accessibilityIdentifier`s:**
+  `settings.neuralOpticalFlowToggle`, `settings.systemLinkStatus`, `settings.testRumbleButton`, `hud.swapDiscButton`, `inspector.saveDataSection`, `inspector.dlcUpdatesSection`, `library.compatBadge` (exact or `library.compatBadge.<TITLE_ID>`).

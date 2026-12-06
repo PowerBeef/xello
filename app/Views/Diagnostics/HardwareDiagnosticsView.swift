@@ -62,9 +62,38 @@ struct HardwareDiagnosticsView: View {
               capabilities.supportsApple10
               || capabilities.supportsApple11
               || performanceTelemetry.supportsNeuralAccelerators
-            Text(hasNeural ? "Available" : "Not Present (Apple9 Tier)")
+            Text(
+              hasNeural
+                ? "Available · FP8/FP4 MTLTensor Ready"
+                : "Not Present (Apple9 Tier)"
+            )
+            .foregroundStyle(
+              hasNeural ? DesignTokens.statusInfo(for: colorScheme) : .secondary
+            )
+          }
+          LabeledContent("Neural Optical Flow") {
+            let hasNeural =
+              capabilities.supportsApple10
+              || capabilities.supportsApple11
+              || performanceTelemetry.supportsNeuralAccelerators
+            let statusText: String = {
+              guard hasNeural else { return "Unavailable (< Apple10)" }
+              if performanceTelemetry.neuralOpticalFlowActive {
+                return String(
+                  format: "Active (%.2f ms · %llu passes)",
+                  performanceTelemetry.metalfxLastOpticalFlowGpuMs,
+                  performanceTelemetry.metalfxOpticalFlowPasses
+                )
+              }
+              return performanceTelemetry.neuralOpticalFlowEnabled ? "Enabled (Standby)" : "Off (Opt-In)"
+            }()
+            Text(statusText)
+              .font(DesignTokens.monoTelemetryFont)
+              .monospacedDigit()
               .foregroundStyle(
-                hasNeural ? DesignTokens.statusInfo(for: colorScheme) : .secondary
+                performanceTelemetry.neuralOpticalFlowActive
+                  ? DesignTokens.statusSuccess(for: colorScheme)
+                  : .secondary
               )
           }
           LabeledContent("XelloShaders.metallib") {

@@ -98,6 +98,7 @@ struct HostTierDefaults {
   std::string edram_mode = "auto";
   bool hdr_edr = true;
   bool frame_interpolation = false;
+  bool neural_optical_flow = false;
   std::string upscaler = "spatial";
   bool aot_enabled = true;
   std::int64_t target_fps = 120;
@@ -112,6 +113,7 @@ struct HostTierDefaults {
   bool edram_mode_overridden = false;
   bool hdr_edr_overridden = false;
   bool frame_interpolation_overridden = false;
+  bool neural_optical_flow_overridden = false;
   bool upscaler_overridden = false;
   bool aot_enabled_overridden = false;
   bool target_fps_overridden = false;

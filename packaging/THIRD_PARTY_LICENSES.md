@@ -55,4 +55,4 @@ In accordance with **GNU Lesser General Public License version 2.1 (LGPL-2.1)** 
 
 ## 4. Apple macOS 27 System Frameworks
 
-`Xello.app` dynamically links standard Apple macOS 27 system frameworks provided by the operating system (`Metal`, `MetalFX`, `QuartzCore`, `CoreGraphics`, `AudioToolbox`, `CoreAudio`, `Accelerate`, `GameController`, `CoreHaptics`, `UniformTypeIdentifiers`, `AppKit`, `SwiftUI`), none of which are redistributed inside the application bundle.
+`Xello.app` dynamically links standard Apple macOS 27 system frameworks provided by the operating system (`Metal`, `MetalFX`, `QuartzCore`, `CoreGraphics`, `AudioToolbox`, `CoreAudio`, `Accelerate`, `GameController`, `CoreHaptics`, `Network`, `UniformTypeIdentifiers`, `AppKit`, `SwiftUI`), none of which are redistributed inside the application bundle.

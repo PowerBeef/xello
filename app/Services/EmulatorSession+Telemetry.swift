@@ -213,6 +213,12 @@ extension EmulatorSession {
     if let action = engineBox?.withHandle({ $0.queryGuideButtonAction() }) {
       guideButtonAction = action
     }
+    if let net = engineBox?.withHandleFlat({ $0.networkTelemetry() }) {
+      networkTelemetry = net
+    }
+    if let swapGen = engineBox?.withHandle({ $0.discSwapGeneration }) {
+      observedDiscSwapGeneration = swapGen
+    }
   }
 
   private func refreshFrameTimes() {

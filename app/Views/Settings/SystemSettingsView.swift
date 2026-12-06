@@ -136,6 +136,8 @@ struct SystemSettingsView: View {
         .accessibilityIdentifier(AccessibilityID.settingsNetworkModePicker)
         .accessibilityValue(session.preferences.networkMode.displayLabel)
 
+        systemLinkStatusRow
+
         Text(
           "Configures Xbox 360 System Link networking (net.mode). Offline isolates sockets locally; "
             + "System Link (LAN) advertises Bonjour (_xello-syslink._udp) and bridges LAN UDP/TCP."
@@ -213,5 +215,42 @@ struct SystemSettingsView: View {
           + "asynchronously via MTL4Compiler on next launch."
       )
     }
+  }
+
+  private var systemLinkStatusRow: some View {
+    let net = session.networkTelemetry
+    let statusTint: Color = {
+      if net.mode == .offline { return .secondary }
+      return net.bonjourActive
+        ? DesignTokens.statusSuccess(for: colorScheme)
+        : DesignTokens.statusInfo(for: colorScheme)
+    }()
+
+    return LabeledContent("System Link LAN Status") {
+      VStack(alignment: .trailing, spacing: 2) {
+        HStack(spacing: 6) {
+          Circle()
+            .fill(statusTint)
+            .frame(width: 7, height: 7)
+          Text(net.statusLabel)
+            .font(.callout.weight(.medium))
+            .foregroundStyle(statusTint)
+          Text("·")
+            .foregroundStyle(.secondary)
+          Text(net.peerCountLabel)
+            .font(DesignTokens.monoTelemetryFont)
+            .monospacedDigit()
+            .foregroundStyle(.primary)
+        }
+        Text("\(net.serviceType) · \(net.formattedAddress):\(net.systemLinkPort)")
+          .font(DesignTokens.monoTelemetryFont)
+          .monospacedDigit()
+          .foregroundStyle(.secondary)
+      }
+    }
+    .accessibilityElement(children: .combine)
+    .accessibilityIdentifier(AccessibilityID.settingsSystemLinkStatus)
+    .accessibilityLabel("System Link LAN Status")
+    .accessibilityValue("\(net.compactSummary), service \(net.serviceType)")
   }
 }

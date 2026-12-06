@@ -43,6 +43,8 @@ clear_memory_page_state = false
 upscaler = "spatial"
 # Enable opt-in MetalFX 4.1 frame interpolation (30 -> 60/120 Hz)
 frame_interpolation = false
+# Enable opt-in Apple M5/M6 (Apple10+) MXFP8/MXFP4 neural optical flow for MetalFX temporal/interpolation
+neural_optical_flow = false
 # Enable native Extended Dynamic Range (EDR/HDR) presentation on XDR displays
 hdr_edr = true
 # Target ProMotion VRR presentation framerate in Hz (30, 60, 120, or 0 for uncapped)

@@ -269,6 +269,8 @@ class Emulator {
   [[nodiscard]] xello::gpu::metal4::UpscalerMode GetUpscalerMode() const noexcept;
   void SetFrameInterpolationEnabled(bool enabled);
   [[nodiscard]] bool IsFrameInterpolationEnabled() const noexcept;
+  void SetNeuralOpticalFlowEnabled(bool enabled);
+  [[nodiscard]] bool IsNeuralOpticalFlowEnabled() const noexcept;
   void SetHdrEdrEnabled(bool enabled);
   [[nodiscard]] bool IsHdrEdrEnabled() const noexcept;
   void SetTargetFps(std::uint32_t target_fps);
@@ -333,6 +335,7 @@ class Emulator {
   std::atomic<bool> presentation_sync_pending_{false};
   xello::gpu::metal4::UpscalerMode upscaler_mode_ = xello::gpu::metal4::UpscalerMode::kSpatial;
   bool frame_interpolation_enabled_ = false;
+  bool neural_optical_flow_enabled_ = false;
   bool hdr_edr_enabled_ = true;
   bool hdr_edr_active_ = false;
   bool layer_attached_ = false;

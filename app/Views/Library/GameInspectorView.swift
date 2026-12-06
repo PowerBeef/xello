@@ -20,6 +20,9 @@ struct GameInspectorView: View {
   @State private var selectedXexRelativePath = ""
   @State private var titlePatches: [TitlePatchInfo] = []
   @State private var patchStatusMessage: String?
+  @State private var saveSummary: TitleSaveDataSummary?
+  @State private var contentSummary: TitleContentSummary?
+  @State private var contentRefreshNonce = 0
 
   // Scoped quick override pickers synchronized to TOML source
   @State private var quickEdramMode = "inherit"
@@ -36,6 +39,20 @@ struct GameInspectorView: View {
         metadataSection
         Divider()
         compatibilityNotesSection
+        Divider()
+        GameInspectorSaveDataSection(
+          titleIDHex: game.titleIDHex,
+          titleName: game.titleName,
+          summary: saveSummary,
+          onRefresh: { contentRefreshNonce += 1 }
+        )
+        Divider()
+        GameInspectorDlcUpdatesSection(
+          titleIDHex: game.titleIDHex,
+          titleName: game.titleName,
+          summary: contentSummary,
+          onRefresh: { contentRefreshNonce += 1 }
+        )
         Divider()
         GameInspectorPatchesSection(
           titleIDHex: game.titleIDHex,
@@ -74,6 +91,19 @@ struct GameInspectorView: View {
         selectedXexRelativePath = entries.first?.relativePath ?? ""
       }
     }
+    .task(id: "\(game.id)-\(contentRefreshNonce)") {
+      let discPaths = game.discs.map(\.path)
+      async let saves = SaveAndContentService.inspectSaveDataAsync(titleIDHex: game.titleIDHex)
+      async let content = SaveAndContentService.inspectInstalledContentAsync(
+        titleIDHex: game.titleIDHex,
+        discPaths: discPaths
+      )
+      let loadedSaves = await saves
+      let loadedContent = await content
+      guard !Task.isCancelled else { return }
+      saveSummary = loadedSaves
+      contentSummary = loadedContent
+    }
     .onChange(of: selectedXexRelativePath) {
       if discoveredExecutables.count > 1 && !selectedXexRelativePath.isEmpty {
         session.selectedXexByGameID[game.id] = selectedXexRelativePath
@@ -105,6 +135,12 @@ struct GameInspectorView: View {
             .font(DesignTokens.monoTelemetryFont)
             .monospacedDigit()
             .foregroundStyle(.secondary)
+
+          CompatibilityStatusBadge(
+            status: session.compatibilityStatus(for: game),
+            compact: false,
+            accessibilityID: AccessibilityID.libraryCompatBadge
+          )
 
           Text(
             isUserOverride
@@ -181,15 +217,10 @@ struct GameInspectorView: View {
               Label(disc.displayLabel, systemImage: "opticaldisc")
                 .font(.caption)
               Spacer()
-              Text(
-                ByteCountFormatter.string(
-                  fromByteCount: Int64(disc.fileSizeBytes),
-                  countStyle: .file
-                )
-              )
-              .font(DesignTokens.monoTelemetryFont)
-              .monospacedDigit()
-              .foregroundStyle(.secondary)
+              Text(disc.formattedSize)
+                .font(DesignTokens.monoTelemetryFont)
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
             }
           }
         }
@@ -198,9 +229,25 @@ struct GameInspectorView: View {
   }
 
   private var compatibilityNotesSection: some View {
-    VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
-      Text("Compatibility Profile")
-        .font(.headline)
+    let matrixEntry = session.compatibilityEntry(for: game)
+    return VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+      HStack(alignment: .firstTextBaseline) {
+        Text("Compatibility Profile")
+          .font(.headline)
+        Spacer()
+        if let entry = matrixEntry, !entry.engine.isEmpty {
+          Text(entry.engine)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+      }
+
+      if let entry = matrixEntry, !entry.stressors.isEmpty {
+        Text("Stressors: \(entry.stressors.joined(separator: ", "))")
+          .font(DesignTokens.monoTelemetryFont)
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
 
       if let notes = ProfileTomlService.extractNotes(from: tomlSource), !notes.isEmpty {
         Text(notes)
@@ -449,150 +496,5 @@ extension GameInspectorView {
     loadProfileState()
     saveConfirmation = "Restored default compatibility profile."
     session.rescanLibrary()
-  }
-}
-
-private struct GameInspectorPatchesSection: View {
-  let titleIDHex: String
-  let patches: [TitlePatchInfo]
-  let statusMessage: String?
-  let onToggle: (TitlePatchInfo, Bool) -> Void
-  let onReset: () -> Void
-
-  @Environment(\.colorScheme) private var colorScheme
-  @Environment(\.colorSchemeContrast) private var colorSchemeContrast
-
-  private var overrideCount: Int {
-    patches.filter(\.hasUserOverride).count
-  }
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
-      HStack(alignment: .firstTextBaseline) {
-        Text("Load-Time Patches")
-          .font(.headline)
-        Spacer()
-        if overrideCount > 0 {
-          Text("\(overrideCount) Overridden")
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(DesignTokens.statusInfo(for: colorScheme))
-            .padding(.horizontal, DesignTokens.Spacing.sm)
-            .padding(.vertical, 2)
-            .background(
-              Capsule()
-                .fill(DesignTokens.statusInfo(for: colorScheme).opacity(0.14))
-            )
-        }
-      }
-
-      if patches.isEmpty {
-        Text(
-          "No community patches loaded for \(titleIDHex) — running unpatched hardware-accurate defaults."
-        )
-        .font(.callout)
-        .foregroundStyle(.secondary)
-        .fixedSize(horizontal: false, vertical: true)
-      } else {
-        Text("Applies on next launch; bundled patch files are never modified.")
-          .font(.caption)
-          .foregroundStyle(.secondary)
-
-        VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
-          ForEach(patches) { patch in
-            patchRow(patch)
-          }
-        }
-
-        if let statusMessage {
-          Label(statusMessage, systemImage: "checkmark.circle.fill")
-            .font(.caption)
-            .foregroundStyle(DesignTokens.statusSuccess(for: colorScheme))
-            .fixedSize(horizontal: false, vertical: true)
-        }
-
-        Button("Reset Patch Overrides") {
-          onReset()
-        }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
-        .disabled(overrideCount == 0)
-        .accessibilityIdentifier(AccessibilityID.libraryInspectorPatchesResetButton)
-      }
-    }
-    .accessibilityIdentifier(AccessibilityID.libraryInspectorPatches)
-  }
-
-  private func patchRow(_ patch: TitlePatchInfo) -> some View {
-    VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-      patchRowHeader(patch)
-      patchRowMetadata(patch)
-    }
-    .padding(DesignTokens.Spacing.sm)
-    .background(
-      RoundedRectangle(cornerRadius: DesignTokens.Radius.sm, style: .continuous)
-        .fill(DesignTokens.surfaceElevated(for: colorScheme))
-    )
-    .overlay(
-      RoundedRectangle(cornerRadius: DesignTokens.Radius.sm, style: .continuous)
-        .strokeBorder(
-          patch.hasUserOverride
-            ? DesignTokens.statusInfo(for: colorScheme).opacity(0.45)
-            : DesignTokens.borderSubtle(for: colorScheme, contrast: colorSchemeContrast),
-          lineWidth: patch.hasUserOverride ? 1.0 : 0.75
-        )
-    )
-  }
-
-  private func patchRowHeader(_ patch: TitlePatchInfo) -> some View {
-    HStack(alignment: .center, spacing: DesignTokens.Spacing.sm) {
-      VStack(alignment: .leading, spacing: 2) {
-        HStack(spacing: DesignTokens.Spacing.xs) {
-          Text(patch.name)
-            .font(.subheadline.weight(.medium))
-            .foregroundStyle(.primary)
-            .fixedSize(horizontal: false, vertical: true)
-          if patch.hasUserOverride {
-            Text("Override")
-              .font(.caption2.weight(.semibold))
-              .foregroundStyle(DesignTokens.statusInfo(for: colorScheme))
-              .padding(.horizontal, 6)
-              .padding(.vertical, 1)
-              .background(
-                Capsule()
-                  .fill(DesignTokens.statusInfo(for: colorScheme).opacity(0.14))
-              )
-          }
-        }
-        if !patch.desc.isEmpty {
-          Text(patch.desc)
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-      }
-      Spacer(minLength: DesignTokens.Spacing.sm)
-      Toggle(
-        patch.name,
-        isOn: Binding(
-          get: { patch.isEnabled },
-          set: { onToggle(patch, $0) }
-        )
-      )
-      .labelsHidden()
-      .toggleStyle(.switch)
-      .controlSize(.small)
-      .accessibilityLabel("Enable patch \(patch.name)")
-      .accessibilityIdentifier(AccessibilityID.libraryInspectorPatchToggle(name: patch.name))
-    }
-  }
-
-  private func patchRowMetadata(_ patch: TitlePatchInfo) -> some View {
-    HStack(spacing: DesignTokens.Spacing.sm) {
-      if !patch.author.isEmpty { Text("By \(patch.author)") }
-      Text(patch.entryCount == 1 ? "1 entry" : "\(patch.entryCount) entries").monospacedDigit()
-      Text("Default: \(patch.defaultEnabled ? "On" : "Off")")
-    }
-    .font(.caption2)
-    .foregroundStyle(.secondary)
   }
 }

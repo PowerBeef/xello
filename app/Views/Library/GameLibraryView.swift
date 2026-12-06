@@ -122,6 +122,15 @@ struct GameLibraryView: View {
         )
       }
 
+      Section("Compatibility") {
+        ForEach(CompatibilityStatus.sidebarFilterCases) { status in
+          compatibilitySidebarRow(
+            status,
+            count: session.games.filter { session.compatibilityStatus(for: $0) == status }.count
+          )
+        }
+      }
+
       Section("Folders (Read-Only)") {
         if session.preferences.libraryFolderPaths.isEmpty {
           Button {
@@ -174,6 +183,36 @@ struct GameLibraryView: View {
       }
     }
     .tag(collection)
+  }
+
+  private func compatibilitySidebarRow(_ status: CompatibilityStatus, count: Int) -> some View {
+    HStack(spacing: DesignTokens.Spacing.sm) {
+      Circle()
+        .fill(compatibilityDotColor(for: status))
+        .frame(width: 8, height: 8)
+      Text(status.displayLabel)
+      Spacer()
+      if count > 0 {
+        Text("\(count)")
+          .font(DesignTokens.monoTelemetryFont)
+          .monospacedDigit()
+          .foregroundStyle(.secondary)
+      }
+    }
+    .tag(LibraryCollection.compatibility(status))
+  }
+
+  private func compatibilityDotColor(for status: CompatibilityStatus) -> Color {
+    switch status {
+    case .playable:
+      return DesignTokens.statusSuccess(for: colorScheme)
+    case .inGame:
+      return DesignTokens.statusInfo(for: colorScheme)
+    case .menus:
+      return DesignTokens.statusWarning(for: colorScheme)
+    case .booting, .none, .untested:
+      return .secondary
+    }
   }
 
   private var hardwareFooterBadge: some View {
@@ -239,10 +278,13 @@ struct GameLibraryView: View {
         scanningSkeletonView
       } else if session.games.isEmpty {
         emptyLibraryView
-      } else if session.filteredGames.isEmpty {
-        searchNoMatchView
       } else {
-        populatedGridView
+        let filtered = session.filteredGames
+        if filtered.isEmpty {
+          searchNoMatchView
+        } else {
+          populatedGridView(filtered)
+        }
       }
 
       if session.isScanningLibrary {
@@ -262,12 +304,13 @@ struct GameLibraryView: View {
     }
   }
 
-  private var populatedGridView: some View {
+  private func populatedGridView(_ games: [LibraryGameItem]) -> some View {
     ScrollView {
       LazyVGrid(columns: gridColumns, spacing: DesignTokens.Spacing.lg) {
-        ForEach(session.filteredGames) { game in
+        ForEach(games) { game in
           LibraryTileView(
             game: game,
+            compatibilityStatus: session.compatibilityStatus(for: game),
             isSelected: session.selectedGameID == game.id,
             onSelect: {
               session.selectedGameID = game.id
@@ -291,7 +334,9 @@ struct GameLibraryView: View {
     }
     .accessibilityIdentifier(AccessibilityID.libraryGrid)
   }
+}
 
+extension GameLibraryView {
   private func moveGameSelection(by delta: Int) {
     let list = session.filteredGames
     guard !list.isEmpty else { return }

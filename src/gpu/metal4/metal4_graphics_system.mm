@@ -1444,12 +1444,14 @@ struct Metal4GraphicsSystem::Impl {
   MeshPipelineManager mesh_pipeline_manager;
   TextureCache texture_cache;
   MetalFxPresenter metalfx_presenter;
+  NeuralOpticalFlowEstimator neural_optical_flow;
   Metal4DisplayLink display_link;
   std::unique_ptr<CommandProcessor> command_processor;
 
-  // Phase 8 presentation state (guarded by state_mutex).
+  // Phase 8 & Sprint 12 presentation state (guarded by state_mutex).
   UpscalerMode upscaler_mode = UpscalerMode::kSpatial;
   bool frame_interpolation_enabled = false;
+  bool neural_optical_flow_enabled = false;
   bool hdr_edr_enabled = true;
   std::uint32_t target_fps = 120U;
   std::uint32_t resolution_scale = 1U;
@@ -1534,6 +1536,9 @@ struct Metal4GraphicsSystem::Impl {
   id<MTLTexture> msaa_resolve_tex = nil;
   id<MTLTexture> metalfx_upscale_tex = nil;
   id<MTLTexture> swizzle_bake_tex = nil;
+  id<MTLTexture> frame_interp_tex = nil;
+  id<MTLTexture> neutral_depth_tex = nil;
+  id<MTLTexture> zero_motion_tex = nil;
   id<MTLTexture> last_presented_tex = nil;
   PresentSourceMeta last_presented_meta{};
 
@@ -1551,6 +1556,18 @@ struct Metal4GraphicsSystem::Impl {
   std::uint32_t present_snapshot_write_idx = 0U;
   std::uint32_t last_snapshot_slot = 0U;
   std::uint32_t pending_snapshot_slot = k_present_snapshot_count;
+  std::uint64_t snapshot_generation = 0U;
+  std::uint64_t last_presented_snapshot_gen = 0U;
+  std::uint32_t stalled_vrr_ticks_on_same_gen = 0U;
+  bool real_frame_pending_after_interp = false;
+  bool interp_history_reset_needed = true;
+  // Number of consecutive encodes since the last reset (MTL4FXFrameInterpolator with
+  // requiresPrevColorTexture == NO needs 2 priming encodes: Frame 0 reset -> 1, Frame 1 prime -> 2,
+  // Frame 2+ emits synthesized midpoints without duplicate-frame stutter).
+  std::uint32_t interp_frames_since_reset = 0U;
+  std::uint32_t last_interp_width = 0U;
+  std::uint32_t last_interp_height = 0U;
+  double last_vrr_guest_timestamp_s = 0.0;
   id<MTLTexture> last_snapshot_tex = nil;
   PresentSourceMeta last_snapshot_meta{};
   bool has_present_snapshot = false;
@@ -1558,6 +1575,9 @@ struct Metal4GraphicsSystem::Impl {
   PresentSourceMeta vrr_fallback_meta{};
   std::array<id<MTLTexture>, k_vrr_present_slots> vrr_metalfx_upscale_tex{};
   std::array<id<MTLTexture>, k_vrr_present_slots> vrr_swizzle_bake_tex{};
+  std::array<id<MTLTexture>, k_vrr_present_slots> vrr_frame_interp_tex{};
+  id<MTLTexture> vrr_neutral_depth_tex = nil;
+  id<MTLTexture> vrr_zero_motion_tex = nil;
   std::array<id<MTL4CommandAllocator>, k_vrr_present_slots> vrr_present_allocators{};
   std::array<id<MTL4CommandBuffer>, k_vrr_present_slots> vrr_present_cmd_bufs{};
   std::array<std::uint64_t, k_vrr_present_slots> vrr_present_fences{};
@@ -3792,12 +3812,87 @@ struct Metal4GraphicsSystem::Impl {
                                     /*keep_layer_backing_at_1x=*/(eff_scale <= 1U));
   }
 
-  id<MTLTexture> UpscaleSourceTextureLocked(id<MTL4CommandBuffer> cmd_buf, id<MTLTexture> src_1x,
-                                            PresentSourceMeta& eff_meta, std::uint32_t scale_w,
-                                            std::uint32_t scale_h, bool edr_output,
-                                            Metal4BarrierTracker& tracker,
-                                            __strong id<MTLTexture>& bake_tex_slot,
-                                            __strong id<MTLTexture>& upscale_tex_slot) {
+  id<MTLTexture> EnsureClearedDepth32FloatLocked(id<MTL4CommandBuffer> cmd_buf,
+                                                 __strong id<MTLTexture>& depth_slot,
+                                                 std::uint32_t width, std::uint32_t height,
+                                                 Metal4BarrierTracker& tracker) {
+    const bool needs_clear =
+        (depth_slot == nil || depth_slot.width != width || depth_slot.height != height ||
+         depth_slot.pixelFormat != MTLPixelFormatDepth32Float);
+    id<MTLTexture> depth_tex = EnsurePrivate2DTextureLocked(
+        depth_slot, width, height, MTLPixelFormatDepth32Float,
+        MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget, @"Xello-MetalFX-NeutralDepth32F");
+    if (depth_tex == nil) {
+      return nil;
+    }
+    if (needs_clear && cmd_buf != nil) {
+      @autoreleasepool {
+        MTL4RenderPassDescriptor* rpd = [[MTL4RenderPassDescriptor alloc] init];
+        rpd.depthAttachment.texture = depth_tex;
+        rpd.depthAttachment.loadAction = MTLLoadActionClear;
+        rpd.depthAttachment.clearDepth = 0.5;
+        rpd.depthAttachment.storeAction = MTLStoreActionStore;
+        id<MTL4RenderCommandEncoder> clear_enc = [cmd_buf renderCommandEncoderWithDescriptor:rpd];
+        if (clear_enc != nil) {
+          clear_enc.label = @"Xello-MetalFX-ClearNeutralDepth";
+          tracker.BeginEncoder(EncoderDomain::kRender);
+          tracker.RecordWrite(ResourceDomain::kRenderTarget, GpuStage::kFragment);
+          [clear_enc endEncoding];
+          tracker.EndEncoder();
+        }
+      }
+    }
+    return depth_tex;
+  }
+
+  id<MTLTexture> EnsureClearedZeroMotionLocked(id<MTL4CommandBuffer> cmd_buf,
+                                               __strong id<MTLTexture>& motion_slot,
+                                               std::uint32_t width, std::uint32_t height,
+                                               Metal4BarrierTracker& tracker) {
+    const bool needs_clear =
+        (motion_slot == nil || motion_slot.width != width || motion_slot.height != height ||
+         motion_slot.pixelFormat != MTLPixelFormatRG16Float);
+    id<MTLTexture> motion_tex = EnsurePrivate2DTextureLocked(
+        motion_slot, width, height, MTLPixelFormatRG16Float,
+        MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget, @"Xello-MetalFX-ZeroMotionRG16F");
+    if (motion_tex == nil) {
+      return nil;
+    }
+    if (needs_clear && cmd_buf != nil) {
+      @autoreleasepool {
+        MTL4RenderPassDescriptor* rpd = [[MTL4RenderPassDescriptor alloc] init];
+        rpd.colorAttachments[0].texture = motion_tex;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTL4RenderCommandEncoder> clear_enc = [cmd_buf renderCommandEncoderWithDescriptor:rpd];
+        if (clear_enc != nil) {
+          clear_enc.label = @"Xello-MetalFX-ClearZeroMotion";
+          tracker.BeginEncoder(EncoderDomain::kRender);
+          tracker.RecordWrite(ResourceDomain::kRenderTarget, GpuStage::kFragment);
+          [clear_enc endEncoding];
+          tracker.EndEncoder();
+        }
+      }
+    }
+    return motion_tex;
+  }
+
+  void EnsureNeuralOpticalFlowInitialized() {
+    if (!context.IsInitialized() || neural_optical_flow.IsInitialized()) {
+      return;
+    }
+    NeuralOpticalFlowConfig flow_cfg{};
+    (void)neural_optical_flow.Initialize(&context, flow_cfg);
+  }
+
+  id<MTLTexture> UpscaleSourceTextureLocked(
+      id<MTL4CommandBuffer> cmd_buf, id<MTLTexture> src_1x, PresentSourceMeta& eff_meta,
+      std::uint32_t scale_w, std::uint32_t scale_h, bool edr_output, Metal4BarrierTracker& tracker,
+      __strong id<MTLTexture>& bake_tex_slot, __strong id<MTLTexture>& upscale_tex_slot,
+      UpscalerMode upscaler_mode_override = UpscalerMode::kSpatial,
+      bool use_neural_temporal = false, __strong id<MTLTexture>* depth_tex_slot = nullptr,
+      NeuralOpticalFlowEncodeResult* out_flow_result = nullptr) {
     if (cmd_buf == nil || src_1x == nil || !metalfx_presenter.IsInitialized()) {
       return src_1x;
     }
@@ -3811,8 +3906,9 @@ struct Metal4GraphicsSystem::Impl {
         (eff_meta.is_hdr || edr_output) ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
     const PresentSourceMeta initial_meta = eff_meta;
 
-    // MTL4FXSpatialScaler expects an identity-swizzle Private color texture, and perceptual SDR
-    // scaling expects perceptual sRGB input rather than raw Xenos PWL or linear SDR RGBA16Float.
+    // MTL4FXSpatialScaler / MTL4FXTemporalScaler expect an identity-swizzle Private color texture,
+    // and perceptual SDR scaling expects perceptual sRGB input rather than raw Xenos PWL or linear
+    // SDR RGBA16Float.
     id<MTLTexture> scaler_in = src_1x;
     const MTLTextureSwizzleChannels swz = src_1x.swizzle;
     const bool non_id_swz =
@@ -3864,9 +3960,72 @@ struct Metal4GraphicsSystem::Impl {
     id<MTLTexture> upscaled_tex = EnsurePrivate2DTextureLocked(
         upscale_tex_slot, scale_w, scale_h, upscale_fmt,
         MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget,
-        @"Xello-MetalFX-SpatialOut");
+        @"Xello-MetalFX-UpscaleOut");
     if (upscaled_tex == nil) {
       return scaler_in;
+    }
+
+    // Sprint #12: When gpu.upscaler == "temporal" AND gpu.neural_optical_flow == true on Apple10+,
+    // execute NeuralOpticalFlowEstimator inline on the MTL4CommandBuffer and feed dense
+    // motionTexture + reactiveMaskTexture + depthTexture directly into MTL4FXTemporalScaler.
+    if (upscaler_mode_override == UpscalerMode::kTemporal && use_neural_temporal &&
+        depth_tex_slot != nullptr && metalfx_presenter.Capabilities().supports_temporal_mtl4fx) {
+      EnsureNeuralOpticalFlowInitialized();
+      if (neural_optical_flow.IsActive()) {
+        const NeuralOpticalFlowEncodeResult flow_res =
+            neural_optical_flow.Encode((__bridge void*)cmd_buf, (__bridge void*)scaler_in,
+                                       /*force_reset_history=*/false, &tracker);
+        if (out_flow_result != nullptr) {
+          *out_flow_result = flow_res;
+        }
+        if (flow_res.ok && !flow_res.bypassed && flow_res.motion_texture != nullptr &&
+            flow_res.reactive_mask_texture != nullptr) {
+          metalfx_presenter.RecordOpticalFlowPass(neural_optical_flow.Stats().last_gpu_ms);
+          id<MTLTexture> depth_tex =
+              EnsureClearedDepth32FloatLocked(cmd_buf, *depth_tex_slot, src_w, src_h, tracker);
+          if (depth_tex != nil) {
+            const float req_scale_x = static_cast<float>(scale_w) / static_cast<float>(src_w);
+            const float req_scale_y = static_cast<float>(scale_h) / static_cast<float>(src_h);
+            const float req_scale = std::max(req_scale_x, req_scale_y);
+            TemporalScalerDesc tdesc{};
+            tdesc.input_width = src_w;
+            tdesc.input_height = src_h;
+            tdesc.output_width = scale_w;
+            tdesc.output_height = scale_h;
+            tdesc.color_format = MapMtlToPresentPixelFormat(scaler_in.pixelFormat);
+            tdesc.depth_format = PresentPixelFormat::kDepth32Float;
+            tdesc.motion_format = PresentPixelFormat::kRg16Float;
+            tdesc.output_format = MapMtlToPresentPixelFormat(upscale_fmt);
+            tdesc.reactive_mask_format = PresentPixelFormat::kR8Unorm;
+            tdesc.auto_exposure_enabled = true;
+            tdesc.input_content_properties_enabled = true;
+            tdesc.input_content_min_scale = 1.0F;
+            tdesc.input_content_max_scale = std::max(req_scale, 3.0F);
+            tdesc.reactive_mask_enabled = true;
+
+            TemporalFrameParams tparams{};
+            tparams.input_content_width = src_w;
+            tparams.input_content_height = src_h;
+            tparams.motion_vector_scale_x = 1.0F;
+            tparams.motion_vector_scale_y = 1.0F;
+            tparams.depth_reversed = true;
+            tparams.reset = flow_res.should_reset_history;
+
+            if (metalfx_presenter.EnsureTemporalScaler(tdesc) &&
+                metalfx_presenter.EncodeTemporalUpscale(
+                    (__bridge void*)cmd_buf, (__bridge void*)scaler_in, (__bridge void*)depth_tex,
+                    flow_res.motion_texture, flow_res.reactive_mask_texture,
+                    (__bridge void*)upscaled_tex, tparams, &tracker)) {
+              eff_meta.is_pwl_gamma = false;
+              eff_meta.has_pwl_dither_floor = false;
+              eff_meta.is_linear_sdr =
+                  (!eff_meta.is_hdr && upscale_fmt == MTLPixelFormatRGBA16Float &&
+                   eff_meta.is_linear_sdr);
+              return upscaled_tex;
+            }
+          }
+        }
+      }
     }
 
     if (metalfx_presenter.Capabilities().supports_spatial_mtl4fx) {
@@ -3925,11 +4084,13 @@ struct Metal4GraphicsSystem::Impl {
     return scaler_in;
   }
 
-  bool EncodePresentToDrawableLocked(id<MTL4CommandBuffer> cmd_buf, id<MTLTexture> src_1x,
-                                     PresentSourceMeta src_meta, id<CAMetalDrawable> drawable,
-                                     Metal4BarrierTracker& tracker,
-                                     __strong id<MTLTexture>& bake_tex_slot,
-                                     __strong id<MTLTexture>& upscale_tex_slot) {
+  bool EncodePresentToDrawableLocked(
+      id<MTL4CommandBuffer> cmd_buf, id<MTLTexture> src_1x, PresentSourceMeta src_meta,
+      id<CAMetalDrawable> drawable, Metal4BarrierTracker& tracker,
+      __strong id<MTLTexture>& bake_tex_slot, __strong id<MTLTexture>& upscale_tex_slot,
+      __strong id<MTLTexture>& interp_tex_slot, __strong id<MTLTexture>& depth_tex_slot,
+      __strong id<MTLTexture>& zero_motion_slot, bool is_new_guest_frame = true,
+      float frame_delta_time_s = 1.0F / 30.0F, bool is_paused = false) {
     if (cmd_buf == nil || src_1x == nil || drawable == nil || !metalfx_presenter.IsInitialized()) {
       return false;
     }
@@ -3945,20 +4106,28 @@ struct Metal4GraphicsSystem::Impl {
     PresentSourceMeta eff_meta = src_meta;
 
     UpscalerMode eff_upscaler = UpscalerMode::kNone;
+    bool eff_frame_interp = false;
+    bool eff_neural_flow = false;
     bool eff_hdr_edr = true;
     std::uint32_t eff_scale = 1U;
     {
       std::scoped_lock slock(state_mutex);
       eff_upscaler = upscaler_mode;
+      eff_frame_interp = frame_interpolation_enabled;
+      eff_neural_flow = neural_optical_flow_enabled;
       eff_hdr_edr = hdr_edr_enabled;
       eff_scale = resolution_scale;
     }
     const ResolvedDisplayLayerConfig layer_cfg = display_link.LayerConfig();
     const bool edr_output = (layer_cfg.edr_active && eff_hdr_edr);
 
-    // S6-GPU-03 & S7-GPU-02: Honor gpu.resolution_scale (2x/3x) across kSpatial, kTemporal, and
-    // kNone, and upscale 1x -> drawableSize when MetalFX upscaling is enabled at 1x scale
-    // (keeping internal eDRAM render targets at native 1x so guest invariants never break).
+    // S6-GPU-03, S7-GPU-02 & Sprint #12: Honor gpu.resolution_scale (2x/3x) across kSpatial,
+    // kTemporal, and kNone, and upscale 1x -> drawableSize when MetalFX upscaling is enabled.
+    // Fast path preserves exact behavior with 0 overhead when neural_optical_flow &
+    // frame_interpolation are both false.
+    NeuralOpticalFlowEncodeResult cached_flow_res{};
+    bool ran_flow_this_frame = false;
+
     const std::uint32_t scaled_w = std::clamp(src_w * eff_scale, src_w, k_max_rt_dim);
     const std::uint32_t scaled_h = std::clamp(src_h * eff_scale, src_h, k_max_rt_dim);
     const std::uint32_t scale_w =
@@ -3966,9 +4135,161 @@ struct Metal4GraphicsSystem::Impl {
     const std::uint32_t scale_h =
         (eff_scale > 1U) ? scaled_h : ((eff_upscaler != UpscalerMode::kNone) ? dst_h : src_h);
     if (scale_w >= src_w && scale_h >= src_h && (scale_w > src_w || scale_h > src_h)) {
-      present_src =
-          UpscaleSourceTextureLocked(cmd_buf, src_1x, eff_meta, scale_w, scale_h, edr_output,
-                                     tracker, bake_tex_slot, upscale_tex_slot);
+      const bool use_neural_temporal = (eff_upscaler == UpscalerMode::kTemporal) &&
+                                       eff_neural_flow && is_new_guest_frame && !is_paused;
+      present_src = UpscaleSourceTextureLocked(cmd_buf, src_1x, eff_meta, scale_w, scale_h,
+                                               edr_output, tracker, bake_tex_slot, upscale_tex_slot,
+                                               eff_upscaler, use_neural_temporal, &depth_tex_slot,
+                                               use_neural_temporal ? &cached_flow_res : nullptr);
+      ran_flow_this_frame = use_neural_temporal && cached_flow_res.ok && !cached_flow_res.bypassed;
+    }
+
+    // Sprint #12: Opt-in ProMotion VRR mid-frame insertion via MTL4FXFrameInterpolator
+    // (requiresPrevColorTexture = NO, Apple10+ neural motionTexture or Apple9 zero/camera fallback,
+    // clean direct-presentation fallback on pause/resize/scene-cut).
+    if (eff_frame_interp && metalfx_presenter.Capabilities().supports_frame_interpolator_mtl4fx) {
+      if (is_paused) {
+        interp_history_reset_needed = true;
+        interp_frames_since_reset = 0U;
+        real_frame_pending_after_interp = false;
+        neural_optical_flow.ResetHistory();
+      } else if (!is_new_guest_frame) {
+        if (real_frame_pending_after_interp) {
+          // Second ProMotion VRR tick for this guest frame: present the real frame directly.
+          real_frame_pending_after_interp = false;
+        } else {
+          ++stalled_vrr_ticks_on_same_gen;
+          if (stalled_vrr_ticks_on_same_gen >= 2U) {
+            interp_history_reset_needed = true;
+            interp_frames_since_reset = 0U;
+            neural_optical_flow.ResetHistory();
+          }
+        }
+      } else {
+        stalled_vrr_ticks_on_same_gen = 0U;
+        const auto interp_out_w = static_cast<std::uint32_t>(present_src.width);
+        const auto interp_out_h = static_cast<std::uint32_t>(present_src.height);
+        const bool dim_changed = (src_w != last_interp_width || src_h != last_interp_height);
+        const bool force_flow_reset =
+            interp_history_reset_needed || dim_changed || (interp_frames_since_reset == 0U);
+
+        // Reuse dense neural optical flow if already run for temporal scaling; otherwise run now
+        // on Apple10+ when gpu.neural_optical_flow == true (zero-cost bypass on Apple9).
+        if (!ran_flow_this_frame && eff_neural_flow) {
+          EnsureNeuralOpticalFlowInitialized();
+          if (neural_optical_flow.IsActive()) {
+            cached_flow_res = neural_optical_flow.Encode(
+                (__bridge void*)cmd_buf, (__bridge void*)src_1x, force_flow_reset, &tracker);
+            if (cached_flow_res.ok && !cached_flow_res.bypassed) {
+              ran_flow_this_frame = true;
+              metalfx_presenter.RecordOpticalFlowPass(neural_optical_flow.Stats().last_gpu_ms);
+            }
+          }
+        }
+
+        id<MTLTexture> depth_tex =
+            EnsureClearedDepth32FloatLocked(cmd_buf, depth_tex_slot, src_w, src_h, tracker);
+        void* motion_tex_handle = nullptr;
+        if (ran_flow_this_frame && cached_flow_res.motion_texture != nullptr) {
+          motion_tex_handle = cached_flow_res.motion_texture;
+        } else {
+          id<MTLTexture> zero_mv =
+              EnsureClearedZeroMotionLocked(cmd_buf, zero_motion_slot, src_w, src_h, tracker);
+          motion_tex_handle = (__bridge void*)zero_mv;
+        }
+
+        // Ensure color texture format/swizzle is compatible with MTL4FXFrameInterpolator.
+        id<MTLTexture> interp_color_in = present_src;
+        const MTLPixelFormat interp_fmt = (present_src.pixelFormat == MTLPixelFormatRGBA16Float)
+                                              ? MTLPixelFormatRGBA16Float
+                                              : MTLPixelFormatRGBA8Unorm;
+        const MTLTextureSwizzleChannels pswz = present_src.swizzle;
+        const bool p_non_id_swz =
+            (pswz.red != MTLTextureSwizzleRed || pswz.green != MTLTextureSwizzleGreen ||
+             pswz.blue != MTLTextureSwizzleBlue || pswz.alpha != MTLTextureSwizzleAlpha);
+        if (p_non_id_swz || present_src.pixelFormat != interp_fmt) {
+          id<MTLTexture> baked =
+              EnsurePrivate2DTextureLocked(bake_tex_slot, interp_out_w, interp_out_h, interp_fmt,
+                                           MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead,
+                                           @"Xello-FrameInterp-ColorBake");
+          if (baked != nil) {
+            shaders::PresentBlitParams bp{};
+            bp.output_mode = (interp_fmt == MTLPixelFormatRGBA16Float)
+                                 ? shaders::k_present_output_linear_hdr_passthrough
+                                 : shaders::k_present_output_sdr_passthrough;
+            bp.flags = shaders::k_present_flag_force_opaque_alpha;
+            bp.exposure = 1.0F;
+            bp.src_width = interp_out_w;
+            bp.src_height = interp_out_h;
+            bp.dst_width = interp_out_w;
+            bp.dst_height = interp_out_h;
+            if (metalfx_presenter.EncodePresentBlit(
+                    (__bridge void*)cmd_buf, (__bridge void*)present_src, (__bridge void*)baked,
+                    MapMtlToPresentPixelFormat(interp_fmt), bp, &tracker)) {
+              interp_color_in = baked;
+            }
+          }
+        }
+
+        id<MTLTexture> interp_out = EnsurePrivate2DTextureLocked(
+            interp_tex_slot, interp_out_w, interp_out_h, interp_fmt,
+            MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget,
+            @"Xello-MetalFX-FrameInterpOut");
+
+        if (depth_tex != nil && motion_tex_handle != nullptr && interp_out != nil) {
+          FrameInterpolatorDesc idesc{};
+          idesc.input_width = src_w;
+          idesc.input_height = src_h;
+          idesc.output_width = interp_out_w;
+          idesc.output_height = interp_out_h;
+          idesc.color_format = MapMtlToPresentPixelFormat(interp_color_in.pixelFormat);
+          idesc.output_format = MapMtlToPresentPixelFormat(interp_fmt);
+          idesc.depth_format = PresentPixelFormat::kDepth32Float;
+          idesc.motion_format = PresentPixelFormat::kRg16Float;
+          idesc.requires_prev_color_texture = false;
+
+          const bool scene_cut_or_reset =
+              force_flow_reset || (ran_flow_this_frame && cached_flow_res.should_reset_history);
+
+          FrameInterpolatorParams iparams{};
+          iparams.content_width = src_w;
+          iparams.content_height = src_h;
+          iparams.motion_vector_scale_x = 1.0F;
+          iparams.motion_vector_scale_y = 1.0F;
+          iparams.delta_time_s = std::clamp(frame_delta_time_s, 1.0F / 120.0F, 1.0F / 15.0F);
+          iparams.aspect_ratio =
+              static_cast<float>(interp_out_w) / static_cast<float>(std::max(interp_out_h, 1U));
+          iparams.should_reset_history = scene_cut_or_reset;
+          iparams.depth_reversed = true;
+
+          if (metalfx_presenter.EnsureFrameInterpolator(idesc) &&
+              metalfx_presenter.EncodeFrameInterpolation(
+                  (__bridge void*)cmd_buf, (__bridge void*)interp_color_in,
+                  /*prev_color_texture_nullable=*/nullptr, (__bridge void*)depth_tex,
+                  motion_tex_handle, /*src_ui_texture_nullable=*/nullptr,
+                  /*src_distortion_texture_nullable=*/nullptr, (__bridge void*)interp_out, iparams,
+                  &tracker)) {
+            last_interp_width = src_w;
+            last_interp_height = src_h;
+            interp_history_reset_needed = false;
+            if (scene_cut_or_reset) {
+              // Frame 0 (reset/scene cut/resize/unpause): seeds F0; present real frame directly.
+              interp_frames_since_reset = 1U;
+              real_frame_pending_after_interp = false;
+            } else if (interp_frames_since_reset < 2U) {
+              // Frame 1 (2-frame warmup with requiresPrevColorTexture == NO): primes internal
+              // history while outputting F1 passthrough; present real frame directly (no
+              // duplicate).
+              interp_frames_since_reset = 2U;
+              real_frame_pending_after_interp = false;
+            } else {
+              // Frame 2+: true synthesized midpoint ready; present mid-frame now, real frame next.
+              present_src = interp_out;
+              real_frame_pending_after_interp = true;
+            }
+          }
+        }
+      }
     }
 
     shaders::PresentBlitParams blit_params{};
@@ -4173,9 +4494,23 @@ struct Metal4GraphicsSystem::Impl {
     // emits an explicit device cache-invalidation barrier before sampling the snapshot texture.
     vrr_tracker.RecordWrite(ResourceDomain::kRenderTarget, GpuStage::kFragment | GpuStage::kBlit);
     auto drawable = (__bridge id<CAMetalDrawable>)update.drawable_handle;
-    const bool encoded = EncodePresentToDrawableLocked(vrr_cb, src_tex, meta, drawable, vrr_tracker,
-                                                       vrr_swizzle_bake_tex[vrr_slot],
-                                                       vrr_metalfx_upscale_tex[vrr_slot]);
+    const bool is_new_guest_frame =
+        !using_snapshot || (snapshot_generation != last_presented_snapshot_gen);
+    float guest_dt_s = 1.0F / 30.0F;
+    if (is_new_guest_frame && update.target_timestamp_s > 0.0) {
+      if (last_vrr_guest_timestamp_s > 0.0 &&
+          update.target_timestamp_s > last_vrr_guest_timestamp_s) {
+        guest_dt_s = static_cast<float>(update.target_timestamp_s - last_vrr_guest_timestamp_s);
+      }
+      last_vrr_guest_timestamp_s = update.target_timestamp_s;
+    }
+    const bool encoded = EncodePresentToDrawableLocked(
+        vrr_cb, src_tex, meta, drawable, vrr_tracker, vrr_swizzle_bake_tex[vrr_slot],
+        vrr_metalfx_upscale_tex[vrr_slot], vrr_frame_interp_tex[vrr_slot], vrr_neutral_depth_tex,
+        vrr_zero_motion_tex, is_new_guest_frame, guest_dt_s, display_link.IsPaused());
+    if (encoded && using_snapshot) {
+      last_presented_snapshot_gen = snapshot_generation;
+    }
     vrr_tracker.EndCommandBuffer();
     [vrr_cb endCommandBuffer];
     if (encoded) {
@@ -4357,8 +4692,10 @@ struct Metal4GraphicsSystem::Impl {
     if (has_layer && src_1x != nil && metalfx_presenter.IsInitialized()) {
       drawable = AcquireNextDrawableInternal(display_link, &target_present_ts);
       if (drawable != nil &&
-          !EncodePresentToDrawableLocked(cmd_buf, src_1x, src_meta, drawable, barrier_tracker,
-                                         swizzle_bake_tex, metalfx_upscale_tex)) {
+          !EncodePresentToDrawableLocked(
+              cmd_buf, src_1x, src_meta, drawable, barrier_tracker, swizzle_bake_tex,
+              metalfx_upscale_tex, frame_interp_tex, neutral_depth_tex, zero_motion_tex,
+              /*is_new_guest_frame=*/true, 1.0F / 30.0F, display_link.IsPaused())) {
         drawable = nil;
       }
     }
@@ -4523,6 +4860,7 @@ struct Metal4GraphicsSystem::Impl {
         last_snapshot_tex = present_snapshot_tex[pending_snapshot_slot];
         last_snapshot_meta = present_snapshot_meta[pending_snapshot_slot];
         has_present_snapshot = true;
+        ++snapshot_generation;
       }
       pending_snapshot_slot = k_present_snapshot_count;
     }
@@ -5968,6 +6306,8 @@ Metal4GraphicsSystem::Metal4GraphicsSystem(Metal4GraphicsConfig config)
   const MetalFxCVarSettings cvar_fx = GetMetalFxCVarSettings();
   impl_->upscaler_mode = ParseUpscalerMode(cvar_fx.upscaler);
   impl_->frame_interpolation_enabled = cvar_fx.frame_interpolation;
+  impl_->neural_optical_flow_enabled =
+      cvar_fx.neural_optical_flow || impl_->config.metalfx_config.enable_neural_optical_flow;
   impl_->hdr_edr_enabled = cvar_fx.hdr_edr;
   impl_->target_fps =
       (cvar_fx.target_fps <= 0) ? 0U : static_cast<std::uint32_t>(cvar_fx.target_fps);
@@ -6040,12 +6380,16 @@ bool Metal4GraphicsSystem::Initialize(xello::memory::Memory* memory) {
     std::scoped_lock lock(impl_->state_mutex);
     fx_cfg.upscaler_mode = impl_->upscaler_mode;
     fx_cfg.enable_frame_interpolation = impl_->frame_interpolation_enabled;
+    fx_cfg.enable_neural_optical_flow = impl_->neural_optical_flow_enabled;
     fx_cfg.enable_hdr_edr = impl_->hdr_edr_enabled;
   }
   if (!impl_->metalfx_presenter.Initialize(&impl_->context, fx_cfg)) {
     XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
                    "Metal4GraphicsSystem: MetalFxPresenter init failed; continuing without "
                    "MetalFX acceleration");
+  }
+  if (fx_cfg.enable_neural_optical_flow) {
+    impl_->EnsureNeuralOpticalFlowInitialized();
   }
 
   if (!impl_->edram_manager.Initialize(&impl_->context, memory, impl_->config.edram_config)) {
@@ -6353,6 +6697,18 @@ void Metal4GraphicsSystem::Shutdown() {
         impl_->context.impl()->RemoveResidentAllocation(impl_->swizzle_bake_tex);
         impl_->swizzle_bake_tex = nil;
       }
+      if (impl_->frame_interp_tex != nil) {
+        impl_->context.impl()->RemoveResidentAllocation(impl_->frame_interp_tex);
+        impl_->frame_interp_tex = nil;
+      }
+      if (impl_->neutral_depth_tex != nil) {
+        impl_->context.impl()->RemoveResidentAllocation(impl_->neutral_depth_tex);
+        impl_->neutral_depth_tex = nil;
+      }
+      if (impl_->zero_motion_tex != nil) {
+        impl_->context.impl()->RemoveResidentAllocation(impl_->zero_motion_tex);
+        impl_->zero_motion_tex = nil;
+      }
       {
         std::scoped_lock vlock(impl_->vrr_present_mutex);
         for (auto& tex : impl_->vrr_metalfx_upscale_tex) {
@@ -6367,6 +6723,29 @@ void Metal4GraphicsSystem::Shutdown() {
             tex = nil;
           }
         }
+        for (auto& tex : impl_->vrr_frame_interp_tex) {
+          if (tex != nil) {
+            impl_->context.impl()->RemoveResidentAllocation(tex);
+            tex = nil;
+          }
+        }
+        if (impl_->vrr_neutral_depth_tex != nil) {
+          impl_->context.impl()->RemoveResidentAllocation(impl_->vrr_neutral_depth_tex);
+          impl_->vrr_neutral_depth_tex = nil;
+        }
+        if (impl_->vrr_zero_motion_tex != nil) {
+          impl_->context.impl()->RemoveResidentAllocation(impl_->vrr_zero_motion_tex);
+          impl_->vrr_zero_motion_tex = nil;
+        }
+        impl_->snapshot_generation = 0U;
+        impl_->last_presented_snapshot_gen = 0U;
+        impl_->stalled_vrr_ticks_on_same_gen = 0U;
+        impl_->real_frame_pending_after_interp = false;
+        impl_->interp_history_reset_needed = true;
+        impl_->interp_frames_since_reset = 0U;
+        impl_->last_interp_width = 0U;
+        impl_->last_interp_height = 0U;
+        impl_->last_vrr_guest_timestamp_s = 0.0;
         for (auto& snap : impl_->present_snapshot_tex) {
           if (snap != nil) {
             impl_->context.impl()->RemoveResidentAllocation(snap);
@@ -6416,6 +6795,7 @@ void Metal4GraphicsSystem::Shutdown() {
   }
 
   impl_->command_processor.reset();
+  impl_->neural_optical_flow.Shutdown();
   impl_->metalfx_presenter.Shutdown();
   impl_->mesh_pipeline_manager.Shutdown();
   impl_->edram_rov_engine.Shutdown();
@@ -8149,6 +8529,14 @@ const MetalFxPresenter* Metal4GraphicsSystem::metalfx_presenter() const noexcept
   return &impl_->metalfx_presenter;
 }
 
+NeuralOpticalFlowEstimator* Metal4GraphicsSystem::neural_optical_flow() noexcept {
+  return &impl_->neural_optical_flow;
+}
+
+const NeuralOpticalFlowEstimator* Metal4GraphicsSystem::neural_optical_flow() const noexcept {
+  return &impl_->neural_optical_flow;
+}
+
 Metal4DisplayLink* Metal4GraphicsSystem::display_link() noexcept { return &impl_->display_link; }
 
 const Metal4DisplayLink* Metal4GraphicsSystem::display_link() const noexcept {
@@ -8206,7 +8594,8 @@ bool Metal4GraphicsSystem::AttachPresentationLayer(void* ca_metal_layer) {
   {
     std::scoped_lock lock(impl_->state_mutex);
     link_cfg = impl_->config.display_link_config;
-    link_cfg.frame_rate_range = FrameRateRangeConfig::ClampedForTargetFps(impl_->target_fps);
+    link_cfg.frame_rate_range = FrameRateRangeConfig::ForFrameInterpolation(
+        impl_->target_fps, impl_->frame_interpolation_enabled);
     layer_cfg = impl_->active_layer_config;
     layer_cfg.request_hdr_edr = impl_->hdr_edr_enabled;
     layer_cfg.display_max_edr_headroom = QuerySystemMaxEdrHeadroom();
@@ -8254,7 +8643,12 @@ void Metal4GraphicsSystem::DetachPresentationLayer() {
     impl_->last_snapshot_meta = Impl::PresentSourceMeta{};
     impl_->vrr_fallback_tex = nil;
     impl_->vrr_fallback_meta = Impl::PresentSourceMeta{};
+    impl_->interp_history_reset_needed = true;
+    impl_->interp_frames_since_reset = 0U;
+    impl_->real_frame_pending_after_interp = false;
+    impl_->stalled_vrr_ticks_on_same_gen = 0U;
   }
+  impl_->neural_optical_flow.ResetHistory();
   impl_->display_link.Detach();
 }
 
@@ -8282,6 +8676,14 @@ void Metal4GraphicsSystem::SetFrameInterpolationEnabled(bool enabled) {
     std::scoped_lock lock(impl_->state_mutex);
     impl_->frame_interpolation_enabled = enabled;
   }
+  {
+    std::scoped_lock vlock(impl_->vrr_present_mutex);
+    impl_->interp_history_reset_needed = true;
+    impl_->interp_frames_since_reset = 0U;
+    impl_->real_frame_pending_after_interp = false;
+  }
+  impl_->neural_optical_flow.ResetHistory();
+  impl_->display_link.SetFrameInterpolationPacing(enabled);
   MetalFxPresenterConfig fx_cfg = impl_->metalfx_presenter.Config();
   fx_cfg.enable_frame_interpolation = enabled;
   impl_->metalfx_presenter.SetConfig(fx_cfg);
@@ -8290,6 +8692,40 @@ void Metal4GraphicsSystem::SetFrameInterpolationEnabled(bool enabled) {
 bool Metal4GraphicsSystem::IsFrameInterpolationEnabled() const noexcept {
   std::scoped_lock lock(impl_->state_mutex);
   return impl_->frame_interpolation_enabled;
+}
+
+void Metal4GraphicsSystem::SetNeuralOpticalFlowEnabled(bool enabled) {
+  {
+    std::scoped_lock lock(impl_->state_mutex);
+    impl_->neural_optical_flow_enabled = enabled;
+  }
+  if (enabled) {
+    impl_->EnsureNeuralOpticalFlowInitialized();
+  }
+  impl_->neural_optical_flow.ResetHistory();
+  {
+    std::scoped_lock vlock(impl_->vrr_present_mutex);
+    impl_->interp_history_reset_needed = true;
+    impl_->interp_frames_since_reset = 0U;
+    impl_->real_frame_pending_after_interp = false;
+  }
+  MetalFxPresenterConfig fx_cfg = impl_->metalfx_presenter.Config();
+  fx_cfg.enable_neural_optical_flow = enabled;
+  impl_->metalfx_presenter.SetConfig(fx_cfg);
+}
+
+bool Metal4GraphicsSystem::IsNeuralOpticalFlowEnabled() const noexcept {
+  std::scoped_lock lock(impl_->state_mutex);
+  return impl_->neural_optical_flow_enabled;
+}
+
+bool Metal4GraphicsSystem::IsNeuralOpticalFlowActive() const noexcept {
+  bool enabled = false;
+  {
+    std::scoped_lock lock(impl_->state_mutex);
+    enabled = impl_->neural_optical_flow_enabled;
+  }
+  return enabled && impl_->neural_optical_flow.IsActive();
 }
 
 void Metal4GraphicsSystem::SetHdrEdrEnabled(bool enabled) {
@@ -8536,6 +8972,13 @@ bool Metal4GraphicsSystem::ResizeRenderTarget(std::uint32_t width, std::uint32_t
       impl_->base_rt_height = height;
     }
     impl_->SyncLayerDrawableSize(width, height);
+    {
+      std::scoped_lock vlock(impl_->vrr_present_mutex);
+      impl_->interp_history_reset_needed = true;
+      impl_->interp_frames_since_reset = 0U;
+      impl_->real_frame_pending_after_interp = false;
+    }
+    impl_->neural_optical_flow.ResetHistory();
   }
   return ok;
 }
@@ -8691,9 +9134,18 @@ Metal4GraphicsStats Metal4GraphicsSystem::Stats() const noexcept {
     std::scoped_lock lock(impl_->state_mutex);
     stats.upscaler_mode = impl_->upscaler_mode;
     stats.frame_interpolation_enabled = impl_->frame_interpolation_enabled;
+    stats.neural_optical_flow_enabled = impl_->neural_optical_flow_enabled;
     stats.hdr_edr_enabled = impl_->hdr_edr_enabled;
     stats.target_fps = impl_->target_fps;
   }
+  const NeuralOpticalFlowStats nof_stats = impl_->neural_optical_flow.Stats();
+  stats.neural_optical_flow_active =
+      stats.neural_optical_flow_enabled && impl_->neural_optical_flow.IsActive();
+  stats.metalfx_optical_flow_passes =
+      std::max(stats.metalfx.optical_flow_passes_encoded, nof_stats.passes_encoded);
+  stats.metalfx_last_optical_flow_gpu_ms = (nof_stats.last_gpu_ms > 0.0)
+                                               ? nof_stats.last_gpu_ms
+                                               : stats.metalfx.last_optical_flow_gpu_ms;
   stats.hdr_edr_active = resolved_layer.edr_active;
   stats.max_edr_headroom = resolved_layer.effective_max_edr_headroom;
   stats.supports_neural_accelerators = impl_->metalfx_presenter.supports_neural_accelerators();

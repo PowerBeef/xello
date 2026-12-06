@@ -36,6 +36,14 @@ nonisolated enum XelloStoragePaths {
     applicationSupportDirectory.appendingPathComponent("patch_overrides", isDirectory: true)
   }
 
+  static var savesDirectory: URL {
+    applicationSupportDirectory.appendingPathComponent("saves", isDirectory: true)
+  }
+
+  static var contentDirectory: URL {
+    applicationSupportDirectory.appendingPathComponent("content", isDirectory: true)
+  }
+
   static var aotCacheDirectory: URL {
     cachesDirectory.appendingPathComponent("aot", isDirectory: true)
   }

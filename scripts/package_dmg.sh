@@ -33,11 +33,13 @@ TEAM_ID="${XELLO_TEAM_ID:-}"
 SIGN_IDENTITY="${XELLO_DEVELOPER_ID:-}"
 OUT_DIR="${REPO_ROOT}/.asc/artifacts"
 SCAN_BUNDLE_TARGET=""
+ALLOW_BELOW_V1_GATE=0
 
 PROJECT_PATH="${REPO_ROOT}/Xello.xcodeproj"
 SCHEME="XelloApp"
 EXPORT_PLIST_TEMPLATE="${REPO_ROOT}/packaging/ExportOptions.developer-id.plist"
 LICENSES_FILE="${REPO_ROOT}/packaging/THIRD_PARTY_LICENSES.md"
+COMPAT_MATRIX_FILE="${REPO_ROOT}/docs/COMPATIBILITY_MATRIX.toml"
 LIBMSPACK_LICENSE="${REPO_ROOT}/third_party/libmspack/libmspack/COPYING.LIB"
 FFMPEG_LICENSE="${REPO_ROOT}/third_party/ffmpeg-xma/COPYING.LGPLv2.1"
 
@@ -55,12 +57,16 @@ Modes (exactly one required):
                     submission -> stapling -> Gatekeeper spctl verification.
 
 Options:
-  --team-id ID      10-character Apple Developer Team ID (or env XELLO_TEAM_ID).
-  --identity NAME   Full "Developer ID Application: ..." signing identity
-                    (or env XELLO_DEVELOPER_ID; auto-detected in --execute if unique).
-  --output-dir DIR  Output directory for archive/export/DMG (default: .asc/artifacts).
-  --scan-bundle P   Run the strict bundle hygiene scanner against path P.
-  -h, --help        Show this help text.
+  --team-id ID           10-character Apple Developer Team ID (or env XELLO_TEAM_ID).
+  --identity NAME        Full "Developer ID Application: ..." signing identity
+                         (or env XELLO_DEVELOPER_ID; auto-detected in --execute if unique).
+  --output-dir DIR       Output directory for archive/export/DMG (default: .asc/artifacts).
+  --scan-bundle P        Run the strict bundle hygiene scanner against path P.
+  --preview              Explicitly acknowledge a pre-v1.0 preview artifact when
+                         docs/COMPATIBILITY_MATRIX.toml has v1_release_gate_active=true
+                         and fewer than target_playable_count (40) playable titles.
+  --allow-below-v1-gate  Alias for --preview (required for --execute below v1.0 floor).
+  -h, --help             Show this help text.
 EOF
 }
 
@@ -100,6 +106,10 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || { echo "[package_dmg] Error: --scan-bundle requires an argument." >&2; exit 2; }
       SCAN_BUNDLE_TARGET="$2"
       shift 2
+      ;;
+    --preview|--allow-below-v1-gate)
+      ALLOW_BELOW_V1_GATE=1
+      shift
       ;;
     -h|--help)
       usage
@@ -200,15 +210,28 @@ validate_static_packaging_inputs() {
   fi
   lint_plist "${REPO_ROOT}/app/Xello.entitlements"
 
-  # Verify entitlements template grants ONLY allow-jit and never disables Library Validation.
-  if grep -q "disable-library-validation" "${REPO_ROOT}/app/Xello.entitlements"; then
-    echo "[package_dmg] Error: Forbidden entitlement 'disable-library-validation' found in app/Xello.entitlements!" >&2
+  # Verify entitlements template grants ONLY com.apple.security.cs.allow-jit = true
+  # (never disable-library-validation, allow-unsigned-executable-memory, app-sandbox, etc.).
+  python3 - "${REPO_ROOT}/app/Xello.entitlements" <<'PYEOF'
+import pathlib
+import plistlib
+import sys
+
+ent_path = pathlib.Path(sys.argv[1])
+ent = plistlib.loads(ent_path.read_bytes())
+expected = {"com.apple.security.cs.allow-jit": True}
+if ent != expected:
+    raise SystemExit(
+        f"[package_dmg] Error: {ent_path} must contain ONLY {expected!r}, got {ent!r}"
+    )
+PYEOF
+
+  # Verify docs/COMPATIBILITY_MATRIX.toml exists and evaluate v1_release_gate_active honesty gate.
+  if [[ ! -s "${COMPAT_MATRIX_FILE}" ]]; then
+    echo "[package_dmg] Error: Missing required compatibility matrix ${COMPAT_MATRIX_FILE}" >&2
     exit 1
   fi
-  if ! grep -q "com.apple.security.cs.allow-jit" "${REPO_ROOT}/app/Xello.entitlements"; then
-    echo "[package_dmg] Error: Missing required 'com.apple.security.cs.allow-jit' in app/Xello.entitlements!" >&2
-    exit 1
-  fi
+  check_v1_compatibility_release_gate
 
   # Confirm ExportOptions template specifies method=developer-id.
   local method_val
@@ -218,6 +241,66 @@ validate_static_packaging_inputs() {
     exit 1
   fi
   echo "[package_dmg] Static packaging inputs OK."
+}
+
+# Compatibility honesty gate: reads docs/COMPATIBILITY_MATRIX.toml and prevents an accidental
+# v1.0.0 public release when v1_release_gate_active = true and playable < target_playable_count (40).
+check_v1_compatibility_release_gate() {
+  python3 - "${COMPAT_MATRIX_FILE}" "${MODE}" "${ALLOW_BELOW_V1_GATE}" <<'PYEOF'
+import pathlib
+import sys
+import tomllib
+
+matrix_path = pathlib.Path(sys.argv[1])
+mode = sys.argv[2]
+allow_below = sys.argv[3] == "1"
+
+doc = tomllib.loads(matrix_path.read_text(encoding="utf-8"))
+meta = doc.get("meta")
+titles = doc.get("titles")
+if not isinstance(meta, dict) or not isinstance(titles, list):
+    raise SystemExit(f"[package_dmg] Error: Invalid TOML schema in {matrix_path}")
+
+gate_active = bool(meta.get("v1_release_gate_active", True))
+target_playable = int(meta.get("target_playable_count", 40))
+total_titles = int(meta.get("total_titles", len(titles)))
+
+counts = {}
+for entry in titles:
+    st = str(entry.get("status", "untested"))
+    counts[st] = counts.get(st, 0) + 1
+playable = counts.get("playable", 0)
+
+breakdown = ", ".join(
+    f"{k}={counts.get(k, 0)}" for k in ("in_game", "menus", "booting", "none", "untested") if counts.get(k, 0)
+)
+print(
+    f"[package_dmg] Compatibility gate: playable={playable}/{total_titles} "
+    f"(v1.0 floor={target_playable}, v1_release_gate_active={str(gate_active).lower()}"
+    + (f"; {breakdown}" if breakdown else "")
+    + ")"
+)
+
+if gate_active and playable < target_playable:
+    if mode == "execute":
+        if not allow_below:
+            raise SystemExit(
+                f"[package_dmg] ERROR: v1_release_gate_active=true in {matrix_path} and only "
+                f"{playable}/{target_playable} titles have status='playable'. "
+                "Refusing to build an accidental v1.0.0 release DMG below the compatibility floor. "
+                "Pass --preview or --allow-below-v1-gate explicitly for a pre-v1.0 preview build."
+            )
+        print(
+            f"[package_dmg] NOTICE: Proceeding with pre-v1.0 preview build "
+            f"(--preview / --allow-below-v1-gate explicitly set; playable={playable}/{target_playable})."
+        )
+    else:
+        print(
+            f"[package_dmg] WARNING: v1_release_gate_active=true and playable={playable} < "
+            f"v1.0 floor ({target_playable}). Public v1.0.0 release is BLOCKED; --execute "
+            "requires --preview or --allow-below-v1-gate until >= 40 titles reach 'playable'."
+        )
+PYEOF
 }
 
 # Strict bundle hygiene gate: rejects ANY retail game file, SystemUpdate asset,
@@ -233,6 +316,7 @@ scan_bundle_hygiene() {
   local forbidden_hits
   forbidden_hits="$(find "${target}" \( \
       -iname '*.iso' -o \
+      -iname '*.xiso' -o \
       -iname '*.xex' -o \
       -iname '*.lex' -o \
       -iname '*.xzp' -o \
@@ -241,6 +325,7 @@ scan_bundle_hygiene() {
       -iname '*.god' -o \
       -iname '*.svod' -o \
       -iname '*.gputrace' -o \
+      -iname '*.memgraph' -o \
       -iname '*.xlaot' -o \
       -iname '*.mtl4archive' -o \
       -iname 'FFFE07DF*' -o \
@@ -255,7 +340,7 @@ scan_bundle_hygiene() {
     exit 1
   fi
 
-  # When scanning an .app bundle, also confirm the 3 embedded LGPL-2.1 dylibs exist.
+  # When scanning an .app bundle, confirm embedded LGPL-2.1 dylibs and expected release resources exist.
   if [[ "${target}" == *.app ]]; then
     local dylib
     for dylib in libmspack.dylib libavutil.dylib libavcodec.dylib; do
@@ -264,6 +349,28 @@ scan_bundle_hygiene() {
         exit 1
       fi
     done
+
+    if [[ ! -s "${target}/Contents/Resources/COMPATIBILITY_MATRIX.toml" ]]; then
+      echo "[package_dmg] Error: Expected bundled resource missing: ${target}/Contents/Resources/COMPATIBILITY_MATRIX.toml" >&2
+      exit 1
+    fi
+
+    local lic_file
+    for lic_file in THIRD_PARTY_LICENSES.md libmspack-COPYING.LIB ffmpeg-xma-COPYING.LGPLv2.1; do
+      if [[ ! -s "${target}/Contents/Resources/Licenses/${lic_file}" ]]; then
+        echo "[package_dmg] Error: Expected license resource missing: ${target}/Contents/Resources/Licenses/${lic_file}" >&2
+        exit 1
+      fi
+    done
+
+    if [[ ! -s "${target}/Contents/Resources/AppIcon.icns" && ! -s "${target}/Contents/Resources/Assets.car" ]]; then
+      if [[ "${MODE}" == "execute" ]]; then
+        echo "[package_dmg] Error: Expected compiled AppIcon resource missing (AppIcon.icns or Assets.car) in ${target}/Contents/Resources/" >&2
+        exit 1
+      else
+        echo "[package_dmg] WARNING: Compiled AppIcon resource (AppIcon.icns or Assets.car) not found in ${target}/Contents/Resources/." >&2
+      fi
+    fi
   fi
   echo "[package_dmg] Bundle hygiene scan PASSED (0 forbidden artifacts)."
 }
@@ -351,19 +458,43 @@ verify_app_codesign_and_entitlements() {
     exit 1
   fi
 
-  local ent_out
-  ent_out="$(/usr/bin/codesign -d --entitlements - "${app}" 2>&1)"
-  if ! grep -q "com.apple.security.cs.allow-jit" <<< "${ent_out}" || \
-     ! awk '/com\.apple\.security\.cs\.allow-jit/{found=1} found && /\[Bool\] true|<true\/>/{ok=1; exit} END{exit !ok}' <<< "${ent_out}"; then
-    echo "[package_dmg] Error: ${app} is missing com.apple.security.cs.allow-jit = true entitlement." >&2
-    exit 1
-  fi
-  if grep -q "com.apple.security.cs.disable-library-validation" <<< "${ent_out}"; then
-    echo "[package_dmg] Error: ${app} must NOT have com.apple.security.cs.disable-library-validation." >&2
-    exit 1
+  local ent_xml
+  ent_xml="$(/usr/bin/codesign -d --entitlements - --xml "${app}" 2>/dev/null || true)"
+  if [[ -n "${ent_xml}" ]] && grep -q "<plist" <<< "${ent_xml}"; then
+    python3 - "${app}" "${ent_xml}" <<'PYEOF'
+import plistlib
+import sys
+
+app_path, xml_text = sys.argv[1], sys.argv[2]
+start = xml_text.find("<?xml")
+if start == -1:
+    start = xml_text.find("<plist")
+ent = plistlib.loads(xml_text[start:].encode("utf-8"))
+expected = {"com.apple.security.cs.allow-jit": True}
+if ent != expected:
+    raise SystemExit(
+        f"[package_dmg] Error: {app_path} entitlements must be ONLY {expected!r}, got {ent!r}"
+    )
+PYEOF
+  else
+    local ent_out
+    ent_out="$(/usr/bin/codesign -d --entitlements - "${app}" 2>&1)"
+    if ! grep -q "com.apple.security.cs.allow-jit" <<< "${ent_out}" || \
+       ! awk '/com\.apple\.security\.cs\.allow-jit/{found=1} found && /\[Bool\] true|<true\/>/{ok=1; exit} END{exit !ok}' <<< "${ent_out}"; then
+      echo "[package_dmg] Error: ${app} is missing com.apple.security.cs.allow-jit = true entitlement." >&2
+      exit 1
+    fi
+    if grep -Eq "com\.apple\.security\.(cs\.disable-library-validation|cs\.allow-unsigned-executable-memory|app-sandbox|device\.usb)" <<< "${ent_out}"; then
+      echo "[package_dmg] Error: ${app} contains forbidden entitlement(s)." >&2
+      exit 1
+    fi
   fi
 
-  # Verify verbatim LGPL-2.1 & third-party license texts are sealed inside Contents/Resources/Licenses/.
+  # Verify expected release resources (COMPATIBILITY_MATRIX.toml, verbatim LGPL-2.1 license texts, AppIcon).
+  if [[ ! -s "${app}/Contents/Resources/COMPATIBILITY_MATRIX.toml" ]]; then
+    echo "[package_dmg] Error: Missing required compatibility matrix in app bundle: ${app}/Contents/Resources/COMPATIBILITY_MATRIX.toml" >&2
+    exit 1
+  fi
   local lic_file
   for lic_file in THIRD_PARTY_LICENSES.md libmspack-COPYING.LIB ffmpeg-xma-COPYING.LGPLv2.1; do
     if [[ ! -s "${app}/Contents/Resources/Licenses/${lic_file}" ]]; then
@@ -371,6 +502,10 @@ verify_app_codesign_and_entitlements() {
       exit 1
     fi
   done
+  if [[ ! -s "${app}/Contents/Resources/AppIcon.icns" && ! -s "${app}/Contents/Resources/Assets.car" ]]; then
+    echo "[package_dmg] Error: Missing compiled AppIcon resource (AppIcon.icns or Assets.car) in ${app}/Contents/Resources/" >&2
+    exit 1
+  fi
 
   # Verify all 3 embedded LGPL-2.1 dylibs carry Developer ID + Timestamp + matching Team ID.
   local dylib dylib_path dylib_info
@@ -415,13 +550,13 @@ if [[ "${MODE}" == "dry-run" ]]; then
          --archive-path ${ARCHIVE_PATH} \\
          --xcodebuild-flag=-destination --xcodebuild-flag=generic/platform=macOS --output json
   4. Strict bundle hygiene scan on ${ARCHIVE_PATH}
-       (asserts ZERO *.iso, *.xex, *.lex, *.xzp, *.xtt, *.zar, *.god, *.svod, *.gputrace, *.xlaot, *.mtl4archive, FFFE07DF*, games/, SystemUpdate/, .local-baselines/)
-  5. Stage verbatim LGPL-2.1 license texts into archive Xello.app/Contents/Resources/Licenses/
-       (THIRD_PARTY_LICENSES.md, libmspack-COPYING.LIB, ffmpeg-xma-COPYING.LGPLv2.1)
+       (asserts ZERO *.iso, *.xiso, *.xex, *.lex, *.xzp, *.xtt, *.zar, *.god, *.svod, *.gputrace, *.memgraph, *.xlaot, *.mtl4archive, FFFE07DF*, games/, SystemUpdate/, .local-baselines/)
+  5. Stage release resources into archive Xello.app/Contents/Resources/
+       (COMPATIBILITY_MATRIX.toml + Licenses/{THIRD_PARTY_LICENSES.md,libmspack-COPYING.LIB,ffmpeg-xma-COPYING.LGPLv2.1})
        and export Developer ID app (via xcodebuild -exportArchive):
        xcodebuild -exportArchive -archivePath ${ARCHIVE_PATH} -exportPath ${EXPORT_DIR} \\
          -exportOptionsPlist ${RESOLVED_PLIST}
-  6. Strict bundle hygiene scan + Developer ID / Hardened Runtime / allow-jit / LGPL license verification on:
+  6. Strict bundle hygiene scan + Developer ID / Hardened Runtime / ONLY allow-jit / COMPATIBILITY_MATRIX.toml / AppIcon / LGPL license verification on:
        ${APP_PATH}
        ${APP_PATH}/Contents/Frameworks/libmspack.dylib
        ${APP_PATH}/Contents/Frameworks/libavutil.dylib
@@ -504,10 +639,14 @@ asc xcode archive \
 
 scan_bundle_hygiene "${ARCHIVE_PATH}"
 
-# Ensure verbatim LGPL-2.1 & third-party license texts are present inside the archived Xello.app
-# BEFORE xcodebuild -exportArchive seals and Developer-ID signs the bundle.
-ARCHIVE_LIC_DIR="${ARCHIVE_PATH}/Products/Applications/Xello.app/Contents/Resources/Licenses"
+# Ensure expected release resources (COMPATIBILITY_MATRIX.toml + verbatim LGPL-2.1 license texts)
+# are present inside the archived Xello.app BEFORE xcodebuild -exportArchive seals and signs the bundle.
+ARCHIVE_RES_DIR="${ARCHIVE_PATH}/Products/Applications/Xello.app/Contents/Resources"
+ARCHIVE_LIC_DIR="${ARCHIVE_RES_DIR}/Licenses"
 mkdir -p "${ARCHIVE_LIC_DIR}"
+if [[ ! -s "${ARCHIVE_RES_DIR}/COMPATIBILITY_MATRIX.toml" ]]; then
+  cp -f "${COMPAT_MATRIX_FILE}" "${ARCHIVE_RES_DIR}/COMPATIBILITY_MATRIX.toml"
+fi
 cp -f "${LICENSES_FILE}" "${ARCHIVE_LIC_DIR}/THIRD_PARTY_LICENSES.md"
 cp -f "${LIBMSPACK_LICENSE}" "${ARCHIVE_LIC_DIR}/libmspack-COPYING.LIB"
 cp -f "${FFMPEG_LICENSE}" "${ARCHIVE_LIC_DIR}/ffmpeg-xma-COPYING.LGPLv2.1"

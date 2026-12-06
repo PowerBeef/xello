@@ -44,6 +44,8 @@ struct GraphicsSettingsView: View {
           .foregroundStyle(DesignTokens.statusWarning(for: colorScheme))
         }
 
+        neuralOpticalFlowRow
+
         Picker(
           "Target Frame Rate (ProMotion VRR)",
           selection: Binding(
@@ -142,5 +144,48 @@ struct GraphicsSettingsView: View {
     }
     .formStyle(.grouped)
     .accessibilityIdentifier(AccessibilityID.settingsPaneGraphics)
+  }
+
+  private var neuralOpticalFlowRow: some View {
+    let supported = session.supportsNeuralAccelerators
+    let perf = session.performanceTelemetry
+    return VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+      Toggle(
+        "Apple M5/M6 Neural Optical Flow",
+        isOn: Binding(
+          get: { supported && session.preferences.neuralOpticalFlowEnabled },
+          set: { session.updateNeuralOpticalFlow($0) }
+        )
+      )
+      .disabled(!supported)
+      .accessibilityIdentifier(AccessibilityID.settingsNeuralOpticalFlowToggle)
+
+      if !supported {
+        Text("Requires Apple M5 or newer (Apple10+)")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      } else {
+        HStack(spacing: DesignTokens.Spacing.sm) {
+          Text("Opt-in Apple10+/Apple11 FP8/FP4 MTLTensor optical flow for dense motion vectors.")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+          Spacer(minLength: DesignTokens.Spacing.xs)
+          Text(
+            String(
+              format: "%.2f ms · %llu passes",
+              perf.metalfxLastOpticalFlowGpuMs,
+              perf.metalfxOpticalFlowPasses
+            )
+          )
+          .font(DesignTokens.monoTelemetryFont)
+          .monospacedDigit()
+          .foregroundStyle(
+            perf.neuralOpticalFlowActive
+              ? DesignTokens.statusSuccess(for: colorScheme)
+              : .secondary
+          )
+        }
+      }
+    }
   }
 }

@@ -523,6 +523,7 @@ nonisolated struct PerformanceTelemetrySnapshot: Equatable, Sendable {
   var metalfxLastSpatialGpuMs: Double = 0.0
   var metalfxLastTemporalGpuMs: Double = 0.0
   var metalfxLastInterpolationGpuMs: Double = 0.0
+  var metalfxLastOpticalFlowGpuMs: Double = 0.0
   var displayLinkFrameIntervalMs: Double = 0.0
   var aotWarmLoadedFunctions: UInt64 = 0
   var aotActiveFunctions: UInt64 = 0
@@ -537,6 +538,7 @@ nonisolated struct PerformanceTelemetrySnapshot: Equatable, Sendable {
   var metalfxSpatialPasses: UInt64 = 0
   var metalfxTemporalPasses: UInt64 = 0
   var metalfxInterpolationPasses: UInt64 = 0
+  var metalfxOpticalFlowPasses: UInt64 = 0
   var displayLinkCallbacks: UInt64 = 0
   var displayLinkFramesPresented: UInt64 = 0
   var targetFps: UInt32 = 120
@@ -551,6 +553,8 @@ nonisolated struct PerformanceTelemetrySnapshot: Equatable, Sendable {
   var hdrEdrActive: Bool = false
   var supportsNeuralAccelerators: Bool = false
   var layerAttached: Bool = false
+  var neuralOpticalFlowEnabled: Bool = false
+  var neuralOpticalFlowActive: Bool = false
 }
 
 nonisolated struct AudioTelemetrySnapshot: Equatable, Sendable {

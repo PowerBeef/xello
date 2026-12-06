@@ -490,51 +490,55 @@ bool SetError(std::string* out, std::string_view msg) {
       context->impl()->command_queue == nil || context->impl()->shared_event == nil) {
     return SetError(error_out, "CommitAndWaitWithGpuTiming requires an initialized Metal4Context");
   }
-  context->impl()->FlushResidencySetIfDirty();
-  id<MTL4CommandQueue> queue = context->impl()->command_queue;
+  @autoreleasepool {
+    context->impl()->FlushResidencySetIfDirty();
+    id<MTL4CommandQueue> queue = context->impl()->command_queue;
 
-  dispatch_semaphore_t feedback_sem = dispatch_semaphore_create(0);
-  __block double measured_gpu_ms = 0.0;
-  __block bool feedback_ok = true;
-  __block NSString* feedback_err = nil;
+    dispatch_semaphore_t feedback_sem = dispatch_semaphore_create(0);
+    __block double measured_gpu_ms = 0.0;
+    __block bool feedback_ok = true;
+    __block NSString* feedback_err = nil;
 
-  MTL4CommitOptions* opts = [[MTL4CommitOptions alloc] init];
-  [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
-    if (feedback.error != nil) {
-      feedback_ok = false;
-      feedback_err = [feedback.error.localizedDescription copy];
-    } else if (feedback.GPUEndTime > feedback.GPUStartTime) {
-      measured_gpu_ms = (feedback.GPUEndTime - feedback.GPUStartTime) * 1000.0;
+    MTL4CommitOptions* opts = [[MTL4CommitOptions alloc] init];
+    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+      @autoreleasepool {
+        if (feedback.error != nil) {
+          feedback_ok = false;
+          feedback_err = [feedback.error.localizedDescription copy];
+        } else if (feedback.GPUEndTime > feedback.GPUStartTime) {
+          measured_gpu_ms = (feedback.GPUEndTime - feedback.GPUStartTime) * 1000.0;
+        }
+        dispatch_semaphore_signal(feedback_sem);
+      }
+    }];
+
+    const auto wall_start = std::chrono::steady_clock::now();
+    std::uint64_t fence_val = 0U;
+    {
+      std::scoped_lock qlock(context->impl()->queue_submit_mutex);
+      id<MTL4CommandBuffer> cbs[1] = {cmd_buf};
+      [queue commit:cbs count:1 options:opts];
+      fence_val = context->impl()->SignalFenceLocked();
     }
-    dispatch_semaphore_signal(feedback_sem);
-  }];
 
-  const auto wall_start = std::chrono::steady_clock::now();
-  std::uint64_t fence_val = 0U;
-  {
-    std::scoped_lock qlock(context->impl()->queue_submit_mutex);
-    id<MTL4CommandBuffer> cbs[1] = {cmd_buf};
-    [queue commit:cbs count:1 options:opts];
-    fence_val = context->impl()->SignalFenceLocked();
-  }
+    const dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC);
+    const long sem_res = dispatch_semaphore_wait(feedback_sem, timeout);
+    const bool fence_ok = context->WaitForFence(fence_val, 5000U);
+    const auto wall_end = std::chrono::steady_clock::now();
+    const double wall_ms = std::chrono::duration<double, std::milli>(wall_end - wall_start).count();
 
-  const dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC);
-  const long sem_res = dispatch_semaphore_wait(feedback_sem, timeout);
-  const bool fence_ok = context->WaitForFence(fence_val, 5000U);
-  const auto wall_end = std::chrono::steady_clock::now();
-  const double wall_ms = std::chrono::duration<double, std::milli>(wall_end - wall_start).count();
-
-  if (out_gpu_ms != nullptr) {
-    *out_gpu_ms = (measured_gpu_ms > 0.0) ? measured_gpu_ms : wall_ms;
+    if (out_gpu_ms != nullptr) {
+      *out_gpu_ms = (measured_gpu_ms > 0.0) ? measured_gpu_ms : wall_ms;
+    }
+    if (!feedback_ok) {
+      return SetError(error_out,
+                      feedback_err != nil ? feedback_err.UTF8String : "MTL4CommitFeedback error");
+    }
+    if (sem_res != 0 || !fence_ok) {
+      return SetError(error_out, "Timed out waiting for MetalFX GPU command buffer completion");
+    }
+    return true;
   }
-  if (!feedback_ok) {
-    return SetError(error_out,
-                    feedback_err != nil ? feedback_err.UTF8String : "MTL4CommitFeedback error");
-  }
-  if (sem_res != 0 || !fence_ok) {
-    return SetError(error_out, "Timed out waiting for MetalFX GPU command buffer completion");
-  }
-  return true;
 }
 
 }  // namespace
@@ -550,6 +554,10 @@ void RegisterMetalFxCVars() {
       R"(MetalFX 4.1 upscaler mode: "spatial" (default), "temporal", or "none")");
   (void)reg.Register<bool>("gpu", "frame_interpolation", false,
                            "Enable opt-in MetalFX 4.1 frame interpolation (30 -> 60/120 Hz)");
+  (void)reg.Register<bool>(
+      "gpu", "neural_optical_flow", false,
+      "Enable opt-in Apple M5/M6 (Apple10+) MXFP8/MXFP4 neural optical flow for MetalFX "
+      "temporal scaling and frame interpolation");
   (void)reg.Register<bool>(
       "gpu", "hdr_edr", true,
       "Enable native Extended Dynamic Range (EDR/HDR) presentation on XDR displays");
@@ -567,6 +575,9 @@ MetalFxCVarSettings GetMetalFxCVarSettings() {
   }
   if (auto v = reg.Get<bool>("gpu.frame_interpolation")) {
     out.frame_interpolation = *v;
+  }
+  if (auto v = reg.Get<bool>("gpu.neural_optical_flow")) {
+    out.neural_optical_flow = *v;
   }
   if (auto v = reg.Get<bool>("gpu.hdr_edr")) {
     out.hdr_edr = *v;
@@ -955,6 +966,9 @@ struct MetalFxPresenter::Impl {
       return nil;
     }
     sync_enc.label = @"Xello-MetalFX-PreSync";
+    if (state->primed_by_metalfx) {
+      [sync_enc waitForFence:state->fence beforeEncoderStages:MTLStageDispatch];
+    }
     if (barrier_tracker != nullptr) {
       barrier_tracker->BeginEncoder(EncoderDomain::kCompute);
       const BarrierRecord rt_rec = barrier_tracker->PlanReadBarrier(
@@ -1209,6 +1223,14 @@ MetalFxPresenterStats MetalFxPresenter::Stats() const noexcept {
 void MetalFxPresenter::ResetStats() noexcept {
   std::scoped_lock lock(impl_->mutex);
   impl_->stats = {};
+}
+
+void MetalFxPresenter::RecordOpticalFlowPass(double gpu_ms) noexcept {
+  std::scoped_lock lock(impl_->mutex);
+  ++impl_->stats.optical_flow_passes_encoded;
+  if (std::isfinite(gpu_ms) && gpu_ms > 0.0) {
+    impl_->stats.last_optical_flow_gpu_ms = gpu_ms;
+  }
 }
 
 bool MetalFxPresenter::supports_neural_accelerators() const noexcept {

@@ -142,6 +142,8 @@ TelemetrySnapshot TelemetryCollector::Capture(
 
       snap.upscaler_mode = static_cast<std::uint8_t>(gs.upscaler_mode);
       snap.frame_interpolation_enabled = gs.frame_interpolation_enabled;
+      snap.neural_optical_flow_enabled = gs.neural_optical_flow_enabled;
+      snap.neural_optical_flow_active = gs.neural_optical_flow_active;
       snap.hdr_edr_enabled = gs.hdr_edr_enabled;
       snap.hdr_edr_active = gs.hdr_edr_active;
       snap.supports_neural_accelerators = gs.supports_neural_accelerators;
@@ -151,9 +153,11 @@ TelemetrySnapshot TelemetryCollector::Capture(
       snap.metalfx_spatial_passes = gs.metalfx.spatial_passes_encoded;
       snap.metalfx_temporal_passes = gs.metalfx.temporal_passes_encoded;
       snap.metalfx_interpolation_passes = gs.metalfx.interpolation_passes_encoded;
+      snap.metalfx_optical_flow_passes = gs.metalfx_optical_flow_passes;
       snap.metalfx_last_spatial_gpu_ms = gs.metalfx.last_spatial_gpu_ms;
       snap.metalfx_last_temporal_gpu_ms = gs.metalfx.last_temporal_gpu_ms;
       snap.metalfx_last_interpolation_gpu_ms = gs.metalfx.last_interpolation_gpu_ms;
+      snap.metalfx_last_optical_flow_gpu_ms = gs.metalfx_last_optical_flow_gpu_ms;
       snap.display_link_callbacks = gs.display_link.callbacks_delivered;
       snap.display_link_frames_presented = gs.display_link.frames_presented;
       snap.display_link_frame_interval_ms = gs.display_link.last_frame_interval_ms;
@@ -271,6 +275,10 @@ std::string FormatTelemetryJson(const TelemetrySnapshot& snapshot) {
       << "\","
       << "\"frame_interpolation_enabled\":"
       << (snapshot.frame_interpolation_enabled ? "true" : "false") << ','
+      << "\"neural_optical_flow_enabled\":"
+      << (snapshot.neural_optical_flow_enabled ? "true" : "false") << ','
+      << "\"neural_optical_flow_active\":"
+      << (snapshot.neural_optical_flow_active ? "true" : "false") << ','
       << "\"hdr_edr_enabled\":" << (snapshot.hdr_edr_enabled ? "true" : "false") << ','
       << "\"hdr_edr_active\":" << (snapshot.hdr_edr_active ? "true" : "false") << ','
       << "\"supports_neural_accelerators\":"
@@ -281,9 +289,11 @@ std::string FormatTelemetryJson(const TelemetrySnapshot& snapshot) {
       << "\"metalfx_spatial_passes\":" << snapshot.metalfx_spatial_passes << ','
       << "\"metalfx_temporal_passes\":" << snapshot.metalfx_temporal_passes << ','
       << "\"metalfx_interpolation_passes\":" << snapshot.metalfx_interpolation_passes << ','
+      << "\"metalfx_optical_flow_passes\":" << snapshot.metalfx_optical_flow_passes << ','
       << "\"metalfx_last_spatial_gpu_ms\":" << snapshot.metalfx_last_spatial_gpu_ms << ','
       << "\"metalfx_last_temporal_gpu_ms\":" << snapshot.metalfx_last_temporal_gpu_ms << ','
       << "\"metalfx_last_interpolation_gpu_ms\":" << snapshot.metalfx_last_interpolation_gpu_ms
+      << ',' << "\"metalfx_last_optical_flow_gpu_ms\":" << snapshot.metalfx_last_optical_flow_gpu_ms
       << ',' << "\"display_link_callbacks\":" << snapshot.display_link_callbacks << ','
       << "\"display_link_frames_presented\":" << snapshot.display_link_frames_presented << ','
       << "\"display_link_frame_interval_ms\":" << snapshot.display_link_frame_interval_ms << ','
@@ -312,6 +322,7 @@ std::string FormatTelemetrySummary(const TelemetrySnapshot& snapshot) {
       << xello::gpu::metal4::UpscalerModeName(
              static_cast<xello::gpu::metal4::UpscalerMode>(snapshot.upscaler_mode))
       << " fi=" << (snapshot.frame_interpolation_enabled ? 1 : 0)
+      << " nof=" << (snapshot.neural_optical_flow_active ? 1 : 0)
       << " edr=" << (snapshot.hdr_edr_active ? 1 : 0) << " fps_cap=" << snapshot.target_fps
       << " patches=" << snapshot.applied_patches << " (" << snapshot.applied_patch_bytes << " B)"
       << " unimpl_ordinals=" << snapshot.unimplemented_ordinals

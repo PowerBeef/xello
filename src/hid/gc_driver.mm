@@ -259,15 +259,19 @@ class CoreHapticsEngineAdapter final : public IHapticEngineAdapter {
     auto stopped_cb = std::make_shared<std::function<void(bool)>>(std::move(on_stopped));
     auto reset_cb = std::make_shared<std::function<void()>>(std::move(on_reset));
     engine_.stoppedHandler = ^(CHHapticEngineStoppedReason reason) {
-      const bool permanent = (reason == CHHapticEngineStoppedReasonGameControllerDisconnect ||
-                              reason == CHHapticEngineStoppedReasonEngineDestroyed);
-      if (*stopped_cb) {
-        (*stopped_cb)(permanent);
+      @autoreleasepool {
+        const bool permanent = (reason == CHHapticEngineStoppedReasonGameControllerDisconnect ||
+                                reason == CHHapticEngineStoppedReasonEngineDestroyed);
+        if (*stopped_cb) {
+          (*stopped_cb)(permanent);
+        }
       }
     };
     engine_.resetHandler = ^{
-      if (*reset_cb) {
-        (*reset_cb)();
+      @autoreleasepool {
+        if (*reset_cb) {
+          (*reset_cb)();
+        }
       }
     };
   }
@@ -276,54 +280,64 @@ class CoreHapticsEngineAdapter final : public IHapticEngineAdapter {
     if (engine_ == nil) {
       return false;
     }
-    NSError* err = nil;
-    CHHapticPattern* pattern = CreateContinuousRumblePattern(base_sharpness, &err);
-    id<CHHapticAdvancedPatternPlayer> player =
-        pattern != nil ? [engine_ createAdvancedPlayerWithPattern:pattern error:&err] : nil;
-    if (player == nil) {
-      return false;
+    @autoreleasepool {
+      NSError* err = nil;
+      CHHapticPattern* pattern = CreateContinuousRumblePattern(base_sharpness, &err);
+      id<CHHapticAdvancedPatternPlayer> player =
+          pattern != nil ? [engine_ createAdvancedPlayerWithPattern:pattern error:&err] : nil;
+      if (player == nil) {
+        return false;
+      }
+      player.loopEnabled = YES;
+      pattern_ = pattern;
+      player_ = player;
+      return true;
     }
-    player.loopEnabled = YES;
-    pattern_ = pattern;
-    player_ = player;
-    return true;
   }
 
   bool StartEngine() override {
-    NSError* err = nil;
-    return engine_ != nil && [engine_ startAndReturnError:&err] == YES;
+    @autoreleasepool {
+      NSError* err = nil;
+      return engine_ != nil && [engine_ startAndReturnError:&err] == YES;
+    }
   }
 
   bool StartPlayer() override {
-    NSError* err = nil;
-    return player_ != nil && [player_ startAtTime:CHHapticTimeImmediate error:&err] == YES;
+    @autoreleasepool {
+      NSError* err = nil;
+      return player_ != nil && [player_ startAtTime:CHHapticTimeImmediate error:&err] == YES;
+    }
   }
 
   bool SendDynamicParameters(float intensity, float sharpness, float base_sharpness) override {
     if (player_ == nil) {
       return false;
     }
-    NSArray<CHHapticDynamicParameter*>* params =
-        CreateRumbleDynamicParameters(intensity, sharpness, base_sharpness);
-    NSError* err = nil;
-    return [player_ sendParameters:params atTime:CHHapticTimeImmediate error:&err] == YES;
+    @autoreleasepool {
+      NSArray<CHHapticDynamicParameter*>* params =
+          CreateRumbleDynamicParameters(intensity, sharpness, base_sharpness);
+      NSError* err = nil;
+      return [player_ sendParameters:params atTime:CHHapticTimeImmediate error:&err] == YES;
+    }
   }
 
   void StopAndClear() override {
-    if (player_ != nil) {
-      NSError* err = nil;
-      [player_ stopAtTime:CHHapticTimeImmediate error:&err];
-      player_ = nil;
+    @autoreleasepool {
+      if (player_ != nil) {
+        NSError* err = nil;
+        [player_ stopAtTime:CHHapticTimeImmediate error:&err];
+        player_ = nil;
+      }
+      if (engine_ != nil) {
+        engine_.stoppedHandler = ^(CHHapticEngineStoppedReason /*reason*/) {
+        };
+        engine_.resetHandler = ^{
+        };
+        [engine_ stopWithCompletionHandler:nil];
+        engine_ = nil;
+      }
+      pattern_ = nil;
     }
-    if (engine_ != nil) {
-      engine_.stoppedHandler = ^(CHHapticEngineStoppedReason /*reason*/) {
-      };
-      engine_.resetHandler = ^{
-      };
-      [engine_ stopWithCompletionHandler:nil];
-      engine_ = nil;
-    }
-    pattern_ = nil;
   }
 
   [[nodiscard]] bool HasPlayer() const noexcept override { return player_ != nil; }
@@ -617,39 +631,41 @@ struct ControllerHapticsBundle {
 
   void DrainPendingUpdates() {
     for (;;) {
-      bool do_rumble = false;
-      HapticRumbleCommand rumble_cmd{};
-      bool do_triggers = false;
-      float lt = 0.0f;
-      float rt = 0.0f;
-      {
-        std::scoped_lock plock(pending_mutex);
-        if (!rumble_dirty && !trigger_override_dirty) {
+      @autoreleasepool {
+        bool do_rumble = false;
+        HapticRumbleCommand rumble_cmd{};
+        bool do_triggers = false;
+        float lt = 0.0f;
+        float rt = 0.0f;
+        {
+          std::scoped_lock plock(pending_mutex);
+          if (!rumble_dirty && !trigger_override_dirty) {
+            rumble_drain_scheduled = false;
+            return;
+          }
+          do_rumble = rumble_dirty;
+          rumble_cmd = pending_rumble;
+          rumble_dirty = false;
+          do_triggers = trigger_override_dirty;
+          lt = pending_left_trigger;
+          rt = pending_right_trigger;
+          trigger_override_dirty = false;
+        }
+
+        std::scoped_lock haptics_lock(mutex);
+        if (torn_down) {
+          std::scoped_lock plock(pending_mutex);
+          rumble_dirty = false;
+          trigger_override_dirty = false;
           rumble_drain_scheduled = false;
           return;
         }
-        do_rumble = rumble_dirty;
-        rumble_cmd = pending_rumble;
-        rumble_dirty = false;
-        do_triggers = trigger_override_dirty;
-        lt = pending_left_trigger;
-        rt = pending_right_trigger;
-        trigger_override_dirty = false;
-      }
-
-      std::scoped_lock haptics_lock(mutex);
-      if (torn_down) {
-        std::scoped_lock plock(pending_mutex);
-        rumble_dirty = false;
-        trigger_override_dirty = false;
-        rumble_drain_scheduled = false;
-        return;
-      }
-      if (do_rumble) {
-        ApplyRumbleLocked(rumble_cmd);
-      }
-      if (do_triggers) {
-        ApplyImpulseTriggersLocked(lt, rt);
+        if (do_rumble) {
+          ApplyRumbleLocked(rumble_cmd);
+        }
+        if (do_triggers) {
+          ApplyImpulseTriggersLocked(lt, rt);
+        }
       }
     }
   }
@@ -1013,19 +1029,23 @@ struct GCInputDriver::Impl : public std::enable_shared_from_this<GCInputDriver::
 
     controller.extendedGamepad.valueChangedHandler =
         ^(GCExtendedGamepad* /*gamepad*/, GCControllerElement* /*element*/) {
-          GCController* strong_ctrl = weak_controller;
-          if (auto self = weak_impl.lock(); strong_ctrl != nil && self != nullptr) {
-            self->PublishControllerState(slot_idx, strong_ctrl);
+          @autoreleasepool {
+            GCController* strong_ctrl = weak_controller;
+            if (auto self = weak_impl.lock(); strong_ctrl != nil && self != nullptr) {
+              self->PublishControllerState(slot_idx, strong_ctrl);
+            }
           }
         };
 
     if (home_btn != nil) {
       home_btn.pressedChangedHandler =
           ^(GCControllerButtonInput* /*button*/, float /*value*/, BOOL pressed) {
-            GCController* strong_ctrl = weak_controller;
-            if (auto self = weak_impl.lock(); strong_ctrl != nil && self != nullptr) {
-              self->PublishControllerState(slot_idx, strong_ctrl);
-              self->HandleGuideButtonEdge(slot_idx, pressed == YES, strong_ctrl);
+            @autoreleasepool {
+              GCController* strong_ctrl = weak_controller;
+              if (auto self = weak_impl.lock(); strong_ctrl != nil && self != nullptr) {
+                self->PublishControllerState(slot_idx, strong_ctrl);
+                self->HandleGuideButtonEdge(slot_idx, pressed == YES, strong_ctrl);
+              }
             }
           };
     }
@@ -1036,29 +1056,31 @@ struct GCInputDriver::Impl : public std::enable_shared_from_this<GCInputDriver::
         haptics_bundle != nullptr) {
       std::weak_ptr<ControllerHapticsBundle> weak_bundle = haptics_bundle;
       dispatch_async(haptics_q, ^{
-        auto self = weak_impl.lock();
-        if (self == nullptr || !self->alive.load(std::memory_order_acquire)) {
-          return;
-        }
-        auto strong_bundle = weak_bundle.lock();
-        if (strong_bundle == nullptr) {
-          return;
-        }
-        {
-          std::scoped_lock lock(self->mutex);
-          const auto& slot_meta = self->meta[slot_idx];
-          if (slot_meta.controller != controller || slot_meta.haptics != strong_bundle) {
+        @autoreleasepool {
+          auto self = weak_impl.lock();
+          if (self == nullptr || !self->alive.load(std::memory_order_acquire)) {
             return;
           }
-        }
-        {
-          std::scoped_lock haptics_lock(strong_bundle->mutex);
-          if (!strong_bundle->torn_down) {
-            strong_bundle->SetupLocked(controller, true);
+          auto strong_bundle = weak_bundle.lock();
+          if (strong_bundle == nullptr) {
+            return;
           }
+          {
+            std::scoped_lock lock(self->mutex);
+            const auto& slot_meta = self->meta[slot_idx];
+            if (slot_meta.controller != controller || slot_meta.haptics != strong_bundle) {
+              return;
+            }
+          }
+          {
+            std::scoped_lock haptics_lock(strong_bundle->mutex);
+            if (!strong_bundle->torn_down) {
+              strong_bundle->SetupLocked(controller, true);
+            }
+          }
+          // Apply any coalesced rumble that raced in while async engine setup was running.
+          strong_bundle->DrainPendingUpdates();
         }
-        // Apply any coalesced rumble that raced in while async engine setup was running.
-        strong_bundle->DrainPendingUpdates();
       });
     }
 
@@ -1110,19 +1132,23 @@ struct GCInputDriver::Impl : public std::enable_shared_from_this<GCInputDriver::
       conn_cb = connection_callback;
     }
 
-    if (detached_controller != nil) {
-      detached_controller.extendedGamepad.valueChangedHandler = nil;
-      if (GCControllerButtonInput* home_btn = ResolveHomeButton(detached_controller);
-          home_btn != nil) {
-        home_btn.pressedChangedHandler = nil;
+    @autoreleasepool {
+      if (detached_controller != nil) {
+        detached_controller.extendedGamepad.valueChangedHandler = nil;
+        if (GCControllerButtonInput* home_btn = ResolveHomeButton(detached_controller);
+            home_btn != nil) {
+          home_btn.pressedChangedHandler = nil;
+        }
+        if (!detached_controller.isSnapshot) {
+          detached_controller.playerIndex = GCControllerPlayerIndexUnset;
+        }
+        detached_controller = nil;
       }
-      if (!detached_controller.isSnapshot) {
-        detached_controller.playerIndex = GCControllerPlayerIndexUnset;
-      }
-    }
 
-    if (haptics_to_teardown != nullptr) {
-      haptics_to_teardown->Teardown();
+      if (haptics_to_teardown != nullptr) {
+        haptics_to_teardown->Teardown();
+        haptics_to_teardown.reset();
+      }
     }
 
     atomic_slots[slot_index].PublishDisconnected(xello::base::QueryHostUptimeNs());
@@ -1287,13 +1313,16 @@ bool GCInputDriver::Initialize() {
 
     GCController.shouldMonitorBackgroundEvents = cfg_copy.monitor_background_events ? YES : NO;
 
+    dispatch_queue_attr_t serial_work_item_attr =
+        dispatch_queue_attr_make_with_autorelease_frequency(
+            DISPATCH_QUEUE_SERIAL, DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM);
     dispatch_queue_attr_t input_attr = dispatch_queue_attr_make_with_qos_class(
-        DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+        serial_work_item_attr, QOS_CLASS_USER_INTERACTIVE, 0);
     dispatch_queue_t handler_q = dispatch_queue_create("com.xello.hid.gamecontroller", input_attr);
     dispatch_queue_set_specific(handler_q, &k_handler_queue_specific_key, impl_.get(), nullptr);
 
     dispatch_queue_attr_t haptics_attr =
-        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+        dispatch_queue_attr_make_with_qos_class(serial_work_item_attr, QOS_CLASS_USER_INITIATED, 0);
     dispatch_queue_t haptics_q = dispatch_queue_create("com.xello.hid.haptics", haptics_attr);
     dispatch_queue_set_specific(haptics_q, &k_haptics_queue_specific_key, impl_.get(), nullptr);
 
@@ -1308,21 +1337,23 @@ bool GCInputDriver::Initialize() {
         [[GCControllerHomeButtonSettingsManager alloc] initWithQueue:handler_q];
     if (home_mgr != nil) {
       home_mgr.settingsDidChangeHandler = ^(GCControllerHomeButtonSettingsManager* manager) {
-        auto self = weak_impl.lock();
-        if (self == nullptr || !self->alive.load(std::memory_order_acquire)) {
-          return;
-        }
-        NSError* err = nil;
-        const GCControllerHomeButtonSettingInAppAction raw =
-            [manager readControllerHomeButtonInAppActionWithError:&err];
-        const GuideButtonAction mapped = MapRawInAppHomeAction(static_cast<std::int64_t>(raw));
-        GuideSettingsChangedCallback cb;
-        {
-          std::scoped_lock lock(self->mutex);
-          cb = self->guide_settings_callback;
-        }
-        if (cb) {
-          cb(mapped);
+        @autoreleasepool {
+          auto self = weak_impl.lock();
+          if (self == nullptr || !self->alive.load(std::memory_order_acquire)) {
+            return;
+          }
+          NSError* err = nil;
+          const GCControllerHomeButtonSettingInAppAction raw =
+              [manager readControllerHomeButtonInAppActionWithError:&err];
+          const GuideButtonAction mapped = MapRawInAppHomeAction(static_cast<std::int64_t>(raw));
+          GuideSettingsChangedCallback cb;
+          {
+            std::scoped_lock lock(self->mutex);
+            cb = self->guide_settings_callback;
+          }
+          if (cb) {
+            cb(mapped);
+          }
         }
       };
     }
@@ -1353,13 +1384,15 @@ bool GCInputDriver::Initialize() {
                     object:nil
                      queue:notif_q
                 usingBlock:^(NSNotification* note) {
-                  auto self = weak_impl.lock();
-                  if (self == nullptr || !self->alive.load(std::memory_order_acquire)) {
-                    return;
-                  }
-                  if ([note.object isKindOfClass:[GCController class]]) {
-                    auto* controller = static_cast<GCController*>(note.object);
-                    (void)self->AttachController(controller);
+                  @autoreleasepool {
+                    auto self = weak_impl.lock();
+                    if (self == nullptr || !self->alive.load(std::memory_order_acquire)) {
+                      return;
+                    }
+                    if ([note.object isKindOfClass:[GCController class]]) {
+                      auto* controller = static_cast<GCController*>(note.object);
+                      (void)self->AttachController(controller);
+                    }
                   }
                 }];
 
@@ -1368,13 +1401,15 @@ bool GCInputDriver::Initialize() {
                     object:nil
                      queue:notif_q
                 usingBlock:^(NSNotification* note) {
-                  auto self = weak_impl.lock();
-                  if (self == nullptr || !self->alive.load(std::memory_order_acquire)) {
-                    return;
-                  }
-                  if ([note.object isKindOfClass:[GCController class]]) {
-                    auto* controller = static_cast<GCController*>(note.object);
-                    self->DetachController(controller);
+                  @autoreleasepool {
+                    auto self = weak_impl.lock();
+                    if (self == nullptr || !self->alive.load(std::memory_order_acquire)) {
+                      return;
+                    }
+                    if ([note.object isKindOfClass:[GCController class]]) {
+                      auto* controller = static_cast<GCController*>(note.object);
+                      self->DetachController(controller);
+                    }
                   }
                 }];
 
@@ -1537,10 +1572,15 @@ ConnectedControllerInfo GCInputDriver::GetControllerInfo(std::uint32_t user_inde
     info = impl_->meta[user_index].info;
     controller = impl_->meta[user_index].controller;
   }
-  if (controller != nil && controller.battery != nil) {
-    info.battery_level = controller.battery.batteryLevel;
-    info.battery_state = GCInputDriver::MapRawBatteryState(
-        static_cast<std::int64_t>(controller.battery.batteryState));
+  if (controller != nil) {
+    @autoreleasepool {
+      if (controller.battery != nil) {
+        info.battery_level = controller.battery.batteryLevel;
+        info.battery_state = GCInputDriver::MapRawBatteryState(
+            static_cast<std::int64_t>(controller.battery.batteryState));
+      }
+      controller = nil;
+    }
   }
   return info;
 }
@@ -1590,15 +1630,17 @@ InputResult GCInputDriver::SetVibration(std::uint32_t user_index,
   std::weak_ptr<Impl> weak_impl = impl_;
   std::weak_ptr<ControllerHapticsBundle> weak_bundle = haptics_bundle;
   dispatch_async(haptics_q, ^{
-    auto self = weak_impl.lock();
-    if (self == nullptr || !self->alive.load(std::memory_order_acquire)) {
-      return;
+    @autoreleasepool {
+      auto self = weak_impl.lock();
+      if (self == nullptr || !self->alive.load(std::memory_order_acquire)) {
+        return;
+      }
+      auto strong_bundle = weak_bundle.lock();
+      if (strong_bundle == nullptr) {
+        return;
+      }
+      strong_bundle->DrainPendingUpdates();
     }
-    auto strong_bundle = weak_bundle.lock();
-    if (strong_bundle == nullptr) {
-      return;
-    }
-    strong_bundle->DrainPendingUpdates();
   });
   return InputResult::kSuccess;
 }
@@ -1643,15 +1685,17 @@ InputResult GCInputDriver::SetImpulseTriggerVibration(std::uint32_t user_index,
   std::weak_ptr<Impl> weak_impl = impl_;
   std::weak_ptr<ControllerHapticsBundle> weak_bundle = haptics_bundle;
   dispatch_async(haptics_q, ^{
-    auto self = weak_impl.lock();
-    if (self == nullptr || !self->alive.load(std::memory_order_acquire)) {
-      return;
+    @autoreleasepool {
+      auto self = weak_impl.lock();
+      if (self == nullptr || !self->alive.load(std::memory_order_acquire)) {
+        return;
+      }
+      auto strong_bundle = weak_bundle.lock();
+      if (strong_bundle == nullptr) {
+        return;
+      }
+      strong_bundle->DrainPendingUpdates();
     }
-    auto strong_bundle = weak_bundle.lock();
-    if (strong_bundle == nullptr) {
-      return;
-    }
-    strong_bundle->DrainPendingUpdates();
   });
   return InputResult::kSuccess;
 }

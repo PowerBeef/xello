@@ -11,6 +11,7 @@ xello_add_library(xello-gpu-metal4
     metal4_context.mm
     metal4_graphics_system.mm
     metalfx_presenter.mm
+    neural_optical_flow.mm
     pipeline_cache.mm
     texture_cache.mm
   HEADERS
@@ -22,6 +23,7 @@ xello_add_library(xello-gpu-metal4
     ${PROJECT_SOURCE_DIR}/include/xello/gpu/metal4/metal4_context.h
     ${PROJECT_SOURCE_DIR}/include/xello/gpu/metal4/metal4_graphics_system.h
     ${PROJECT_SOURCE_DIR}/include/xello/gpu/metal4/metalfx_presenter.h
+    ${PROJECT_SOURCE_DIR}/include/xello/gpu/metal4/neural_optical_flow.h
     ${PROJECT_SOURCE_DIR}/include/xello/gpu/metal4/pipeline_cache.h
     ${PROJECT_SOURCE_DIR}/include/xello/gpu/metal4/texture_cache.h
   PUBLIC_DEPS

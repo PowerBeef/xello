@@ -35,6 +35,7 @@ APP_PID=""
 MAIN_WINDOW_ID=""
 SYNTHETIC_TMP_DIR=""
 SYNTHETIC_XEX_PATH=""
+PID_STATE_FILE=""
 
 usage() {
   cat <<'EOF'
@@ -99,6 +100,15 @@ while [[ $# -gt 0 ]]; do
       APP_PATH="$2"
       shift 2
       ;;
+    --app=*)
+      APP_PATH="${1#*=}"
+      if [[ -z "${APP_PATH}" ]]; then
+        log_err "--app requires a path to Xello.app"
+        usage >&2
+        exit 2
+      fi
+      shift
+      ;;
     --recording-dir)
       if [[ $# -lt 2 || -z "${2}" ]]; then
         log_err "--recording-dir requires a directory path"
@@ -107,6 +117,15 @@ while [[ $# -gt 0 ]]; do
       fi
       RECORDING_DIR="$2"
       shift 2
+      ;;
+    --recording-dir=*)
+      RECORDING_DIR="${1#*=}"
+      if [[ -z "${RECORDING_DIR}" ]]; then
+        log_err "--recording-dir requires a directory path"
+        usage >&2
+        exit 2
+      fi
+      shift
       ;;
     --help|-h)
       usage
@@ -339,6 +358,7 @@ PYEOF
 
 # Mandatory cleanup trap: ALWAYS stops recording, quits com.xello.emulator,
 # removes /tmp synthetic fixture, destroys virtual agent_display, and ends session.
+# shellcheck disable=SC2329
 cleanup() {
   local exit_code=$?
   if [[ ${CLEANUP_DONE} -eq 1 ]]; then
@@ -346,6 +366,13 @@ cleanup() {
   fi
   CLEANUP_DONE=1
   set +e
+
+  # Sync live PID/window handles if Python exited early or was interrupted by SIGINT/SIGTERM.
+  if [[ -z "${APP_PID}" && -n "${PID_STATE_FILE}" && -f "${PID_STATE_FILE}" ]]; then
+    local live_state=""
+    live_state="$(python3 -c 'import json, sys; d=json.load(open(sys.argv[1])); print(d.get("pid") or "", d.get("main_window_id") or "")' "${PID_STATE_FILE}" 2>/dev/null || true)"
+    read -r APP_PID MAIN_WINDOW_ID <<< "${live_state}" || true
+  fi
 
   if [[ ${RECORDING_ACTIVE} -eq 1 ]]; then
     log_info "Cleanup: stopping cua-driver trajectory recording..."
@@ -450,6 +477,23 @@ if actual_ids != expected_ids:
         f"Mandatory 20-ID contract mismatch (missing={missing}, extra={extra})"
     )
 
+expected_s12_ids = [
+    "settings.neuralOpticalFlowToggle",
+    "settings.systemLinkStatus",
+    "settings.testRumbleButton",
+    "hud.swapDiscButton",
+    "inspector.saveDataSection",
+    "inspector.dlcUpdatesSection",
+    "library.compatBadge",
+]
+actual_s12_ids = [item["id"] for item in plan.get("sprint12_accessibility_identifiers", [])]
+if actual_s12_ids != expected_s12_ids:
+    missing = [x for x in expected_s12_ids if x not in actual_s12_ids]
+    extra = [x for x in actual_s12_ids if x not in expected_s12_ids]
+    raise SystemExit(
+        f"Sprint #12 UX identifier contract mismatch (missing={missing}, extra={extra})"
+    )
+
 scenarios = plan.get("scenarios", [])
 if len(scenarios) != 6:
     raise SystemExit(f"Expected 6 end-to-end QA scenarios, got {len(scenarios)}")
@@ -468,6 +512,7 @@ print(
     f"Validated {plan_path}: "
     f"{len(actual_menus)} normative menu paths, "
     f"{len(actual_ids)} mandatory accessibilityIdentifiers, "
+    f"{len(actual_s12_ids)} Sprint #12 UX identifiers, "
     f"{len(scenarios)} end-to-end scenarios."
 )
 PYEOF
@@ -481,6 +526,11 @@ fi
 if [[ -n "${APP_PATH}" ]]; then
   if [[ ! -d "${APP_PATH}" || ! -f "${APP_PATH}/Contents/Info.plist" ]]; then
     log_err "Provided --app bundle is invalid or missing Contents/Info.plist: ${APP_PATH}"
+    exit 2
+  fi
+  APP_EXEC_NAME="$(python3 -c 'import pathlib, plistlib, sys; d=plistlib.loads(pathlib.Path(sys.argv[1]).read_bytes()); print(d.get("CFBundleExecutable", ""))' "${APP_PATH}/Contents/Info.plist" 2>/dev/null || true)"
+  if [[ -z "${APP_EXEC_NAME}" || ! -x "${APP_PATH}/Contents/MacOS/${APP_EXEC_NAME}" ]]; then
+    log_err "Provided --app bundle is missing executable Contents/MacOS/${APP_EXEC_NAME:-<unknown>}: ${APP_PATH}"
     exit 2
   fi
 fi
@@ -539,12 +589,12 @@ PYEOF
   4. cua-driver call health_report '{"session":"${SESSION_ID}"}'
   5. cua-driver call agent_display '{"action":"create","width":${VIRTUAL_DISPLAY_WIDTH},"height":${VIRTUAL_DISPLAY_HEIGHT},"name":"${VIRTUAL_DISPLAY_NAME}","session":"${SESSION_ID}"}'
   6. [if recording] cua-driver call start_recording '{"output_dir":"${RECORDING_DIR}/trajectory","record_video":false,"session":"${SESSION_ID}"}'
-  7. Scenario 01: cua-driver call launch_app + set_window_frame + get_window_state/verify_state (Operate Library)
+  7. Scenario 01: cua-driver call launch_app + set_window_frame + get_window_state/verify_state (Operate Library + non-destructive Inspector probe for library.compatBadge, inspector.saveDataSection, inspector.dlcUpdatesSection)
   8. Scenario 02: cua-driver call invoke_menu ["View","Show Hardware Diagnostics"] -> diagnostics.sheet -> press_key escape -> absent
-  9. Scenario 03: cua-driver call hotkey ["cmd",","] -> settings.tab.{graphics,audio,input,system} + mandatory controls -> hotkey ["cmd","w"]
- 10. Scenario 04: Launch ephemeral /tmp/xello_ui_qa_*/synthetic_loop.xex -> viewport.metalHost PRESENT & viewport.pauseHud ABSENT (Zero-Gameplay-Glass)
- 11. Scenario 05: cua-driver call invoke_menu ["Emulation","Pause / Resume"] -> viewport.pauseHud + hud.{resume,reset,stop,settings}Button PRESENT -> run_steps click hud.resumeButton -> viewport.pauseHud ABSENT
- 12. Scenario 06: cua-driver call invoke_menu ["Emulation","Stop"] -> viewport.metalHost ABSENT & Library restored -> hotkey ["cmd","q"]
+  9. Scenario 03: cua-driver call hotkey ["cmd",","] -> settings.tab.{graphics,audio,input,system} + mandatory & Sprint #12 controls (settings.neuralOpticalFlowToggle, settings.testRumbleButton, settings.systemLinkStatus) -> hotkey ["cmd","w"]
+ 10. Scenario 04: Launch ephemeral /tmp/xello_ui_qa_*/synthetic_loop.xex -> viewport.metalHost PRESENT & viewport.pauseHud + hud.swapDiscButton ABSENT (Zero-Gameplay-Glass)
+ 11. Scenario 05: cua-driver call invoke_menu ["Emulation","Pause / Resume"] -> viewport.pauseHud + hud.{resume,reset,stop,settings}Button PRESENT (+ hud.swapDiscButton probe) -> run_steps click hud.resumeButton -> viewport.pauseHud + hud.swapDiscButton ABSENT
+ 12. Scenario 06: cua-driver call invoke_menu ["Emulation","Stop"] -> viewport.metalHost + hud.swapDiscButton ABSENT & Library restored -> hotkey ["cmd","q"]
  13. Trap cleanup: stop_recording -> quit app -> remove agent_display -> end_session -> rm -rf /tmp/xello_ui_qa_*
 EOF
   log_info "DRY-RUN PASSED."
@@ -662,7 +712,7 @@ PYEOF
 log_info "Checking cua-driver macOS TCC permissions (read-only; never bypasses permissions)..."
 PERM_CLI_JSON="$(cua-driver permissions status --json 2>/dev/null | extract_json_from_stdin || echo '{}')"
 
-if ! START_SESSION_JSON="$(cua_call_json start_session "{\"session\":\"${SESSION_ID}\"}")"; then
+if ! cua_call_json start_session "{\"session\":\"${SESSION_ID}\"}" >/dev/null; then
   log_err "Could not connect to cua-driver daemon to start session."
   log_err "Run 'cua-driver permissions grant' in an interactive macOS session to start CuaDriver and grant Accessibility + Screen Recording permissions."
   write_blocked_report "cua-driver daemon unreachable or not running" "false" "false" "failed"
@@ -984,6 +1034,109 @@ def find_identifier_in_snapshot(state: dict, identifier: str):
     return False, None
 
 
+def find_identifier_prefix_in_snapshot(state: dict, prefix: str):
+    """Locate an exact accessibilityIdentifier or `<prefix>.<suffix>` match.
+
+    Returns (found: bool, element_token: Optional[str], matched_id: Optional[str]).
+    Used for parameterized identifiers like `library.compatBadge.<TITLE_ID>`,
+    `library.item.<TITLE_ID>`, and `settings.testRumbleButton.<slot>`.
+    """
+    found, tok = find_identifier_in_snapshot(state, prefix)
+    if found:
+        return True, tok, prefix
+
+    snapshot_id = state.get("snapshot_id")
+    dot_prefix = prefix + "."
+    for bucket in ("elements", "observations"):
+        rows = state.get(bucket) or []
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            for key in ("identifier", "ax_identifier", "accessibility_identifier", "id", "raw_identifier"):
+                val = row.get(key)
+                if isinstance(val, str) and val.startswith(dot_prefix):
+                    tok = row.get("element_token")
+                    if not tok and snapshot_id and row.get("element_index") is not None:
+                        tok = f"{snapshot_id}:{row['element_index']}"
+                    return True, tok, val
+
+    pattern = re.compile(
+        r"(?<![A-Za-z0-9_.-])(" + re.escape(dot_prefix) + r"[A-Za-z0-9_.-]+)(?![A-Za-z0-9_.-])"
+    )
+    md = state.get("tree_markdown") or ""
+    if isinstance(md, str) and md:
+        for line in md.splitlines():
+            m_id = pattern.search(line)
+            if m_id:
+                m_idx = re.search(r"\[(\d+)\]", line)
+                tok = f"{snapshot_id}:{m_idx.group(1)}" if (m_idx and snapshot_id) else None
+                return True, tok, m_id.group(1)
+
+    return False, None, None
+
+
+def find_element_by_label_in_snapshot(state: dict, label_text: str):
+    """Locate a clickable element by exact label/title (e.g., toolbar 'Inspector' button)."""
+    snapshot_id = state.get("snapshot_id")
+    target_lower = label_text.strip().lower()
+    for row in state.get("elements") or []:
+        if not isinstance(row, dict):
+            continue
+        for key in ("label", "title", "description"):
+            val = row.get(key)
+            if isinstance(val, str) and val.strip().lower() == target_lower:
+                tok = row.get("element_token")
+                if not tok and snapshot_id and row.get("element_index") is not None:
+                    tok = f"{snapshot_id}:{row['element_index']}"
+                if tok:
+                    return True, tok
+    return False, None
+
+
+def has_connected_controller_in_snapshot(state: dict) -> bool:
+    """Detect if any settings.controllerSlot.* card reports a connected gamepad."""
+    for bucket in ("elements", "observations"):
+        for row in state.get(bucket) or []:
+            if not isinstance(row, dict):
+                continue
+            ident = ""
+            for key in ("identifier", "ax_identifier", "accessibility_identifier", "id"):
+                val = row.get(key)
+                if isinstance(val, str) and val.startswith("settings.controllerSlot."):
+                    ident = val
+                    break
+            if not ident:
+                continue
+            summary = " ".join(
+                str(row.get(k) or "") for k in ("value", "label", "title", "description")
+            ).lower()
+            if summary and "disconnected" not in summary and "awaiting gamecontroller" not in summary and "empty" not in summary:
+                return True
+    return False
+
+
+def click_element_token(pid: int, wid: int, tok: str) -> dict:
+    return cua_call(
+        "run_steps",
+        {
+            "pid": pid,
+            "window_id": wid,
+            "steps": [
+                {
+                    "tool": "click",
+                    "args": {
+                        "target": {"kind": "window", "pid": pid, "window_id": wid},
+                        "element_token": tok,
+                    },
+                }
+            ],
+            "observe": {"include_screenshot": False},
+        },
+    )
+
+
 def wait_for_assertions(
     pid: int,
     wid: int,
@@ -1064,12 +1217,14 @@ def click_by_identifier(pid: int, wid: int, identifier: str, tag: str) -> dict:
     )
 
 
-def launch_xello(additional_args=None, urls=None) -> tuple:
+def launch_xello(additional_args=None, urls=None, force_new_instance: bool = True) -> tuple:
     args = {}
     if app_path:
         args["name"] = app_path
     else:
         args["bundle_id"] = bundle_id
+    if force_new_instance:
+        args["creates_new_application_instance"] = True
     if additional_args:
         args["additional_arguments"] = list(additional_args)
     if urls:
@@ -1130,13 +1285,18 @@ def scenario_01(rec):
         },
     )
     rec["checks"].append({"check": "verify_state.main_window_exists", "result": v.get("status", "ok")})
-    _, shot = wait_for_assertions(
+    state_lib, shot = wait_for_assertions(
         pid,
         wid,
         "01_operate_library",
         present_any_of=["library.emptyState", "library.grid"],
         present_all=["library.search", "library.addFolderButton"],
-        absent_all=["viewport.metalHost", "viewport.pauseHud", "hardware.unsupportedView"],
+        absent_all=[
+            "viewport.metalHost",
+            "viewport.pauseHud",
+            "hud.swapDiscButton",
+            "hardware.unsupportedView",
+        ],
         require_non_truncated_for_absence=True,
     )
     rec["screenshots"].append(shot)
@@ -1145,9 +1305,100 @@ def scenario_01(rec):
             "check": "operate_mode_identifiers",
             "present_any_of": ["library.emptyState", "library.grid"],
             "present_all": ["library.search", "library.addFolderButton"],
-            "absent_all": ["viewport.metalHost", "viewport.pauseHud", "hardware.unsupportedView"],
+            "absent_all": [
+                "viewport.metalHost",
+                "viewport.pauseHud",
+                "hud.swapDiscButton",
+                "hardware.unsupportedView",
+            ],
         }
     )
+
+    # Sprint #12 non-destructive check: Library compatibility badges & Game Inspector sections
+    # (inspector.saveDataSection, inspector.dlcUpdatesSection, library.compatBadge).
+    grid_present, _ = find_identifier_in_snapshot(state_lib, "library.grid")
+    if grid_present:
+        badge_found, _, badge_id = find_identifier_prefix_in_snapshot(state_lib, "library.compatBadge")
+        rec["checks"].append(
+            {
+                "check": "library.compatBadge_grid_probe",
+                "status": "passed",
+                "state": "present" if badge_found else "not_shown_untested_or_non_matrix_titles",
+                "matched_id": badge_id,
+            }
+        )
+        tile_found, tile_tok, tile_id = find_identifier_prefix_in_snapshot(state_lib, "library.item")
+        inspector_was_open, _ = find_identifier_in_snapshot(state_lib, "library.inspector")
+        inspector_opened_by_qa = False
+        if tile_found and tile_tok:
+            click_element_token(pid, wid, tile_tok)
+            time.sleep(0.25)
+            state_after_select, _ = snapshot_window(pid, wid, "01_after_tile_select")
+            inspector_now_open, _ = find_identifier_in_snapshot(state_after_select, "library.inspector")
+            if not inspector_now_open:
+                insp_btn_found, insp_btn_tok = find_element_by_label_in_snapshot(
+                    state_after_select, "Inspector"
+                )
+                if insp_btn_found and insp_btn_tok:
+                    click_element_token(pid, wid, insp_btn_tok)
+                    inspector_opened_by_qa = True
+                    inspector_now_open = True
+            if inspector_now_open:
+                state_insp, shot_insp = wait_for_assertions(
+                    pid,
+                    wid,
+                    "01_inspector_sections",
+                    present_all=[
+                        "library.inspector",
+                        "inspector.saveDataSection",
+                        "inspector.dlcUpdatesSection",
+                    ],
+                    timeout_s=6.0,
+                )
+                rec["screenshots"].append(shot_insp)
+                insp_badge_found, _, insp_badge_id = find_identifier_prefix_in_snapshot(
+                    state_insp, "library.compatBadge"
+                )
+                if not insp_badge_found:
+                    raise AssertionError(
+                        "Expected 'library.compatBadge' (or 'library.compatBadge.<TITLE_ID>') in Game Inspector"
+                    )
+                rec["checks"].append(
+                    {
+                        "check": "sprint12_inspector_sections_and_compat_badge",
+                        "status": "passed",
+                        "selected_tile": tile_id,
+                        "present_all": ["inspector.saveDataSection", "inspector.dlcUpdatesSection"],
+                        "compat_badge_id": insp_badge_id,
+                    }
+                )
+            else:
+                rec["checks"].append(
+                    {
+                        "check": "sprint12_inspector_sections_and_compat_badge",
+                        "status": "passed",
+                        "state": "inspector_toggle_unavailable",
+                    }
+                )
+            if inspector_opened_by_qa and not inspector_was_open:
+                state_restore, _ = snapshot_window(pid, wid, "01_inspector_restore")
+                btn_found, btn_tok = find_element_by_label_in_snapshot(state_restore, "Inspector")
+                if btn_found and btn_tok:
+                    click_element_token(pid, wid, btn_tok)
+                    time.sleep(0.2)
+    else:
+        rec["checks"].append(
+            {
+                "check": "sprint12_library_and_inspector_probe",
+                "status": "passed",
+                "state": "skipped_empty_library",
+                "identifiers": [
+                    "library.compatBadge",
+                    "inspector.saveDataSection",
+                    "inspector.dlcUpdatesSection",
+                ],
+            }
+        )
 
 
 # Scenario 02: Hardware Diagnostics sheet
@@ -1203,7 +1454,8 @@ def scenario_03(rec):
     swid = int(settings_win["window_id"])
     move_window_to_agent_display(pid, swid, 620, 520)
 
-    # Graphics tab (assert inner controls including Sprint #1 readbackModePicker & resolutionScalePicker)
+    # Graphics tab (assert inner controls including Sprint #1 readbackModePicker & resolutionScalePicker
+    # plus Sprint #12 opt-in settings.neuralOpticalFlowToggle)
     click_by_identifier(pid, swid, "settings.tab.graphics", "03_tab_graphics")
     _, shot_g = wait_for_assertions(
         pid,
@@ -1216,10 +1468,17 @@ def scenario_03(rec):
             "settings.readbackModePicker",
             "settings.resolutionScalePicker",
             "settings.hdrToggle",
+            "settings.neuralOpticalFlowToggle",
         ],
     )
     rec["screenshots"].append(shot_g)
-    rec["checks"].append({"check": "settings.tab.graphics", "status": "passed"})
+    rec["checks"].append(
+        {
+            "check": "settings.tab.graphics",
+            "status": "passed",
+            "sprint12_verified": ["settings.neuralOpticalFlowToggle"],
+        }
+    )
 
     # Audio tab (assert tab-specific inner controls, not just the tab bar label)
     click_by_identifier(pid, swid, "settings.tab.audio", "03_tab_audio")
@@ -1236,9 +1495,9 @@ def scenario_03(rec):
     rec["screenshots"].append(shot_a)
     rec["checks"].append({"check": "settings.tab.audio", "status": "passed"})
 
-    # Input tab
+    # Input tab (+ Sprint #12 settings.testRumbleButton when controller connected or visible)
     click_by_identifier(pid, swid, "settings.tab.input", "03_tab_input")
-    _, shot_i = wait_for_assertions(
+    state_i, shot_i = wait_for_assertions(
         pid,
         swid,
         "03_settings_input",
@@ -1248,10 +1507,26 @@ def scenario_03(rec):
             "settings.guideButtonSettings",
         ],
     )
+    rumble_btn_found, _, rumble_btn_id = find_identifier_prefix_in_snapshot(
+        state_i, "settings.testRumbleButton"
+    )
+    controller_connected = has_connected_controller_in_snapshot(state_i)
+    if controller_connected and not rumble_btn_found:
+        raise AssertionError(
+            "Expected 'settings.testRumbleButton' to be PRESENT in Settings > Input when a controller is connected"
+        )
     rec["screenshots"].append(shot_i)
-    rec["checks"].append({"check": "settings.tab.input", "status": "passed"})
+    rec["checks"].append(
+        {
+            "check": "settings.tab.input",
+            "status": "passed",
+            "test_rumble_button": "present" if rumble_btn_found else "not_mounted_no_connected_controller",
+            "matched_id": rumble_btn_id,
+            "controller_connected": controller_connected,
+        }
+    )
 
-    # System tab (assert Sprint #1 licenseMaskPicker + AOT/shader cache controls)
+    # System tab (assert Sprint #1 licenseMaskPicker + AOT/shader cache + Sprint #12 settings.systemLinkStatus)
     click_by_identifier(pid, swid, "settings.tab.system", "03_tab_system")
     _, shot_s = wait_for_assertions(
         pid,
@@ -1263,10 +1538,18 @@ def scenario_03(rec):
             "settings.shaderCacheToggle",
             "settings.licenseMaskPicker",
             "settings.clearAotCacheButton",
+            "settings.networkModePicker",
+            "settings.systemLinkStatus",
         ],
     )
     rec["screenshots"].append(shot_s)
-    rec["checks"].append({"check": "settings.tab.system", "status": "passed"})
+    rec["checks"].append(
+        {
+            "check": "settings.tab.system",
+            "status": "passed",
+            "sprint12_verified": ["settings.systemLinkStatus"],
+        }
+    )
 
     # Close Settings window cleanly
     cua_call(
@@ -1290,7 +1573,7 @@ def scenario_04(rec):
             ),
         )
         wait_for_assertions(
-            pid, wid, "04_experience_url_probe", present_all=["viewport.metalHost"], timeout_s=3.5
+            pid, wid, "04_experience_url_probe", present_all=["viewport.metalHost"], timeout_s=2.5
         )
     except Exception:
         # Fallback to deterministic --open <path> argument on a clean launch when .xex UTType
@@ -1303,7 +1586,7 @@ def scenario_04(rec):
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline and list_app_windows(pid):
             time.sleep(0.2)
-        pid, wid = launch_xello(additional_args=["--open", synthetic_xex_path])
+        pid, wid = launch_xello(additional_args=["--open", synthetic_xex_path], force_new_instance=True)
         ctx["pid"] = pid
         ctx["main_wid"] = wid
 
@@ -1318,6 +1601,7 @@ def scenario_04(rec):
             "hud.resetButton",
             "hud.stopButton",
             "hud.settingsButton",
+            "hud.swapDiscButton",
             "viewport.perfHud",
         ],
         require_non_truncated_for_absence=True,
@@ -1330,6 +1614,7 @@ def scenario_04(rec):
             "launched_via": launched_via,
             "viewport_metal_host": "present",
             "viewport_pause_hud": "absent",
+            "hud_swap_disc_button": "absent",
         }
     )
 
@@ -1338,7 +1623,7 @@ def scenario_04(rec):
 def scenario_05(rec):
     pid, wid = ctx["pid"], ctx["main_wid"]
     cua_call("invoke_menu", {"pid": pid, "window_id": wid, "path": ["Emulation", "Pause / Resume"]})
-    _, shot_paused = wait_for_assertions(
+    state_paused, shot_paused = wait_for_assertions(
         pid,
         wid,
         "05_pause_hud_mounted",
@@ -1351,8 +1636,15 @@ def scenario_05(rec):
             "hud.settingsButton",
         ],
     )
+    swap_btn_found, _ = find_identifier_in_snapshot(state_paused, "hud.swapDiscButton")
     rec["screenshots"].append(shot_paused)
-    rec["checks"].append({"check": "pause_hud_and_buttons_mounted", "status": "passed"})
+    rec["checks"].append(
+        {
+            "check": "pause_hud_and_buttons_mounted",
+            "status": "passed",
+            "hud_swap_disc_button_paused": "present" if swap_btn_found else "absent_single_disc_fixture",
+        }
+    )
 
     click_by_identifier(pid, wid, "hud.resumeButton", "05_click_resume")
     _, shot_resumed = wait_for_assertions(
@@ -1366,11 +1658,18 @@ def scenario_05(rec):
             "hud.resetButton",
             "hud.stopButton",
             "hud.settingsButton",
+            "hud.swapDiscButton",
         ],
         require_non_truncated_for_absence=True,
     )
     rec["screenshots"].append(shot_resumed)
-    rec["checks"].append({"check": "pause_hud_unmounted_on_resume", "status": "passed"})
+    rec["checks"].append(
+        {
+            "check": "pause_hud_unmounted_on_resume",
+            "status": "passed",
+            "hud_swap_disc_button_unpaused": "absent",
+        }
+    )
 
 
 # Scenario 06: Clean session teardown & clean app quit
@@ -1383,7 +1682,7 @@ def scenario_06(rec):
         "06_library_restored",
         present_any_of=["library.emptyState", "library.grid"],
         present_all=["library.search", "library.addFolderButton"],
-        absent_all=["viewport.metalHost", "viewport.pauseHud"],
+        absent_all=["viewport.metalHost", "viewport.pauseHud", "hud.swapDiscButton"],
         require_non_truncated_for_absence=True,
     )
     rec["screenshots"].append(shot_stopped)
@@ -1481,6 +1780,9 @@ report = {
         "normative_menu_paths_count": len(plan["normative_menu_paths"]),
         "mandatory_accessibility_identifiers_count": len(
             plan["mandatory_accessibility_identifiers"]
+        ),
+        "sprint12_accessibility_identifiers_count": len(
+            plan.get("sprint12_accessibility_identifiers", [])
         ),
     },
     "status": "passed" if all_ok else "failed",

@@ -39,20 +39,35 @@ nonisolated enum AccessibilityID {
   static let libraryInspectorPatchesResetButton = "library.inspector.patches.resetButton"
   static let libraryTomlEditor = "library.tomlEditor"
   static let libraryXexPicker = "library.xexPicker"
+  static let libraryCompatBadge = "library.compatBadge"
+  static let inspectorSaveDataSection = "inspector.saveDataSection"
+  static let inspectorDlcUpdatesSection = "inspector.dlcUpdatesSection"
+
+  static func libraryCompatBadge(titleIDHex: String) -> String {
+    "library.compatBadge.\(titleIDHex.uppercased())"
+  }
 
   static func libraryInspectorPatchToggle(name: String) -> String {
     "library.inspector.patch.\(name)"
   }
+  static let hudSwapDiscButton = "hud.swapDiscButton"
   static let viewportPerfHud = "viewport.perfHud"
   static let settingsFrameInterpToggle = "settings.frameInterpToggle"
+  static let settingsNeuralOpticalFlowToggle = "settings.neuralOpticalFlowToggle"
   static let settingsTargetFpsPicker = "settings.targetFpsPicker"
   static let settingsResolutionScalePicker = "settings.resolutionScalePicker"
   static let settingsReadbackModePicker = "settings.readbackModePicker"
   static let settingsLicenseMaskPicker = "settings.licenseMaskPicker"
   static let settingsNetworkModePicker = "settings.networkModePicker"
+  static let settingsSystemLinkStatus = "settings.systemLinkStatus"
   static let settingsAudioForceStereoToggle = "settings.audioForceStereoToggle"
   static let settingsAudioMuteToggle = "settings.audioMuteToggle"
   static let settingsRumbleToggle = "settings.rumbleToggle"
+  static let settingsTestRumbleButton = "settings.testRumbleButton"
+
+  static func settingsTestRumbleButton(slot: Int) -> String {
+    slot == 0 ? settingsTestRumbleButton : "\(settingsTestRumbleButton).\(slot)"
+  }
 
   static func settingsControllerSlot(_ slot: Int) -> String {
     "settings.controllerSlot.\(slot)"
@@ -109,33 +124,86 @@ enum DesignTokens {
     NSColor(srgbRed: 0x19 / 255.0, green: 0x6C / 255.0, blue: 0x2E / 255.0, alpha: 0.38)
   }
 
-  // MARK: - Semantic Status Colors (WCAG AA >= 4.5:1 across Light & Dark)
-  static func statusSuccess(for colorScheme: ColorScheme) -> Color {
+  // MARK: - Semantic Status Colors (WCAG AA >= 4.5:1 across Light, Dark & Increased Contrast)
+  static func statusSuccess(
+    for colorScheme: ColorScheme,
+    contrast: ColorSchemeContrast = .standard
+  ) -> Color {
+    if contrast == .increased {
+      if colorScheme == .dark {
+        return Color(red: 0x56 / 255.0, green: 0xD3 / 255.0, blue: 0x64 / 255.0)
+      }
+      return Color(red: 0x0D / 255.0, green: 0x5C / 255.0, blue: 0x23 / 255.0)
+    }
     if colorScheme == .dark {
       return Color(red: 0x3F / 255.0, green: 0xB9 / 255.0, blue: 0x50 / 255.0)
     }
     return Color(red: 0x14 / 255.0, green: 0x7A / 255.0, blue: 0x31 / 255.0)
   }
 
-  static func statusWarning(for colorScheme: ColorScheme) -> Color {
+  static func statusWarning(
+    for colorScheme: ColorScheme,
+    contrast: ColorSchemeContrast = .standard
+  ) -> Color {
+    if contrast == .increased {
+      if colorScheme == .dark {
+        return Color(red: 0xE3 / 255.0, green: 0xB3 / 255.0, blue: 0x41 / 255.0)
+      }
+      return Color(red: 0x75 / 255.0, green: 0x42 / 255.0, blue: 0x00 / 255.0)
+    }
     if colorScheme == .dark {
       return Color(red: 0xD2 / 255.0, green: 0x99 / 255.0, blue: 0x22 / 255.0)
     }
     return Color(red: 0x94 / 255.0, green: 0x56 / 255.0, blue: 0x00 / 255.0)
   }
 
-  static func statusError(for colorScheme: ColorScheme) -> Color {
+  static func statusError(
+    for colorScheme: ColorScheme,
+    contrast: ColorSchemeContrast = .standard
+  ) -> Color {
+    if contrast == .increased {
+      if colorScheme == .dark {
+        return Color(red: 0xFF / 255.0, green: 0x8B / 255.0, blue: 0x85 / 255.0)
+      }
+      return Color(red: 0x9E / 255.0, green: 0x14 / 255.0, blue: 0x1E / 255.0)
+    }
     if colorScheme == .dark {
       return Color(red: 0xFF / 255.0, green: 0x6B / 255.0, blue: 0x63 / 255.0)
     }
     return Color(red: 0xC4 / 255.0, green: 0x1E / 255.0, blue: 0x2A / 255.0)
   }
 
-  static func statusInfo(for colorScheme: ColorScheme) -> Color {
+  static func statusInfo(
+    for colorScheme: ColorScheme,
+    contrast: ColorSchemeContrast = .standard
+  ) -> Color {
+    if contrast == .increased {
+      if colorScheme == .dark {
+        return Color(red: 0x79 / 255.0, green: 0xC0 / 255.0, blue: 0xFF / 255.0)
+      }
+      return Color(red: 0x05 / 255.0, green: 0x48 / 255.0, blue: 0x99 / 255.0)
+    }
     if colorScheme == .dark {
       return Color(red: 0x58 / 255.0, green: 0xA6 / 255.0, blue: 0xFF / 255.0)
     }
     return Color(red: 0x08 / 255.0, green: 0x5E / 255.0, blue: 0xC4 / 255.0)
+  }
+
+  /// Opaque neutral pill backing guaranteeing >= 4.87:1 Light / >= 5.88:1 Dark contrast
+  /// regardless of underlying sidebar, tile selection, or overlay surface luminance.
+  static func statusPillBase(for colorScheme: ColorScheme) -> Color {
+    if colorScheme == .dark {
+      return Color(red: 0x16 / 255.0, green: 0x17 / 255.0, blue: 0x1A / 255.0)
+    }
+    return Color.white
+  }
+
+  static func statusPillTintOpacity(
+    for colorScheme: ColorScheme,
+    contrast: ColorSchemeContrast
+  ) -> Double {
+    guard contrast != .increased else { return 0.0 }
+    return colorScheme == .dark ? 0.12 : 0.08
   }
 
   // MARK: - Semantic Neutral Surfaces
