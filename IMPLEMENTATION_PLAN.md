@@ -1241,7 +1241,7 @@ Closed **all 19 confirmed `1f2b258` external audit regressions** ([audit-sprint7
 
 #### Research Corpus Steering Anchors
 - **XAM Content / Profile / Storage Flows & Multi-Module DLL TLS:** [xenia-canary.md §5.2](docs/research/xenia-canary.md#L271-L276), [xbox360-ecosystem-survey.md §3 (P0-5, P0-6)](docs/research/xbox360-ecosystem-survey.md#L208-L210), and [xbox360-hardware-and-dev-docs.md §2.3](docs/research/xbox360-hardware-and-dev-docs.md#L127).
-- **Live 3D Scene Bring-Up & `1f2b258` Remediations:** [xbox360-d3d9-to-metal41.md §2.3–§2.7](docs/research/xbox360-d3d9-to-metal41.md#L120-L230), [ppc-to-arm64-translation.md §3](docs/research/ppc-to-arm64-translation.md#L225-L318), [REFERENCE_HANDBOOK.md §2 & §4.1](docs/REFERENCE_HANDBOOK.md#41-retail-10-title-bring-up-status--priority-map-sprint-15-complete-telemetry), and [docs/COMPATIBILITY_MATRIX.toml](docs/COMPATIBILITY_MATRIX.toml).
+- **Live 3D Scene Bring-Up & `1f2b258` Remediations:** [xbox360-d3d9-to-metal41.md §2.3–§2.7](docs/research/xbox360-d3d9-to-metal41.md#L120-L230), [ppc-to-arm64-translation.md §3](docs/research/ppc-to-arm64-translation.md#L225-L318), [REFERENCE_HANDBOOK.md §2 & §4.1](docs/REFERENCE_HANDBOOK.md#41-retail-10-title-bring-up-status--priority-map), and [docs/COMPATIBILITY_MATRIX.toml](docs/COMPATIBILITY_MATRIX.toml).
 
 #### Ordered Engineering Steps
 1. **`1f2b258` Full-Stack Stabilization (`S6-CPU-01..06`, `S6-GPU-01..04`, `S6-KRN-01..05`, `S6-NET-01`, `S6-APP-01..03`):**

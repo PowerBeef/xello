@@ -14,7 +14,7 @@
 3. [Competitive Xbox 360 Ecosystem Synthesis (11 Emulators vs. Xello)](#3-competitive-xbox-360-ecosystem-synthesis-11-emulators-vs-xello)
 4. [Prioritized Post-Phase-9 Retail Game Bring-Up & Hardware-Accuracy Backlog (P0 / P1 / P2)](#4-prioritized-post-phase-9-retail-game-bring-up--hardware-accuracy-backlog-p0--p1--p2)
    - [P0 — Original Critical Correctness & Retail Bring-Up Blockers (11/11 RESOLVED — Sprints #1 & #3)](#p0--original-critical-correctness--retail-bring-up-blockers-1111-resolved--sprint-1-c909ba9)
-   - [4.1 Retail 10-Title Bring-Up Status & Priority Map (Sprint #15 Complete Telemetry)](#41-retail-10-title-bring-up-status--priority-map-sprint-15-complete-telemetry)
+   - [4.1 Retail 10-Title Bring-Up Status & Priority Map](#41-retail-10-title-bring-up-status--priority-map)
    - [4.2 Direct3D 9.0c+ → Metal 4.1 Semantic Gaps (`D3D9-GAP-01..14` — 14/14 RESOLVED)](#42-direct3d-90c--metal-41-semantic-gaps-d3d9-gap-0114-dossier-8)
    - [4.3 PowerPC → Apple Silicon ARM64 Translation Optimizations (`CPU-OPT-1..14` — 14/14 RESOLVED)](#43-powerpc--apple-silicon-arm64-translation-optimizations-cpu-opt-114-dossier-7)
 5. [Playtesting, Visual Accuracy & Real-Hardware Reference Workflow](#5-playtesting-visual-accuracy--real-hardware-reference-workflow)
@@ -172,9 +172,9 @@ Deduplicated, line-verified engineering worklist synthesizing every hardware-acc
 | **P0-10** | **RESOLVED** (`c909ba9`, `1230ff6`) | **`xam.license_mask` (`-1`), Offline Live XUID, Multi-`.xex` Selector & Zero-Copy PIRS STFS Relaunch**<br>[content_manager.cc](../src/kernel/xam/content_manager.cc) · [profile_manager.cc](../src/kernel/xam/profile_manager.cc) · [GameInspectorView.swift](../app/Views/Library/GameInspectorView.swift) | Registered `xam.license_mask` (`-1` default), offline Live XUID, multi-`.xex` discovery/launch, and `XamContentLaunchImageFromFileInternal` (`@0x0257`) zero-copy PIRS STFS in-place title relaunch (*RE: Revelations 2* `43430840 → 5841144C`). |
 | **P0-11** | **RESOLVED** (`c909ba9`, `def42ad`) | **Deterministic `constinit` A64 Tables, Immediate Guards, Cooperative Unwind & `.pdata` SEH `RtlUnwind`**<br>[a64_emitter.cc](../src/cpu/a64/a64_emitter.cc) · [a64_exception_handler.cc](../src/cpu/a64/a64_exception_handler.cc) · [xboxkrnl_seh_unwind.cc](../src/kernel/xboxkrnl/xboxkrnl_seh_unwind.cc) | Enforced `constinit` A64 dispatch tables, guarded ARM64 immediates, replaced `siglongjmp` with cooperative unwind, and implemented guest `.pdata` SEH `RtlUnwind` over ARM64 `x29`/`x30` frame chains. |
 
-### 4.1 Retail 10-Title Bring-Up Status & Priority Map (Sprint #15 Complete Telemetry)
+### 4.1 Retail 10-Title Bring-Up Status & Priority Map
 
-Verified solo read-only across all **10 local retail titles (11 packages)** in `games/` at **Sprint #15 Complete** (full audit in [audit-sprint15-031e972.md](audits/audit-sprint15-031e972.md)): **ALL `10 / 10` retail titles run with `0` guest crashes, `0` hardcoded TitleID hacks, `0` unimplemented HLEs, and `0` `kAuhal` audio underruns** on Apple M6 Release Metal 4.1 + real AUHAL audio (**`5 / 10` local anchors verified in live 3D `in_game`**, **`5 / 10` `menus`**, **`0` `booting`**)!
+*Sprint #15 Complete Telemetry — verified solo read-only across all **10 local retail titles (11 packages)** in `games/`* (full audit in [audit-sprint15-031e972.md](audits/audit-sprint15-031e972.md)): **ALL `10 / 10` retail titles run with `0` guest crashes, `0` hardcoded TitleID hacks, `0` unimplemented HLEs, and `0` `kAuhal` audio underruns** on Apple M6 Release Metal 4.1 + real AUHAL audio (**`5 / 10` local anchors verified in live 3D `in_game`**, **`5 / 10` `menus`**, **`0` `booting`**)!
 
 | TitleID | Title (Engine) | Sprint #15 Verified Live Apple M6 Telemetry (`0` Crashes, `0` TitleID Hacks, `0` Unimpl, `0` Underruns) | Next Sprint #16 Target |
 | :--- | :--- | :--- | :--- |

@@ -217,11 +217,33 @@ code_files = walk_files(
     ["include", "src", "app", "shaders"],
     exts={".h", ".hpp", ".c", ".cc", ".cpp", ".mm", ".swift", ".metal"},
 )
+# Load retail Title-IDs from docs/COMPATIBILITY_MATRIX.toml for the zero-Title-ID-hack core check.
+matrix_title_ids: set[str] = set()
+_cm_path = repo_root / "docs/COMPATIBILITY_MATRIX.toml"
+if _cm_path.is_file():
+    try:
+        _cm_doc = tomllib.loads(_cm_path.read_text(encoding="utf-8"))
+        for _t in _cm_doc.get("titles", []):
+            if isinstance(_t, dict):
+                if isinstance(_t.get("title_id"), str):
+                    matrix_title_ids.add(_t["title_id"].upper())
+                for _a in _t.get("alias_title_ids", []) or []:
+                    if isinstance(_a, str):
+                        matrix_title_ids.add(_a.upper())
+    except Exception:
+        pass
+core_title_id_re = (
+    re.compile(r"\b0[xX](" + "|".join(sorted(matrix_title_ids)) + r")[uUlL]*\b", re.I)
+    if matrix_title_ids
+    else None
+)
+core_no_tid_prefixes = ("src/cpu/", "src/memory/", "src/gpu/", "src/apu/", "src/hid/", "src/net/", "src/kernel/")
 for fp in code_files:
     rel = fp.relative_to(repo_root).as_posix()
     stripped = strip_c_comments(fp.read_text(encoding="utf-8", errors="replace"))
     check_jit_wx = rel.startswith(("include/", "src/")) and rel != "src/cpu/a64/jit_code_writer.cc"
     check_kernel_anchor = rel.startswith("src/kernel/")
+    check_no_tid = core_title_id_re is not None and rel.startswith(core_no_tid_prefixes)
     if check_kernel_anchor:
         for m_exp in reg_exports_fn_re.finditer(stripped):
             if "AddHandle(" in m_exp.group(1):
@@ -247,10 +269,17 @@ for fp in code_files:
                 f"{rel}:{idx}: internal HLE lifetime/anchor/hub object passed to AddHandle() "
                 "(use RegisterGuestObject so ActiveHandleCount() == 0 across boot/shutdown)"
             )
+        if check_no_tid:
+            m_tid = core_title_id_re.search(line)
+            if m_tid:
+                dep_hits.append(
+                    f"{rel}:{idx}: hardcoded retail Title-ID literal '0x{m_tid.group(1).upper()}' "
+                    "forbidden in core emulator code (use authentic title-agnostic hardware behavior)"
+                )
 if dep_hits:
-    fail(3, "Zero deprecated macOS 27 APIs, swift-mlx, raw JIT W^X & anchor AddHandle", dep_hits)
+    fail(3, "Zero deprecated APIs, swift-mlx, raw JIT W^X, anchor AddHandle & Title-ID hacks", dep_hits)
 else:
-    ok(3, "Zero deprecated macOS 27 APIs, swift-mlx, raw JIT W^X & anchor AddHandle", f"{len(code_files)} files clean")
+    ok(3, "Zero deprecated APIs, swift-mlx, raw JIT W^X, anchor AddHandle & Title-ID hacks", f"{len(code_files)} files clean")
 
 # ---------------------------------------------------------------------------
 # [04/12] Zero hardcoded /Users/ (code + docs) or games/SystemUpdate asset paths
@@ -432,6 +461,21 @@ else:
                 plist_errors.append(f"COMPATIBILITY_MATRIX meta.target_playable_ratio={ratio!r} (expected 0.80)")
             if meta.get("v1_release_gate_active") is not True:
                 plist_errors.append("COMPATIBILITY_MATRIX meta.v1_release_gate_active must be true")
+            audit_sprint_nums = [
+                int(m.group(1))
+                for p in (repo_root / "docs/audits").glob("audit-sprint*.md")
+                for m in [re.match(r"audit-sprint(\d+)-", p.name)]
+                if m
+            ]
+            if audit_sprint_nums:
+                max_audit_sprint = max(audit_sprint_nums)
+                decl_sprint = meta.get("last_updated_sprint")
+                if decl_sprint != max_audit_sprint:
+                    plist_errors.append(
+                        f"COMPATIBILITY_MATRIX meta.last_updated_sprint={decl_sprint!r} != "
+                        f"latest docs/audits/audit-sprint{max_audit_sprint}-*.md"
+                    )
+        matrix_tally: dict[str, int] = {"playable": 0, "in_game": 0, "menus": 0, "booting": 0, "none": 0, "untested": 0}
         if not isinstance(titles, list) or len(titles) != 50:
             plist_errors.append(
                 f"COMPATIBILITY_MATRIX [[titles]] count={len(titles) if isinstance(titles, list) else 'invalid'} (expected 50)"
@@ -481,6 +525,8 @@ else:
                     plist_errors.append(f"COMPATIBILITY_MATRIX {tid}: local_anchor must be bool")
                 if entry.get("status") not in valid_statuses:
                     plist_errors.append(f"COMPATIBILITY_MATRIX {tid}: invalid status={entry.get('status')!r}")
+                else:
+                    matrix_tally[entry["status"]] = matrix_tally.get(entry["status"], 0) + 1
                 stressors = entry.get("stressors")
                 if (
                     not isinstance(stressors, list)
@@ -569,7 +615,11 @@ else:
 if plist_errors:
     fail(7, "Plist, Entitlements, Matrix & Reference Specs contract", plist_errors)
 else:
-    ok(7, "Plist, Entitlements, Matrix & Reference Specs contract", f"3 plists + 50-title matrix + {len(ref_spec_files)} ref specs verified")
+    tally_str = (
+        f"{matrix_tally['playable']} playable, {matrix_tally['in_game']} in_game, "
+        f"{matrix_tally['menus']} menus, {matrix_tally['booting']} booting"
+    )
+    ok(7, "Plist, Entitlements, Matrix & Reference Specs contract", f"3 plists + 50-title matrix [{tally_str}] + {len(ref_spec_files)} ref specs")
 
 # ---------------------------------------------------------------------------
 # [08/12] TOML manifests & config/profiles CVar parity
@@ -802,19 +852,43 @@ else:
     ok(9, "Markdown relative/file:// links, anchors & README prose", f"{total_links} links across {len(md_files)} docs verified")
 
 # ---------------------------------------------------------------------------
-# [10/12] Xcode .xcfilelist freshness (when build/xello_core_inputs.xcfilelist exists)
+# [10/12] Xcode .xcfilelist & project.pbxproj shader/Swift freshness
 # ---------------------------------------------------------------------------
 inputs_xcf = repo_root / "build/xello_core_inputs.xcfilelist"
 gen_script = repo_root / "scripts/gen_xcfilelists.sh"
+pbxproj_path = repo_root / "Xello.xcodeproj/project.pbxproj"
+xcode_errors: list[str] = []
+xcode_details: list[str] = []
 if inputs_xcf.is_file() and gen_script.is_file():
     res = subprocess.run([str(gen_script), "--check"], capture_output=True, text=True, check=False)
     if res.returncode == 0:
-        ok(10, "Xcode .xcfilelist freshness", "up to date")
+        xcode_details.append("xcfilelists up to date")
     else:
         msg = (res.stderr or res.stdout).strip().splitlines() or ["xcfilelist check failed"]
-        fail(10, "Xcode .xcfilelist freshness", msg)
+        xcode_errors.extend(msg)
 else:
-    ok(10, "Xcode .xcfilelist freshness", "no build/xello_core_inputs.xcfilelist yet (skipped)")
+    xcode_details.append("xcfilelists not generated yet")
+
+if pbxproj_path.is_file():
+    pbx_txt = pbxproj_path.read_text(encoding="utf-8", errors="replace")
+    metal_files = walk_files(["shaders"], exts={".metal"})
+    swift_app_files = walk_files(["app"], exts={".swift"})
+    missing_pbx: list[str] = []
+    for fp in (*metal_files, *swift_app_files):
+        if fp.name not in pbx_txt:
+            missing_pbx.append(fp.relative_to(repo_root).as_posix())
+    if missing_pbx:
+        xcode_errors.append(
+            f"Xello.xcodeproj/project.pbxproj missing {len(missing_pbx)} shader/Swift file(s) "
+            f"(run 'xcodegen generate'): {', '.join(missing_pbx[:10])}"
+        )
+    else:
+        xcode_details.append(f"{len(metal_files)} shaders + {len(swift_app_files)} Swift files in project.pbxproj")
+
+if xcode_errors:
+    fail(10, "Xcode .xcfilelist & project.pbxproj freshness", xcode_errors)
+else:
+    ok(10, "Xcode .xcfilelist & project.pbxproj freshness", "; ".join(xcode_details))
 
 # ---------------------------------------------------------------------------
 # [11/12] Git read-only corpus ignore & clean-tracking check

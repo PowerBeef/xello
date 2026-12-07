@@ -38,7 +38,7 @@ Modes:
                      -> certify_memory_5cycle.sh --dry-run.
   --full             Full milestone/phase boundary gate (alias: --milestone):
                      check_hygiene.sh -> Debug + Profile + ASan/UBSan builds & ctest
-                     -> TSan host-concurrency gate ([base],[vfs],[apu],[net],[bridge])
+                     -> TSan host-concurrency gate ([base],[memory],[vfs],[apu],[hid],[net],[bridge])
                      -> Profile --verify-golden (10/10)
                      -> full parallel lint.sh --include-mm --check-shaders
                      -> package_dmg.sh --dry-run -> run_cua_qa.sh --dry-run
@@ -170,13 +170,13 @@ if [[ "${MODE}" == "full" ]]; then
   cmake --build --preset macos-arm64-asan
   ctest --preset macos-arm64-asan --output-on-failure
 
-  step "7. ThreadSanitizer Host-Concurrency Gate (macos-arm64-tsan: [base],[vfs],[apu],[net],[bridge])"
+  step "7. ThreadSanitizer Host-Concurrency Gate (macos-arm64-tsan: [base],[memory],[vfs],[apu],[hid],[net],[bridge])"
   if [[ ! -f "${REPO_ROOT}/build/macos-arm64-tsan/build.ninja" ]]; then
     cmake --preset macos-arm64-tsan
   fi
   cmake --build --preset macos-arm64-tsan --target xello-tests
   TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1:handle_segv=0:allow_user_segv_handler=1" \
-    "${REPO_ROOT}/build/macos-arm64-tsan/bin/xello-tests" "[base],[vfs],[apu],[net],[bridge]"
+    "${REPO_ROOT}/build/macos-arm64-tsan/bin/xello-tests" "[base],[memory],[vfs],[apu],[hid],[net],[bridge]"
 
   step "8. Full Parallel Strict Lint (--include-mm --check-shaders)"
   ./scripts/lint.sh --include-mm --check-shaders
