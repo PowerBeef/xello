@@ -165,6 +165,78 @@ struct ScopedBoundGuestState {
   return static_cast<std::uint32_t>(std::countr_zero(masked));
 }
 
+// Writes a DLL's 1-based negative-offset TLS slot index into its relocated PE DataDirectory[9]
+// `AddressOfIndex` (`_tls_index`), temporarily elevating write access on read-only `.rdata` pages
+// and restoring original page permissions without touching physical RAM protections.
+void PatchModuleTlsIndexInGuestRam(memory::Memory& mem, std::uint32_t idx_va,
+                                   std::uint16_t tls_idx) {
+  if (idx_va == 0U || tls_idx == 0U || tls_idx > max_tls_slots ||
+      static_cast<std::uint64_t>(idx_va) + sizeof(std::uint32_t) > 0x100000000ULL ||
+      memory::Memory::OverlapsMmioWindow(idx_va, sizeof(std::uint32_t))) {
+    return;
+  }
+  const auto first_entry = mem.shadow_page_table().LoadAddress(idx_va);
+  const auto last_entry = mem.shadow_page_table().LoadAddress(idx_va + 3U);
+  if (!first_entry.IsAllocated() || !last_entry.IsAllocated()) {
+    return;
+  }
+  const auto value = static_cast<std::uint32_t>(tls_idx);
+  if (first_entry.IsReadable() && last_entry.IsReadable() &&
+      mem.Read<std::uint32_t>(idx_va) == value) {
+    return;
+  }
+  static std::mutex patch_mutex;
+  std::scoped_lock lock(patch_mutex);
+  const auto cur_first = mem.shadow_page_table().LoadAddress(idx_va);
+  const auto cur_last = mem.shadow_page_table().LoadAddress(idx_va + 3U);
+  if (!cur_first.IsAllocated() || !cur_last.IsAllocated()) {
+    return;
+  }
+  if (cur_first.IsReadable() && cur_last.IsReadable() && mem.Read<std::uint32_t>(idx_va) == value) {
+    return;
+  }
+  if (cur_first.IsWritable() && cur_last.IsWritable()) {
+    mem.Write<std::uint32_t>(idx_va, value);
+    return;
+  }
+  if (memory::Memory::IsPhysicalMirrorAddress(idx_va) &&
+      memory::Memory::IsPhysicalMirrorAddress(idx_va + 3U)) {
+    std::array<std::uint8_t, 4> be_bytes{};
+    base::StoreBigEndian<std::uint32_t>(be_bytes.data(), value);
+    for (std::uint32_t i = 0U; i < 4U; ++i) {
+      const std::uint32_t phys = memory::Memory::PhysicalMirrorToPhysical(idx_va + i);
+      *mem.TranslatePhysical(phys) = be_bytes[i];
+      mem.dirty_tracker().MarkPhysicalAddressDirty(phys);
+    }
+    return;
+  }
+  const auto first_page = base::AlignDown<std::uint32_t>(idx_va, memory::guest_page_size_4k);
+  const auto last_page = base::AlignDown<std::uint32_t>(idx_va + 3U, memory::guest_page_size_4k);
+  const memory::PageAccess prev0 = mem.QueryProtect(first_page);
+  const bool rw0 = !memory::HasWriteAccess(prev0);
+  memory::PageAccess prev1 = prev0;
+  bool rw1 = false;
+  if (rw0) {
+    (void)mem.Protect(first_page, memory::guest_page_size_4k,
+                      memory::CombinePageAccess(prev0, memory::PageAccess::kReadWrite));
+  }
+  if (last_page != first_page) {
+    prev1 = mem.QueryProtect(last_page);
+    rw1 = !memory::HasWriteAccess(prev1);
+    if (rw1) {
+      (void)mem.Protect(last_page, memory::guest_page_size_4k,
+                        memory::CombinePageAccess(prev1, memory::PageAccess::kReadWrite));
+    }
+  }
+  mem.Write<std::uint32_t>(idx_va, value);
+  if (rw1) {
+    (void)mem.Protect(last_page, memory::guest_page_size_4k, prev1);
+  }
+  if (rw0) {
+    (void)mem.Protect(first_page, memory::guest_page_size_4k, prev0);
+  }
+}
+
 }  // namespace
 
 // ============================================================================
@@ -309,8 +381,8 @@ bool XThread::AllocateGuestResources() {
   const XexModule* exe = kernel_state_->executable_module();
   if (exe != nullptr && exe->headers().tls_info.has_value()) {
     const Xex2TlsInfo& tls_info = *exe->headers().tls_info;
-    static_tls_size =
-        std::max<std::uint32_t>(16U, base::AlignUp<std::uint32_t>(tls_info.data_size, 16U));
+    const std::uint32_t logical_size = std::max(tls_info.data_size, tls_info.raw_data_size);
+    static_tls_size = std::max<std::uint32_t>(16U, base::AlignUp<std::uint32_t>(logical_size, 16U));
     static_tls_raw_addr = tls_info.raw_data_address;
     static_tls_raw_size = std::min(tls_info.raw_data_size, static_tls_size);
     tls_slot_count_ = std::max<std::uint32_t>(max_tls_slots, tls_info.slot_count);
@@ -321,6 +393,7 @@ bool XThread::AllocateGuestResources() {
     std::uint32_t static_size = 0U;
     std::uint32_t raw_addr = 0U;
     std::uint32_t raw_size = 0U;
+    std::uint32_t idx_va = 0U;
   };
   std::vector<DllTlsInit> dll_tls_inits;
   std::uint32_t total_dll_static_bytes = 0U;
@@ -337,7 +410,8 @@ bool XThread::AllocateGuestResources() {
     std::uint32_t d_raw_size = 0U;
     if (mod->headers().tls_info.has_value()) {
       const Xex2TlsInfo& d_tls = *mod->headers().tls_info;
-      d_size = std::max<std::uint32_t>(16U, base::AlignUp<std::uint32_t>(d_tls.data_size, 16U));
+      const std::uint32_t logical_size = std::max(d_tls.data_size, d_tls.raw_data_size);
+      d_size = std::max<std::uint32_t>(16U, base::AlignUp<std::uint32_t>(logical_size, 16U));
       d_raw_addr = d_tls.raw_data_address;
       d_raw_size = std::min(d_tls.raw_data_size, d_size);
     }
@@ -346,6 +420,7 @@ bool XThread::AllocateGuestResources() {
         .static_size = d_size,
         .raw_addr = d_raw_addr,
         .raw_size = d_raw_size,
+        .idx_va = mod->tls_index_guest_addr(),
     });
     total_dll_static_bytes += d_size;
   }
@@ -370,8 +445,8 @@ bool XThread::AllocateGuestResources() {
   tls_static_initialized_module_ = exe;
   if (static_tls_raw_addr != 0U && static_tls_raw_size > 0U) {
     if (IsGuestRangeReadable(mem, static_tls_raw_addr, static_tls_raw_size)) {
-      std::memcpy(mem.TranslateVirtual(tls_static_addr_), mem.TranslateVirtual(static_tls_raw_addr),
-                  static_tls_raw_size);
+      mem.CopyFromGuest(mem.TranslateVirtual(tls_static_addr_), static_tls_raw_addr,
+                        static_tls_raw_size);
     } else {
       XELLO_LOG_WARN(base::LogCategory::kKernel,
                      "XThread: static TLS template 0x{:08X}+0x{:X} is not mapped; zero-filled",
@@ -381,15 +456,17 @@ bool XThread::AllocateGuestResources() {
 
   std::uint32_t tls_cursor = negative_slot_bytes + static_tls_size;
   for (const DllTlsInit& dll : dll_tls_inits) {
+    PatchModuleTlsIndexInGuestRam(mem, dll.idx_va, dll.slot);
     const std::uint32_t dll_tls_va = tls_alloc_base_ + tls_cursor;
     if (dll.raw_addr != 0U && dll.raw_size > 0U &&
         IsGuestRangeReadable(mem, dll.raw_addr, dll.raw_size)) {
-      std::memcpy(mem.TranslateVirtual(dll_tls_va), mem.TranslateVirtual(dll.raw_addr),
-                  dll.raw_size);
+      mem.CopyFromGuest(mem.TranslateVirtual(dll_tls_va), dll.raw_addr, dll.raw_size);
     }
     const std::uint32_t slot_va =
         tls_static_addr_ - (static_cast<std::uint32_t>(dll.slot) * sizeof(std::uint32_t));
-    mem.Write<std::uint32_t>(slot_va, dll_tls_va);
+    auto* slot_word = reinterpret_cast<std::uint32_t*>(mem.TranslateVirtual(slot_va));
+    std::atomic_ref<std::uint32_t>(*slot_word)
+        .store(base::ByteSwap(dll_tls_va), std::memory_order_release);
     tls_cursor += dll.static_size;
   }
 
@@ -606,6 +683,19 @@ bool XThread::Create(bool register_in_kernel) {
     }
     if (kthread_guest_addr_ != 0U) {
       kernel_state_->object_table().RegisterGuestObject(kthread_guest_addr_, this);
+    }
+    // `[P1-LDR-02]` Dekker handshake closing the window between AllocateGuestResources() and
+    // RegisterThread(): any DLL loaded concurrently before this thread became visible to
+    // KernelState::GetAllThreads() is guaranteed to be seen here and initialized before start.
+    const XexModule* exe_mod = kernel_state_->executable_module();
+    for (XexModule* mod : kernel_state_->module_manager().SnapshotModules()) {
+      if (mod == nullptr || mod == exe_mod) {
+        continue;
+      }
+      const std::uint16_t slot = kernel_state_->GetOrAssignModuleTlsIndex(mod);
+      if (slot != 0U && slot <= tls_slot_count_) {
+        EnsureModuleTlsSlot(slot, *mod);
+      }
     }
   }
 
@@ -1407,7 +1497,8 @@ void XThread::EnsureModuleTlsSlot(std::uint16_t module_tls_index, const XexModul
   std::uint32_t raw_size = 0U;
   if (module.headers().tls_info.has_value()) {
     const Xex2TlsInfo& tls_info = *module.headers().tls_info;
-    req_size = std::max<std::uint32_t>(16U, base::AlignUp<std::uint32_t>(tls_info.data_size, 16U));
+    const std::uint32_t logical_size = std::max(tls_info.data_size, tls_info.raw_data_size);
+    req_size = std::max<std::uint32_t>(16U, base::AlignUp<std::uint32_t>(logical_size, 16U));
     raw_addr = tls_info.raw_data_address;
     raw_size = std::min(tls_info.raw_data_size, req_size);
   }
@@ -1477,8 +1568,15 @@ void XThread::EnsureModuleTlsSlot(std::uint16_t module_tls_index, const XexModul
     return;
   }
 
+  PatchModuleTlsIndexInGuestRam(mem, module.tls_index_guest_addr(), module_tls_index);
+
   const std::uint32_t slot_addr = TlsSlotGuestAddr(module_tls_index);
-  if (slot_addr == 0U || mem.Read<std::uint32_t>(slot_addr) != 0U) {
+  if (slot_addr == 0U) {
+    return;
+  }
+  auto* slot_word = reinterpret_cast<std::uint32_t*>(mem.TranslateVirtual(slot_addr));
+  if (base::ByteSwap(std::atomic_ref<std::uint32_t>(*slot_word).load(std::memory_order_acquire)) !=
+      0U) {
     return;
   }
 
@@ -1490,10 +1588,11 @@ void XThread::EnsureModuleTlsSlot(std::uint16_t module_tls_index, const XexModul
   }
   mem.ZeroGuest(block_va, alloc_bytes);
   if (raw_addr != 0U && raw_size > 0U && IsGuestRangeReadable(mem, raw_addr, raw_size)) {
-    std::memcpy(mem.TranslateVirtual(block_va), mem.TranslateVirtual(raw_addr), raw_size);
+    mem.CopyFromGuest(mem.TranslateVirtual(block_va), raw_addr, raw_size);
   }
   extra_tls_allocs_.push_back(block_va);
-  mem.Write<std::uint32_t>(slot_addr, block_va);
+  std::atomic_ref<std::uint32_t>(*slot_word)
+      .store(base::ByteSwap(block_va), std::memory_order_release);
 }
 
 void XThread::ConvertToFiber(std::uint32_t fiber_data_guest_ptr) {

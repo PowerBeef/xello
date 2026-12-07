@@ -50,7 +50,20 @@ void EmitFpCompare(PpcEmitContext& ctx, const DecodedInstr& instr) {
   hir::HIRValue* gt = b.FpCompareGt(fa, fb);
   hir::HIRValue* eq = b.FpCompareEq(fa, fb);
   hir::HIRValue* un = b.FpCompareUnordered(fa, fb);
-  ctx.StoreCrBits(instr.rd, lt, gt, eq, un);
+  hir::HIRValue* lt32 = b.Shl(b.ZeroExtend(lt, hir::TypeName::kInt32), b.LoadConstantUint8(3U));
+  hir::HIRValue* gt32 = b.Shl(b.ZeroExtend(gt, hir::TypeName::kInt32), b.LoadConstantUint8(2U));
+  hir::HIRValue* eq32 = b.Shl(b.ZeroExtend(eq, hir::TypeName::kInt32), b.LoadConstantUint8(1U));
+  hir::HIRValue* un32 = b.ZeroExtend(un, hir::TypeName::kInt32);
+  hir::HIRValue* packed = b.Or(b.Or(lt32, gt32), b.Or(eq32, un32));
+  ctx.StoreCrField(instr.rd, packed);
+
+  // [P2-PPC-09]: PowerISA 2.02 Book I §4.6.7 — mirror the 4-bit comparison code (FL|FG|FE|FU)
+  // into FPSCR[16:19] (FPCC = host bits [15:12]) so mffs/mcrfs observe exact FP compare flags
+  // without altering FPSCR[15] (C) or RN/NI control bits.
+  hir::HIRValue* old_fpscr = ctx.LoadFpscr();
+  hir::HIRValue* cleared = b.And(old_fpscr, b.LoadConstantUint32(~0x0000F000U));
+  hir::HIRValue* fpcc = b.Shl(packed, b.LoadConstantUint8(12U));
+  ctx.StoreFpscr(b.Or(cleared, fpcc));
 }
 
 }  // namespace

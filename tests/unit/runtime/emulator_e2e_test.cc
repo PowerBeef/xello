@@ -23,6 +23,7 @@
 #include "xello/vfs/virtual_file_system.h"
 
 #include <array>
+#include <atomic>
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
 #include <cmath>
@@ -32,6 +33,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -754,8 +756,13 @@ std::vector<std::byte> BuildMinimalPpcXex2(std::span<const std::uint32_t> entry_
 struct ScopedTempDir {
   fs::path path;
 
-  explicit ScopedTempDir(std::string_view suffix)
-      : path(fs::temp_directory_path() / ("xello_e2e_" + std::string(suffix))) {
+  explicit ScopedTempDir(std::string_view suffix) {
+    static std::atomic<std::uint64_t> next_id{0U};
+    const auto ts =
+        static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::uint64_t seq = next_id.fetch_add(1U, std::memory_order_relaxed);
+    path = fs::temp_directory_path() / ("xello_e2e_" + std::string(suffix) + "_" +
+                                        std::to_string(ts) + "_" + std::to_string(seq));
     std::error_code ec;
     fs::remove_all(path, ec);
     fs::create_directories(path, ec);
@@ -2192,10 +2199,12 @@ TEST_CASE(
   tc.LoadU32(9U, 0U);
   tc.Call(thunk_va(2U));
 
-  // NtCreateFile(&file_h, GENERIC_READ=0x80000000, &obj_attr, &iosb, 0, 0, 1, 1 /*FILE_OPEN*/, 0)
-  // Zero the 9th stack arg (`create_options` at `r1 + 0x54`) so scribble-filled stacks never set
-  // `FILE_DIRECTORY_FILE`.
-  tc.LoadU32(0U, 0U);
+  // NtCreateFile(&file_h, GENERIC_READ=0x80000000, &obj_attr, &iosb, 0, 0, 1, 1 /*FILE_OPEN*/,
+  //              0x20 /*FILE_SYNCHRONOUS_IO_NONALERT*/)
+  // Pass `FILE_SYNCHRONOUS_IO_NONALERT` in the 9th stack arg (`create_options` at `r1 + 0x54`) so
+  // `NtReadFile` completes synchronously before the guest inspects `read_buf` (and scribble-filled
+  // stacks never set `FILE_DIRECTORY_FILE`).
+  tc.LoadU32(0U, 0x20U);
   tc.Emit(0x90010054U);  // stw r0, 0x54(r1)
   tc.LoadU32(3U, k_file_h_va);
   tc.LoadU32(4U, 0x80000000U);
@@ -2328,5 +2337,1065 @@ TEST_CASE(
   CHECK(emu.vfs()->ResolveSymbolicLinks("disc:") == std::string(xello::vfs::kCdromDevicePath));
   REQUIRE(emu.kernel_state() != nullptr);
   CHECK(emu.kernel_state()->object_table().ActiveHandleCount() == 0U);
+  emu.Shutdown();
+}
+
+TEST_CASE(
+    "Sprint 15 [P1-LDR-02]: Multi-DLL preferred-base relocation, cross-DLL calls, relocated "
+    ".pdata SEH unwind, and 2-thread negative-offset static TLS",
+    "[runtime][emulator][e2e][sprint15]") {
+  // Local PPC64 instruction helpers not yet in the top-of-file set.
+  const auto ppc_stwu = [](std::uint32_t rs, std::uint32_t ra, std::int16_t disp) noexcept {
+    return (37U << 26U) | ((rs & 31U) << 21U) | ((ra & 31U) << 16U) |
+           static_cast<std::uint32_t>(static_cast<std::uint16_t>(disp));
+  };
+  const auto ppc_add = [](std::uint32_t rd, std::uint32_t ra, std::uint32_t rb) noexcept {
+    return (31U << 26U) | ((rd & 31U) << 21U) | ((ra & 31U) << 16U) | ((rb & 31U) << 11U) |
+           (266U << 1U);
+  };
+  const auto ppc_subf = [](std::uint32_t rd, std::uint32_t ra, std::uint32_t rb) noexcept {
+    return (31U << 26U) | ((rd & 31U) << 21U) | ((ra & 31U) << 16U) | ((rb & 31U) << 11U) |
+           (40U << 1U);
+  };
+  const auto ppc_slwi = [](std::uint32_t ra, std::uint32_t rs, std::uint32_t sh) noexcept {
+    return (21U << 26U) | ((rs & 31U) << 21U) | ((ra & 31U) << 16U) | ((sh & 31U) << 11U) |
+           ((31U - sh) << 1U);
+  };
+  const auto ppc_mtctr = [](std::uint32_t rs) noexcept {
+    return (31U << 26U) | ((rs & 31U) << 21U) | (9U << 16U) | (467U << 1U);
+  };
+  constexpr std::uint32_t k_ppc_bctrl = 0x4E800421U;
+
+  struct FlexPdata {
+    std::uint32_t begin_rva = 0U;
+    std::uint8_t prolog_insns = 1U;
+    std::uint32_t insn_count = 0U;
+    bool has_handler = false;
+  };
+  struct RelocEntrySpec {
+    std::uint32_t rva = 0U;
+    std::uint16_t type = 0U;
+    std::uint16_t highadj_low = 0U;
+  };
+  struct FlexModuleSpec {
+    std::uint32_t base_va = 0x84000000U;
+    std::uint32_t img_size = 0x6000U;
+    std::uint32_t entry_rva = 0U;
+    bool is_dll = true;
+    bool relocs_stripped = false;
+    std::uint32_t text_rva = 0x1000U;
+    std::uint32_t text_size = 0x2000U;
+    std::uint32_t rdata_rva = 0x3000U;
+    std::uint32_t rdata_size = 0x1000U;
+    std::uint32_t data_rva = 0x4000U;
+    std::uint32_t data_size = 0x1000U;
+    std::uint32_t pdata_rva = 0x5000U;
+    std::uint32_t pdata_size = 0x1000U;
+    std::uint32_t reloc_rva = 0U;
+    std::uint32_t reloc_size = 0U;
+    std::uint32_t export_table_rva = 0U;
+    std::vector<std::uint32_t> export_rvas;
+    std::uint32_t tls_raw_rva = 0U;
+    std::uint32_t tls_raw_size = 0U;
+    std::uint32_t tls_data_size = 0U;
+    std::uint32_t tls_dir_rva = 0U;
+    std::vector<FlexPdata> pdatas;
+    std::vector<RelocEntrySpec> relocs;
+    std::uint32_t title_id = 0x584D1502U;
+    std::uint32_t media_id = 0x15150002U;
+  };
+
+  const auto build_flex_xex2 = [](std::vector<std::byte> pe, std::vector<SyntheticImport>& imports,
+                                  const FlexModuleSpec& spec) -> std::vector<std::byte> {
+    REQUIRE(pe.size() == spec.img_size);
+    auto* pe_u8 = reinterpret_cast<std::uint8_t*>(pe.data());
+
+    // Emit PE32 .reloc blocks grouped by 4 KiB page.
+    std::uint32_t actual_reloc_bytes = 0U;
+    if (!spec.relocs_stripped && spec.reloc_rva != 0U && !spec.relocs.empty()) {
+      std::map<std::uint32_t, std::vector<std::uint16_t>> page_entries;
+      for (const RelocEntrySpec& r : spec.relocs) {
+        const std::uint32_t page = r.rva & ~0xFFFU;
+        const auto off = static_cast<std::uint16_t>(r.rva & 0xFFFU);
+        page_entries[page].push_back(static_cast<std::uint16_t>(
+            (static_cast<std::uint32_t>(r.type) << 12U) | static_cast<std::uint32_t>(off)));
+        if (r.type == 4U) {  // IMAGE_REL_BASED_HIGHADJ paired low-16 offset
+          page_entries[page].push_back(r.highadj_low);
+        }
+      }
+      std::size_t cursor = spec.reloc_rva;
+      for (auto& [page, words] : page_entries) {
+        // Append an explicit IMAGE_REL_BASED_ABSOLUTE (0) entry so type 0 is exercised too.
+        words.push_back(0U);
+        if ((words.size() & 1U) != 0U) {
+          words.push_back(0U);
+        }
+        const auto blk_size = static_cast<std::uint32_t>(8U + (words.size() * 2U));
+        REQUIRE(cursor + blk_size <= pe.size());
+        StoreLittleEndian<std::uint32_t>(pe_u8 + cursor + 0U, page);
+        StoreLittleEndian<std::uint32_t>(pe_u8 + cursor + 4U, blk_size);
+        cursor += 8U;
+        for (const std::uint16_t w : words) {
+          StoreLittleEndian<std::uint16_t>(pe_u8 + cursor, w);
+          cursor += 2U;
+        }
+      }
+      actual_reloc_bytes = static_cast<std::uint32_t>(cursor - spec.reloc_rva);
+    }
+
+    // Emit XEX2 SecurityInfo big-endian export table inside .rdata when requested.
+    if (spec.export_table_rva != 0U && !spec.export_rvas.empty()) {
+      std::uint8_t* exp = pe_u8 + spec.export_table_rva;
+      StoreBigEndian<std::uint32_t>(exp + 0x20U, spec.base_va >> 16U);
+      StoreBigEndian<std::uint32_t>(exp + 0x24U,
+                                    static_cast<std::uint32_t>(spec.export_rvas.size()));
+      StoreBigEndian<std::uint32_t>(exp + 0x28U, 1U);  // ordinal base = 1
+      for (std::size_t i = 0U; i < spec.export_rvas.size(); ++i) {
+        StoreBigEndian<std::uint32_t>(exp + 0x2CU + (i * 4U), spec.export_rvas[i]);
+      }
+    }
+
+    // DOS + PE32 headers
+    const bool has_reloc_sec = (spec.reloc_rva != 0U && spec.reloc_size != 0U);
+    const std::uint16_t num_sections = has_reloc_sec ? 5U : 4U;
+    StoreLittleEndian<std::uint16_t>(pe_u8 + 0x00U, 0x5A4DU);
+    constexpr std::uint32_t k_pe_off = 0x80U;
+    StoreLittleEndian<std::uint32_t>(pe_u8 + 0x3CU, k_pe_off);
+    StoreLittleEndian<std::uint32_t>(pe_u8 + k_pe_off, 0x00004550U);
+    StoreLittleEndian<std::uint16_t>(pe_u8 + k_pe_off + 4U, 0x01F2U);  // PowerPC BE
+    StoreLittleEndian<std::uint16_t>(pe_u8 + k_pe_off + 6U, num_sections);
+    StoreLittleEndian<std::uint16_t>(pe_u8 + k_pe_off + 20U, 0xE0U);
+    std::uint16_t chars = spec.is_dll ? 0x2102U : 0x0102U;
+    if (spec.relocs_stripped) {
+      chars |= 0x0001U;  // IMAGE_FILE_RELOCS_STRIPPED
+    }
+    StoreLittleEndian<std::uint16_t>(pe_u8 + k_pe_off + 22U, chars);
+
+    const std::size_t opt_off = k_pe_off + 24U;
+    StoreLittleEndian<std::uint16_t>(pe_u8 + opt_off + 0U, 0x010BU);
+    StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 16U, spec.entry_rva);
+    StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 28U, spec.base_va);
+    StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 56U, spec.img_size);
+    StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 92U, 16U);
+
+    // DataDirectory[3] = .pdata
+    if (!spec.pdatas.empty()) {
+      StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 96U + (3U * 8U) + 0U, spec.pdata_rva);
+      StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 96U + (3U * 8U) + 4U,
+                                       static_cast<std::uint32_t>(spec.pdatas.size() * 8U));
+    }
+    // DataDirectory[5] = .reloc
+    if (actual_reloc_bytes > 0U) {
+      StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 96U + (5U * 8U) + 0U, spec.reloc_rva);
+      StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 96U + (5U * 8U) + 4U, actual_reloc_bytes);
+    }
+    // DataDirectory[9] = IMAGE_TLS_DIRECTORY32
+    if (spec.tls_dir_rva != 0U) {
+      StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 96U + (9U * 8U) + 0U, spec.tls_dir_rva);
+      StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 96U + (9U * 8U) + 4U, 24U);
+    }
+
+    const auto write_sec = [&](std::size_t idx, std::string_view name, std::uint32_t va,
+                               std::uint32_t sz, std::uint32_t sec_chars) {
+      std::uint8_t* s = pe_u8 + opt_off + 0xE0U + (idx * 40U);
+      std::copy_n(reinterpret_cast<const std::uint8_t*>(name.data()),
+                  std::min<std::size_t>(name.size(), 8U), s);
+      StoreLittleEndian<std::uint32_t>(s + 8U, sz);
+      StoreLittleEndian<std::uint32_t>(s + 12U, va);
+      StoreLittleEndian<std::uint32_t>(s + 16U, sz);
+      StoreLittleEndian<std::uint32_t>(s + 20U, va);
+      StoreLittleEndian<std::uint32_t>(s + 36U, sec_chars);
+    };
+    write_sec(0U, ".text", spec.text_rva, spec.text_size, 0x60000020U);
+    write_sec(1U, ".rdata", spec.rdata_rva, spec.rdata_size, 0x40000040U);
+    write_sec(2U, ".data", spec.data_rva, spec.data_size, 0xC0000040U);
+    write_sec(3U, ".pdata", spec.pdata_rva, spec.pdata_size, 0x40000040U);
+    if (has_reloc_sec) {
+      write_sec(4U, ".reloc", spec.reloc_rva, spec.reloc_size, 0x42000040U);
+    }
+
+    for (std::size_t i = 0U; i < spec.pdatas.size(); ++i) {
+      std::uint8_t* p = pe_u8 + spec.pdata_rva + (i * 8U);
+      StoreBigEndian<std::uint32_t>(p + 0U, spec.base_va + spec.pdatas[i].begin_rva);
+      const std::uint32_t packed = static_cast<std::uint32_t>(spec.pdatas[i].prolog_insns) |
+                                   ((spec.pdatas[i].insn_count & 0x3FFFFFU) << 8U) | (1U << 30U) |
+                                   (spec.pdatas[i].has_handler ? (1U << 31U) : 0U);
+      StoreBigEndian<std::uint32_t>(p + 4U, packed);
+    }
+
+    // Import IAT slots in .rdata and PPC thunks in .text + 0x1000.
+    std::vector<std::string> unique_libs;
+    const auto get_lib_idx = [&](const std::string& lib) -> std::uint16_t {
+      for (std::size_t i = 0U; i < unique_libs.size(); ++i) {
+        if (unique_libs[i] == lib) {
+          return static_cast<std::uint16_t>(i);
+        }
+      }
+      unique_libs.push_back(lib);
+      return static_cast<std::uint16_t>(unique_libs.size() - 1U);
+    };
+    std::vector<std::vector<std::uint32_t>> records_by_lib;
+    std::uint32_t next_iat_rva = spec.rdata_rva;
+    std::uint32_t next_thunk_rva = spec.text_rva + 0x1000U;
+    for (SyntheticImport& imp : imports) {
+      const std::uint16_t lib_idx = get_lib_idx(imp.library);
+      if (records_by_lib.size() <= lib_idx) {
+        records_by_lib.resize(static_cast<std::size_t>(lib_idx) + 1U);
+      }
+      const std::uint32_t iat_va = spec.base_va + next_iat_rva;
+      const std::uint32_t thunk_va = spec.base_va + next_thunk_rva;
+      imp.thunk_va = thunk_va;
+      StoreBigEndian<std::uint32_t>(
+          pe_u8 + next_iat_rva,
+          (0x00U << 24U) | (static_cast<std::uint32_t>(lib_idx) << 16U) | imp.ordinal);
+      StoreBigEndian<std::uint32_t>(
+          pe_u8 + next_thunk_rva,
+          (0x01U << 24U) | (static_cast<std::uint32_t>(lib_idx) << 16U) | imp.ordinal);
+      records_by_lib[lib_idx].push_back(iat_va);
+      records_by_lib[lib_idx].push_back(thunk_va);
+      next_iat_rva += 4U;
+      next_thunk_rva += 16U;
+    }
+
+    // Assemble XEX2 headers.
+    std::vector<std::byte> hdr;
+    const auto append_zeros = [&](std::size_t n) -> std::size_t {
+      const std::size_t off = hdr.size();
+      hdr.resize(off + n, std::byte{0});
+      return off;
+    };
+    const auto align_hdr = [&](std::size_t align) {
+      hdr.resize(AlignUp<std::size_t>(hdr.size(), align), std::byte{0});
+    };
+
+    const bool has_imports = !unique_libs.empty();
+    const bool has_tls_opt = (spec.tls_raw_rva != 0U && spec.tls_data_size != 0U);
+    const std::uint32_t opt_count = 5U + (has_imports ? 1U : 0U) + (has_tls_opt ? 1U : 0U);
+    (void)append_zeros(sizeof(Xex2RawHeader) + (opt_count * sizeof(Xex2RawOptHeader)));
+    std::vector<Xex2OptHeader> opts;
+    const auto add_opt = [&](Xex2OptHeaderKey key, std::uint32_t val) {
+      opts.push_back(Xex2OptHeader{.key = static_cast<std::uint32_t>(key), .value = val});
+    };
+
+    // Opt 1: kBaseFileFormat (raw unencrypted, uncompressed)
+    align_hdr(4U);
+    const auto fmt_off = static_cast<std::uint32_t>(hdr.size());
+    (void)append_zeros(8U);
+    StoreBigEndian<std::uint32_t>(hdr.data() + fmt_off + 0U, 8U);
+    StoreBigEndian<std::uint16_t>(hdr.data() + fmt_off + 4U,
+                                  static_cast<std::uint16_t>(Xex2EncryptionType::kNotEncrypted));
+    StoreBigEndian<std::uint16_t>(hdr.data() + fmt_off + 6U,
+                                  static_cast<std::uint16_t>(Xex2CompressionType::kNone));
+    add_opt(Xex2OptHeaderKey::kBaseFileFormat, fmt_off);
+
+    // Opt 2..4: entry, base, stack
+    add_opt(Xex2OptHeaderKey::kEntryPoint,
+            (spec.entry_rva != 0U) ? (spec.base_va + spec.entry_rva) : 0U);
+    add_opt(Xex2OptHeaderKey::kImageBaseAddress, spec.base_va);
+    add_opt(Xex2OptHeaderKey::kDefaultStackSize, 0x20000U);
+
+    // Opt 5: kExecutionInfo
+    align_hdr(4U);
+    const auto exec_off = static_cast<std::uint32_t>(hdr.size());
+    (void)append_zeros(sizeof(Xex2RawExecutionInfo));
+    StoreBigEndian<std::uint32_t>(hdr.data() + exec_off + 0U, spec.media_id);
+    StoreBigEndian<std::uint32_t>(hdr.data() + exec_off + 12U, spec.title_id);
+    add_opt(Xex2OptHeaderKey::kExecutionInfo, exec_off);
+
+    // Optional kTlsInfo
+    if (has_tls_opt) {
+      align_hdr(4U);
+      const auto tls_off = static_cast<std::uint32_t>(hdr.size());
+      (void)append_zeros(sizeof(Xex2RawTlsInfo));
+      StoreBigEndian<std::uint32_t>(hdr.data() + tls_off + 0U, 0U);
+      StoreBigEndian<std::uint32_t>(hdr.data() + tls_off + 4U, spec.base_va + spec.tls_raw_rva);
+      StoreBigEndian<std::uint32_t>(hdr.data() + tls_off + 8U, spec.tls_data_size);
+      StoreBigEndian<std::uint32_t>(hdr.data() + tls_off + 12U, spec.tls_raw_size);
+      add_opt(Xex2OptHeaderKey::kTlsInfo, tls_off);
+    }
+
+    // Optional kImportLibraries
+    if (has_imports) {
+      align_hdr(4U);
+      const auto imp_off = static_cast<std::uint32_t>(hdr.size());
+      std::vector<std::byte> str_tbl;
+      for (const std::string& lib : unique_libs) {
+        const auto* bytes = reinterpret_cast<const std::byte*>(lib.data());
+        str_tbl.insert(str_tbl.end(), bytes, bytes + lib.size());
+        str_tbl.push_back(std::byte{0});
+        while ((str_tbl.size() & 3U) != 0U) {
+          str_tbl.push_back(std::byte{0});
+        }
+      }
+      std::vector<std::byte> lib_entries;
+      for (std::size_t i = 0U; i < unique_libs.size(); ++i) {
+        const auto rec_count = static_cast<std::uint16_t>(records_by_lib[i].size());
+        const auto entry_sz = static_cast<std::uint32_t>(40U + (rec_count * 4U));
+        const std::size_t base = lib_entries.size();
+        lib_entries.resize(base + entry_sz, std::byte{0});
+        StoreBigEndian<std::uint32_t>(lib_entries.data() + base + 0U, entry_sz);
+        StoreBigEndian<std::uint16_t>(lib_entries.data() + base + 36U,
+                                      static_cast<std::uint16_t>(i));
+        StoreBigEndian<std::uint16_t>(lib_entries.data() + base + 38U, rec_count);
+        for (std::size_t r = 0U; r < records_by_lib[i].size(); ++r) {
+          StoreBigEndian<std::uint32_t>(lib_entries.data() + base + 40U + (r * 4U),
+                                        records_by_lib[i][r]);
+        }
+      }
+      const auto total_imp_sz =
+          static_cast<std::uint32_t>(12U + str_tbl.size() + lib_entries.size());
+      (void)append_zeros(12U);
+      StoreBigEndian<std::uint32_t>(hdr.data() + imp_off + 0U, total_imp_sz);
+      StoreBigEndian<std::uint32_t>(hdr.data() + imp_off + 4U,
+                                    static_cast<std::uint32_t>(str_tbl.size()));
+      StoreBigEndian<std::uint32_t>(hdr.data() + imp_off + 8U,
+                                    static_cast<std::uint32_t>(unique_libs.size()));
+      hdr.insert(hdr.end(), str_tbl.begin(), str_tbl.end());
+      hdr.insert(hdr.end(), lib_entries.begin(), lib_entries.end());
+      add_opt(Xex2OptHeaderKey::kImportLibraries, imp_off);
+    }
+
+    // SecurityInfo
+    align_hdr(16U);
+    const auto sec_off = static_cast<std::uint32_t>(hdr.size());
+    (void)append_zeros(sizeof(Xex2RawSecurityInfo));
+    StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x000U,
+                                  static_cast<std::uint32_t>(sizeof(Xex2RawSecurityInfo)));
+    StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x004U, spec.img_size);
+    StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x110U, spec.base_va);
+    if (spec.export_table_rva != 0U) {
+      StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x160U,
+                                    spec.base_va + spec.export_table_rva);
+    }
+
+    align_hdr(4096U);
+    const auto pe_data_off = static_cast<std::uint32_t>(hdr.size());
+    StoreBigEndian<std::uint32_t>(hdr.data() + 0x00U, kXex2Magic);
+    StoreBigEndian<std::uint32_t>(
+        hdr.data() + 0x04U, static_cast<std::uint32_t>(spec.is_dll ? Xex2ModuleFlags::kDllModule
+                                                                   : Xex2ModuleFlags::kTitle));
+    StoreBigEndian<std::uint32_t>(hdr.data() + 0x08U, pe_data_off);
+    StoreBigEndian<std::uint32_t>(hdr.data() + 0x0CU, 0U);
+    StoreBigEndian<std::uint32_t>(hdr.data() + 0x10U, sec_off);
+    StoreBigEndian<std::uint32_t>(hdr.data() + 0x14U, static_cast<std::uint32_t>(opts.size()));
+    for (std::size_t i = 0U; i < opts.size(); ++i) {
+      const std::size_t off = sizeof(Xex2RawHeader) + (i * sizeof(Xex2RawOptHeader));
+      StoreBigEndian<std::uint32_t>(hdr.data() + off + 0U, opts[i].key);
+      StoreBigEndian<std::uint32_t>(hdr.data() + off + 4U, opts[i].value);
+    }
+
+    hdr.insert(hdr.end(), pe.begin(), pe.end());
+    return hdr;
+  };
+
+  constexpr std::uint32_t k_shared_dll_base = 0x84000000U;
+
+  // --------------------------------------------------------------------------
+  // 1. Build dll_a.xex (preferred 0x84000000, statically imported by default.xex & dll_b.xex).
+  // --------------------------------------------------------------------------
+  constexpr std::uint32_t k_dlla_tls_dir_rva = 0x3040U;
+  constexpr std::uint32_t k_dlla_tls_idx_rva = 0x3080U;
+  constexpr std::uint32_t k_dlla_tls_raw_rva = 0x3100U;
+  constexpr std::uint32_t k_dlla_exp_rva = 0x3200U;
+
+  PpcCodeWriter dlla_code{.base_va = k_shared_dll_base + 0x1000U, .words = {}};
+  // DllAAddTls(r3 = delta): reads RO _tls_index, accesses *(u32*)(r13) - 4*slot, adds delta to
+  // tls[0], increments zero-fill tail tls[8], returns tls[0] + prev_tls[8].
+  dlla_code.LoadU32(9U, k_shared_dll_base + k_dlla_tls_idx_rva);
+  dlla_code.Emit(PpcLwz(9U, 9U, 0));       // r9 = slot
+  dlla_code.Emit(ppc_slwi(9U, 9U, 2U));    // r9 = slot * 4
+  dlla_code.Emit(PpcLwz(10U, 13U, 0));     // r10 = tls_static_addr_
+  dlla_code.Emit(ppc_subf(10U, 9U, 10U));  // r10 = tls_static_addr_ - slot * 4
+  dlla_code.Emit(PpcLwz(10U, 10U, 0));     // r10 = dll_a thread TLS block ptr
+  dlla_code.Emit(PpcLwz(11U, 10U, 0));     // r11 = tls[0] (starts 0x00A00000)
+  dlla_code.Emit(ppc_add(11U, 11U, 3U));
+  dlla_code.Emit(PpcStw(11U, 10U, 0));
+  dlla_code.Emit(PpcLwz(12U, 10U, 8));  // r12 = tls[8] (zero-fill tail, starts 0)
+  dlla_code.Emit(PpcAddi(8U, 12U, 1));
+  dlla_code.Emit(PpcStw(8U, 10U, 8));
+  dlla_code.Emit(ppc_add(3U, 11U, 12U));  // return val + prev_zero_tail
+  dlla_code.Emit(ppc_blr);
+
+  std::vector<std::byte> dlla_pe(0x6000U, std::byte{0});
+  for (std::size_t i = 0U; i < dlla_code.words.size(); ++i) {
+    StoreBigEndian<std::uint32_t>(dlla_pe.data() + 0x1000U + (i * 4U), dlla_code.words[i]);
+  }
+  StoreBigEndian<std::uint32_t>(dlla_pe.data() + k_dlla_tls_raw_rva + 0U, 0x00A00000U);
+  StoreBigEndian<std::uint32_t>(dlla_pe.data() + k_dlla_tls_raw_rva + 4U, 0x0000000AU);
+  StoreBigEndian<std::uint32_t>(dlla_pe.data() + k_dlla_tls_idx_rva, 0xDEAD0001U);
+  StoreBigEndian<std::uint32_t>(dlla_pe.data() + k_dlla_tls_dir_rva + 0x00U,
+                                k_shared_dll_base + k_dlla_tls_raw_rva);
+  StoreBigEndian<std::uint32_t>(dlla_pe.data() + k_dlla_tls_dir_rva + 0x04U,
+                                k_shared_dll_base + k_dlla_tls_raw_rva + 8U);
+  StoreBigEndian<std::uint32_t>(dlla_pe.data() + k_dlla_tls_dir_rva + 0x08U,
+                                k_shared_dll_base + k_dlla_tls_idx_rva);
+  StoreBigEndian<std::uint32_t>(dlla_pe.data() + k_dlla_tls_dir_rva + 0x0CU, 0U);
+  StoreBigEndian<std::uint32_t>(dlla_pe.data() + k_dlla_tls_dir_rva + 0x10U, 8U);
+
+  std::vector<SyntheticImport> dlla_imports;
+  FlexModuleSpec dlla_spec{};
+  dlla_spec.base_va = k_shared_dll_base;
+  dlla_spec.img_size = 0x6000U;
+  dlla_spec.is_dll = true;
+  dlla_spec.export_table_rva = k_dlla_exp_rva;
+  dlla_spec.export_rvas = {0x1000U};
+  dlla_spec.tls_raw_rva = k_dlla_tls_raw_rva;
+  dlla_spec.tls_raw_size = 8U;
+  dlla_spec.tls_data_size = 16U;
+  dlla_spec.tls_dir_rva = k_dlla_tls_dir_rva;
+  dlla_spec.pdatas = {{.begin_rva = 0x1000U,
+                       .prolog_insns = 1U,
+                       .insn_count = static_cast<std::uint32_t>(dlla_code.words.size()),
+                       .has_handler = false}};
+  const std::vector<std::byte> dlla_xex =
+      build_flex_xex2(std::move(dlla_pe), dlla_imports, dlla_spec);
+
+  // --------------------------------------------------------------------------
+  // 2. Build dll_b.xex (SAME preferred base 0x84000000 -> forces 64 KiB relocation!).
+  //    Exercises HIGH, LOW, HIGHLOW, HIGHADJ (+pos & -neg low16), cross-DLL ordinal call,
+  //    relocated .pdata SEH unwind, PE TLS callback, DllMain, and 2-thread negative-offset TLS.
+  // --------------------------------------------------------------------------
+  constexpr std::uint32_t k_dllb_img_size = 0xA000U;
+  constexpr std::uint32_t k_dllb_compute_rva = 0x1000U;
+  constexpr std::uint32_t k_dllb_seh_fn_rva = 0x1400U;
+  constexpr std::uint32_t k_dllb_seh_handler_rva = 0x1500U;
+  constexpr std::uint32_t k_dllb_dllmain_rva = 0x1600U;
+  constexpr std::uint32_t k_dllb_tlscb_rva = 0x1700U;
+  constexpr std::uint32_t k_dllb_dlla_thunk_rva = 0x2000U;
+  constexpr std::uint32_t k_dllb_unwind_thunk_rva = 0x2010U;
+  constexpr std::uint32_t k_dllb_tls_dir_rva = 0x3040U;
+  constexpr std::uint32_t k_dllb_tls_idx_rva = 0x3080U;
+  constexpr std::uint32_t k_dllb_tls_cbs_rva = 0x3090U;
+  constexpr std::uint32_t k_dllb_tls_raw_rva = 0x3100U;
+  constexpr std::uint32_t k_dllb_exp_rva = 0x3200U;
+  constexpr std::uint32_t k_dllb_highadj_pos_rva = 0x4004U;
+  constexpr std::uint32_t k_dllb_highlow_ptr_rva = 0x4008U;
+  constexpr std::uint32_t k_dllb_highlow_val_rva = 0x4010U;
+  constexpr std::uint32_t k_dllb_seh_data_out_rva = 0x4020U;
+  constexpr std::uint32_t k_dllb_seh_base_out_rva = 0x4024U;
+  constexpr std::uint32_t k_dllb_seh_calls_out_rva = 0x4028U;
+  constexpr std::uint32_t k_dllb_tlscb_calls_rva = 0x402CU;
+  constexpr std::uint32_t k_dllb_dllmain_calls_rva = 0x4030U;
+  constexpr std::uint32_t k_dllb_highadj_neg_rva = 0x8010U;  // signed low16 = -0x7FF0!
+  constexpr std::uint32_t k_dllb_pdata_rva = 0x9000U;
+  constexpr std::uint32_t k_dllb_reloc_rva = 0x9800U;
+
+  std::vector<RelocEntrySpec> dllb_relocs;
+  const auto emit_reloc_hl = [&](PpcCodeWriter& w, std::uint32_t rd, std::uint32_t target_rva) {
+    const std::uint32_t pref_va = k_shared_dll_base + target_rva;
+    const std::uint32_t hi_rva = (w.CurrentPc() - k_shared_dll_base) + 2U;
+    w.Emit(PpcAddis(rd, 0U, static_cast<std::int16_t>((pref_va >> 16U) & 0xFFFFU)));
+    dllb_relocs.push_back({.rva = hi_rva, .type = 1U});  // IMAGE_REL_BASED_HIGH
+    const std::uint32_t lo_rva = (w.CurrentPc() - k_shared_dll_base) + 2U;
+    w.Emit(PpcOri(rd, rd, static_cast<std::uint16_t>(pref_va & 0xFFFFU)));
+    dllb_relocs.push_back({.rva = lo_rva, .type = 2U});  // IMAGE_REL_BASED_LOW
+  };
+  const auto emit_reloc_highadj_lwz = [&](PpcCodeWriter& w, std::uint32_t rd,
+                                          std::uint32_t target_rva) {
+    const std::uint32_t pref_va = k_shared_dll_base + target_rva;
+    const auto hi_adj = static_cast<std::int16_t>(((pref_va + 0x8000U) >> 16U) & 0xFFFFU);
+    const auto lo_s16 = static_cast<std::int16_t>(pref_va & 0xFFFFU);
+    const std::uint32_t hi_rva = (w.CurrentPc() - k_shared_dll_base) + 2U;
+    w.Emit(PpcAddis(rd, 0U, hi_adj));
+    dllb_relocs.push_back({.rva = hi_rva,
+                           .type = 4U,  // IMAGE_REL_BASED_HIGHADJ
+                           .highadj_low = static_cast<std::uint16_t>(lo_s16)});
+    const std::uint32_t lo_rva = (w.CurrentPc() - k_shared_dll_base) + 2U;
+    w.Emit(PpcLwz(rd, rd, lo_s16));
+    dllb_relocs.push_back({.rva = lo_rva, .type = 2U});  // IMAGE_REL_BASED_LOW
+  };
+
+  // DllBCompute(r3 = arg_delta)
+  PpcCodeWriter dllb_compute{.base_va = k_shared_dll_base + k_dllb_compute_rva, .words = {}};
+  dllb_compute.Emit(PpcMflr(0U));
+  dllb_compute.Emit(PpcStw(0U, 1U, -8));
+  dllb_compute.Emit(PpcStw(29U, 1U, -12));
+  dllb_compute.Emit(PpcStw(30U, 1U, -16));
+  dllb_compute.Emit(ppc_stwu(1U, 1U, -0x60));
+  dllb_compute.Emit(PpcMr(29U, 3U));
+  emit_reloc_hl(dllb_compute, 9U, k_dllb_tls_idx_rva);
+  dllb_compute.Emit(PpcLwz(9U, 9U, 0));       // slot (expected 2)
+  dllb_compute.Emit(ppc_slwi(9U, 9U, 2U));    // slot * 4
+  dllb_compute.Emit(PpcLwz(10U, 13U, 0));     // KPCR+0x00 = tls_static_addr_
+  dllb_compute.Emit(ppc_subf(10U, 9U, 10U));  // tls_static_addr_ - slot * 4
+  dllb_compute.Emit(PpcLwz(10U, 10U, 0));     // dll_b thread TLS block ptr
+  dllb_compute.Emit(PpcLwz(11U, 10U, 0));     // b_val (starts 0x00B00000)
+  dllb_compute.Emit(ppc_add(11U, 11U, 29U));
+  dllb_compute.Emit(PpcStw(11U, 10U, 0));
+  dllb_compute.Emit(PpcLwz(12U, 10U, 8));  // b_zero_tail (starts 0)
+  dllb_compute.Emit(PpcAddi(8U, 12U, 1));
+  dllb_compute.Emit(PpcStw(8U, 10U, 8));
+  dllb_compute.Emit(ppc_add(30U, 11U, 12U));
+  // HIGHADJ+LOW with negative low16 (-0x7FF0) -> 0x40
+  emit_reloc_highadj_lwz(dllb_compute, 9U, k_dllb_highadj_neg_rva);
+  dllb_compute.Emit(ppc_add(30U, 30U, 9U));
+  // HIGHADJ+LOW with positive low16 (+0x4004) -> 0x04
+  emit_reloc_highadj_lwz(dllb_compute, 9U, k_dllb_highadj_pos_rva);
+  dllb_compute.Emit(ppc_add(30U, 30U, 9U));
+  // HIGHLOW relocated pointer at 0x4008 -> *(base_b + 0x4010) == 0x0B00
+  emit_reloc_hl(dllb_compute, 9U, k_dllb_highlow_ptr_rva);
+  dllb_compute.Emit(PpcLwz(9U, 9U, 0));
+  dllb_compute.Emit(PpcLwz(9U, 9U, 0));
+  dllb_compute.Emit(ppc_add(30U, 30U, 9U));
+  // Cross-DLL ordinal call into dll_a.xex@1 (DllAAddTls)
+  dllb_compute.Emit(PpcMr(3U, 29U));
+  dllb_compute.Call(k_shared_dll_base + k_dllb_dlla_thunk_rva);
+  dllb_compute.Emit(ppc_add(3U, 30U, 3U));
+  dllb_compute.Emit(PpcAddi(1U, 1U, 0x60));
+  dllb_compute.Emit(PpcLwz(30U, 1U, -16));
+  dllb_compute.Emit(PpcLwz(29U, 1U, -12));
+  dllb_compute.Emit(PpcLwz(0U, 1U, -8));
+  dllb_compute.Emit(PpcMtlr(0U));
+  dllb_compute.Emit(ppc_blr);
+
+  // DllBTriggerSehUnwind(r3 = target_frame, r4 = target_ip): 4-insn prolog saving LR & r31,
+  // clobbers r31 = 0xBAD0BEEF, calls RtlUnwind(target_frame, target_ip, 0, 0x5E4B0001).
+  PpcCodeWriter dllb_seh_fn{.base_va = k_shared_dll_base + k_dllb_seh_fn_rva, .words = {}};
+  dllb_seh_fn.Emit(PpcMflr(0U));
+  dllb_seh_fn.Emit(PpcStw(0U, 1U, -8));
+  dllb_seh_fn.Emit(PpcStw(31U, 1U, -16));
+  dllb_seh_fn.Emit(ppc_stwu(1U, 1U, -0x60));
+  dllb_seh_fn.LoadU32(31U, 0xBAD0BEEFU);
+  dllb_seh_fn.LoadU32(5U, 0U);
+  dllb_seh_fn.LoadU32(6U, 0x5E4B0001U);
+  dllb_seh_fn.Call(k_shared_dll_base + k_dllb_unwind_thunk_rva);
+  dllb_seh_fn.Emit(PpcAddi(1U, 1U, 0x60));
+  dllb_seh_fn.Emit(PpcLwz(31U, 1U, -16));
+  dllb_seh_fn.Emit(PpcLwz(0U, 1U, -8));
+  dllb_seh_fn.Emit(PpcMtlr(0U));
+  dllb_seh_fn.Emit(ppc_blr);
+
+  // DllBSehHandler(r3=exc, r4=frame, r5=ctx, r6=disp_ctx)
+  PpcCodeWriter dllb_seh_handler{.base_va = k_shared_dll_base + k_dllb_seh_handler_rva,
+                                 .words = {}};
+  dllb_seh_handler.Emit(PpcLwz(7U, 6U, 0x10));  // HandlerData
+  dllb_seh_handler.Emit(PpcLwz(8U, 6U, 0x14));  // ImageBase
+  emit_reloc_hl(dllb_seh_handler, 9U, k_dllb_seh_data_out_rva);
+  dllb_seh_handler.Emit(PpcStw(7U, 9U, 0));
+  dllb_seh_handler.Emit(PpcStw(8U, 9U, 4));
+  dllb_seh_handler.Emit(PpcLwz(10U, 9U, 8));
+  dllb_seh_handler.Emit(PpcAddi(10U, 10U, 1));
+  dllb_seh_handler.Emit(PpcStw(10U, 9U, 8));
+  dllb_seh_handler.Emit(PpcAddi(3U, 0U, 1));  // EXCEPTION_CONTINUE_SEARCH
+  dllb_seh_handler.Emit(ppc_blr);
+
+  // DllMain(r3=handle, r4=reason, r5=reserved) -> increment counter on attach (1), return TRUE (1)
+  PpcCodeWriter dllb_main{.base_va = k_shared_dll_base + k_dllb_dllmain_rva, .words = {}};
+  dllb_main.Emit(PpcCmpwi(4U, 1));
+  const std::size_t main_bne_idx = dllb_main.words.size();
+  dllb_main.Emit(0x60000000U);  // patched below
+  emit_reloc_hl(dllb_main, 9U, k_dllb_dllmain_calls_rva);
+  dllb_main.Emit(PpcLwz(10U, 9U, 0));
+  dllb_main.Emit(PpcAddi(10U, 10U, 1));
+  dllb_main.Emit(PpcStw(10U, 9U, 0));
+  const std::uint32_t main_done_va = dllb_main.CurrentPc();
+  dllb_main.words[main_bne_idx] =
+      PpcBne(dllb_main.base_va + static_cast<std::uint32_t>(main_bne_idx * 4U), main_done_va);
+  dllb_main.Emit(PpcAddi(3U, 0U, 1));
+  dllb_main.Emit(ppc_blr);
+
+  // DllBTlsCallback(r3=base, r4=reason, r5=reserved) -> increment counter on attach (1)
+  PpcCodeWriter dllb_tlscb{.base_va = k_shared_dll_base + k_dllb_tlscb_rva, .words = {}};
+  dllb_tlscb.Emit(PpcCmpwi(4U, 1));
+  const std::size_t cb_bne_idx = dllb_tlscb.words.size();
+  dllb_tlscb.Emit(0x60000000U);  // patched below
+  emit_reloc_hl(dllb_tlscb, 9U, k_dllb_tlscb_calls_rva);
+  dllb_tlscb.Emit(PpcLwz(10U, 9U, 0));
+  dllb_tlscb.Emit(PpcAddi(10U, 10U, 1));
+  dllb_tlscb.Emit(PpcStw(10U, 9U, 0));
+  const std::uint32_t cb_done_va = dllb_tlscb.CurrentPc();
+  dllb_tlscb.words[cb_bne_idx] =
+      PpcBne(dllb_tlscb.base_va + static_cast<std::uint32_t>(cb_bne_idx * 4U), cb_done_va);
+  dllb_tlscb.Emit(PpcAddi(3U, 0U, 0));
+  dllb_tlscb.Emit(ppc_blr);
+
+  std::vector<std::byte> dllb_pe(k_dllb_img_size, std::byte{0});
+  const auto write_code = [&](std::uint32_t rva, const PpcCodeWriter& w) {
+    for (std::size_t i = 0U; i < w.words.size(); ++i) {
+      StoreBigEndian<std::uint32_t>(dllb_pe.data() + rva + (i * 4U), w.words[i]);
+    }
+  };
+  write_code(k_dllb_compute_rva, dllb_compute);
+  write_code(k_dllb_seh_fn_rva, dllb_seh_fn);
+  write_code(k_dllb_seh_handler_rva, dllb_seh_handler);
+  write_code(k_dllb_dllmain_rva, dllb_main);
+  write_code(k_dllb_tlscb_rva, dllb_tlscb);
+
+  // [fn - 8] = DllBSehHandler (relocated via HIGHLOW), [fn - 4] = HandlerData sentinel 0xD11B5E42.
+  StoreBigEndian<std::uint32_t>(dllb_pe.data() + k_dllb_seh_fn_rva - 8U,
+                                k_shared_dll_base + k_dllb_seh_handler_rva);
+  StoreBigEndian<std::uint32_t>(dllb_pe.data() + k_dllb_seh_fn_rva - 4U, 0xD11B5E42U);
+  dllb_relocs.push_back({.rva = k_dllb_seh_fn_rva - 8U, .type = 3U});
+  // Relocate .pdata entry 1 (DllBTriggerSehUnwind) via HIGHLOW, leave entry 0 for fallback path.
+  dllb_relocs.push_back({.rva = k_dllb_pdata_rva + 8U, .type = 3U});
+
+  // .data constants + HIGHLOW-relocated pointer
+  StoreBigEndian<std::uint32_t>(dllb_pe.data() + k_dllb_highadj_pos_rva, 0x00000004U);
+  StoreBigEndian<std::uint32_t>(dllb_pe.data() + k_dllb_highlow_ptr_rva,
+                                k_shared_dll_base + k_dllb_highlow_val_rva);
+  StoreBigEndian<std::uint32_t>(dllb_pe.data() + k_dllb_highlow_val_rva, 0x00000B00U);
+  StoreBigEndian<std::uint32_t>(dllb_pe.data() + k_dllb_highadj_neg_rva, 0x00000040U);
+  dllb_relocs.push_back({.rva = k_dllb_highlow_ptr_rva, .type = 3U});
+
+  // .rdata TLS template, RO _tls_index, callback array, and DataDirectory[9] (relocated via
+  // HIGHLOW)
+  StoreBigEndian<std::uint32_t>(dllb_pe.data() + k_dllb_tls_raw_rva + 0U, 0x00B00000U);
+  StoreBigEndian<std::uint32_t>(dllb_pe.data() + k_dllb_tls_raw_rva + 4U, 0x0000000BU);
+  StoreBigEndian<std::uint32_t>(dllb_pe.data() + k_dllb_tls_idx_rva, 0xDEAD0002U);
+  StoreBigEndian<std::uint32_t>(dllb_pe.data() + k_dllb_tls_cbs_rva + 0U,
+                                k_shared_dll_base + k_dllb_tlscb_rva);
+  StoreBigEndian<std::uint32_t>(dllb_pe.data() + k_dllb_tls_cbs_rva + 4U, 0U);
+  dllb_relocs.push_back({.rva = k_dllb_tls_cbs_rva, .type = 3U});
+
+  StoreBigEndian<std::uint32_t>(dllb_pe.data() + k_dllb_tls_dir_rva + 0x00U,
+                                k_shared_dll_base + k_dllb_tls_raw_rva);
+  StoreBigEndian<std::uint32_t>(dllb_pe.data() + k_dllb_tls_dir_rva + 0x04U,
+                                k_shared_dll_base + k_dllb_tls_raw_rva + 8U);
+  StoreBigEndian<std::uint32_t>(dllb_pe.data() + k_dllb_tls_dir_rva + 0x08U,
+                                k_shared_dll_base + k_dllb_tls_idx_rva);
+  StoreBigEndian<std::uint32_t>(dllb_pe.data() + k_dllb_tls_dir_rva + 0x0CU,
+                                k_shared_dll_base + k_dllb_tls_cbs_rva);
+  StoreBigEndian<std::uint32_t>(dllb_pe.data() + k_dllb_tls_dir_rva + 0x10U, 8U);
+  dllb_relocs.push_back({.rva = k_dllb_tls_dir_rva + 0x00U, .type = 3U});
+  dllb_relocs.push_back({.rva = k_dllb_tls_dir_rva + 0x04U, .type = 3U});
+  dllb_relocs.push_back({.rva = k_dllb_tls_dir_rva + 0x08U, .type = 3U});
+  dllb_relocs.push_back({.rva = k_dllb_tls_dir_rva + 0x0CU, .type = 3U});
+
+  std::vector<SyntheticImport> dllb_imports = {
+      {.library = "dll_a.xex", .ordinal = 1U},          // thunk at 0x2000
+      {.library = "xboxkrnl.exe", .ordinal = 0x0147U},  // RtlUnwind thunk at 0x2010
+  };
+  FlexModuleSpec dllb_spec{};
+  dllb_spec.base_va = k_shared_dll_base;
+  dllb_spec.img_size = k_dllb_img_size;
+  dllb_spec.entry_rva = k_dllb_dllmain_rva;
+  dllb_spec.is_dll = true;
+  dllb_spec.data_size = 0x5000U;
+  dllb_spec.pdata_rva = k_dllb_pdata_rva;
+  dllb_spec.pdata_size = 0x0800U;
+  dllb_spec.reloc_rva = k_dllb_reloc_rva;
+  dllb_spec.reloc_size = 0x0800U;
+  dllb_spec.export_table_rva = k_dllb_exp_rva;
+  dllb_spec.export_rvas = {k_dllb_compute_rva, k_dllb_seh_fn_rva};
+  dllb_spec.tls_raw_rva = k_dllb_tls_raw_rva;
+  dllb_spec.tls_raw_size = 8U;
+  dllb_spec.tls_data_size = 16U;
+  dllb_spec.tls_dir_rva = k_dllb_tls_dir_rva;
+  dllb_spec.pdatas = {
+      {.begin_rva = k_dllb_compute_rva,
+       .prolog_insns = 5U,
+       .insn_count = static_cast<std::uint32_t>(dllb_compute.words.size()),
+       .has_handler = false},
+      {.begin_rva = k_dllb_seh_fn_rva,
+       .prolog_insns = 4U,
+       .insn_count = static_cast<std::uint32_t>(dllb_seh_fn.words.size()),
+       .has_handler = true},
+  };
+  dllb_spec.relocs = std::move(dllb_relocs);
+  const std::vector<std::byte> dllb_xex =
+      build_flex_xex2(std::move(dllb_pe), dllb_imports, dllb_spec);
+
+  // --------------------------------------------------------------------------
+  // 3. Build dll_stripped.xex (SAME preferred base 0x84000000, relocs STRIPPED!).
+  // --------------------------------------------------------------------------
+  std::vector<std::byte> stripped_pe(0x6000U, std::byte{0});
+  StoreBigEndian<std::uint32_t>(stripped_pe.data() + 0x1000U, ppc_blr);
+  std::vector<SyntheticImport> stripped_imports;
+  FlexModuleSpec stripped_spec{};
+  stripped_spec.base_va = k_shared_dll_base;
+  stripped_spec.img_size = 0x6000U;
+  stripped_spec.is_dll = true;
+  stripped_spec.relocs_stripped = true;
+  const std::vector<std::byte> stripped_xex =
+      build_flex_xex2(std::move(stripped_pe), stripped_imports, stripped_spec);
+
+  // --------------------------------------------------------------------------
+  // 4. Build default.xex (0x82000000) driving live Worker 1, dynamic XexLoadImage(dll_b +
+  //    dll_stripped), post-load Worker 2, Main cross-DLL call, and relocated .pdata SEH unwind.
+  // --------------------------------------------------------------------------
+  std::vector<SyntheticImport> exe_imports = {
+      {.library = "dll_a.xex", .ordinal = 1U},          // 0: DllAAddTls
+      {.library = "xboxkrnl.exe", .ordinal = 0x001AU},  // 1: ExTerminateTitleProcess
+      {.library = "xboxkrnl.exe", .ordinal = 0x000DU},  // 2: ExCreateThread
+      {.library = "xboxkrnl.exe", .ordinal = 0x0019U},  // 3: ExTerminateThread
+      {.library = "xboxkrnl.exe", .ordinal = 0x00D1U},  // 4: NtCreateEvent
+      {.library = "xboxkrnl.exe", .ordinal = 0x00F6U},  // 5: NtSetEvent
+      {.library = "xboxkrnl.exe", .ordinal = 0x00FDU},  // 6: NtWaitForSingleObjectEx
+      {.library = "xboxkrnl.exe", .ordinal = 0x00CFU},  // 7: NtClose
+      {.library = "xboxkrnl.exe", .ordinal = 0x0199U},  // 8: XexLoadImage
+      {.library = "xboxkrnl.exe", .ordinal = 0x0197U},  // 9: XexGetProcedureAddress
+  };
+  const auto exe_thunk = [](std::uint32_t idx) noexcept {
+    return k_img_base + 0x2000U + (idx * 16U);
+  };
+
+  constexpr std::uint32_t k_exe_main_rva = 0x1000U;
+  constexpr std::uint32_t k_exe_w1_rva = 0x1400U;
+  constexpr std::uint32_t k_exe_w2_rva = 0x1600U;
+  constexpr std::uint32_t k_exe_seh_caller_rva = 0x1800U;
+  constexpr std::uint32_t k_exe_tls_raw_rva = 0x3100U;
+  constexpr std::uint32_t k_exe_dllb_str_rva = 0x3200U;
+  constexpr std::uint32_t k_exe_strip_str_rva = 0x3240U;
+
+  // .data layout in default.xex (0x82004000+)
+  constexpr std::uint32_t k_ev_w1_ready_va = k_data_va + 0x000U;
+  constexpr std::uint32_t k_ev_dllb_loaded_va = k_data_va + 0x004U;
+  constexpr std::uint32_t k_w1_handle_va = k_data_va + 0x008U;
+  constexpr std::uint32_t k_w1_tid_va = k_data_va + 0x00CU;
+  constexpr std::uint32_t k_w2_handle_va = k_data_va + 0x010U;
+  constexpr std::uint32_t k_w2_tid_va = k_data_va + 0x014U;
+  constexpr std::uint32_t k_dllb_handle_va = k_data_va + 0x018U;
+  constexpr std::uint32_t k_stripped_handle_va = k_data_va + 0x01CU;
+  constexpr std::uint32_t k_dllb_compute_va = k_data_va + 0x020U;
+  constexpr std::uint32_t k_dllb_seh_va = k_data_va + 0x024U;
+  constexpr std::uint32_t k_load_b_status_va = k_data_va + 0x030U;
+  constexpr std::uint32_t k_load_stripped_status_va = k_data_va + 0x034U;
+  constexpr std::uint32_t k_w1_pre_dlla_va = k_data_va + 0x040U;
+  constexpr std::uint32_t k_w1_exe_tls_va = k_data_va + 0x044U;
+  constexpr std::uint32_t k_w1_b_res1_va = k_data_va + 0x048U;
+  constexpr std::uint32_t k_w1_b_res2_va = k_data_va + 0x04CU;
+  constexpr std::uint32_t k_w2_exe_tls_va = k_data_va + 0x050U;
+  constexpr std::uint32_t k_w2_b_res1_va = k_data_va + 0x054U;
+  constexpr std::uint32_t k_main_b_res1_va = k_data_va + 0x058U;
+  constexpr std::uint32_t k_seh_ret_va = k_data_va + 0x060U;
+  constexpr std::uint32_t k_seh_r31_va = k_data_va + 0x064U;
+
+  // Worker 1 (spawned BEFORE XexLoadImage("dll_b.xex")):
+  PpcCodeWriter w1{.base_va = k_img_base + k_exe_w1_rva, .words = {}};
+  w1.Emit(PpcMflr(0U));
+  w1.Emit(PpcStw(0U, 1U, -8));
+  w1.Emit(ppc_stwu(1U, 1U, -0x60));
+  // Verify primary KPCR+0x00 TLS (`0x00E00000`) and mutate it to `0x00E00001`.
+  w1.Emit(PpcLwz(9U, 13U, 0));
+  w1.Emit(PpcLwz(10U, 9U, 0));
+  w1.Emit(PpcAddi(10U, 10U, 1));
+  w1.Emit(PpcStw(10U, 9U, 0));
+  w1.LoadU32(11U, k_w1_exe_tls_va);
+  w1.Emit(PpcStw(10U, 11U, 0));
+  // Call dll_a!DllAAddTls(1) before dll_b loads -> 0x00A00001
+  w1.LoadU32(3U, 1U);
+  w1.Call(exe_thunk(0U));
+  w1.LoadU32(11U, k_w1_pre_dlla_va);
+  w1.Emit(PpcStw(3U, 11U, 0));
+  // Signal ev_w1_ready
+  w1.LoadU32(11U, k_ev_w1_ready_va);
+  w1.Emit(PpcLwz(3U, 11U, 0));
+  w1.LoadU32(4U, 0U);
+  w1.Call(exe_thunk(5U));  // NtSetEvent
+  // Wait on ev_dllb_loaded
+  w1.LoadU32(11U, k_ev_dllb_loaded_va);
+  w1.Emit(PpcLwz(3U, 11U, 0));
+  w1.LoadU32(4U, 0U);
+  w1.LoadU32(5U, 0U);
+  w1.LoadU32(6U, 0U);
+  w1.Call(exe_thunk(6U));  // NtWaitForSingleObjectEx
+  // Call relocated dll_b!DllBCompute(0x10) on this ALREADY-LIVE thread!
+  w1.LoadU32(12U, k_dllb_compute_va);
+  w1.Emit(PpcLwz(12U, 12U, 0));
+  w1.Emit(ppc_mtctr(12U));
+  w1.LoadU32(3U, 0x10U);
+  w1.Emit(k_ppc_bctrl);
+  w1.LoadU32(11U, k_w1_b_res1_va);
+  w1.Emit(PpcStw(3U, 11U, 0));
+  // Second call dll_b!DllBCompute(0x05) verifies persistence of slot 2 + zero-fill tail
+  w1.LoadU32(12U, k_dllb_compute_va);
+  w1.Emit(PpcLwz(12U, 12U, 0));
+  w1.Emit(ppc_mtctr(12U));
+  w1.LoadU32(3U, 0x05U);
+  w1.Emit(k_ppc_bctrl);
+  w1.LoadU32(11U, k_w1_b_res2_va);
+  w1.Emit(PpcStw(3U, 11U, 0));
+  // Exit Worker 1
+  w1.LoadU32(3U, 0U);
+  w1.Call(exe_thunk(3U));  // ExTerminateThread
+  w1.Emit(ppc_blr);
+
+  // Worker 2 (spawned AFTER XexLoadImage("dll_b.xex")):
+  PpcCodeWriter w2{.base_va = k_img_base + k_exe_w2_rva, .words = {}};
+  w2.Emit(PpcMflr(0U));
+  w2.Emit(PpcStw(0U, 1U, -8));
+  w2.Emit(ppc_stwu(1U, 1U, -0x60));
+  // Verify primary KPCR+0x00 TLS is fresh (`0x00E00000`) and untouched by Worker 1!
+  w2.Emit(PpcLwz(9U, 13U, 0));
+  w2.Emit(PpcLwz(10U, 9U, 0));
+  w2.LoadU32(11U, k_w2_exe_tls_va);
+  w2.Emit(PpcStw(10U, 11U, 0));
+  // Call relocated dll_b!DllBCompute(0x20) on freshly-spawned thread!
+  w2.LoadU32(12U, k_dllb_compute_va);
+  w2.Emit(PpcLwz(12U, 12U, 0));
+  w2.Emit(ppc_mtctr(12U));
+  w2.LoadU32(3U, 0x20U);
+  w2.Emit(k_ppc_bctrl);
+  w2.LoadU32(11U, k_w2_b_res1_va);
+  w2.Emit(PpcStw(3U, 11U, 0));
+  w2.LoadU32(3U, 0U);
+  w2.Call(exe_thunk(3U));  // ExTerminateThread
+  w2.Emit(ppc_blr);
+
+  // OuterSehCaller: saves r31, sets r31 = 0x13572468, calls relocated dll_b!DllBTriggerSehUnwind
+  // targeting `r1` and `resume_label`, then stores returned `r3` & restored `r31`.
+  PpcCodeWriter seh_caller{.base_va = k_img_base + k_exe_seh_caller_rva, .words = {}};
+  seh_caller.Emit(PpcMflr(0U));
+  seh_caller.Emit(PpcStw(0U, 1U, -8));
+  seh_caller.Emit(PpcStw(31U, 1U, -16));
+  seh_caller.Emit(ppc_stwu(1U, 1U, -0x60));
+  seh_caller.LoadU32(31U, 0x13572468U);
+  seh_caller.Emit(PpcMr(3U, 1U));  // target_frame = outer SP
+  const std::size_t resume_hi_idx = seh_caller.words.size();
+  seh_caller.Emit(0x60000000U);  // lis r4, hi(resume_va)
+  const std::size_t resume_lo_idx = seh_caller.words.size();
+  seh_caller.Emit(0x60000000U);  // ori r4, r4, lo(resume_va)
+  seh_caller.LoadU32(12U, k_dllb_seh_va);
+  seh_caller.Emit(PpcLwz(12U, 12U, 0));
+  seh_caller.Emit(ppc_mtctr(12U));
+  seh_caller.Emit(k_ppc_bctrl);
+  // Unreachable if RtlUnwind succeeds (would clobber r3 = 0xDEAD0000)
+  seh_caller.LoadU32(3U, 0xDEAD0000U);
+  const std::uint32_t resume_va = seh_caller.CurrentPc();
+  seh_caller.words[resume_hi_idx] =
+      PpcAddis(4U, 0U, static_cast<std::int16_t>((resume_va >> 16U) & 0xFFFFU));
+  seh_caller.words[resume_lo_idx] = PpcOri(4U, 4U, static_cast<std::uint16_t>(resume_va & 0xFFFFU));
+  seh_caller.LoadU32(11U, k_seh_ret_va);
+  seh_caller.Emit(PpcStw(3U, 11U, 0));
+  seh_caller.LoadU32(11U, k_seh_r31_va);
+  seh_caller.Emit(PpcStw(31U, 11U, 0));
+  seh_caller.Emit(PpcAddi(1U, 1U, 0x60));
+  seh_caller.Emit(PpcLwz(31U, 1U, -16));
+  seh_caller.Emit(PpcLwz(0U, 1U, -8));
+  seh_caller.Emit(PpcMtlr(0U));
+  seh_caller.Emit(ppc_blr);
+
+  // Main entry point
+  PpcCodeWriter main_code{.base_va = k_img_base + k_exe_main_rva, .words = {}};
+  main_code.Emit(PpcMflr(0U));
+  main_code.Emit(PpcStw(0U, 1U, -8));
+  main_code.Emit(ppc_stwu(1U, 1U, -0x80));
+  // Create ev_w1_ready and ev_dllb_loaded (NotificationEvent=0, initial=0)
+  main_code.LoadU32(3U, k_ev_w1_ready_va);
+  main_code.LoadU32(4U, 0U);
+  main_code.LoadU32(5U, 0U);
+  main_code.LoadU32(6U, 0U);
+  main_code.Call(exe_thunk(4U));
+  main_code.LoadU32(3U, k_ev_dllb_loaded_va);
+  main_code.LoadU32(4U, 0U);
+  main_code.LoadU32(5U, 0U);
+  main_code.LoadU32(6U, 0U);
+  main_code.Call(exe_thunk(4U));
+  // Spawn Worker 1 BEFORE loading dll_b.xex
+  main_code.LoadU32(3U, k_w1_handle_va);
+  main_code.LoadU32(4U, 0x10000U);
+  main_code.LoadU32(5U, k_w1_tid_va);
+  main_code.LoadU32(6U, 0U);
+  main_code.LoadU32(7U, k_img_base + k_exe_w1_rva);
+  main_code.LoadU32(8U, 0U);
+  main_code.LoadU32(9U, 0U);
+  main_code.Call(exe_thunk(2U));
+  // Wait until Worker 1 is live and paused on ev_dllb_loaded
+  main_code.LoadU32(11U, k_ev_w1_ready_va);
+  main_code.Emit(PpcLwz(3U, 11U, 0));
+  main_code.LoadU32(4U, 0U);
+  main_code.LoadU32(5U, 0U);
+  main_code.LoadU32(6U, 0U);
+  main_code.Call(exe_thunk(6U));
+  // Dynamically load colliding dll_b.xex
+  main_code.LoadU32(3U, k_img_base + k_exe_dllb_str_rva);
+  main_code.LoadU32(4U, 0U);
+  main_code.LoadU32(5U, 0U);
+  main_code.LoadU32(6U, k_dllb_handle_va);
+  main_code.Call(exe_thunk(8U));  // XexLoadImage
+  main_code.LoadU32(11U, k_load_b_status_va);
+  main_code.Emit(PpcStw(3U, 11U, 0));
+  // Resolve dll_b exports (ordinal 1 = DllBCompute, ordinal 2 = DllBTriggerSehUnwind)
+  main_code.LoadU32(11U, k_dllb_handle_va);
+  main_code.Emit(PpcLwz(3U, 11U, 0));
+  main_code.LoadU32(4U, 1U);
+  main_code.LoadU32(5U, k_dllb_compute_va);
+  main_code.Call(exe_thunk(9U));
+  main_code.LoadU32(11U, k_dllb_handle_va);
+  main_code.Emit(PpcLwz(3U, 11U, 0));
+  main_code.LoadU32(4U, 2U);
+  main_code.LoadU32(5U, k_dllb_seh_va);
+  main_code.Call(exe_thunk(9U));
+  // Attempt loading colliding dll_stripped.xex -> must fail cleanly with 0xC0000018 & handle=0
+  main_code.LoadU32(3U, k_img_base + k_exe_strip_str_rva);
+  main_code.LoadU32(4U, 0U);
+  main_code.LoadU32(5U, 0U);
+  main_code.LoadU32(6U, k_stripped_handle_va);
+  main_code.Call(exe_thunk(8U));
+  main_code.LoadU32(11U, k_load_stripped_status_va);
+  main_code.Emit(PpcStw(3U, 11U, 0));
+  // Wake live Worker 1 so it executes relocated dll_b!DllBCompute on its newly-synced TLS slot 2
+  main_code.LoadU32(11U, k_ev_dllb_loaded_va);
+  main_code.Emit(PpcLwz(3U, 11U, 0));
+  main_code.LoadU32(4U, 0U);
+  main_code.Call(exe_thunk(5U));
+  // Join & close Worker 1
+  main_code.LoadU32(11U, k_w1_handle_va);
+  main_code.Emit(PpcLwz(3U, 11U, 0));
+  main_code.LoadU32(4U, 0U);
+  main_code.LoadU32(5U, 0U);
+  main_code.LoadU32(6U, 0U);
+  main_code.Call(exe_thunk(6U));
+  main_code.LoadU32(11U, k_w1_handle_va);
+  main_code.Emit(PpcLwz(3U, 11U, 0));
+  main_code.Call(exe_thunk(7U));
+  // Spawn Worker 2 AFTER dll_b.xex loaded, join & close
+  main_code.LoadU32(3U, k_w2_handle_va);
+  main_code.LoadU32(4U, 0x10000U);
+  main_code.LoadU32(5U, k_w2_tid_va);
+  main_code.LoadU32(6U, 0U);
+  main_code.LoadU32(7U, k_img_base + k_exe_w2_rva);
+  main_code.LoadU32(8U, 0U);
+  main_code.LoadU32(9U, 0U);
+  main_code.Call(exe_thunk(2U));
+  main_code.LoadU32(11U, k_w2_handle_va);
+  main_code.Emit(PpcLwz(3U, 11U, 0));
+  main_code.LoadU32(4U, 0U);
+  main_code.LoadU32(5U, 0U);
+  main_code.LoadU32(6U, 0U);
+  main_code.Call(exe_thunk(6U));
+  main_code.LoadU32(11U, k_w2_handle_va);
+  main_code.Emit(PpcLwz(3U, 11U, 0));
+  main_code.Call(exe_thunk(7U));
+  // Call relocated dll_b!DllBCompute(0x30) on Main itself
+  main_code.LoadU32(12U, k_dllb_compute_va);
+  main_code.Emit(PpcLwz(12U, 12U, 0));
+  main_code.Emit(ppc_mtctr(12U));
+  main_code.LoadU32(3U, 0x30U);
+  main_code.Emit(k_ppc_bctrl);
+  main_code.LoadU32(11U, k_main_b_res1_va);
+  main_code.Emit(PpcStw(3U, 11U, 0));
+  // Exercise relocated .pdata SEH unwind through dll_b!DllBTriggerSehUnwind
+  main_code.Call(k_img_base + k_exe_seh_caller_rva);
+  // Close both events and exit cleanly
+  main_code.LoadU32(11U, k_ev_w1_ready_va);
+  main_code.Emit(PpcLwz(3U, 11U, 0));
+  main_code.Call(exe_thunk(7U));
+  main_code.LoadU32(11U, k_ev_dllb_loaded_va);
+  main_code.Emit(PpcLwz(3U, 11U, 0));
+  main_code.Call(exe_thunk(7U));
+  main_code.LoadU32(3U, 0x51500002U);
+  main_code.Call(exe_thunk(1U));  // ExTerminateTitleProcess
+  main_code.Emit(ppc_blr);
+
+  std::vector<std::byte> exe_pe(k_img_size, std::byte{0});
+  const auto write_exe = [&](std::uint32_t rva, const PpcCodeWriter& w) {
+    for (std::size_t i = 0U; i < w.words.size(); ++i) {
+      StoreBigEndian<std::uint32_t>(exe_pe.data() + rva + (i * 4U), w.words[i]);
+    }
+  };
+  write_exe(k_exe_main_rva, main_code);
+  write_exe(k_exe_w1_rva, w1);
+  write_exe(k_exe_w2_rva, w2);
+  write_exe(k_exe_seh_caller_rva, seh_caller);
+  StoreBigEndian<std::uint32_t>(exe_pe.data() + k_exe_tls_raw_rva + 0U, 0x00E00000U);
+  StoreBigEndian<std::uint32_t>(exe_pe.data() + k_exe_tls_raw_rva + 4U, 0x0000000EU);
+  // Pre-fill stripped_handle with non-zero sentinel to prove XexLoadImage clears it on failure.
+  StoreBigEndian<std::uint32_t>(exe_pe.data() + (k_stripped_handle_va - k_img_base), 0xCAFEBABEU);
+  constexpr std::string_view k_dllb_name = R"(game:\dll_b.xex)";
+  constexpr std::string_view k_strip_name = R"(game:\dll_stripped.xex)";
+  std::memcpy(exe_pe.data() + k_exe_dllb_str_rva, k_dllb_name.data(), k_dllb_name.size());
+  std::memcpy(exe_pe.data() + k_exe_strip_str_rva, k_strip_name.data(), k_strip_name.size());
+
+  FlexModuleSpec exe_spec{};
+  exe_spec.base_va = k_img_base;
+  exe_spec.img_size = k_img_size;
+  exe_spec.entry_rva = k_exe_main_rva;
+  exe_spec.is_dll = false;
+  exe_spec.tls_raw_rva = k_exe_tls_raw_rva;
+  exe_spec.tls_raw_size = 8U;
+  exe_spec.tls_data_size = 16U;
+  exe_spec.pdatas = {
+      {.begin_rva = k_exe_main_rva,
+       .prolog_insns = 3U,
+       .insn_count = static_cast<std::uint32_t>(main_code.words.size()),
+       .has_handler = false},
+      {.begin_rva = k_exe_seh_caller_rva,
+       .prolog_insns = 4U,
+       .insn_count = static_cast<std::uint32_t>(seh_caller.words.size()),
+       .has_handler = false},
+  };
+  const std::vector<std::byte> exe_xex = build_flex_xex2(std::move(exe_pe), exe_imports, exe_spec);
+
+  ScopedTempDir tmp("s15_multi_dll_reloc_tls");
+  WriteBinaryFile(tmp.path / "default.xex", exe_xex);
+  WriteBinaryFile(tmp.path / "dll_a.xex", dlla_xex);
+  WriteBinaryFile(tmp.path / "dll_b.xex", dllb_xex);
+  WriteBinaryFile(tmp.path / "dll_stripped.xex", stripped_xex);
+
+  EmulatorConfig cfg{};
+  cfg.gpu_backend = GpuBackendKind::kNull;
+  cfg.audio_backend = AudioBackendKind::kNull;
+  cfg.input_backend = InputBackendKind::kNull;
+  cfg.enable_vblank_thread = false;
+  cfg.enable_audio_pump = false;
+  cfg.enable_aot_cache = false;
+
+  Emulator emu;
+  REQUIRE(emu.Initialize(cfg));
+  const BootReport rep = emu.LaunchTitle(tmp.path, 5000U);
+  REQUIRE(rep.ok);
+  CHECK_FALSE(rep.crashed);
+  CHECK(rep.stop_reason == "title_terminated");
+  CHECK(rep.exit_code == 0x51500002U);
+
+  REQUIRE(emu.memory() != nullptr);
+  REQUIRE(emu.kernel_state() != nullptr);
+  const auto& mem = *emu.memory();
+  auto& ks = *emu.kernel_state();
+
+  // Verify dll_a stayed at preferred 0x84000000, dll_b relocated conflict-free & 64 KiB aligned,
+  // and dll_stripped did not leak into ModuleManager.
+  const XexModule* mod_a = ks.module_manager().FindModule("dll_a.xex");
+  const XexModule* mod_b = ks.module_manager().FindModule("dll_b.xex");
+  REQUIRE(mod_a != nullptr);
+  REQUIRE(mod_b != nullptr);
+  CHECK(ks.module_manager().FindModule("dll_stripped.xex") == nullptr);
+  CHECK(mod_a->base_address() == k_shared_dll_base);
+  CHECK(mod_b->base_address() != k_shared_dll_base);
+  CHECK((mod_b->base_address() & 0xFFFFU) == 0U);
+  const std::uint32_t base_b = mod_b->base_address();
+
+  // XexLoadImage statuses: dll_b succeeded (0), dll_stripped failed cleanly
+  // (STATUS_CONFLICTING_ADDRESSES).
+  CHECK(mem.Read<std::uint32_t>(k_load_b_status_va) == 0x00000000U);
+  CHECK(mem.Read<std::uint32_t>(k_load_stripped_status_va) == 0xC0000018U);
+  CHECK(mem.Read<std::uint32_t>(k_stripped_handle_va) == 0U);
+
+  // Verify unique non-colliding TLS slot indices written to RO .rdata pages & RO protection
+  // preserved!
+  const auto slot_a = mem.Read<std::uint32_t>(k_shared_dll_base + k_dlla_tls_idx_rva);
+  const auto slot_b = mem.Read<std::uint32_t>(base_b + k_dllb_tls_idx_rva);
+  CHECK(slot_a >= 1U);
+  CHECK(slot_b >= 1U);
+  CHECK(slot_a != slot_b);
+  CHECK(mem.QueryProtect(k_shared_dll_base + k_dlla_tls_idx_rva) ==
+        xello::memory::PageAccess::kReadOnly);
+  CHECK(mem.QueryProtect(base_b + k_dllb_tls_idx_rva) == xello::memory::PageAccess::kReadOnly);
+
+  // Relocated PE TLS callback and DllMain each ran exactly once on DLL_PROCESS_ATTACH.
+  CHECK(mem.Read<std::uint32_t>(base_b + k_dllb_tlscb_calls_rva) == 1U);
+  CHECK(mem.Read<std::uint32_t>(base_b + k_dllb_dllmain_calls_rva) == 1U);
+
+  // Per-thread isolated primary TLS + dll_a TLS + dynamically synced dll_b TLS (live Worker 1,
+  // newly-spawned Worker 2, and live Main) + HIGH/LOW/HIGHLOW/HIGHADJ + cross-DLL ordinal calls!
+  CHECK(mem.Read<std::uint32_t>(k_w1_exe_tls_va) == 0x00E00001U);
+  CHECK(mem.Read<std::uint32_t>(k_w1_pre_dlla_va) == 0x00A00001U);
+  CHECK(mem.Read<std::uint32_t>(k_w1_b_res1_va) == 0x01500B66U);
+  CHECK(mem.Read<std::uint32_t>(k_w1_b_res2_va) == 0x01500B72U);
+  CHECK(mem.Read<std::uint32_t>(k_w2_exe_tls_va) == 0x00E00000U);
+  CHECK(mem.Read<std::uint32_t>(k_w2_b_res1_va) == 0x01500B84U);
+  CHECK(mem.Read<std::uint32_t>(k_main_b_res1_va) == 0x01500BA4U);
+
+  // Relocated .pdata SEH unwind verified: DllBSehHandler ran with relocated ImageBase + exact
+  // HandlerData, restored outer r31 = 0x13572468, and returned 0x5E4B0001 to OuterSehCaller!
+  CHECK(mem.Read<std::uint32_t>(base_b + k_dllb_seh_calls_out_rva) == 1U);
+  CHECK(mem.Read<std::uint32_t>(base_b + k_dllb_seh_data_out_rva) == 0xD11B5E42U);
+  CHECK(mem.Read<std::uint32_t>(base_b + k_dllb_seh_base_out_rva) == base_b);
+  CHECK(mem.Read<std::uint32_t>(k_seh_ret_va) == 0x5E4B0001U);
+  CHECK(mem.Read<std::uint32_t>(k_seh_r31_va) == 0x13572468U);
+
+  // Zero leaked kernel handles.
+  CHECK(ks.object_table().ActiveHandleCount() == 0U);
   emu.Shutdown();
 }

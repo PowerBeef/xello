@@ -945,9 +945,22 @@ void Metal4GraphicsSystem::Impl::SnapshotFrontbufferForVrrLocked(id<MTL4CommandB
       }
     }
     if (!found_free) {
-      if (has_present_snapshot && idx == last_snapshot_slot) {
-        idx = (idx + 1U) % k_present_snapshot_count;
+      // Pick the non-active snapshot slot with the earliest VRR reader fence to minimize wait time.
+      std::uint32_t best_slot = idx;
+      std::uint64_t best_fence = 0U;
+      bool have_best = false;
+      for (std::uint32_t probe = 0U; probe < k_present_snapshot_count; ++probe) {
+        const std::uint32_t cand = (idx + probe) % k_present_snapshot_count;
+        if (has_present_snapshot && cand == last_snapshot_slot) {
+          continue;
+        }
+        if (!have_best || snapshot_vrr_read_fence[cand] < best_fence) {
+          best_slot = cand;
+          best_fence = snapshot_vrr_read_fence[cand];
+          have_best = true;
+        }
       }
+      idx = best_slot;
       if (snapshot_vrr_read_fence[idx] > completed) {
         wait_fence = snapshot_vrr_read_fence[idx];
       }

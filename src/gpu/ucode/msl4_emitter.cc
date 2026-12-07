@@ -589,9 +589,10 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
 
   if (domain_mode) {
     // Authentic ATI Xenos R500 hardware tessellation domain VS ABI:
-    //   r[0] = BARYCENTRIC / parametric domain coordinates (u, v, w, 0) / (u, v, 0, 0) / (u, 0, 0,
-    //   0) r[1] = INDEX / QUADID / CP indices (Tri/Line: patch_index; Quad: (QUADID, patch_index);
-    //          CP-indexed: (cp0, cp1, cp2, cp3))
+    //   - Implicit QuadPatch: r[0] = (patch_index, u_sym, v_sym, 0) where u_sym/v_sym in [0, 0.5],
+    //                         r[1] = (QUADID, 0, 0, 0)
+    //   - Implicit Tri/Line:  r[0] = (u, v, w, 0) / (u, 0, 0, 0), r[1] = (patch_index, 0, 0, 0)
+    //   - CP-indexed patches: r[0] = (u, v, w, 0) / (u, v, 0, 0), r[1] = (cp0, cp1, cp2, cp3)
     out << "  r[0] = float4(domain_uvw.x, domain_uvw.y, domain_uvw.z, 0.0f);\n";
     out << "  r[1] = domain_indices;\n";
     out << "  XelloDomainVertexOut out = {};\n";

@@ -347,6 +347,37 @@ void EmitVmulHalfEvenOdd(PpcEmitContext& ctx, const DecodedInstr& instr, bool is
   ctx.StoreVr(instr.vd, b.VecMul(extract_word(va), extract_word(vb), lane));
 }
 
+// Latches VSCR.SAT (bit 0) from an i8 boolean (0 or 1) without modifying VSCR.NJ (bit 16).
+void LatchVscrSatFromBool(PpcEmitContext& ctx, hir::HIRValue* sat_i8) {
+  auto& b = ctx.Builder();
+  hir::HIRValue* sat32 = b.ZeroExtend(sat_i8, hir::TypeName::kInt32);
+  ctx.StoreVscr(b.Or(ctx.LoadVscr(), sat32));
+}
+
+// Latches VSCR.SAT (bit 0) iff any bit in 128-bit `sat_mask` is non-zero.
+void LatchVscrSatFromVecMask(PpcEmitContext& ctx, hir::HIRValue* sat_mask) {
+  auto& b = ctx.Builder();
+  hir::HIRValue* lo = b.VecExtract(sat_mask, 0U, hir::VecLaneType::kUint64);
+  hir::HIRValue* hi = b.VecExtract(sat_mask, 1U, hir::VecLaneType::kUint64);
+  hir::HIRValue* any = b.CompareNe(b.Or(lo, hi), b.LoadConstantUint64(0ULL));
+  LatchVscrSatFromBool(ctx, any);
+}
+
+// Saturates a widened exact i64 sum ONCE to signed 32-bit [INT32_MIN, INT32_MAX] per PowerISA
+// 2.02 infinite-precision intermediate semantics, returning the i32 result and i8 saturation bit.
+[[nodiscard]] hir::HIRValue* SaturateSigned64To32(hir::HIRBuilder& b, hir::HIRValue* sum64,
+                                                  hir::HIRValue** out_sat_i8) {
+  hir::HIRValue* min_i32 = b.LoadConstantInt64(-2147483648LL);
+  hir::HIRValue* max_i32 = b.LoadConstantInt64(2147483647LL);
+  hir::HIRValue* too_lo = b.CompareSlt(sum64, min_i32);
+  hir::HIRValue* too_hi = b.CompareSgt(sum64, max_i32);
+  hir::HIRValue* clamped = b.Select(too_lo, min_i32, b.Select(too_hi, max_i32, sum64));
+  if (out_sat_i8 != nullptr) {
+    *out_sat_i8 = b.Or(too_lo, too_hi);
+  }
+  return b.Truncate(clamped, hir::TypeName::kInt32);
+}
+
 void EmitVmhaddshs(PpcEmitContext& ctx, const DecodedInstr& instr, bool round) {
   auto& b = ctx.Builder();
   hir::HIRValue* va = ctx.LoadVr(instr.va);
@@ -355,7 +386,7 @@ void EmitVmhaddshs(PpcEmitContext& ctx, const DecodedInstr& instr, bool round) {
   hir::HIRValue* sh16 = b.LoadConstantUint8(16U);
   hir::HIRValue* sh15 = b.LoadConstantUint8(15U);
 
-  auto compute_half = [&](bool is_even) -> hir::HIRValue* {
+  auto compute_half = [&](bool is_even, hir::HIRValue** out_sat_diff) -> hir::HIRValue* {
     auto ext = [&](hir::HIRValue* v) -> hir::HIRValue* {
       return is_even ? b.VecShiftArithRight(v, sh16, hir::VecLaneType::kInt32)
                      : b.VecShiftArithRight(b.VecShiftLeft(v, sh16, hir::VecLaneType::kInt32), sh16,
@@ -372,12 +403,17 @@ void EmitVmhaddshs(PpcEmitContext& ctx, const DecodedInstr& instr, bool round) {
         b.VecMax(sum, b.LoadConstantVec128(hir::Vec128::SplatU32(0xFFFF8000U)),
                  hir::VecLaneType::kInt32),
         b.LoadConstantVec128(hir::Vec128::SplatU32(0x00007FFFU)), hir::VecLaneType::kInt32);
+    *out_sat_diff = b.VecXor(sum, clamped);
     return clamped;
   };
 
-  hir::HIRValue* even_clamped = b.VecShiftLeft(compute_half(true), sh16, hir::VecLaneType::kUint32);
-  hir::HIRValue* odd_clamped =
-      b.VecAnd(compute_half(false), b.LoadConstantVec128(hir::Vec128::SplatU32(0x0000FFFFU)));
+  hir::HIRValue* even_diff = nullptr;
+  hir::HIRValue* odd_diff = nullptr;
+  hir::HIRValue* even_clamped =
+      b.VecShiftLeft(compute_half(true, &even_diff), sh16, hir::VecLaneType::kUint32);
+  hir::HIRValue* odd_clamped = b.VecAnd(compute_half(false, &odd_diff),
+                                        b.LoadConstantVec128(hir::Vec128::SplatU32(0x0000FFFFU)));
+  LatchVscrSatFromVecMask(ctx, b.VecOr(even_diff, odd_diff));
   ctx.StoreVr(instr.vd, b.VecOr(even_clamped, odd_clamped));
 }
 
@@ -423,7 +459,6 @@ void EmitVmsumHalfs(PpcEmitContext& ctx, const DecodedInstr& instr, bool is_sign
   hir::HIRValue* vb = ctx.LoadVr(instr.vb);
   hir::HIRValue* vc = ctx.LoadVr(instr.vc);
   const auto lane = is_signed ? hir::VecLaneType::kInt32 : hir::VecLaneType::kUint32;
-  const hir::ArithFlags af = saturate ? hir::ArithFlags::kSaturate : hir::ArithFlags::kNone;
   hir::HIRValue* sh16 = b.LoadConstantUint8(16U);
   hir::HIRValue* mask16 = b.LoadConstantVec128(hir::Vec128::SplatU32(0x0000FFFFU));
 
@@ -435,8 +470,36 @@ void EmitVmsumHalfs(PpcEmitContext& ctx, const DecodedInstr& instr, bool is_sign
                      : b.VecAnd(v, mask16);
   };
 
+  // Both products are exact in 32-bit: s16*s16 in [-0x3FFF8000, +0x40000000]; u16*u16 <=
+  // 0xFFFE0001.
   hir::HIRValue* p_even = b.VecMul(ext_hi(va), ext_hi(vb), lane);
   hir::HIRValue* p_odd = b.VecMul(ext_lo(va), ext_lo(vb), lane);
+
+  if (saturate && is_signed) {
+    // [P2-PPC-08]: vmsumshs must widen to i64 before summing so (-32768)^2 + (-32768)^2 = +2^31
+    // does NOT clamp early to INT32_MAX before adding a negative vC lane! Saturate ONCE per lane.
+    auto ext_s64 = [&](hir::HIRValue* v, std::uint8_t idx) {
+      return b.SignExtend(b.VecExtract(v, idx, hir::VecLaneType::kUint32), hir::TypeName::kInt64);
+    };
+    hir::HIRValue* out = b.LoadConstantVec128(hir::Vec128::Zero());
+    hir::HIRValue* any_sat = b.LoadConstantUint8(0U);
+    for (std::uint8_t idx = 0U; idx < 4U; ++idx) {
+      hir::HIRValue* sum64 =
+          b.Add(b.Add(ext_s64(p_even, idx), ext_s64(p_odd, idx)), ext_s64(vc, idx));
+      hir::HIRValue* lane_sat = nullptr;
+      hir::HIRValue* res32 = SaturateSigned64To32(b, sum64, &lane_sat);
+      out = b.VecInsert(out, res32, idx, hir::VecLaneType::kUint32);
+      any_sat = b.Or(any_sat, lane_sat);
+    }
+    LatchVscrSatFromBool(ctx, any_sat);
+    ctx.StoreVr(instr.vd, out);
+    return;
+  }
+
+  // Non-saturating modulo forms (vmsumshm/vmsumuhm) are exact mod 2^32; unsigned saturating
+  // vmsumuhs has strictly non-negative terms so no overflow cancellation is possible and NEON
+  // UQADD sets hardware FPSR.QC iff exact sum > UINT32_MAX.
+  const hir::ArithFlags af = saturate ? hir::ArithFlags::kSaturate : hir::ArithFlags::kNone;
   hir::HIRValue* sum = b.VecAdd(b.VecAdd(p_even, p_odd, lane, af), vc, lane, af);
   ctx.StoreVr(instr.vd, sum);
 }
@@ -446,65 +509,77 @@ void EmitVsum4(PpcEmitContext& ctx, const DecodedInstr& instr, bool is_half, boo
   hir::HIRValue* va = ctx.LoadVr(instr.va);
   hir::HIRValue* vb = ctx.LoadVr(instr.vb);
   const auto lane = is_signed ? hir::VecLaneType::kInt32 : hir::VecLaneType::kUint32;
-  hir::HIRValue* acc = vb;
 
+  // [P2-PPC-08]: Accumulate widened elements of each 32-bit word of vA WITHOUT premature
+  // saturation (4 signed bytes in [-512, 508], 4 unsigned bytes in [0, 1020], 2 signed halfwords
+  // in [-65536, 65534] — strictly exact in 32-bit!), then saturate ONCE when adding vB (NEON
+  // SQADD/UQADD sets hardware FPSR.QC iff the exact single-saturated sum overflows).
+  hir::HIRValue* partial_sum = nullptr;
   if (is_half) {
     hir::HIRValue* sh16 = b.LoadConstantUint8(16U);
     hir::HIRValue* hi = b.VecShiftArithRight(va, sh16, lane);
     hir::HIRValue* lo = b.VecShiftArithRight(b.VecShiftLeft(va, sh16, lane), sh16, lane);
-    acc = b.VecAdd(acc, b.VecAdd(hi, lo, lane, hir::ArithFlags::kSaturate), lane,
-                   hir::ArithFlags::kSaturate);
+    partial_sum = b.VecAdd(hi, lo, lane, hir::ArithFlags::kNone);
   } else {
     hir::HIRValue* mask_ff = b.LoadConstantVec128(hir::Vec128::SplatU32(0x000000FFU));
-    for (const std::uint8_t sh :
-         {std::uint8_t{24U}, std::uint8_t{16U}, std::uint8_t{8U}, std::uint8_t{0U}}) {
-      hir::HIRValue* elem = nullptr;
+    auto extract_byte = [&](std::uint8_t sh) -> hir::HIRValue* {
       if (is_signed) {
         const auto sh_left = static_cast<std::uint8_t>(24U - sh);
         hir::HIRValue* l =
             (sh_left == 0U) ? va : b.VecShiftLeft(va, b.LoadConstantUint8(sh_left), lane);
-        elem = b.VecShiftArithRight(l, b.LoadConstantUint8(24U), lane);
-      } else {
-        hir::HIRValue* r = (sh == 0U) ? va : b.VecShiftRight(va, b.LoadConstantUint8(sh), lane);
-        elem = b.VecAnd(r, mask_ff);
+        return b.VecShiftArithRight(l, b.LoadConstantUint8(24U), lane);
       }
-      acc = b.VecAdd(acc, elem, lane, hir::ArithFlags::kSaturate);
-    }
+      hir::HIRValue* r = (sh == 0U) ? va : b.VecShiftRight(va, b.LoadConstantUint8(sh), lane);
+      return b.VecAnd(r, mask_ff);
+    };
+    hir::HIRValue* s01 =
+        b.VecAdd(extract_byte(24U), extract_byte(16U), lane, hir::ArithFlags::kNone);
+    hir::HIRValue* s23 = b.VecAdd(extract_byte(8U), extract_byte(0U), lane, hir::ArithFlags::kNone);
+    partial_sum = b.VecAdd(s01, s23, lane, hir::ArithFlags::kNone);
   }
-  ctx.StoreVr(instr.vd, acc);
+  ctx.StoreVr(instr.vd, b.VecAdd(vb, partial_sum, lane, hir::ArithFlags::kSaturate));
 }
 
 void EmitVsum2Sws(PpcEmitContext& ctx, const DecodedInstr& instr) {
   auto& b = ctx.Builder();
   hir::HIRValue* va = ctx.LoadVr(instr.va);
   hir::HIRValue* vb = ctx.LoadVr(instr.vb);
-  // Swizzle va so lane 1 holds va[0] and lane 3 holds va[2]: X=0, Y=0, Z=2, W=2 -> perm 0x0A.
-  hir::HIRValue* va_shifted = b.VecSwizzle(va, ConvertPermWiToSwizzle(0x0AU));
-  hir::HIRValue* sum =
-      b.VecAdd(b.VecAdd(va, va_shifted, hir::VecLaneType::kInt32, hir::ArithFlags::kSaturate), vb,
-               hir::VecLaneType::kInt32, hir::ArithFlags::kSaturate);
-  hir::HIRValue* keep_1_3 =
-      b.LoadConstantVec128(hir::Vec128::FromU32(0U, 0xFFFFFFFFU, 0U, 0xFFFFFFFFU));
-  ctx.StoreVr(instr.vd, b.VecAnd(sum, keep_1_3));
+  // [P2-PPC-08]: PowerISA 2.02 infinite-precision intermediate sums in i64 for word pairs
+  // (vA[0]+vA[1]+vB[1] -> vD[1]) and (vA[2]+vA[3]+vB[3] -> vD[3]); saturate ONCE per active lane
+  // without consulting unused vB[0]/vB[2] lanes.
+  auto ext_s64 = [&](hir::HIRValue* v, std::uint8_t idx) {
+    return b.SignExtend(b.VecExtract(v, idx, hir::VecLaneType::kUint32), hir::TypeName::kInt64);
+  };
+  hir::HIRValue* sum1 = b.Add(b.Add(ext_s64(va, 0U), ext_s64(va, 1U)), ext_s64(vb, 1U));
+  hir::HIRValue* sum3 = b.Add(b.Add(ext_s64(va, 2U), ext_s64(va, 3U)), ext_s64(vb, 3U));
+  hir::HIRValue* sat1 = nullptr;
+  hir::HIRValue* sat3 = nullptr;
+  hir::HIRValue* res1 = SaturateSigned64To32(b, sum1, &sat1);
+  hir::HIRValue* res3 = SaturateSigned64To32(b, sum3, &sat3);
+  LatchVscrSatFromBool(ctx, b.Or(sat1, sat3));
+  hir::HIRValue* out =
+      b.VecInsert(b.LoadConstantVec128(hir::Vec128::Zero()), res1, 1U, hir::VecLaneType::kUint32);
+  out = b.VecInsert(out, res3, 3U, hir::VecLaneType::kUint32);
+  ctx.StoreVr(instr.vd, out);
 }
 
 void EmitVsumSws(PpcEmitContext& ctx, const DecodedInstr& instr) {
   auto& b = ctx.Builder();
   hir::HIRValue* va = ctx.LoadVr(instr.va);
   hir::HIRValue* vb = ctx.LoadVr(instr.vb);
-  // Sum all 4 signed words of va plus vb[3] with saturation, placing result in word 3 (words 0..2 =
-  // 0).
-  hir::HIRValue* w0 = b.VecSplat(va, hir::VecLaneType::kInt32, 0U);
-  hir::HIRValue* w1 = b.VecSplat(va, hir::VecLaneType::kInt32, 1U);
-  hir::HIRValue* w2 = b.VecSplat(va, hir::VecLaneType::kInt32, 2U);
-  hir::HIRValue* w3 = b.VecSplat(va, hir::VecLaneType::kInt32, 3U);
-  hir::HIRValue* s =
-      b.VecAdd(b.VecAdd(w0, w1, hir::VecLaneType::kInt32, hir::ArithFlags::kSaturate),
-               b.VecAdd(w2, w3, hir::VecLaneType::kInt32, hir::ArithFlags::kSaturate),
-               hir::VecLaneType::kInt32, hir::ArithFlags::kSaturate);
-  hir::HIRValue* total = b.VecAdd(s, vb, hir::VecLaneType::kInt32, hir::ArithFlags::kSaturate);
-  hir::HIRValue* keep_3 = b.LoadConstantVec128(hir::Vec128::FromU32(0U, 0U, 0U, 0xFFFFFFFFU));
-  ctx.StoreVr(instr.vd, b.VecAnd(total, keep_3));
+  // [P2-PPC-08]: PowerISA 2.02 exact i64 sum of all 4 signed words of vA plus vB[3], saturated
+  // ONCE to signed 32-bit in word 3 (words 0..2 = 0), latching VSCR.SAT iff saturated.
+  auto ext_s64 = [&](hir::HIRValue* v, std::uint8_t idx) {
+    return b.SignExtend(b.VecExtract(v, idx, hir::VecLaneType::kUint32), hir::TypeName::kInt64);
+  };
+  hir::HIRValue* sum =
+      b.Add(b.Add(ext_s64(va, 0U), ext_s64(va, 1U)), b.Add(ext_s64(va, 2U), ext_s64(va, 3U)));
+  sum = b.Add(sum, ext_s64(vb, 3U));
+  hir::HIRValue* sat = nullptr;
+  hir::HIRValue* res32 = SaturateSigned64To32(b, sum, &sat);
+  LatchVscrSatFromBool(ctx, sat);
+  ctx.StoreVr(instr.vd, b.VecInsert(b.LoadConstantVec128(hir::Vec128::Zero()), res32, 3U,
+                                    hir::VecLaneType::kUint32));
 }
 
 // Swaps adjacent 16-bit halfwords within each 32-bit word to convert raw host-lane
@@ -1163,6 +1238,8 @@ bool EmitVmx128Instruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
                   b.VecSelect(ctx.LoadVr(instr.vd), ctx.LoadVr(instr.vb), ctx.LoadVr(instr.va)));
       return true;
     case PpcOpcode::kMfvscr:
+      // [P2-PPC-09]: Lazily fold ARM64 hardware FPSR.QC into PPCContext::vscr.SAT before reading.
+      b.CallExtern(ppc_internal_fold_vscr_sat_extern_id, hir::CallFlags::kNone);
       ctx.StoreVr(instr.vd, b.VecInsert(b.LoadConstantVec128(hir::Vec128::Zero()), ctx.LoadVscr(),
                                         3U, hir::VecLaneType::kUint32));
       return true;
@@ -1459,17 +1536,27 @@ bool EmitVmx128Instruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
       return true;
     case PpcOpcode::kVpkuhus:
     case PpcOpcode::kVpkuhus128: {
+      hir::HIRValue* va_raw = ctx.LoadVr(instr.va);
+      hir::HIRValue* vb_raw = ctx.LoadVr(instr.vb);
       hir::HIRValue* cap = b.LoadConstantVec128(MakeSplatU16(0x00FFU));
-      hir::HIRValue* a = b.VecMin(ctx.LoadVr(instr.va), cap, hir::VecLaneType::kUint16);
-      hir::HIRValue* rhs = b.VecMin(ctx.LoadVr(instr.vb), cap, hir::VecLaneType::kUint16);
+      hir::HIRValue* sat_mask = b.VecOr(b.VecCompareGt(va_raw, cap, hir::VecLaneType::kUint16),
+                                        b.VecCompareGt(vb_raw, cap, hir::VecLaneType::kUint16));
+      LatchVscrSatFromVecMask(ctx, sat_mask);
+      hir::HIRValue* a = b.VecMin(va_raw, cap, hir::VecLaneType::kUint16);
+      hir::HIRValue* rhs = b.VecMin(vb_raw, cap, hir::VecLaneType::kUint16);
       ctx.StoreVr(instr.vd, EmitIntVecPack(b, a, rhs, hir::PackType::kUint8Wrap));
       return true;
     }
     case PpcOpcode::kVpkuwus:
     case PpcOpcode::kVpkuwus128: {
+      hir::HIRValue* va_raw = ctx.LoadVr(instr.va);
+      hir::HIRValue* vb_raw = ctx.LoadVr(instr.vb);
       hir::HIRValue* cap = b.LoadConstantVec128(hir::Vec128::SplatU32(0x0000FFFFU));
-      hir::HIRValue* a = b.VecMin(ctx.LoadVr(instr.va), cap, hir::VecLaneType::kUint32);
-      hir::HIRValue* rhs = b.VecMin(ctx.LoadVr(instr.vb), cap, hir::VecLaneType::kUint32);
+      hir::HIRValue* sat_mask = b.VecOr(b.VecCompareGt(va_raw, cap, hir::VecLaneType::kUint32),
+                                        b.VecCompareGt(vb_raw, cap, hir::VecLaneType::kUint32));
+      LatchVscrSatFromVecMask(ctx, sat_mask);
+      hir::HIRValue* a = b.VecMin(va_raw, cap, hir::VecLaneType::kUint32);
+      hir::HIRValue* rhs = b.VecMin(vb_raw, cap, hir::VecLaneType::kUint32);
       ctx.StoreVr(instr.vd, EmitIntVecPack(b, a, rhs, hir::PackType::kUint16Wrap));
       return true;
     }

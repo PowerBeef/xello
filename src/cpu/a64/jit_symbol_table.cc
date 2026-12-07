@@ -60,7 +60,7 @@ std::size_t JitSymbolTable::InvalidateGuestRange(std::uint32_t guest_addr, std::
 
   std::unique_lock lock(mutex_);
   for (auto it = entries_.begin(); it != entries_.end();) {
-    const std::uint64_t entry_start = it->second.guest_addr;
+    const std::uint64_t entry_start = it->second.GuestSpanStart();
     const std::uint64_t entry_size = it->second.guest_size > 0U ? it->second.guest_size : 4U;
     const std::uint64_t entry_end = entry_start + entry_size;
     if (entry_start < inv_end && entry_end > inv_start) {
@@ -129,10 +129,10 @@ bool JitSymbolTable::DumpCrashSidecar(const std::filesystem::path& path) const {
     const auto& entry = snapshot[i];
     out << std::format(
         "    {{\"host_pc_start\": \"0x{:016x}\", \"host_pc_end\": \"0x{:016x}\", "
-        "\"guest_addr\": \"0x{:08x}\", \"guest_size\": {}, \"block_hash\": \"0x{:016x}\", "
-        "\"module\": \"{}\"}}{}\n",
-        entry.host_pc_start, entry.host_pc_end, entry.guest_addr, entry.guest_size,
-        entry.block_hash, EscapeJsonString(entry.module_name),
+        "\"guest_addr\": \"0x{:08x}\", \"guest_span_start\": \"0x{:08x}\", \"guest_size\": {}, "
+        "\"block_hash\": \"0x{:016x}\", \"module\": \"{}\"}}{}\n",
+        entry.host_pc_start, entry.host_pc_end, entry.guest_addr, entry.GuestSpanStart(),
+        entry.guest_size, entry.block_hash, EscapeJsonString(entry.module_name),
         (i + 1U < snapshot.size()) ? "," : "");
   }
   out << "  ]\n";

@@ -918,6 +918,38 @@ void XamReadTile_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   ReturnU32(ctx, err);
 }
 
+// Ordinal 0x02F0 (752):
+//   DWORD XamWriteGamerTile(user_index, title_id, image_id_big, image_id_small, flags,
+//                           overlapped_ptr)
+void XamWriteGamerTile_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t user_index = ArgU32(ctx, 0U);
+  const std::uint32_t title_id = ArgU32(ctx, 1U);
+  const std::uint32_t image_id_big = ArgU32(ctx, 2U);
+  const std::uint32_t image_id_small = ArgU32(ctx, 3U);
+  const std::uint32_t flags = ArgU32(ctx, 4U);
+  const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 5U);
+
+  if (overlapped_ptr != 0U &&
+      (ks.memory() == nullptr ||
+       !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                       /*require_write=*/true))) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+
+  XELLO_LOG_DEBUG(base::LogCategory::kKernel,
+                  "XamWriteGamerTile(user={}, title=0x{:08X}, big=0x{:08X}, small=0x{:08X}, "
+                  "flags=0x{:X}, ov=0x{:08X}) -> OK",
+                  user_index, title_id, image_id_big, image_id_small, flags, overlapped_ptr);
+
+  if (overlapped_ptr != 0U) {
+    CompleteOverlapped(ks, overlapped_ptr, x_error_success, 0U, 0U);
+    ReturnU32(ctx, x_error_io_pending);
+    return;
+  }
+  ReturnU32(ctx, x_error_success);
+}
+
 // Ordinal 0x02F5 (757):
 //   DWORD XamReadTileToTexture(tile_type, title_id, image_id, user_index, out_buf_ptr, pitch,
 //                              height, overlapped_ptr)
@@ -1288,13 +1320,14 @@ std::size_t RegisterXamUserExports(KernelState& ks) {
   detail::RegisterHleOrdinal(ks, lib, 0x02EEU, "XamUserCreateAchievementEnumerator",
                              &XamUserCreateAchievementEnumerator_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x02EFU, "XamReadTile", &XamReadTile_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x02F0U, "XamWriteGamerTile", &XamWriteGamerTile_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x02F3U, "XamUserCreateTitlesPlayedEnumerator",
                              &XamUserCreateTitlesPlayedEnumerator_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x02F5U, "XamReadTileToTexture", &XamReadTileToTexture_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x02F7U, "XamUserCreateStatsEnumerator",
                              &XamUserCreateStatsEnumerator_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x030AU, "XamParseGamerTileKey", &XamParseGamerTileKey_Shim);
-  return 22U;
+  return 23U;
 }
 
 }  // namespace xello::kernel::xam

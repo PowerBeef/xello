@@ -2097,15 +2097,11 @@ void A64LowererBase::EnsureFpcrMode(FpcrMode required) {
 }
 
 void A64LowererBase::OnContextStoreFpcrCheck(std::int64_t offset) noexcept {
-  if (std::cmp_equal(offset, ppc::OffsetOfVscr())) {
-    if (fpcr_mode_ == FpcrMode::kVmx) {
-      fpcr_mode_ = FpcrMode::kUnknown;
-    }
-  } else if (std::cmp_equal(offset, ppc::OffsetOfFpscr())) {
-    if (fpcr_mode_ == FpcrMode::kScalar) {
-      fpcr_mode_ = FpcrMode::kUnknown;
-    }
-  }
+  // All PPC control-bit mutators (mtfsfi/mtfsf/mtfsb0/mtfsb1/mtvscr) emit an explicit inline
+  // ppc_internal_sync_{fpcr,vscr}_extern_id barrier immediately after StoreContext. Status-only
+  // writes (fcmpu/fcmpo FPCC, mcrfs clear, VSCR.SAT latch) never alter RN/NI/NJ control bits, so
+  // keep fpcr_mode_ intact to avoid spurious MRS/MSR FPCR syncs in hot mixed FP/VMX loops.
+  (void)offset;
 }
 
 FpcrMode A64LowererBase::StepInstrFpcrMode(const hir::HIRInstr* instr, FpcrMode cur_mode) noexcept {
@@ -2150,15 +2146,13 @@ FpcrMode A64LowererBase::StepInstrFpcrMode(const hir::HIRInstr* instr, FpcrMode 
       if (instr->src1.offset == ppc::ppc_internal_sync_vscr_extern_id) {
         return FpcrMode::kVmx;
       }
+      if (instr->src1.offset == ppc::ppc_internal_fold_vscr_sat_extern_id) {
+        return cur_mode;
+      }
       return FpcrMode::kScalar;
     case hir::Opcode::kStoreContext: {
-      const std::int64_t offset = instr->src1.offset;
-      if (std::cmp_equal(offset, ppc::OffsetOfVscr())) {
-        return (cur_mode == FpcrMode::kVmx) ? FpcrMode::kUnknown : cur_mode;
-      }
-      if (std::cmp_equal(offset, ppc::OffsetOfFpscr())) {
-        return (cur_mode == FpcrMode::kScalar) ? FpcrMode::kUnknown : cur_mode;
-      }
+      // Status-only FPSCR/VSCR stores (FPCC / VSCR.SAT / mcrfs) preserve active FPCR mode;
+      // control-bit mutators (mtfs*/mtvscr) always emit ppc_internal_sync_{fpcr,vscr}_extern_id.
       return cur_mode;
     }
     default:

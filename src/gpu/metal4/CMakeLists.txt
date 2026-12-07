@@ -17,6 +17,10 @@ xello_add_library(xello-gpu-metal4
     metalfx_presenter.mm
     neural_optical_flow.mm
     pipeline_cache.mm
+    pipeline_cache_archive_io.mm
+    pipeline_cache_key_hash.mm
+    pipeline_cache_mesh_tess.mm
+    pipeline_cache_render.mm
     texture_cache.mm
   HEADERS
     ${PROJECT_SOURCE_DIR}/include/xello/gpu/metal4/display_link.h
@@ -48,8 +52,9 @@ target_include_directories(xello-gpu-metal4 PRIVATE
   ${CMAKE_CURRENT_BINARY_DIR}/generated_shaders
 )
 
-# Sprint #13 P2-GPU-17: Generate C++ raw-string headers directly from canonical .metal shaders so
-# mesh_pipeline.mm and metalfx_presenter.mm carry zero hand-copied MSL source strings.
+# Sprint #13 P2-GPU-17 & Sprint #15 Wave 0: Generate C++ raw-string headers directly from canonical
+# .metal shaders so mesh_pipeline.mm, metalfx_presenter.mm, and edram_manager.mm carry zero
+# hand-copied MSL source strings.
 set(XELLO_METAL4_GENERATED_SHADERS_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders")
 set(XELLO_METAL4_EMBED_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/embed_shader.cmake")
 set(XELLO_METAL4_GENERATED_SHADER_HEADERS "")
@@ -72,6 +77,11 @@ function(xello_add_embedded_metal_shader SHADER_REL_PATH HEADER_NAME VAR_NAME)
   set(XELLO_METAL4_GENERATED_SHADER_HEADERS "${XELLO_METAL4_GENERATED_SHADER_HEADERS}" PARENT_SCOPE)
 endfunction()
 
+xello_add_embedded_metal_shader(
+  "edram/edram_tier_sync.metal"
+  "embedded_edram_tier_sync.h"
+  "k_edram_tier_sync_msl"
+)
 xello_add_embedded_metal_shader(
   "primitives/prim_rect_quad_mesh.metal"
   "embedded_prim_rect_quad_mesh.h"

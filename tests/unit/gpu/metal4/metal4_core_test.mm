@@ -2780,3 +2780,126 @@ TEST_CASE(
     ctx.Shutdown();
   }
 }
+
+namespace xello::gpu::metal4::testing {
+struct DmaIndexLruVerifyResult {
+  std::size_t max_entries = 0U;
+  std::size_t max_bytes = 0U;
+  std::size_t final_entries = 0U;
+  std::size_t evictions = 0U;
+  std::uint32_t first_evicted_phys = 0U;
+  std::uint32_t second_evicted_phys = 0U;
+  bool touched_entry_survived = false;
+  bool inflight_skipped_for_completed = false;
+};
+[[nodiscard]] DmaIndexLruVerifyResult VerifyDmaIndexLruPolicyForTest();
+}  // namespace xello::gpu::metal4::testing
+
+TEST_CASE("Sprint 15: dmaIndexCache 16,384-entry O(1) LRU & write_mask==0 specialization",
+          "[gpu][metal4][sprint15]") {
+  // 1. CPU-only verification of Metal4GraphicsSystem::Impl's 16,384-entry / 64 MiB O(1) LRU cap,
+  //    zero-alloc splice-on-hit promotion, and fence-aware victim selection.
+  const auto lru = xello::gpu::metal4::testing::VerifyDmaIndexLruPolicyForTest();
+  CHECK(lru.max_entries == 16384U);
+  CHECK(lru.max_bytes == 64ULL * 1024ULL * 1024ULL);
+  CHECK(lru.final_entries == 16384U);
+  CHECK(lru.evictions == 2U);
+  CHECK(lru.touched_entry_survived);
+  CHECK(lru.inflight_skipped_for_completed);
+
+  // 2. CPU-only verification that Z/stencil-only draws continuing on an active 7e3 color pass
+  //    (write_mask == 0) never trigger programmable-blend PS synthesis while still routing through
+  //    specialized MTLColorWriteMaskNone pipelines.
+  {
+    RenderPipelineKey key{};
+    key.vs_hash = 0x1111222233334444ULL;
+    key.ps_hash = 0x5555666677778888ULL;
+    key.color_target_mask = 0x1U;
+    key.rasterization_enabled = true;
+    key.attachments[0].format = ColorRenderTargetFormat::k_2_10_10_10_FLOAT;
+    key.attachments[0].write_mask = 0U;
+    key.attachments[0].blend_enabled = false;
+    key.attachments[0].edram_blend_mode = ucode::EdramBlendMode::kNone;
+
+    const RenderPipelineKey canon = CanonicalizeRenderPipelineKey(key);
+    CHECK(canon.attachments[0].write_mask == 0U);
+    CHECK_FALSE(canon.attachments[0].blend_enabled);
+    CHECK(canon.attachments[0].edram_blend_mode == ucode::EdramBlendMode::kNone);
+    CHECK(RequiresDirectSpecializedRenderPipeline(canon, /*enable_async_specialization=*/true));
+  }
+
+  // 3. Live Metal 4.1 GPU check: >2,048 distinct big-endian DMA index buffers remain 100% cached
+  //    on pass 2 with zero evictions under the raised 16,384-entry cap.
+  if (!RequireLiveMetal4Device()) {
+    return;
+  }
+
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+
+  Metal4GraphicsConfig cfg{};
+  cfg.default_width = 64U;
+  cfg.default_height = 64U;
+  cfg.enable_vblank_thread = false;
+  cfg.start_command_processor_thread = false;
+  cfg.enable_mmio_hooks = false;
+  cfg.enable_readback_capture = false;
+
+  Metal4GraphicsSystem gpu(cfg);
+  REQUIRE(gpu.Initialize(&mem));
+
+  const auto vs_ucode = BuildTriangleVertexShaderUcode(42);
+  const auto ps_ucode = BuildTrianglePixelShaderUcode(42);
+  gpu.OnShaderLoad(ShaderType::kVertex, 0x00120000U, vs_ucode);
+  gpu.OnShaderLoad(ShaderType::kPixel, 0x00121000U, ps_ucode);
+
+  RegisterFile& regs = gpu.command_processor()->register_file();
+  RbSurfaceInfo si{};
+  si.set_surface_pitch(80U);
+  si.set_msaa_samples(MsaaSamples::k1X);
+  regs.Write(Register::kRbSurfaceInfo, si.raw);
+  RbModeControl mc{};
+  mc.set_edram_mode(EdramMode::kColorDepth);
+  regs.Write(Register::kRbModeControl, mc.raw);
+  regs.Write(Register::kRbColorMask, 0x0000000FU);
+  regs.Write(Register::kPaScWindowScissorTl, 0U);
+  regs.Write(Register::kPaScWindowScissorBr, (64U << 16U) | 64U);
+  regs.Write(Register::kPaScScreenScissorTl, 0U);
+  regs.Write(Register::kPaScScreenScissorBr, (64U << 16U) | 64U);
+
+  constexpr std::uint32_t k_ib_count = 2500U;
+  constexpr std::uint32_t k_ib_base_phys = 0x00500000U;
+  for (std::uint32_t i = 0U; i < k_ib_count; ++i) {
+    auto* ib = reinterpret_cast<std::uint16_t*>(mem.TranslatePhysical(k_ib_base_phys + i * 16U));
+    StoreBigEndian<std::uint16_t>(&ib[0], 0U);
+    StoreBigEndian<std::uint16_t>(&ib[1], 1U);
+    StoreBigEndian<std::uint16_t>(&ib[2], 2U);
+  }
+
+  auto dispatch_all = [&]() {
+    for (std::uint32_t i = 0U; i < k_ib_count; ++i) {
+      DrawCallInfo d{};
+      d.primitive_type = PrimitiveType::kTriangleList;
+      d.index_source = IndexSource::kDma;
+      d.index_format = IndexFormat::kInt16;
+      d.index_endian = Endian::k8in16;
+      d.index_buffer_phys_addr = k_ib_base_phys + i * 16U;
+      d.index_count = 3U;
+      gpu.OnDraw(d);
+    }
+  };
+
+  dispatch_all();
+  const std::uint64_t misses_pass1 = gpu.Stats().index_cache_misses;
+  const std::uint64_t hits_pass1 = gpu.Stats().index_cache_hits;
+  CHECK(misses_pass1 >= k_ib_count);
+
+  dispatch_all();
+  const std::uint64_t misses_pass2 = gpu.Stats().index_cache_misses;
+  const std::uint64_t hits_pass2 = gpu.Stats().index_cache_hits;
+  CHECK(misses_pass2 == misses_pass1);
+  CHECK(hits_pass2 - hits_pass1 == k_ib_count);
+
+  gpu.FlushAndWaitForIdle();
+  gpu.Shutdown();
+}

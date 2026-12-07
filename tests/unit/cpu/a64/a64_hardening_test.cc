@@ -18,6 +18,8 @@
 #include "xello/memory/dirty_tracker.h"
 #include "xello/memory/memory.h"
 
+#include "../equivalence_classes.h"
+
 #include <array>
 #include <bit>
 #include <catch2/catch_test_macros.hpp>
@@ -3345,4 +3347,541 @@ TEST_CASE("S7-CPU-05.3 & S7-CPU-06: fsel subnormal under NI=1, BE kAtomicAdd MMI
     reg.Register<bool>("cpu", "rpres_12bit_recip", true).ResetToDefault();
     CHECK(reg.Get<bool>("cpu.rpres_12bit_recip").value_or(false));
   }
+}
+
+// ============================================================================
+// Sprint #15 Wave 1: [P2-PPC-08], [P2-PPC-09], [P2-CPU-10]
+// ============================================================================
+
+TEST_CASE("P2-PPC-08: Widened single-saturation vector sums avoid premature clamping",
+          "[cpu][a64][hardening][p2-ppc-08]") {
+  HardeningFixture fx;
+
+  auto enc_vx = [](std::uint32_t vd, std::uint32_t va, std::uint32_t vb,
+                   std::uint32_t xo) -> std::uint32_t {
+    return (4U << 26U) | ((vd & 0x1FU) << 21U) | ((va & 0x1FU) << 16U) | ((vb & 0x1FU) << 11U) |
+           (xo & 0x7FFU);
+  };
+  auto enc_va = [](std::uint32_t vd, std::uint32_t va, std::uint32_t vb, std::uint32_t vc,
+                   std::uint32_t xo) -> std::uint32_t {
+    return (4U << 26U) | ((vd & 0x1FU) << 21U) | ((va & 0x1FU) << 16U) | ((vb & 0x1FU) << 11U) |
+           ((vc & 0x1FU) << 6U) | (xo & 0x3FU);
+  };
+
+  constexpr std::int32_t k_i32_max = std::numeric_limits<std::int32_t>::max();
+  constexpr std::int32_t k_i32_min = std::numeric_limits<std::int32_t>::min();
+  constexpr std::uint32_t k_u32_max = std::numeric_limits<std::uint32_t>::max();
+
+  // Helper: mtvscr v0 (resets SAT=0, keeps NJ=1) -> <op> -> mfvscr v10 -> blr.
+  auto compile_single_op = [&](std::uint32_t op_word, std::uint32_t pc) {
+    const std::array<std::uint32_t, 4> code = {
+        enc_vx(0U, 0U, 0U, 1604U),   // mtvscr v0
+        op_word,                     // target VMX op
+        enc_vx(10U, 0U, 0U, 1540U),  // mfvscr v10
+        k_ppc_blr,
+    };
+    fx.CompilePpc(code, pc);
+  };
+
+  // 1. vsumsws v4, v1, v2 (xo = 1928)
+  {
+    constexpr std::uint32_t k_pc = 0x821F6000U;
+    compile_single_op(enc_vx(4U, 1U, 2U, 1928U), k_pc);
+
+    // 1a. Mid-sum overflow canceled by INT32_MIN + (-1): exact = 2147483645, NO saturation!
+    PPCContext ctx = fx.MakeCtx();
+    ctx.v[0].u32[3] = vscr_non_java_mask;
+    ctx.v[1].s32[0] = k_i32_max;
+    ctx.v[1].s32[1] = k_i32_max;
+    ctx.v[1].s32[2] = k_i32_min;
+    ctx.v[1].s32[3] = -1;
+    ctx.v[2].s32[3] = 0;
+    ctx.v[4].u32[0] = ctx.v[4].u32[1] = ctx.v[4].u32[2] = 0xDEADBEEFU;
+    REQUIRE(fx.backend.Execute(&ctx, k_pc));
+    CHECK(ctx.v[4].u32[0] == 0U);
+    CHECK(ctx.v[4].u32[1] == 0U);
+    CHECK(ctx.v[4].u32[2] == 0U);
+    CHECK(ctx.v[4].s32[3] == 2147483645);
+    CHECK(ctx.v[10].u32[3] == vscr_non_java_mask);  // SAT == 0!
+
+    // 1b. Negative mid-sum underflow canceled by INT32_MAX + 1: exact = INT32_MIN, NO saturation!
+    ctx = fx.MakeCtx();
+    ctx.v[0].u32[3] = vscr_non_java_mask;
+    ctx.v[1].s32[0] = k_i32_min;
+    ctx.v[1].s32[1] = k_i32_min;
+    ctx.v[1].s32[2] = k_i32_max;
+    ctx.v[1].s32[3] = 1;
+    ctx.v[2].s32[3] = 0;
+    REQUIRE(fx.backend.Execute(&ctx, k_pc));
+    CHECK(ctx.v[4].s32[3] == k_i32_min);
+    CHECK(ctx.v[10].u32[3] == vscr_non_java_mask);  // SAT == 0!
+
+    // 1c. Overflow canceled by vB[3] = INT32_MIN: exact = 2147483646, NO saturation!
+    ctx = fx.MakeCtx();
+    ctx.v[0].u32[3] = vscr_non_java_mask;
+    ctx.v[1].s32[0] = k_i32_max;
+    ctx.v[1].s32[1] = k_i32_max;
+    ctx.v[1].s32[2] = 0;
+    ctx.v[1].s32[3] = 0;
+    ctx.v[2].s32[3] = k_i32_min;
+    REQUIRE(fx.backend.Execute(&ctx, k_pc));
+    CHECK(ctx.v[4].s32[3] == 2147483646);
+    CHECK(ctx.v[10].u32[3] == vscr_non_java_mask);  // SAT == 0!
+
+    // 1d. True positive saturation (INT32_MAX + 1) -> INT32_MAX + VSCR.SAT = 1!
+    ctx = fx.MakeCtx();
+    ctx.v[0].u32[3] = vscr_non_java_mask;
+    ctx.v[1].s32[0] = k_i32_max;
+    ctx.v[1].s32[1] = k_i32_max;
+    ctx.v[1].s32[2] = k_i32_min;
+    ctx.v[1].s32[3] = 2;
+    ctx.v[2].s32[3] = 0;
+    REQUIRE(fx.backend.Execute(&ctx, k_pc));
+    CHECK(ctx.v[4].s32[3] == k_i32_max);
+    CHECK(ctx.v[10].u32[3] == (vscr_non_java_mask | vscr_sat_mask));
+
+    // 1e. True negative saturation (INT32_MIN - 1) -> INT32_MIN + VSCR.SAT = 1!
+    ctx = fx.MakeCtx();
+    ctx.v[0].u32[3] = vscr_non_java_mask;
+    ctx.v[1].s32[0] = k_i32_min;
+    ctx.v[1].s32[1] = k_i32_min;
+    ctx.v[1].s32[2] = k_i32_max;
+    ctx.v[1].s32[3] = 0;
+    ctx.v[2].s32[3] = 0;
+    REQUIRE(fx.backend.Execute(&ctx, k_pc));
+    CHECK(ctx.v[4].s32[3] == k_i32_min);
+    CHECK(ctx.v[10].u32[3] == (vscr_non_java_mask | vscr_sat_mask));
+  }
+
+  // 2. vsum2sws v4, v1, v2 (xo = 1672)
+  {
+    constexpr std::uint32_t k_pc = 0x821F6040U;
+    compile_single_op(enc_vx(4U, 1U, 2U, 1672U), k_pc);
+
+    // 2a. Pair 0 cancels overflow; Pair 1 cancels underflow; unused vB[0]/vB[2] must NOT saturate!
+    PPCContext ctx = fx.MakeCtx();
+    ctx.v[0].u32[3] = vscr_non_java_mask;
+    ctx.v[1].s32[0] = k_i32_max;
+    ctx.v[1].s32[1] = k_i32_max;
+    ctx.v[1].s32[2] = k_i32_min;
+    ctx.v[1].s32[3] = k_i32_min + 1;
+    ctx.v[2].s32[0] = k_i32_max;  // Unused lane 0 (must not trigger false SAT!)
+    ctx.v[2].s32[1] = k_i32_min;
+    ctx.v[2].s32[2] = k_i32_min;  // Unused lane 2 (must not trigger false SAT!)
+    ctx.v[2].s32[3] = k_i32_max;
+    REQUIRE(fx.backend.Execute(&ctx, k_pc));
+    CHECK(ctx.v[4].u32[0] == 0U);
+    CHECK(ctx.v[4].s32[1] == 2147483646);
+    CHECK(ctx.v[4].u32[2] == 0U);
+    CHECK(ctx.v[4].s32[3] == k_i32_min);
+    CHECK(ctx.v[10].u32[3] == vscr_non_java_mask);  // SAT == 0!
+
+    // 2b. Pair 1 overflows by -1 -> clamps to INT32_MIN and sets SAT = 1!
+    ctx = fx.MakeCtx();
+    ctx.v[0].u32[3] = vscr_non_java_mask;
+    ctx.v[1].s32[0] = 10;
+    ctx.v[1].s32[1] = 20;
+    ctx.v[1].s32[2] = k_i32_min;
+    ctx.v[1].s32[3] = k_i32_min;
+    ctx.v[2].s32[1] = 30;
+    ctx.v[2].s32[3] = k_i32_max;
+    REQUIRE(fx.backend.Execute(&ctx, k_pc));
+    CHECK(ctx.v[4].s32[1] == 60);
+    CHECK(ctx.v[4].s32[3] == k_i32_min);
+    CHECK(ctx.v[10].u32[3] == (vscr_non_java_mask | vscr_sat_mask));
+  }
+
+  // 3. vsum4sbs v4, v1, v2 (xo = 1800)
+  {
+    constexpr std::uint32_t k_pc = 0x821F6080U;
+    compile_single_op(enc_vx(4U, 1U, 2U, 1800U), k_pc);
+
+    // 3a. Signed byte overflow cancel-out: {+100, +100, -100, -100} + INT32_MAX == INT32_MAX!
+    PPCContext ctx = fx.MakeCtx();
+    ctx.v[0].u32[3] = vscr_non_java_mask;
+    ctx.v[1].u32[0] = 0x64649C9CU;  // (+100, +100, -100, -100) -> sum 0
+    ctx.v[1].u32[1] = 0x80807F7FU;  // (-128, -128, +127, +127) -> sum -2
+    ctx.v[1].u32[2] = 0x7F7F7F7FU;  // (+127 * 4) -> sum +508
+    ctx.v[1].u32[3] = 0x80808080U;  // (-128 * 4) -> sum -512
+    ctx.v[2].s32[0] = k_i32_max;
+    ctx.v[2].s32[1] = k_i32_min + 2;
+    ctx.v[2].s32[2] = k_i32_max - 508;
+    ctx.v[2].s32[3] = k_i32_min + 512;
+    REQUIRE(fx.backend.Execute(&ctx, k_pc));
+    CHECK(ctx.v[4].s32[0] == k_i32_max);
+    CHECK(ctx.v[4].s32[1] == k_i32_min);
+    CHECK(ctx.v[4].s32[2] == k_i32_max);
+    CHECK(ctx.v[4].s32[3] == k_i32_min);
+    CHECK(ctx.v[10].u32[3] == vscr_non_java_mask);  // SAT == 0!
+
+    // 3b. Overflow by +1 in lane 2 sets SAT = 1 via hardware FPSR.QC!
+    ctx = fx.MakeCtx();
+    ctx.v[0].u32[3] = vscr_non_java_mask;
+    ctx.v[1].u32[2] = 0x7F7F7F7FU;  // +508
+    ctx.v[2].s32[2] = k_i32_max - 507;
+    REQUIRE(fx.backend.Execute(&ctx, k_pc));
+    CHECK(ctx.v[4].s32[2] == k_i32_max);
+    CHECK(ctx.v[10].u32[3] == (vscr_non_java_mask | vscr_sat_mask));
+  }
+
+  // 4. vsum4shs (xo = 1608) & vsum4ubs (xo = 1544)
+  {
+    constexpr std::uint32_t k_pc_shs = 0x821F60C0U;
+    constexpr std::uint32_t k_pc_ubs = 0x821F6100U;
+    compile_single_op(enc_vx(4U, 1U, 2U, 1608U), k_pc_shs);
+    compile_single_op(enc_vx(4U, 1U, 2U, 1544U), k_pc_ubs);
+
+    PPCContext ctx = fx.MakeCtx();
+    ctx.v[0].u32[3] = vscr_non_java_mask;
+    ctx.v[1].u32[0] = 0x7FFF8000U;  // +32767 + (-32768) = -1
+    ctx.v[1].u32[1] = 0x7FFF7FFFU;  // +65534
+    ctx.v[2].s32[0] = k_i32_max;
+    ctx.v[2].s32[1] = k_i32_max - 65534;
+    REQUIRE(fx.backend.Execute(&ctx, k_pc_shs));
+    CHECK(ctx.v[4].s32[0] == k_i32_max - 1);
+    CHECK(ctx.v[4].s32[1] == k_i32_max);
+    CHECK(ctx.v[10].u32[3] == vscr_non_java_mask);  // SAT == 0!
+
+    ctx = fx.MakeCtx();
+    ctx.v[0].u32[3] = vscr_non_java_mask;
+    ctx.v[1].u32[0] = 0xFFFFFFFFU;  // 255 * 4 = 1020
+    ctx.v[2].u32[0] = k_u32_max - 1020U;
+    REQUIRE(fx.backend.Execute(&ctx, k_pc_ubs));
+    CHECK(ctx.v[4].u32[0] == k_u32_max);
+    CHECK(ctx.v[10].u32[3] == vscr_non_java_mask);  // SAT == 0!
+
+    ctx = fx.MakeCtx();
+    ctx.v[0].u32[3] = vscr_non_java_mask;
+    ctx.v[1].u32[0] = 0xFFFFFFFFU;
+    ctx.v[2].u32[0] = k_u32_max - 1019U;
+    REQUIRE(fx.backend.Execute(&ctx, k_pc_ubs));
+    CHECK(ctx.v[4].u32[0] == k_u32_max);
+    CHECK(ctx.v[10].u32[3] == (vscr_non_java_mask | vscr_sat_mask));
+  }
+
+  // 5. vmsumshs v4, v1, v2, v3 (VA-form xo = 41)
+  {
+    constexpr std::uint32_t k_pc = 0x821F6140U;
+    compile_single_op(enc_va(4U, 1U, 2U, 3U, 41U), k_pc);
+
+    // 5a. (-32768)^2 + (-32768)^2 = +2^31 overflows i32 by +1, canceled by negative vC!
+    PPCContext ctx = fx.MakeCtx();
+    ctx.v[0].u32[3] = vscr_non_java_mask;
+    for (int i = 0; i < 4; ++i) {
+      ctx.v[1].u32[i] = 0x80008000U;  // (-32768, -32768)
+      ctx.v[2].u32[i] = 0x80008000U;  // (-32768, -32768) -> p_even + p_odd = +2147483648
+    }
+    ctx.v[3].s32[0] = -1;
+    ctx.v[3].s32[1] = -10;
+    ctx.v[3].s32[2] = k_i32_min;
+    ctx.v[3].s32[3] = -1000;
+    REQUIRE(fx.backend.Execute(&ctx, k_pc));
+    CHECK(ctx.v[4].s32[0] == k_i32_max);
+    CHECK(ctx.v[4].s32[1] == 2147483638);
+    CHECK(ctx.v[4].s32[2] == 0);
+    CHECK(ctx.v[4].s32[3] == 2147482648);
+    CHECK(ctx.v[10].u32[3] == vscr_non_java_mask);  // SAT == 0 across all 4 lanes!
+
+    // 5b. vC = 0 with (-32768)^2 * 2 = +2^31 -> saturates to INT32_MAX + sets VSCR.SAT = 1!
+    ctx = fx.MakeCtx();
+    ctx.v[0].u32[3] = vscr_non_java_mask;
+    ctx.v[1].u32[0] = 0x80008000U;
+    ctx.v[2].u32[0] = 0x80008000U;
+    ctx.v[3].s32[0] = 0;
+    REQUIRE(fx.backend.Execute(&ctx, k_pc));
+    CHECK(ctx.v[4].s32[0] == k_i32_max);
+    CHECK(ctx.v[10].u32[3] == (vscr_non_java_mask | vscr_sat_mask));
+  }
+
+  const CodeAuditReport audit = fx.backend.code_cache().AuditAllCommittedCode();
+  CHECK(audit.IsClean());
+  CHECK(audit.x18_access_count == 0U);
+  CHECK(audit.sme_instruction_count == 0U);
+}
+
+TEST_CASE("P2-PPC-09: Scalar FPSCR.FPCC sweep & lazy ARM64 FPSR.QC mfvscr/mtvscr tracking",
+          "[cpu][a64][hardening][p2-ppc-09]") {
+  HardeningFixture fx;
+
+  auto enc_vx = [](std::uint32_t vd, std::uint32_t va, std::uint32_t vb,
+                   std::uint32_t xo) -> std::uint32_t {
+    return (4U << 26U) | ((vd & 0x1FU) << 21U) | ((va & 0x1FU) << 16U) | ((vb & 0x1FU) << 11U) |
+           (xo & 0x7FFU);
+  };
+  auto enc_va = [](std::uint32_t vd, std::uint32_t va, std::uint32_t vb, std::uint32_t vc,
+                   std::uint32_t xo) -> std::uint32_t {
+    return (4U << 26U) | ((vd & 0x1FU) << 21U) | ((va & 0x1FU) << 16U) | ((vb & 0x1FU) << 11U) |
+           ((vc & 0x1FU) << 6U) | (xo & 0x3FU);
+  };
+
+  // 1. Exhaustive 18 x 18 (324) IEEE-754 equivalence-class sweep of fcmpu & fcmpo -> FPSCR.FPCC
+  //    observed via BOTH mffs and mcrfs cr5, 4 without disturbing non-FPCC FPSCR bits!
+  for (const bool is_ordered : {false, true}) {
+    const std::uint32_t cmp_xo = is_ordered ? 32U : 0U;  // fcmpo=32, fcmpu=0
+    const std::uint32_t k_pc = is_ordered ? 0x821F6240U : 0x821F6200U;
+    const std::array<std::uint32_t, 4> prog = {
+        EncX(63U, 2U << 2U, 1U, 2U, cmp_xo),     // fcmpu/fcmpo cr2, f1, f2
+        EncX(63U, 10U, 0U, 0U, 583U),            // mffs f10
+        EncX(63U, 5U << 2U, 4U << 2U, 0U, 64U),  // mcrfs cr5, 4 (FPSCR[16:19] = FPCC, non-clearing)
+        k_ppc_blr,
+    };
+    fx.CompilePpc(prog, k_pc);
+
+    for (const auto& lhs : xello::cpu::oracle::k_ieee_f64_classes) {
+      for (const auto& rhs : xello::cpu::oracle::k_ieee_f64_classes) {
+        const std::uint32_t expected = xello::cpu::oracle::RefPpcFcmpu(lhs.Value(), rhs.Value());
+        constexpr std::uint32_t k_other_bits = 0xA0010002U;  // FX/VX + FPRF.C(bit 16) + RN=RP
+        const std::uint32_t stale_fpcc = (expected ^ 0xFU) << 12U;
+
+        PPCContext ctx = fx.MakeCtx();
+        ctx.fpscr = k_other_bits | stale_fpcc;
+        ctx.f[1] = lhs.Value();
+        ctx.f[2] = rhs.Value();
+        REQUIRE(fx.backend.Execute(&ctx, k_pc));
+
+        const auto mffs_u32 = static_cast<std::uint32_t>(std::bit_cast<std::uint64_t>(ctx.f[10]));
+        CHECK(ctx.GetCrField(2U) == expected);
+        CHECK(ctx.GetCrField(5U) == expected);
+        CHECK(((mffs_u32 >> 12U) & 0xFU) == expected);
+        CHECK((mffs_u32 & ~0x0000F000U) == k_other_bits);
+        // mcrfs cr5, 4 must NOT clear FPCC in FPSCR[16:19]!
+        CHECK(ctx.fpscr == (k_other_bits | (expected << 12U)));
+      }
+    }
+  }
+
+  // 2. Lazy ARM64 FPSR.QC folding on mfvscr + clearing on mtvscr + VSCR.NJ=1 / FPCR.AH=1 survival!
+  {
+    constexpr std::uint32_t k_pc_vscr = 0x821F6280U;
+    //   0: mtvscr  v0               (v0.u32[3] = NJ=1, SAT=0 -> clears FPSR.QC, enables NJ=1)
+    //   1: vaddubs v3, v1, v2       (non-saturating: 10 + 20 = 30)
+    //   2: mfvscr  v10              (must observe NJ=1, SAT=0)
+    //   3: vaddubs v4, v5, v6       (saturating: 200 + 100 -> 255, sets hardware FPSR.QC!)
+    //   4: vaddubs v3, v1, v2       (non-saturating again; SAT must stay sticky = 1!)
+    //   5: mfvscr  v11              (must observe NJ=1, SAT=1)
+    //   6: vaddfp  v9, v7, v8       (denormal 0x00400000 + 0.0f -> MUST flush to 0 under NJ=1!)
+    //   7: mtvscr  v0               (clears SAT=0 & FPSR.QC, preserves NJ=1)
+    //   8: mfvscr  v12              (must observe NJ=1, SAT=0!)
+    //   9: vpkshss v4, v13, v14     (saturating SQXTN: 1000 -> 127, sets hardware FPSR.QC!)
+    //  10: mfvscr  v15              (must observe NJ=1, SAT=1!)
+    //  11: blr
+    const std::array<std::uint32_t, 12> prog = {
+        enc_vx(0U, 0U, 0U, 1604U),   // mtvscr v0
+        enc_vx(3U, 1U, 2U, 512U),    // vaddubs v3, v1, v2 (no sat)
+        enc_vx(10U, 0U, 0U, 1540U),  // mfvscr v10
+        enc_vx(4U, 5U, 6U, 512U),    // vaddubs v4, v5, v6 (sat!)
+        enc_vx(3U, 1U, 2U, 512U),    // vaddubs v3, v1, v2 (no sat; sticky!)
+        enc_vx(11U, 0U, 0U, 1540U),  // mfvscr v11
+        enc_vx(9U, 7U, 8U, 10U),     // vaddfp v9, v7, v8 (denormal flush check)
+        enc_vx(0U, 0U, 0U, 1604U),   // mtvscr v0 (clear SAT + FPSR.QC)
+        enc_vx(12U, 0U, 0U, 1540U),  // mfvscr v12
+        enc_vx(4U, 13U, 14U, 398U),  // vpkshss v4, v13, v14 (sat via SQXTN!)
+        enc_vx(15U, 0U, 0U, 1540U),  // mfvscr v15
+        k_ppc_blr,
+    };
+    fx.CompilePpc(prog, k_pc_vscr);
+
+    const std::uint64_t externs_before = fx.backend.stats().extern_calls;
+    PPCContext ctx = fx.MakeCtx();
+    ctx.v[0].u32[3] = vscr_non_java_mask;
+    for (int i = 0; i < 16; ++i) {
+      ctx.v[1].u8[i] = 10U;
+      ctx.v[2].u8[i] = 20U;
+      ctx.v[5].u8[i] = 200U;
+      ctx.v[6].u8[i] = 100U;
+    }
+    for (int i = 0; i < 4; ++i) {
+      ctx.v[7].u32[i] = 0x00400000U;  // f32 denormal
+      ctx.v[8].f32[i] = 0.0F;
+    }
+    for (int i = 0; i < 8; ++i) {
+      ctx.v[13].s16[i] = 1000;
+      ctx.v[14].s16[i] = 0;
+    }
+    REQUIRE(fx.backend.Execute(&ctx, k_pc_vscr));
+
+    CHECK(fx.backend.stats().extern_calls == externs_before);  // Inline 0-thunk lowering!
+    CHECK(ctx.v[10].u32[3] == vscr_non_java_mask);
+    CHECK(ctx.v[11].u32[3] == (vscr_non_java_mask | vscr_sat_mask));
+    CHECK(ctx.v[12].u32[3] == vscr_non_java_mask);
+    CHECK(ctx.v[15].u32[3] == (vscr_non_java_mask | vscr_sat_mask));
+    CHECK(ctx.v[9].u32[0] == 0U);  // VSCR.NJ=1 denormal flush intact after mfvscr!
+  }
+
+  // 3. Software-clamped saturating ops (vpkuhus, vmhaddshs) also latch VSCR.SAT cleanly.
+  {
+    constexpr std::uint32_t k_pc_sw = 0x821F62C0U;
+    const std::array<std::uint32_t, 7> prog = {
+        enc_vx(0U, 0U, 0U, 1604U),   // mtvscr v0 (SAT=0)
+        enc_vx(4U, 1U, 2U, 142U),    // vpkuhus v4, v1, v2 (0x0100 -> 0xFF, saturates!)
+        enc_vx(10U, 0U, 0U, 1540U),  // mfvscr v10 -> SAT=1
+        enc_vx(0U, 0U, 0U, 1604U),   // mtvscr v0 (SAT=0)
+        enc_va(5U, 6U, 7U, 8U,
+               32U),  // vmhaddshs v5, v6, v7, v8 (-32768*-32768>>15 + 0 = 32768 -> sat!)
+        enc_vx(11U, 0U, 0U, 1540U),  // mfvscr v11 -> SAT=1
+        k_ppc_blr,
+    };
+    fx.CompilePpc(prog, k_pc_sw);
+
+    PPCContext ctx = fx.MakeCtx();
+    ctx.v[0].u32[3] = vscr_non_java_mask;
+    ctx.v[1].u16[0] = 0x0100U;
+    ctx.v[6].s16[0] = -32768;
+    ctx.v[7].s16[0] = -32768;
+    ctx.v[8].s16[0] = 0;
+    REQUIRE(fx.backend.Execute(&ctx, k_pc_sw));
+    CHECK(ctx.v[10].u32[3] == (vscr_non_java_mask | vscr_sat_mask));
+    CHECK(ctx.v[11].u32[3] == (vscr_non_java_mask | vscr_sat_mask));
+  }
+
+  // 4. Cross-HLE extern call FPSR.QC isolation: guest QC survives HLE, host QC never leaks in!
+  {
+    constexpr std::uint64_t k_test_extern_id = 0x12345678ULL;
+    bool inject_host_qc = false;
+    fx.backend.SetExternCallHandler([&](PPCContext* /*c*/, std::uint64_t id) {
+      if (id == k_test_extern_id && inject_host_qc) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+        std::uint64_t fpsr = 0ULL;
+        asm volatile("mrs %0, fpsr" : "=r"(fpsr));
+        fpsr |= (1ULL << 27U);
+        asm volatile("msr fpsr, %0" : : "r"(fpsr));
+#endif
+      }
+    });
+
+    // Build HIR: mtvscr(NJ=1,SAT=0) -> optional VecAdd(sat) -> CallExtern(test) -> mfvscr
+    auto build_hle_fn = [&](bool do_guest_sat, std::uint32_t pc) {
+      HIRBuilder b;
+      b.StoreContext(static_cast<std::uint32_t>(OffsetOfVscr()),
+                     b.LoadConstantUint32(vscr_non_java_mask));
+      b.CallExtern(ppc_internal_sync_vscr_extern_id, CallFlags::kNone);
+      if (do_guest_sat) {
+        auto* v_a = b.LoadConstantVec128(xello::cpu::hir::Vec128::SplatU8(200U));
+        auto* v_b = b.LoadConstantVec128(xello::cpu::hir::Vec128::SplatU8(100U));
+        b.StoreContext(static_cast<std::uint32_t>(OffsetOfVr(4U)),
+                       b.VecAdd(v_a, v_b, VecLaneType::kUint8, ArithFlags::kSaturate));
+      }
+      b.CallExtern(k_test_extern_id, CallFlags::kNone);
+      b.CallExtern(ppc_internal_fold_vscr_sat_extern_id, CallFlags::kNone);
+      auto* vscr_now = b.LoadContext(static_cast<std::uint32_t>(OffsetOfVscr()), TypeName::kInt32);
+      b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)),
+                     b.ZeroExtend(vscr_now, TypeName::kInt64));
+      b.Return();
+      b.Finalize();
+      REQUIRE(fx.backend.CompileHIR(b.Module(), pc, "p2_ppc09_hle_qc").ok);
+    };
+
+    constexpr std::uint32_t k_fn_sat = 0x821F6300U;
+    constexpr std::uint32_t k_fn_nosat = 0x821F6340U;
+    build_hle_fn(true, k_fn_sat);
+    build_hle_fn(false, k_fn_nosat);
+
+    // 4a. Guest saturates before HLE -> SAT=1 preserved after HLE returns!
+    inject_host_qc = false;
+    PPCContext ctx = fx.MakeCtx();
+    REQUIRE(fx.backend.Execute(&ctx, k_fn_sat));
+    CHECK(ctx.r[3] == (vscr_non_java_mask | vscr_sat_mask));
+
+    // 4b. Guest does NOT saturate, host HLE sets FPSR.QC -> guest mfvscr MUST still see SAT=0!
+    inject_host_qc = true;
+    ctx = fx.MakeCtx();
+    REQUIRE(fx.backend.Execute(&ctx, k_fn_nosat));
+    CHECK(ctx.r[3] == vscr_non_java_mask);
+
+    fx.backend.SetExternCallHandler({});
+  }
+
+  const CodeAuditReport audit = fx.backend.code_cache().AuditAllCommittedCode();
+  CHECK(audit.IsClean());
+  CHECK(audit.x18_access_count == 0U);
+}
+
+TEST_CASE("P2-CPU-10: LTCG outlined pre-entry blocks preserve symbol span and SEH unwind",
+          "[cpu][a64][hardening][p2-cpu-10]") {
+  HardeningFixture fx;
+
+  // Model an XDK PGO/LTCG function whose entry point is 0x82052000, end is 0x82052100, and which
+  // contains an outlined pre-entry basic block at 0x82051000 (guest_start < guest_addr).
+  constexpr std::uint32_t k_ltcg_span_start = 0x82051000U;
+  constexpr std::uint32_t k_ltcg_entry = 0x82052000U;
+  constexpr std::uint32_t k_ltcg_end = 0x82052100U;
+  constexpr std::uint32_t k_ltcg_span_size = k_ltcg_end - k_ltcg_span_start;  // 0x1100
+
+  constexpr std::uint32_t k_next_fn_entry = 0x82052400U;
+  constexpr std::uint32_t k_next_fn_end = 0x82052500U;
+
+  HIRBuilder b_ltcg;
+  b_ltcg.SetGuestRange(k_ltcg_span_start, k_ltcg_end);
+  b_ltcg.SetGuestPc(k_ltcg_entry);
+  b_ltcg.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), b_ltcg.LoadConstantUint64(42U));
+  b_ltcg.Return();
+  b_ltcg.Finalize();
+  const A64CompileResult cr_ltcg =
+      fx.backend.CompileHIR(b_ltcg.Module(), k_ltcg_entry, "ltcg_pre_entry");
+  REQUIRE(cr_ltcg.ok);
+  REQUIRE(cr_ltcg.host_code != nullptr);
+
+  HIRBuilder b_next;
+  b_next.SetGuestRange(k_next_fn_entry, k_next_fn_end);
+  b_next.SetGuestPc(k_next_fn_entry);
+  b_next.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), b_next.LoadConstantUint64(99U));
+  b_next.Return();
+  b_next.Finalize();
+  const A64CompileResult cr_next =
+      fx.backend.CompileHIR(b_next.Module(), k_next_fn_entry, "next_fn");
+  REQUIRE(cr_next.ok);
+  REQUIRE(cr_next.host_code != nullptr);
+
+  const auto ltcg_host_pc = reinterpret_cast<std::uintptr_t>(cr_ltcg.host_code);
+  const auto next_host_pc = reinterpret_cast<std::uintptr_t>(cr_next.host_code);
+
+  // 1. JitSymbolTable records entry guest_addr AND distinct guest_span_start = 0x82051000!
+  const auto sym = fx.backend.symbol_table().LookupHostPc(ltcg_host_pc + 4U);
+  REQUIRE(sym.has_value());
+  if (sym.has_value()) {
+    CHECK(sym->guest_addr == k_ltcg_entry);
+    CHECK(sym->guest_span_start == k_ltcg_span_start);
+    CHECK(sym->GuestSpanStart() == k_ltcg_span_start);
+    CHECK(sym->guest_size == k_ltcg_span_size);
+  }
+
+  // 2. ComputeGuestUnwindState computes exact [0x82051000, 0x82052100) (NOT 0x82052000+0x1100 =
+  //    0x82053100!) and matches the primary entry .pdata handler 0x82099000!
+  const std::array<GuestPdataEntry, 2> pdata{
+      GuestPdataEntry{.begin_address = k_ltcg_entry,
+                      .end_address = k_ltcg_end,
+                      .unwind_data = 0x00000001U,
+                      .handler_address = 0x82099000U},
+      GuestPdataEntry{.begin_address = k_next_fn_entry,
+                      .end_address = k_next_fn_end,
+                      .unwind_data = 0x00000002U,
+                      .handler_address = 0x8209A000U},
+  };
+  A64GuestUnwindRequest unwind_req{};
+  unwind_req.code_cache = &fx.backend.code_cache();
+  unwind_req.symbol_table = &fx.backend.symbol_table();
+  unwind_req.pdata_entries = pdata;
+  unwind_req.start_host_pc = ltcg_host_pc + 4U;
+
+  const A64GuestFrameUnwindResult unwind_res = ComputeGuestUnwindState(unwind_req);
+  REQUIRE(unwind_res.valid);
+  REQUIRE(unwind_res.frames.size() == 1U);
+  CHECK(unwind_res.faulting_guest_pc == k_ltcg_entry);
+  CHECK(unwind_res.frames[0].guest_pc == k_ltcg_entry);
+  CHECK(unwind_res.frames[0].guest_func_start == k_ltcg_span_start);
+  CHECK(unwind_res.frames[0].guest_func_end == k_ltcg_end);
+  CHECK(unwind_res.matched_pdata_begin == k_ltcg_entry);
+  CHECK(unwind_res.matched_pdata_end == k_ltcg_end);
+  CHECK(unwind_res.matched_handler_addr == 0x82099000U);
+
+  // 3. SMC invalidation of the subsequent function [0x82052400, 0x82052500) must NOT falsely
+  //    invalidate the LTCG symbol (would have overlapped old buggy [0x82052000, 0x82053100))!
+  (void)fx.backend.InvalidateGuestRange(k_next_fn_entry, k_next_fn_end - k_next_fn_entry);
+  CHECK_FALSE(fx.backend.symbol_table().LookupHostPc(next_host_pc + 4U).has_value());
+  CHECK(fx.backend.symbol_table().LookupHostPc(ltcg_host_pc + 4U).has_value());
+
+  // 4. SMC invalidation of the outlined pre-entry block [0x82051000, 0x82051040) MUST invalidate
+  //    the LTCG symbol!
+  (void)fx.backend.InvalidateGuestRange(k_ltcg_span_start, 0x40U);
+  CHECK_FALSE(fx.backend.symbol_table().LookupHostPc(ltcg_host_pc + 4U).has_value());
 }

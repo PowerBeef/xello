@@ -6,6 +6,7 @@
 #include "xello/base/bit_ops.h"
 #include "xello/base/logging.h"
 #include "xello/gpu/common/edram_math.h"
+#include "xello/gpu/common/texture_tiling.h"
 #include "xello/memory/memory.h"
 
 #include <algorithm>
@@ -718,16 +719,69 @@ void Metal4GraphicsSystem::Impl::BindTexturesBeforeRenderPassLocked(const Regist
       continue;
     }
     if (!last_resolved_surfaces.empty()) {
+      auto mark_resolved_phys = [&](std::uint32_t phys) {
+        if (phys == 0U) {
+          return;
+        }
+        const std::uint32_t aligned = phys & 0xFFFFF000U;
+        if (last_resolved_surfaces.contains(phys)) {
+          gpu_sampled_resolve_targets.insert(phys);
+        } else if (aligned != phys && last_resolved_surfaces.contains(aligned)) {
+          gpu_sampled_resolve_targets.insert(aligned);
+        }
+      };
+
       std::uint32_t tex_phys = 0U;
       if (!CommandProcessor::NormalizePhysicalAddress(tfc.base_address(), &tex_phys)) {
         tex_phys = tfc.base_address() & xello::memory::physical_address_mask;
       }
-      const std::uint32_t aligned_tex_phys = tex_phys & 0xFFFFF000U;
-      if (last_resolved_surfaces.contains(tex_phys)) {
-        gpu_sampled_resolve_targets.insert(tex_phys);
-      } else if (aligned_tex_phys != tex_phys &&
-                 last_resolved_surfaces.contains(aligned_tex_phys)) {
-        gpu_sampled_resolve_targets.insert(aligned_tex_phys);
+      mark_resolved_phys(tex_phys);
+
+      // Also track mip-chain base (`SQ_TEX_4::mip_address`) and cubemap / 2D-array slice ranges so
+      // small mip-level / cubemap-face resolves (<= 512x320) are recognized as GPU-consumed render
+      // targets rather than triggering synchronous CPU GPU-wait readbacks every frame!
+      std::uint32_t mip_phys = 0U;
+      if (tfc.mip_max_level() > 0U && tfc.mip_address() != 0U) {
+        if (!CommandProcessor::NormalizePhysicalAddress(tfc.mip_address(), &mip_phys)) {
+          mip_phys = tfc.mip_address() & xello::memory::physical_address_mask;
+        }
+        mark_resolved_phys(mip_phys);
+      }
+
+      const TextureDimension dim = tfc.dimension();
+      const bool is_multi_slice =
+          (dim == TextureDimension::kCube) || tfc.stacked() || (dim == TextureDimension::k3D);
+      if (is_multi_slice || (tfc.mip_max_level() > 0U)) {
+        const std::uint32_t w = (dim == TextureDimension::k3D)
+                                    ? tfc.width_3d()
+                                    : (tfc.stacked() ? tfc.width_stack() : tfc.width_2d());
+        const std::uint32_t h = (dim == TextureDimension::k3D)
+                                    ? tfc.height_3d()
+                                    : (tfc.stacked() ? tfc.height_stack() : tfc.height_2d());
+        const std::uint32_t slices =
+            (dim == TextureDimension::kCube)
+                ? 6U
+                : ((dim == TextureDimension::k3D) ? tfc.depth_3d()
+                                                  : (tfc.stacked() ? tfc.depth_stack() : 1U));
+        const std::uint32_t bpp_est = std::max<std::uint32_t>(
+            1U, static_cast<std::uint32_t>(GetTextureFormatInfo(tfc.format()).bytes_per_block));
+        const std::uint64_t slice_est = static_cast<std::uint64_t>(xello::base::AlignUp(w, 32U)) *
+                                        static_cast<std::uint64_t>(xello::base::AlignUp(h, 32U)) *
+                                        bpp_est;
+        const std::uint64_t base_span =
+            std::min<std::uint64_t>(slice_est * slices, 32ULL * 1024ULL * 1024ULL);
+        const std::uint64_t mip_span =
+            (mip_phys != 0U) ? std::min<std::uint64_t>(base_span, 16ULL * 1024ULL * 1024ULL) : 0ULL;
+        for (const auto& [res_phys, rec] : last_resolved_surfaces) {
+          (void)rec;
+          const bool in_base = (tex_phys != 0U) && (res_phys >= tex_phys) &&
+                               (static_cast<std::uint64_t>(res_phys - tex_phys) < base_span);
+          const bool in_mip = (mip_phys != 0U) && (res_phys >= mip_phys) &&
+                              (static_cast<std::uint64_t>(res_phys - mip_phys) < mip_span);
+          if (in_base || in_mip) {
+            gpu_sampled_resolve_targets.insert(res_phys);
+          }
+        }
       }
     }
     bool needs_comp = false;
@@ -1059,25 +1113,35 @@ void Metal4GraphicsSystem::Impl::ApplyDynamicRenderStateLocked(
   }
 
   // D3D9-GAP-04: Full Tier-A single-sided + two-sided stencil state and reference values.
-  if (!active_pass_is_rov &&
-      (state_force_rebind ||
-       (dirty_flags & static_cast<std::uint32_t>(RegisterDirtyFlag::kDepthStencil)) != 0U)) {
-    const RbDepthControl dc = regs.rb_depth_control();
-    const RbStencilRefMask front_rm = regs.rb_stencil_ref_mask();
-    const RbStencilRefMask back_rm = regs.rb_stencil_ref_mask_bf();
-    const std::uint64_t dss_key = BuildDepthStencilKey(dc, front_rm, back_rm);
-    id<MTLDepthStencilState> dss = GetOrCreateDepthStencilStateLocked(dc, front_rm, back_rm);
-    if (dss != nil && (dss != last_bound_dss || dss_key != last_dss_key)) {
-      [active_render_encoder setDepthStencilState:dss];
-      last_bound_dss = dss;
-      last_dss_key = dss_key;
-    }
-    const std::uint32_t front_ref = front_rm.stencil_ref();
-    const std::uint32_t back_ref = dc.backface_enable() ? back_rm.stencil_ref() : front_ref;
-    const std::uint32_t packed_refs = front_ref | (back_ref << 8U);
-    if (state_force_rebind || packed_refs != last_stencil_refs) {
-      [active_render_encoder setStencilFrontReferenceValue:front_ref backReferenceValue:back_ref];
-      last_stencil_refs = packed_refs;
+  // When continuing an open Tier-A render pass across `depth_active: true -> false`, bind the
+  // pre-warmed no-op MTLDepthStencilState (Always, depthWriteEnabled=NO, stencil=nil) without
+  // tearing down the render encoder.
+  const bool depth_active_now = IsDepthStencilActive(regs);
+  if (!active_pass_is_rov) {
+    const bool dss_dirty =
+        state_force_rebind ||
+        (dirty_flags & static_cast<std::uint32_t>(RegisterDirtyFlag::kDepthStencil)) != 0U ||
+        (!depth_active_now && last_dss_key != 0ULL) || (depth_active_now && last_dss_key == 0ULL);
+    if (dss_dirty) {
+      const RbDepthControl dc = depth_active_now ? regs.rb_depth_control() : RbDepthControl{};
+      const RbStencilRefMask front_rm =
+          depth_active_now ? regs.rb_stencil_ref_mask() : RbStencilRefMask{};
+      const RbStencilRefMask back_rm =
+          depth_active_now ? regs.rb_stencil_ref_mask_bf() : RbStencilRefMask{};
+      const std::uint64_t dss_key = BuildDepthStencilKey(dc, front_rm, back_rm);
+      id<MTLDepthStencilState> dss = GetOrCreateDepthStencilStateLocked(dc, front_rm, back_rm);
+      if (dss != nil && (dss != last_bound_dss || dss_key != last_dss_key)) {
+        [active_render_encoder setDepthStencilState:dss];
+        last_bound_dss = dss;
+        last_dss_key = dss_key;
+      }
+      const std::uint32_t front_ref = front_rm.stencil_ref();
+      const std::uint32_t back_ref = dc.backface_enable() ? back_rm.stencil_ref() : front_ref;
+      const std::uint32_t packed_refs = front_ref | (back_ref << 8U);
+      if (state_force_rebind || packed_refs != last_stencil_refs) {
+        [active_render_encoder setStencilFrontReferenceValue:front_ref backReferenceValue:back_ref];
+        last_stencil_refs = packed_refs;
+      }
     }
   }
 
@@ -1087,9 +1151,16 @@ void Metal4GraphicsSystem::Impl::ApplyDynamicRenderStateLocked(
     [active_render_encoder setBlendColorRed:bc.red green:bc.green blue:bc.blue alpha:bc.alpha];
   }
 
-  if (!active_pass_is_rov && depth_bounds_dirty) {
-    ApplyEdramDepthBounds(edram_manager, active_render_encoder, depth_bounds_min, depth_bounds_max);
-    depth_bounds_dirty = false;
+  if (!active_pass_is_rov) {
+    const bool want_bounds =
+        depth_active_now && (depth_bounds_min > 0.0F || depth_bounds_max < 1.0F);
+    if (depth_bounds_dirty || (want_bounds != last_depth_bounds_enabled)) {
+      ApplyEdramDepthBounds(edram_manager, active_render_encoder,
+                            want_bounds ? depth_bounds_min : 0.0F,
+                            want_bounds ? depth_bounds_max : 1.0F);
+      last_depth_bounds_enabled = want_bounds;
+      depth_bounds_dirty = false;
+    }
   }
 }
 
@@ -1197,15 +1268,24 @@ RenderPipelineKey Metal4GraphicsSystem::Impl::BuildRenderPipelineKeyLocked(
     const RegisterFile& regs, bool raster_enabled, bool rov_mode,
     bool ps_point_sprite_coord_input) const noexcept {
   RenderPipelineKey key{};
-  const bool depth_only = (regs.rb_mode_control().edram_mode() == EdramMode::kDepthOnly);
+  const bool depth_only_reg = (regs.rb_mode_control().edram_mode() == EdramMode::kDepthOnly);
+  // When continuing an open Tier-A color pass across a Z/stencil-only (`kDepthOnly`) draw, keep
+  // the open encoder's bound color attachments in RenderPipelineKey with MTLColorWriteMaskNone so
+  // PSO attachment pixel formats match the open MTL4RenderCommandEncoder with zero pass breaks!
+  const bool depth_only_on_active_color_pass = raster_enabled && !rov_mode && depth_only_reg &&
+                                               !active_pass_is_attachmentless_memexport &&
+                                               (active_edram_pass.color_target_mask != 0U);
+  const bool depth_only = depth_only_reg && !depth_only_on_active_color_pass;
   const DualSourceBlendAnalysis ds = AnalyzeDualSourceState(regs);
   key.vs_hash = active_vs_hash;
   key.ps_hash = raster_enabled ? active_ps_hash : 0U;
-  key.dual_source_rt0 = raster_enabled && !rov_mode && !depth_only && ds.dual_source_rt0;
+  key.dual_source_rt0 = raster_enabled && !rov_mode && !depth_only_reg && ds.dual_source_rt0;
   key.color_target_mask =
-      (raster_enabled && !depth_only)
-          ? (key.dual_source_rt0 ? static_cast<std::uint8_t>(0x1U) : active_ps_color_mask)
-          : static_cast<std::uint8_t>(0U);
+      depth_only_on_active_color_pass
+          ? active_edram_pass.color_target_mask
+          : ((raster_enabled && !depth_only)
+                 ? (key.dual_source_rt0 ? static_cast<std::uint8_t>(0x1U) : active_ps_color_mask)
+                 : static_cast<std::uint8_t>(0U));
   key.sample_count = active_pass_is_attachmentless_memexport ? static_cast<std::uint8_t>(1U)
                                                              : active_edram_pass.sample_count;
   key.rasterization_enabled = raster_enabled;
@@ -1214,7 +1294,8 @@ RenderPipelineKey Metal4GraphicsSystem::Impl::BuildRenderPipelineKeyLocked(
 
   const RbColorControl cc = regs.rb_color_control();
   key.alpha_test_enable = raster_enabled && cc.alpha_test_enable();
-  key.alpha_to_coverage = raster_enabled && !rov_mode && !depth_only && cc.alpha_to_mask_enable();
+  key.alpha_to_coverage =
+      raster_enabled && !rov_mode && !depth_only_reg && cc.alpha_to_mask_enable();
   const SqProgramCntl prog = regs.sq_program_cntl();
   key.param_gen_enable = raster_enabled && prog.param_gen();
   key.param_gen_pos = key.param_gen_enable
@@ -1229,16 +1310,28 @@ RenderPipelineKey Metal4GraphicsSystem::Impl::BuildRenderPipelineKeyLocked(
 
   const RbColorMask cmask = regs.rb_color_mask();
   for (std::uint32_t i = 0U; i < 4U; ++i) {
+    const bool rt_active = ((key.color_target_mask & (1U << i)) != 0U);
+    if (depth_only_on_active_color_pass) {
+      if (rt_active) {
+        key.attachments[i] = ColorAttachmentBlendKey{
+            .format = active_edram_pass.color_formats[i],
+            .edram_blend_mode = ucode::EdramBlendMode::kNone,
+            .blend_enabled = false,
+            .write_mask = 0U,
+        };
+      }
+      continue;
+    }
     const RbColorInfo ci = regs.rb_color_info(i);
     const RbBlendControl bc = regs.rb_blend_control(i);
     const std::uint8_t wm = cmask.write_mask(i);
     // Xenos reset default for RB_BLENDCONTROL is blend-disabled (src=One, dst=Zero, op=Add).
     const bool has_explicit_blend = (bc.raw != 0U);
-    const bool rt_active = ((key.color_target_mask & (1U << i)) != 0U);
     key.attachments[i] = ColorAttachmentBlendKey{
         .format = ci.color_format(),
-        .edram_blend_mode = rt_active ? MapXenosColorFormatToEdramBlendMode(ci.color_format())
-                                      : ucode::EdramBlendMode::kNone,
+        .edram_blend_mode = (rt_active && wm != 0U)
+                                ? MapXenosColorFormatToEdramBlendMode(ci.color_format())
+                                : ucode::EdramBlendMode::kNone,
         .blend_enabled = has_explicit_blend ? bc.IsBlendEnabled() : false,
         .src_rgb = has_explicit_blend ? bc.color_src_blend() : BlendFactor::kOne,
         .dst_rgb = has_explicit_blend ? bc.color_dest_blend() : BlendFactor::kZero,

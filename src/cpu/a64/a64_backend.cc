@@ -119,6 +119,41 @@ struct ScopedActiveResolveContext {
   return last_page == first_page || shadow.Load(last_page).IsWritable();
 }
 
+inline constexpr std::uint64_t k_arm64_fpsr_qc_bit = 1ULL << 27U;
+
+[[nodiscard]] inline std::uint64_t ReadHostFpsr() noexcept {
+  std::uint64_t fpsr = 0ULL;
+#if defined(__aarch64__) || defined(_M_ARM64)
+  asm volatile("mrs %0, fpsr" : "=r"(fpsr));
+#endif
+  return fpsr;
+}
+
+inline void WriteHostFpsr(std::uint64_t fpsr) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  asm volatile("msr fpsr, %0" : : "r"(fpsr));
+#else
+  (void)fpsr;
+#endif
+}
+
+inline void ClearHostFpsrQc() noexcept {
+  const std::uint64_t fpsr = ReadHostFpsr();
+  if ((fpsr & k_arm64_fpsr_qc_bit) != 0ULL) {
+    WriteHostFpsr(fpsr & ~k_arm64_fpsr_qc_bit);
+  }
+}
+
+inline void FoldHostFpsrQcIntoVscr(ppc::PPCContext* ctx) noexcept {
+  const std::uint64_t fpsr = ReadHostFpsr();
+  if ((fpsr & k_arm64_fpsr_qc_bit) != 0ULL) {
+    if (ctx != nullptr) {
+      ctx->vscr |= ppc::vscr_sat_mask;
+    }
+    WriteHostFpsr(fpsr & ~k_arm64_fpsr_qc_bit);
+  }
+}
+
 }  // namespace
 
 void RegisterA64CVars() {
@@ -401,6 +436,7 @@ A64CompileResult A64Backend::CompileHIR(hir::HIRModule& module, std::uint32_t gu
       .guest_size = guest_size,
       .block_hash = block_hash,
       .module_name = std::string(module_name),
+      .guest_span_start = guest_start,
   });
 
   const auto t_end = std::chrono::steady_clock::now();
@@ -660,8 +696,12 @@ bool A64Backend::Execute(ppc::PPCContext* ctx, std::uint32_t guest_addr) {
   ScopedActiveGuestContext guard(ctx, memory_, &code_cache_, nullptr, this,
                                  &A64Backend::MmioRead32Trampoline,
                                  &A64Backend::MmioWrite32Trampoline);
+  const std::uint64_t saved_host_fpsr = ReadHostFpsr();
+  ClearHostFpsrQc();
   auto entry = reinterpret_cast<HostToGuestFn>(host_to_guest_thunk_);
   entry(ctx, host_code);
+  FoldHostFpsrQcIntoVscr(ctx);
+  WriteHostFpsr(saved_host_fpsr);
   return true;
 }
 
@@ -678,8 +718,12 @@ bool A64Backend::ExecuteHostCode(ppc::PPCContext* ctx, void* host_code) {
   ScopedActiveGuestContext guard(ctx, memory_, &code_cache_, nullptr, this,
                                  &A64Backend::MmioRead32Trampoline,
                                  &A64Backend::MmioWrite32Trampoline);
+  const std::uint64_t saved_host_fpsr = ReadHostFpsr();
+  ClearHostFpsrQc();
   auto entry = reinterpret_cast<HostToGuestFn>(host_to_guest_thunk_);
   entry(ctx, host_code);
+  FoldHostFpsrQcIntoVscr(ctx);
+  WriteHostFpsr(saved_host_fpsr);
   return true;
 }
 
@@ -695,9 +739,10 @@ bool A64Backend::ExecuteGuarded(ppc::PPCContext* ctx, std::uint32_t guest_addr,
   }
 
   PopulateContextRuntimePointers(ctx);
-  // Save host FPCR and host_return_lr before sigsetjmp so abnormal siglongjmp fault unwind never
-  // leaks guest FPCR or return-LR state into host C++ code (H-2 / BUG-03).
+  // Save host FPCR, FPSR, and host_return_lr before sigsetjmp so abnormal siglongjmp fault unwind
+  // never leaks guest FP or return-LR state into host C++ code (H-2 / BUG-03 / P2-PPC-09).
   const volatile std::uint64_t saved_host_fpcr = ppc::PPCFPSCR::ReadHostFpcr();
+  const volatile std::uint64_t saved_host_fpsr = ReadHostFpsr();
   const volatile std::uint64_t saved_host_return_lr = ctx->host_return_lr;
   sigjmp_buf recovery_env{};
   ScopedActiveGuestContext guard(ctx, memory_, &code_cache_, &recovery_env, this,
@@ -713,8 +758,11 @@ bool A64Backend::ExecuteGuarded(ppc::PPCContext* ctx, std::uint32_t guest_addr,
     }
   }
   if (::sigsetjmp(recovery_env, 1) == 0) {
+    ClearHostFpsrQc();
     auto entry = reinterpret_cast<HostToGuestFn>(host_to_guest_thunk_);
     entry(ctx, host_code);
+    FoldHostFpsrQcIntoVscr(ctx);
+    WriteHostFpsr(saved_host_fpsr);
     LeaveGuestExecution();
     if (out_fault != nullptr) {
       *out_fault = guard.LastFault();
@@ -722,8 +770,10 @@ bool A64Backend::ExecuteGuarded(ppc::PPCContext* ctx, std::uint32_t guest_addr,
     return true;
   }
 
+  FoldHostFpsrQcIntoVscr(ctx);
   LeaveGuestExecution();
   ppc::PPCFPSCR::WriteHostFpcr(saved_host_fpcr);
+  WriteHostFpsr(saved_host_fpsr);
   ctx->host_return_lr = saved_host_return_lr;
   if (out_fault != nullptr) {
     *out_fault = guard.LastFault();
@@ -836,6 +886,13 @@ void A64Backend::InitHostFpcrTrampoline(std::uint32_t ppc_fpscr) noexcept {
 
 void A64Backend::DispatchExternTrampoline(void* backend_ptr, ppc::PPCContext* ctx,
                                           std::uint64_t extern_symbol_id) noexcept {
+  // [P2-PPC-09]: Fold any live guest ARM64 FPSR.QC saturation into PPCContext::vscr before host
+  // C++ / HLE code runs, and clear FPSR.QC on return so host NEON never leaks into guest VSCR.SAT.
+  FoldHostFpsrQcIntoVscr(ctx);
+  struct ScopedClearQcOnGuestReturn {
+    ~ScopedClearQcOnGuestReturn() noexcept { ClearHostFpsrQc(); }
+  } clear_qc_guard;
+
   auto* backend = static_cast<A64Backend*>(backend_ptr);
   if (backend == nullptr) {
     return;
@@ -843,11 +900,13 @@ void A64Backend::DispatchExternTrampoline(void* backend_ptr, ppc::PPCContext* ct
   // [CPU-NEW-02] / [KRN-NEW-02]: Cooperative unwind at extern boundaries before acquiring locks.
   A64ExceptionHandler::CheckCooperativeTerminationUnwind();
 
-  // Intercept internal PPC runtime control operations (H-1/BUG-05 FPCR/VSCR sync & H-5 icbi SMC
-  // flush) without counting them as title extern calls or forwarding to HLE callbacks.
+  // Intercept internal PPC runtime control operations (H-1/BUG-05 FPCR/VSCR sync, P2-PPC-09 lazy
+  // VSCR.SAT fold, & H-5 icbi SMC flush) without counting them as title extern calls or forwarding
+  // to HLE callbacks.
   if (extern_symbol_id == ppc::ppc_internal_sync_fpcr_extern_id ||
-      extern_symbol_id == ppc::ppc_internal_sync_vscr_extern_id) {
-    // Tier-1 and Tier-2 lower both sync IDs inline; keep defensive fallback if reached directly.
+      extern_symbol_id == ppc::ppc_internal_sync_vscr_extern_id ||
+      extern_symbol_id == ppc::ppc_internal_fold_vscr_sat_extern_id) {
+    // Tier-1 and Tier-2 lower all three IDs inline; keep defensive fallback if reached directly.
     return;
   }
   if (extern_symbol_id == ppc::ppc_internal_icbi_extern_id) {
@@ -889,8 +948,15 @@ void A64Backend::DispatchExternTrampoline(void* backend_ptr, ppc::PPCContext* ct
   A64ExceptionHandler::CheckCooperativeTerminationUnwind();
 }
 
-void* A64Backend::ResolveFunctionTrampoline(void* backend_ptr, ppc::PPCContext* /*ctx*/,
+void* A64Backend::ResolveFunctionTrampoline(void* backend_ptr, ppc::PPCContext* ctx,
                                             std::uint32_t guest_addr) noexcept {
+  // [P2-PPC-09]: Preserve guest FPSR.QC across lazy JIT compilation and clear before re-entering
+  // guest code so host compiler activity cannot clobber or fabricate VSCR.SAT.
+  FoldHostFpsrQcIntoVscr(ctx);
+  struct ScopedClearQcOnGuestReturn {
+    ~ScopedClearQcOnGuestReturn() noexcept { ClearHostFpsrQc(); }
+  } clear_qc_guard;
+
   auto* backend = static_cast<A64Backend*>(backend_ptr);
   if (backend == nullptr) {
     return nullptr;

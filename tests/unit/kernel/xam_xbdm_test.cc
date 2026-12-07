@@ -7094,3 +7094,110 @@ TEST_CASE(
     CHECK(h.ks.object_table().ActiveHandleCount() == 0U);
   }
 }
+
+TEST_CASE("Sprint 15: XamCacheOpenFile (@692), XamCacheCloseFile (@693), XamCacheReset (@695)",
+          "[kernel][xam][sprint15]") {
+  XamTestHarness h;
+  h.Init();
+  constexpr std::uint16_t ord_cache_open = 0x02B4U;   // @692
+  constexpr std::uint16_t ord_cache_close = 0x02B5U;  // @693
+  constexpr std::uint16_t ord_cache_reset = 0x02B7U;  // @695
+
+  auto call_xam = [&](std::uint16_t ord, std::uint32_t r3, std::uint32_t r4 = 0U) -> std::uint32_t {
+    auto ctx = h.MakeContext();
+    ctx.r[3] = r3;
+    ctx.r[4] = r4;
+    return static_cast<std::uint32_t>(h.CallByOrdinal("xam.xex", ord, ctx));
+  };
+
+  // Verify all 3 ordinals are registered as implemented HLE exports on xam.xex.
+  for (const std::uint16_t ord : {ord_cache_open, ord_cache_close, ord_cache_reset}) {
+    const ExportEntry* entry = h.ks.export_resolver().FindExport("xam.xex", ord);
+    REQUIRE(entry != nullptr);
+    CHECK(entry->implemented);
+  }
+
+  SECTION("Retail 0x248-byte context pin -> XamCacheReset -> close lifecycle leaves 0 leaks") {
+    constexpr std::uint32_t k_type_a = 0x18U;
+    constexpr std::uint32_t k_type_b = 0x19U;
+    const std::uint32_t entry0_va = h.scratch_base + 0x100U;
+    const std::uint32_t entry1_va =
+        entry0_va + static_cast<std::uint32_t>(xam_cache_file_context_bytes);
+    const std::uint32_t entry2_va =
+        entry1_va + static_cast<std::uint32_t>(xam_cache_file_context_bytes);
+    h.memory.ZeroGuest(entry0_va, xam_cache_file_context_bytes * 3U);
+
+    // Populate 3 retail 0x248-byte cache entry contexts: (+0x04 = file_type, +0x10 = uint64 key).
+    h.memory.Write<std::uint32_t>(entry0_va + 0x04U, k_type_a);
+    h.memory.Write<std::uint64_t>(entry0_va + 0x10U, 0x00000001000000A1ULL);
+    h.memory.Write<std::uint32_t>(entry1_va + 0x04U, k_type_a);
+    h.memory.Write<std::uint64_t>(entry1_va + 0x10U, 0x00000001000000B2ULL);
+    h.memory.Write<std::uint32_t>(entry2_va + 0x04U, k_type_b);
+    h.memory.Write<std::uint64_t>(entry2_va + 0x10U, 0x00000002000000C3ULL);
+
+    REQUIRE(call_xam(ord_cache_open, entry0_va) == x_error_success);
+    REQUIRE(call_xam(ord_cache_open, entry1_va) == x_error_success);
+    REQUIRE(call_xam(ord_cache_open, entry2_va) == x_error_success);
+
+    const auto h0 = h.memory.Read<std::uint32_t>(entry0_va);
+    const auto h1 = h.memory.Read<std::uint32_t>(entry1_va);
+    const auto h2 = h.memory.Read<std::uint32_t>(entry2_va);
+    CHECK(h0 != 0U);
+    CHECK(h1 != 0U);
+    CHECK(h2 != 0U);
+    CHECK(h0 != h1);
+    CHECK(h1 != h2);
+
+    XamState& xam = GetXamState(h.ks);
+    CHECK(xam.OpenCacheHandleCount() == 3U);
+    CHECK(xam.CachedEntryCount(k_type_a) == 2U);
+    CHECK(xam.CachedEntryCount(k_type_b) == 1U);
+    CHECK(h.ks.object_table().ActiveHandleCount() == 3U);
+
+    // Close entry1 (unpins key 0xB2 while keeping it cached until reset).
+    REQUIRE(call_xam(ord_cache_close, entry1_va, 0U) == x_error_success);
+    CHECK(h.memory.Read<std::uint32_t>(entry1_va) == 0U);
+    CHECK(xam.OpenCacheHandleCount() == 2U);
+    CHECK(xam.CachedEntryCount(k_type_a) == 2U);
+
+    // XamCacheReset(0x18) evicts unpinned entry1 while preserving pinned entry0 & type 0x19 entry2.
+    REQUIRE(call_xam(ord_cache_reset, k_type_a) == x_error_success);
+    CHECK(xam.cache_reset_count() == 1U);
+    CHECK(xam.CachedEntryCount(k_type_a) == 1U);
+    CHECK(xam.CachedEntryCount(k_type_b) == 1U);
+
+    // Re-opening entry0 without closing first replaces the prior handle with zero ObjectTable leak.
+    REQUIRE(call_xam(ord_cache_open, entry0_va) == x_error_success);
+    CHECK(xam.OpenCacheHandleCount() == 2U);
+    CHECK(h.ks.object_table().ActiveHandleCount() == 2U);
+
+    // Close remaining handles (entry2 with flags=1 removes cached entry immediately; double-close
+    // is idempotent).
+    REQUIRE(call_xam(ord_cache_close, entry0_va, 0U) == x_error_success);
+    REQUIRE(call_xam(ord_cache_close, entry0_va, 0U) == x_error_success);
+    REQUIRE(call_xam(ord_cache_close, entry2_va, 1U) == x_error_success);
+    CHECK(h.memory.Read<std::uint32_t>(entry0_va) == 0U);
+    CHECK(h.memory.Read<std::uint32_t>(entry2_va) == 0U);
+    CHECK(xam.OpenCacheHandleCount() == 0U);
+    CHECK(xam.CachedEntryCount(k_type_b) == 0U);
+    CHECK(h.ks.object_table().ActiveHandleCount() == 0U);
+  }
+
+  SECTION(
+      "Null/unmapped entry pointers fail safely and ShutdownXam releases unclosed cache handles") {
+    CHECK(call_xam(ord_cache_open, 0U) == x_error_invalid_parameter);
+    CHECK(call_xam(ord_cache_close, 0U, 0U) == x_error_invalid_parameter);
+    CHECK(call_xam(ord_cache_open, 0x00000100U) == x_error_invalid_parameter);
+    CHECK(call_xam(ord_cache_close, 0x00000100U, 0U) == x_error_invalid_parameter);
+
+    const std::uint32_t entry_va = h.scratch_base + 0x100U;
+    h.memory.ZeroGuest(entry_va, sizeof(GuestXamCacheFileHeader));
+    h.memory.Write<std::uint32_t>(entry_va + 0x04U, 0x18U);
+    h.memory.Write<std::uint64_t>(entry_va + 0x10U, 0x123456789ABCDEF0ULL);
+    REQUIRE(call_xam(ord_cache_open, entry_va) == x_error_success);
+    REQUIRE(h.ks.object_table().ActiveHandleCount() == 1U);
+
+    ShutdownXam(h.ks);
+    CHECK(h.ks.object_table().ActiveHandleCount() == 0U);
+  }
+}

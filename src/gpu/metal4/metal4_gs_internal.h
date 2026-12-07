@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -133,6 +134,7 @@ struct Metal4GraphicsSystem::Impl {
   std::uint32_t active_pass_edram_height = 720U;
   std::uint32_t active_pass_canvas_width = 1280U;
   std::uint32_t active_pass_canvas_height = 720U;
+  std::vector<RovInPassSurfaceSpan> active_rov_written_spans;
 
   struct PendingColorClear {
     std::array<float, 4U> rgba = {0.0F, 0.0F, 0.0F, 0.0F};
@@ -298,6 +300,7 @@ struct Metal4GraphicsSystem::Impl {
   float depth_bounds_min = 0.0F;
   float depth_bounds_max = 1.0F;
   bool depth_bounds_dirty = false;
+  bool last_depth_bounds_enabled = false;
   TierADepthBiasParams last_depth_bias{};
 
   // Active shader & hot-path cached pipeline/constant state (minimizes per-draw CPU cost).
@@ -369,12 +372,15 @@ struct Metal4GraphicsSystem::Impl {
     std::uint32_t content_crc32 = 0U;
     std::uint64_t last_used_fence = 0U;
     std::uint64_t lru_seq = 0U;
+    std::list<DmaIndexCacheKey>::iterator lru_it{};
   };
 
   static constexpr std::size_t k_dma_index_cache_max_bytes = 64ULL * 1024ULL * 1024ULL;
-  static constexpr std::size_t k_dma_index_cache_max_entries = 2048U;
+  static constexpr std::size_t k_dma_index_cache_max_entries = 16384U;
   std::vector<std::uint32_t> index_page_epochs;
   std::unordered_map<DmaIndexCacheKey, DmaIndexCacheEntry, DmaIndexCacheKeyHash> dma_index_cache;
+  // O(1) LRU order: front() = oldest (evict first), back() = most recently used.
+  std::list<DmaIndexCacheKey> dma_index_lru;
   std::size_t dma_index_cache_bytes = 0U;
   std::uint64_t index_cache_lru_seq = 0U;
 
@@ -596,6 +602,11 @@ struct Metal4GraphicsSystem::Impl {
   bool RenderPassConfigMatchesActive(
       const RegisterFile& regs,
       FastClearRemapMode fast_clear_remap = FastClearRemapMode::kNone) const noexcept;
+
+  // Updates active ROV encoder surface tracking & EdramTileTracker in-place when continuing an
+  // open attachmentless Tier-B ROV encoder across surface/depth/color-mask/pitch changes.
+  void UpdateContinuedRovEncoderStateLocked(
+      const RegisterFile& regs, FastClearRemapMode fast_clear_remap = FastClearRemapMode::kNone);
 
   // Opens a lightweight attachmentless Metal 4.1 render encoder for pure vertex-only memexport
   // draws (EdramMode::kNop or RB_COLOR_MASK == 0 && !IsDepthStencilActive) so they execute without

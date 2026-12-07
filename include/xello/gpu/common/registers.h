@@ -150,10 +150,6 @@ enum class Register : std::uint16_t {
   kSqWrapping1 = 0x2184U,
   kSqPsProgram = 0x2185U,
   kSqVsProgram = 0x2186U,
-  kVgtHosCntl = 0x21F0U,
-  kVgtHosMaxTessLevel = 0x21F1U,
-  kVgtHosMinTessLevel = 0x21F2U,
-  kVgtHosReuseDepth = 0x21F3U,
   kVgtEventInitiator = 0x21F9U,
   kVgtDmaBase = 0x21FAU,
   kVgtDmaSize = 0x21FBU,
@@ -176,6 +172,13 @@ enum class Register : std::uint16_t {
   kPaSuPointMinMax = 0x2281U,
   kPaSuLineCntl = 0x2282U,
   kPaScLineStipple = 0x2283U,
+  // ATI Xenos R500 hardware tessellation / HOS registers (empirically confirmed on retail
+  // tessellation titles at 0x2284..0x2288: OUTPUT_PATH_CNTL + HOS_CNTL/MAX/MIN/REUSE_DEPTH).
+  kVgtOutputPathCntl = 0x2284U,
+  kVgtHosCntl = 0x2285U,
+  kVgtHosMaxTessLevel = 0x2286U,
+  kVgtHosMinTessLevel = 0x2287U,
+  kVgtHosReuseDepth = 0x2288U,
   // PA_SC_VIZ_QUERY and PA_SU_VTX_CNTL are distinct registers on Xenos / Adreno 2xx:
   // PA_SC_VIZ_QUERY lives at 0x2293 while PA_SU_VTX_CNTL follows PA_SC_LINE_CNTL (0x2300) and
   // PA_SC_AA_CONFIG (0x2301) at 0x2302.

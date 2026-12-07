@@ -2380,12 +2380,21 @@ void XamState::Shutdown() {
   if (task_pool) {
     task_pool->Shutdown();
   }
+  std::unordered_map<std::uint32_t, OpenCacheHandleInfo> leaked_cache_handles;
   {
     std::scoped_lock lock(mutex_);
     voice_contexts_.clear();
+    leaked_cache_handles.swap(cache_state_.open_handles);
+    cache_state_ = CacheRuntimeState{};
     avatar_state_ = AvatarRuntimeState{};
     xmp_state_ = XmpRuntimeState{};
     xgi_state_ = XgiRuntimeState{};
+  }
+  if (kernel_state_ != nullptr) {
+    for (const auto& [handle, info] : leaked_cache_handles) {
+      (void)info;
+      (void)kernel_state_->object_table().RemoveHandle(handle);
+    }
   }
   content_manager_.Shutdown();
 }
@@ -2579,6 +2588,118 @@ bool XamState::HasVoiceContext(std::uint32_t guest_ptr) const {
   }
   std::scoped_lock lock(mutex_);
   return std::ranges::find(voice_contexts_, guest_ptr) != voice_contexts_.end();
+}
+
+void XamState::TrackCacheHandle(std::uint32_t handle, std::uint32_t file_type, std::uint64_t key) {
+  if (handle == 0U || handle == x_invalid_handle_value) {
+    return;
+  }
+  std::scoped_lock lock(mutex_);
+  cache_state_.open_handles[handle] = OpenCacheHandleInfo{
+      .file_type = file_type,
+      .key = key,
+  };
+  cache_state_.entries_by_type[file_type].insert(key);
+}
+
+bool XamState::UntrackCacheHandle(std::uint32_t handle, bool remove_cached_entry) {
+  if (handle == 0U || handle == x_invalid_handle_value) {
+    return false;
+  }
+  std::scoped_lock lock(mutex_);
+  const auto it = cache_state_.open_handles.find(handle);
+  if (it == cache_state_.open_handles.end()) {
+    return false;
+  }
+  const OpenCacheHandleInfo info = it->second;
+  cache_state_.open_handles.erase(it);
+  if (remove_cached_entry) {
+    const bool still_pinned =
+        std::ranges::any_of(cache_state_.open_handles, [&info](const auto& kv) {
+          return kv.second.file_type == info.file_type && kv.second.key == info.key;
+        });
+    if (!still_pinned) {
+      if (const auto type_it = cache_state_.entries_by_type.find(info.file_type);
+          type_it != cache_state_.entries_by_type.end()) {
+        type_it->second.erase(info.key);
+        if (type_it->second.empty()) {
+          cache_state_.entries_by_type.erase(type_it);
+        }
+      }
+    }
+  }
+  return true;
+}
+
+bool XamState::HasOpenCacheHandle(std::uint32_t handle) const {
+  if (handle == 0U || handle == x_invalid_handle_value) {
+    return false;
+  }
+  std::scoped_lock lock(mutex_);
+  return cache_state_.open_handles.contains(handle);
+}
+
+std::size_t XamState::OpenCacheHandleCount() const {
+  std::scoped_lock lock(mutex_);
+  return cache_state_.open_handles.size();
+}
+
+std::size_t XamState::CachedEntryCount(std::uint32_t file_type) const {
+  std::scoped_lock lock(mutex_);
+  if (file_type == 0U) {
+    std::size_t total = 0U;
+    for (const auto& [type, keys] : cache_state_.entries_by_type) {
+      (void)type;
+      total += keys.size();
+    }
+    return total;
+  }
+  const auto it = cache_state_.entries_by_type.find(file_type);
+  return (it != cache_state_.entries_by_type.end()) ? it->second.size() : 0U;
+}
+
+std::size_t XamState::ResetCacheEntries(std::uint32_t file_type) {
+  std::scoped_lock lock(mutex_);
+  ++cache_state_.reset_count;
+  std::size_t removed = 0U;
+  auto prune_type = [&](std::uint32_t target_type, std::unordered_set<std::uint64_t>& keys) {
+    for (auto key_it = keys.begin(); key_it != keys.end();) {
+      const std::uint64_t key = *key_it;
+      const bool pinned =
+          std::ranges::any_of(cache_state_.open_handles, [target_type, key](const auto& kv) {
+            return kv.second.file_type == target_type && kv.second.key == key;
+          });
+      if (!pinned) {
+        key_it = keys.erase(key_it);
+        ++removed;
+      } else {
+        ++key_it;
+      }
+    }
+  };
+  if (file_type == 0U) {
+    for (auto type_it = cache_state_.entries_by_type.begin();
+         type_it != cache_state_.entries_by_type.end();) {
+      prune_type(type_it->first, type_it->second);
+      if (type_it->second.empty()) {
+        type_it = cache_state_.entries_by_type.erase(type_it);
+      } else {
+        ++type_it;
+      }
+    }
+  } else if (const auto type_it = cache_state_.entries_by_type.find(file_type);
+             type_it != cache_state_.entries_by_type.end()) {
+    prune_type(file_type, type_it->second);
+    if (type_it->second.empty()) {
+      cache_state_.entries_by_type.erase(type_it);
+    }
+  }
+  return removed;
+}
+
+std::uint32_t XamState::cache_reset_count() const noexcept {
+  std::scoped_lock lock(mutex_);
+  return cache_state_.reset_count;
 }
 
 void XamState::SetUiCallback(UiDialogCallback callback) {
@@ -2971,6 +3092,83 @@ void ShutdownXam(KernelState& ks) {
   }
 }
 
+// Ordinal 0x02B4 (692): DWORD XamCacheOpenFile(PXAM_CACHE_FILE_HEADER entry)
+void XamCacheOpenFile_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t entry_ptr = ArgGuestAddr(ctx, 0U);
+  if (entry_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized() ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), entry_ptr, sizeof(GuestXamCacheFileHeader),
+                                      /*require_write=*/true)) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+
+  GuestXamCacheFileHeader hdr{};
+  ks.memory()->CopyFromGuest(&hdr, entry_ptr, sizeof(hdr));
+  XamState& xam = GetXamState(ks);
+
+  // If the caller re-opens an entry slot that still holds a tracked handle, release it first so
+  // repeated opens never leak ObjectTable entries.
+  const std::uint32_t prior_handle = hdr.handle.Value();
+  if (prior_handle != 0U && prior_handle != x_invalid_handle_value &&
+      xam.HasOpenCacheHandle(prior_handle)) {
+    (void)xam.UntrackCacheHandle(prior_handle, /*remove_cached_entry=*/false);
+    (void)ks.object_table().RemoveHandle(prior_handle);
+  }
+
+  const std::uint32_t file_type = hdr.file_type.Value();
+  const std::uint64_t cache_key = hdr.key.Value();
+  auto cache_obj = MakeObject<detail::XamCacheFileObject>(&ks, file_type, cache_key, entry_ptr);
+  std::uint32_t handle = x_invalid_handle_value;
+  if (ks.object_table().AddHandle(cache_obj, &handle) != x_status_success) {
+    ReturnU32(ctx, x_error_not_enough_memory);
+    return;
+  }
+
+  xam.TrackCacheHandle(handle, file_type, cache_key);
+  ks.memory()->Write<std::uint32_t>(entry_ptr, handle);
+  XELLO_LOG_DEBUG(base::LogCategory::kKernel,
+                  "XamCacheOpenFile(entry=0x{:08X}, type=0x{:X}, key=0x{:016X}) -> handle=0x{:08X}",
+                  entry_ptr, file_type, cache_key, handle);
+  ReturnU32(ctx, x_error_success);
+}
+
+// Ordinal 0x02B5 (693): DWORD XamCacheCloseFile(PXAM_CACHE_FILE_HEADER entry, DWORD flags)
+void XamCacheCloseFile_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t entry_ptr = ArgGuestAddr(ctx, 0U);
+  const std::uint32_t flags = ArgU32(ctx, 1U);
+  if (entry_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized() ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), entry_ptr, sizeof(GuestXamCacheFileHeader),
+                                      /*require_write=*/true)) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+
+  const auto handle = ks.memory()->Read<std::uint32_t>(entry_ptr);
+  if (handle != 0U && handle != x_invalid_handle_value) {
+    XamState& xam = GetXamState(ks);
+    const bool tracked = xam.UntrackCacheHandle(handle, /*remove_cached_entry=*/flags != 0U);
+    ObjectRef<XObject> obj = ks.object_table().LookupObject(handle);
+    if (tracked || dynamic_cast<detail::XamCacheFileObject*>(obj.Get()) != nullptr) {
+      obj.Reset();
+      (void)ks.object_table().RemoveHandle(handle);
+    }
+    ks.memory()->Write<std::uint32_t>(entry_ptr, 0U);
+  }
+  XELLO_LOG_DEBUG(base::LogCategory::kKernel,
+                  "XamCacheCloseFile(entry=0x{:08X}, handle=0x{:08X}, flags=0x{:X})", entry_ptr,
+                  handle, flags);
+  ReturnU32(ctx, x_error_success);
+}
+
+// Ordinal 0x02B7 (695): DWORD XamCacheReset(DWORD file_type)
+void XamCacheReset_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t file_type = ArgU32(ctx, 0U);
+  const std::size_t evicted = GetXamState(ks).ResetCacheEntries(file_type);
+  XELLO_LOG_DEBUG(base::LogCategory::kKernel, "XamCacheReset(type=0x{:X}) -> evicted={}", file_type,
+                  evicted);
+  ReturnU32(ctx, x_error_success);
+}
+
 std::size_t RegisterXamMiscExports(KernelState& ks) {
   constexpr std::string_view lib = "xam.xex";
   detail::RegisterHleOrdinal(ks, lib, 0x01A4U, "XamLoaderLaunchTitle", &XamLoaderLaunchTitle_Shim);
@@ -3020,6 +3218,9 @@ std::size_t RegisterXamMiscExports(KernelState& ks) {
   detail::RegisterHleOrdinal(ks, lib, 0x028DU, "XNotifyDelayUI", &XNotifyDelayUI_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0291U, "XamNotifyCreateListenerInternal",
                              &XamNotifyCreateListenerInternal_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x02B4U, "XamCacheOpenFile", &XamCacheOpenFile_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x02B5U, "XamCacheCloseFile", &XamCacheCloseFile_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x02B7U, "XamCacheReset", &XamCacheReset_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x02BCU, "XamShowSigninUI", &XamShowSigninUI_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x02BDU, "XamShowSigninUIEx", &XamShowSigninUIEx_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x02BFU, "XamShowFriendsUI", &XamShowFriendsUI_Shim);
@@ -3128,7 +3329,7 @@ std::size_t RegisterXamMiscExports(KernelState& ks) {
   detail::RegisterHleOrdinal(ks, lib, 0x0B0BU, "XamPartySetCustomData",
                              &XamPartySetCustomData_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0B10U, "XamPartyGetBandwidth", &XamPartyGetBandwidth_Shim);
-  return 98U;
+  return 101U;
 }
 
 std::size_t RegisterXamExports(KernelState& ks, const XamConfig& config) {

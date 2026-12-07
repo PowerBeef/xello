@@ -19,10 +19,17 @@ namespace xello::cpu::a64 {
 struct JitSymbolEntry {
   std::uintptr_t host_pc_start = 0U;
   std::uintptr_t host_pc_end = 0U;
-  std::uint32_t guest_addr = 0U;
-  std::uint32_t guest_size = 0U;
+  std::uint32_t guest_addr = 0U;  // Guest function entry point PC
+  std::uint32_t guest_size = 0U;  // Guest span byte length starting from GuestSpanStart()
   std::uint64_t block_hash = 0U;
   std::string module_name;
+  // [P2-CPU-10]: Lowest guest PC covered by this compiled unit (for XDK PGO/LTCG functions with
+  // outlined basic blocks where guest_start < guest_addr). 0 defaults to guest_addr.
+  std::uint32_t guest_span_start = 0U;
+
+  [[nodiscard]] constexpr std::uint32_t GuestSpanStart() const noexcept {
+    return (guest_span_start != 0U) ? guest_span_start : guest_addr;
+  }
 };
 
 // Thread-safe (shared_mutex) interval map indexing compiled JIT blocks by host PC.

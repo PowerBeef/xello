@@ -298,6 +298,15 @@ class EdramManager {
                                                 MsaaSamples msaa_samples,
                                                 bool force_tier_a = false) const noexcept;
 
+  // Returns true iff any live persistent Tier-A eDRAM surface overlaps an active non-cleared
+  // surface in `pass_desc` (meaning Tier-A -> Tier-B compute materialization is required before
+  // touching those tiles in Tier-B ROV).
+  [[nodiscard]] bool HasOverlappingLiveTierASurfaces(const EdramPassDesc& pass_desc) const noexcept;
+
+  // Commits newly touched surface tiles into EdramTileTracker as Tier-B ROV and invalidates any
+  // Tier-A tile ownership markers while keeping the open attachmentless ROV encoder alive.
+  void RecordInPassRovSurfaceUsage(const EdramPassDesc& pass_desc) noexcept;
+
   // Returns the live uncleared height (in pixels) of an existing Tier-A eDRAM surface at
   // `edram_base` matching `(is_depth, pitch_pixels, msaa_samples)`, or 0 if none is resident.
   [[nodiscard]] std::uint32_t LiveTierASurfaceHeight(std::uint32_t edram_base, bool is_depth,
@@ -320,5 +329,47 @@ class EdramManager {
  private:
   std::unique_ptr<Impl> impl_;
 };
+
+// Pure C++23 render-pass continuation decision model shared by
+// Metal4GraphicsSystem::Impl::RenderPassConfigMatchesActive and headless unit tests.
+struct RenderPassContinuationState {
+  bool active_pass_is_rov = false;
+  bool active_pass_depth_active = false;
+  std::uint8_t active_sample_count = 1U;
+  std::uint8_t active_color_mask = 0U;
+  std::uint32_t active_pitch_px = 0U;
+  std::uint32_t active_edram_height = 0U;
+  std::uint32_t active_canvas_width = 0U;
+  std::uint32_t active_canvas_height = 0U;
+  std::array<std::uint32_t, 4U> active_color_bases{};
+  std::array<ColorRenderTargetFormat, 4U> active_color_formats{};
+  std::uint32_t active_depth_base = 0U;
+  DepthRenderTargetFormat active_depth_format = DepthRenderTargetFormat::kD24S8;
+};
+
+struct RenderPassContinuationRequest {
+  bool is_fast_clear_remap = false;
+  bool has_active_ps = true;
+  bool depth_active = false;
+  bool dual_source_mrt_conflict = false;
+  bool rov_enabled = true;
+  bool has_pending_clear_conflict = false;
+  bool has_overlapping_live_tier_a = false;
+  bool has_rov_in_pass_layout_alias = false;
+  std::uint8_t req_samples = 1U;
+  std::uint8_t color_mask = 0U;
+  std::uint32_t eff_pitch_px = 0U;
+  std::uint32_t eff_edram_height = 0U;
+  std::uint32_t req_canvas_width = 0U;
+  std::uint32_t req_canvas_height = 0U;
+  std::array<std::uint32_t, 4U> color_bases{};
+  std::array<ColorRenderTargetFormat, 4U> color_formats{};
+  std::uint32_t depth_base = 0U;
+  DepthRenderTargetFormat depth_format = DepthRenderTargetFormat::kD24S8;
+  EdramModeOverride mode_override = EdramModeOverride::kAuto;
+};
+
+[[nodiscard]] bool CanContinueActiveRenderPass(const RenderPassContinuationState& active,
+                                               const RenderPassContinuationRequest& req) noexcept;
 
 }  // namespace xello::gpu::metal4

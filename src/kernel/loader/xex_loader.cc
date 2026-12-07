@@ -14,10 +14,12 @@
 #include <cstdarg>
 #include <cstdlib>
 #include <cstring>
+#include <format>
 #include <fstream>
 #include <mspack/lzx.h>
 #include <mspack/mspack.h>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace xello::kernel {
 
@@ -26,6 +28,14 @@ namespace {
 constexpr std::uint16_t pe_dos_magic = 0x5A4DU;         // "MZ"
 constexpr std::uint32_t pe_nt_signature = 0x00004550U;  // "PE\0\0"
 constexpr std::uint16_t pe_opt_magic32 = 0x010BU;
+
+constexpr std::uint16_t image_file_relocs_stripped = 0x0001U;
+constexpr std::uint16_t image_rel_based_absolute = 0U;
+constexpr std::uint16_t image_rel_based_high = 1U;
+constexpr std::uint16_t image_rel_based_low = 2U;
+constexpr std::uint16_t image_rel_based_highlow = 3U;
+constexpr std::uint16_t image_rel_based_highadj = 4U;
+constexpr std::uint16_t image_rel_based_dir64 = 10U;
 
 constexpr std::uint32_t image_scn_mem_execute = 0x20000000U;
 constexpr std::uint32_t image_scn_mem_read = 0x40000000U;
@@ -651,20 +661,610 @@ XexLoadStatus ExtractDeltaLzxBitstream(std::span<const std::byte> xex_bytes,
              : XexLoadStatus::kInvalidKey;
 }
 
-[[nodiscard]] bool ParsePeImageMetadata(
-    std::span<const std::byte> pe_image, std::uint32_t* io_base_address,
-    std::uint32_t* io_entry_point, const Xex2ParsedHeaders& headers,
-    std::vector<PeSectionInfo>* out_sections, std::vector<PdataFunction>* out_pdata,
-    std::vector<XexExportEntry>* out_exports, std::uint32_t* out_tls_index_va,
-    std::vector<std::uint32_t>* out_tls_callbacks, std::string* out_error) {
+struct PeHeaderSummary {
+  std::size_t opt_offset = 0U;
+  std::uint16_t coff_characteristics = 0U;
+  std::uint32_t entry_rva = 0U;
+  std::uint32_t image_base = 0U;
+  std::uint32_t reloc_rva = 0U;
+  std::uint32_t reloc_size = 0U;
+  std::uint32_t pdata_rva = 0U;
+  std::uint32_t pdata_size = 0U;
+  std::uint32_t tls_rva = 0U;
+  std::uint32_t tls_size = 0U;
+};
+
+struct PeTlsDirectoryData {
+  std::uint32_t start_raw_data_va = 0U;
+  std::uint32_t end_raw_data_va = 0U;
+  std::uint32_t address_of_index_va = 0U;
+  std::uint32_t size_of_zero_fill = 0U;
+  std::vector<std::uint32_t> callbacks;
+};
+
+[[nodiscard]] bool InspectPeHeader(std::span<const std::byte> pe_image, PeHeaderSummary* out,
+                                   std::string* out_error) {
+  *out = PeHeaderSummary{};
+  if (!HasValidPeMagic(pe_image)) {
+    if (out_error != nullptr) {
+      *out_error = "Decompressed image lacks valid PE32 MZ/PE signature";
+    }
+    return false;
+  }
+
+  const auto pe_offset = xello::base::LoadLittleEndian<std::uint32_t>(pe_image.data() + 0x3CU);
+  const std::size_t coff_offset = static_cast<std::size_t>(pe_offset) + 4U;
+  if (coff_offset + 20U > pe_image.size()) {
+    if (out_error != nullptr) {
+      *out_error = "Truncated COFF file header";
+    }
+    return false;
+  }
+
+  const auto num_sections =
+      xello::base::LoadLittleEndian<std::uint16_t>(pe_image.data() + coff_offset + 2U);
+  const auto opt_header_size =
+      xello::base::LoadLittleEndian<std::uint16_t>(pe_image.data() + coff_offset + 16U);
+  out->coff_characteristics =
+      xello::base::LoadLittleEndian<std::uint16_t>(pe_image.data() + coff_offset + 18U);
+
+  const std::size_t opt_offset = coff_offset + 20U;
+  if (opt_header_size < 96U || opt_offset + opt_header_size > pe_image.size()) {
+    if (out_error != nullptr) {
+      *out_error = "Truncated PE32 optional header";
+    }
+    return false;
+  }
+
+  const auto opt_magic = xello::base::LoadLittleEndian<std::uint16_t>(pe_image.data() + opt_offset);
+  if (opt_magic != pe_opt_magic32) {
+    if (out_error != nullptr) {
+      *out_error = "Unsupported PE optional header magic (expected PE32 0x010B)";
+    }
+    return false;
+  }
+
+  const std::size_t sec_table_offset = opt_offset + opt_header_size;
+  if (sec_table_offset + (static_cast<std::size_t>(num_sections) * 40U) > pe_image.size()) {
+    if (out_error != nullptr) {
+      *out_error = "PE section header table exceeds image size";
+    }
+    return false;
+  }
+
+  out->opt_offset = opt_offset;
+  out->entry_rva = xello::base::LoadLittleEndian<std::uint32_t>(pe_image.data() + opt_offset + 16U);
+  out->image_base =
+      xello::base::LoadLittleEndian<std::uint32_t>(pe_image.data() + opt_offset + 28U);
+  const auto num_data_dirs =
+      xello::base::LoadLittleEndian<std::uint32_t>(pe_image.data() + opt_offset + 92U);
+
+  const auto read_dir = [&](std::uint32_t idx, std::uint32_t* out_rva,
+                            std::uint32_t* out_size) noexcept -> bool {
+    const std::size_t off = opt_offset + 96U + (static_cast<std::size_t>(idx) * 8U);
+    if (idx >= num_data_dirs || off + 8U > opt_offset + opt_header_size) {
+      *out_rva = 0U;
+      *out_size = 0U;
+      return false;
+    }
+    *out_rva = xello::base::LoadLittleEndian<std::uint32_t>(pe_image.data() + off);
+    *out_size = xello::base::LoadLittleEndian<std::uint32_t>(pe_image.data() + off + 4U);
+    return *out_rva != 0U && *out_size != 0U;
+  };
+
+  (void)read_dir(3U, &out->pdata_rva, &out->pdata_size);
+  (void)read_dir(5U, &out->reloc_rva, &out->reloc_size);
+  (void)read_dir(9U, &out->tls_rva, &out->tls_size);
+
+  if (out->pdata_rva == 0U || out->pdata_size == 0U) {
+    for (std::uint16_t i = 0U; i < num_sections; ++i) {
+      const std::byte* sec_ptr =
+          pe_image.data() + sec_table_offset + (static_cast<std::size_t>(i) * 40U);
+      const auto* name_chars = reinterpret_cast<const char*>(sec_ptr);
+      std::size_t name_len = 0U;
+      while (name_len < 8U && name_chars[name_len] != '\0') {
+        ++name_len;
+      }
+      if (EqualsIgnoreCaseAscii(std::string_view(name_chars, name_len), ".pdata")) {
+        const auto vsize = xello::base::LoadLittleEndian<std::uint32_t>(sec_ptr + 8U);
+        const auto vaddr = xello::base::LoadLittleEndian<std::uint32_t>(sec_ptr + 12U);
+        const auto rsize = xello::base::LoadLittleEndian<std::uint32_t>(sec_ptr + 16U);
+        out->pdata_rva = vaddr;
+        out->pdata_size = (vsize != 0U) ? vsize : rsize;
+        break;
+      }
+    }
+  }
+  return true;
+}
+
+// Allocates a conflict-free 64 KiB-aligned guest VA range inside TitleHeap ([0x80000000,
+// 0xA0000000)) so relocated DLLs remain inside A64CodeCache's fast indirection table and
+// k_abi_vlow_max (0x9FFEFFFF) while never colliding with kernel heap or already-mapped modules.
+[[nodiscard]] std::uint32_t AllocateRelocatedModuleRange(xello::memory::Memory& memory,
+                                                         std::uint32_t preferred_base,
+                                                         std::uint32_t mapped_size) {
+  if (mapped_size == 0U) {
+    return 0U;
+  }
+  constexpr std::uint32_t k_align_64k = xello::memory::guest_page_size_64k;
+  constexpr std::uint32_t k_pref_min = 0x82000000U;
+  constexpr std::uint32_t k_pref_max = 0x9FFF0000U;
+  constexpr std::uint32_t k_default_dll_band = 0x84000000U;
+
+  const auto try_scan = [&](std::uint32_t start_va, std::uint32_t end_va) -> std::uint32_t {
+    if (start_va >= end_va || static_cast<std::uint64_t>(mapped_size) > (end_va - start_va)) {
+      return 0U;
+    }
+    auto cand = xello::base::AlignUp<std::uint64_t>(start_va, k_align_64k);
+    while (cand + static_cast<std::uint64_t>(mapped_size) <= static_cast<std::uint64_t>(end_va)) {
+      const auto cand32 = static_cast<std::uint32_t>(cand);
+      if (!memory.shadow_page_table().LoadAddress(cand32).IsAllocated() &&
+          memory.AllocateAt(cand32, mapped_size, xello::memory::PageAccess::kReadWrite)) {
+        return cand32;
+      }
+      cand += k_align_64k;
+    }
+    return 0U;
+  };
+
+  if (preferred_base >= k_pref_min && preferred_base < k_pref_max) {
+    const auto aligned_pref = xello::base::AlignUp<std::uint64_t>(preferred_base, k_align_64k);
+    if (aligned_pref + k_align_64k < k_pref_max) {
+      if (const std::uint32_t hi =
+              try_scan(static_cast<std::uint32_t>(aligned_pref + k_align_64k), k_pref_max);
+          hi != 0U) {
+        return hi;
+      }
+    }
+    if (aligned_pref > k_pref_min) {
+      if (const std::uint32_t lo = try_scan(k_pref_min, static_cast<std::uint32_t>(aligned_pref));
+          lo != 0U) {
+        return lo;
+      }
+    }
+  } else {
+    if (const std::uint32_t dll_band = try_scan(k_default_dll_band, k_pref_max); dll_band != 0U) {
+      return dll_band;
+    }
+    if (const std::uint32_t low_band = try_scan(k_pref_min, k_default_dll_band); low_band != 0U) {
+      return low_band;
+    }
+  }
+
+  return memory.title_heap().Allocate(mapped_size, k_align_64k,
+                                      xello::memory::PageAccess::kReadWrite);
+}
+
+// Applies PE32 PowerPC base relocations from IMAGE_DIRECTORY_ENTRY_BASERELOC (DataDirectory[5])
+// onto big-endian 16/32/64-bit target words in `pe_image`. Records every RVA modified by HIGHLOW
+// so subsequent metadata relocation never double-relocates fields already covered by `.reloc`.
+[[nodiscard]] bool ApplyPeBaseRelocations(std::span<std::byte> pe_image, std::uint32_t reloc_rva,
+                                          std::uint32_t reloc_size, std::uint32_t delta,
+                                          std::unordered_set<std::uint32_t>* out_highlow_rvas,
+                                          std::size_t* out_fixup_count, std::string* out_error) {
+  if (out_highlow_rvas != nullptr) {
+    out_highlow_rvas->clear();
+  }
+  if (out_fixup_count != nullptr) {
+    *out_fixup_count = 0U;
+  }
+  if (reloc_rva == 0U || reloc_size < 8U ||
+      static_cast<std::uint64_t>(reloc_rva) + reloc_size > pe_image.size()) {
+    if (out_error != nullptr) {
+      *out_error = "PE32 base relocation directory (DataDirectory[5]) is missing or out of bounds";
+    }
+    return false;
+  }
+
+  std::size_t fixups = 0U;
+  std::size_t block_off = 0U;
+  while (block_off + 8U <= reloc_size) {
+    const std::byte* block_ptr = pe_image.data() + reloc_rva + block_off;
+    const auto page_rva = xello::base::LoadLittleEndian<std::uint32_t>(block_ptr + 0U);
+    const auto block_size = xello::base::LoadLittleEndian<std::uint32_t>(block_ptr + 4U);
+    if (block_size == 0U) {
+      break;
+    }
+    if (block_size < 8U || (block_size & 1U) != 0U ||
+        static_cast<std::uint64_t>(block_off) + block_size > reloc_size) {
+      if (out_error != nullptr) {
+        *out_error = "Malformed IMAGE_BASE_RELOCATION block size in PE32 DataDirectory[5]";
+      }
+      return false;
+    }
+
+    std::size_t entry_off = 8U;
+    while (entry_off < block_size) {
+      const auto raw_entry = xello::base::LoadLittleEndian<std::uint16_t>(block_ptr + entry_off);
+      entry_off += 2U;
+      const auto raw_u32 = static_cast<std::uint32_t>(raw_entry);
+      const auto reloc_type = static_cast<std::uint16_t>((raw_u32 >> 12U) & 0xFU);
+      const auto page_off = raw_u32 & 0x0FFFU;
+      const std::uint64_t target_rva = static_cast<std::uint64_t>(page_rva) + page_off;
+
+      switch (reloc_type) {
+        case image_rel_based_absolute:
+          break;
+
+        case image_rel_based_high: {
+          if (target_rva + 2ULL > pe_image.size()) {
+            if (out_error != nullptr) {
+              *out_error = "IMAGE_REL_BASED_HIGH target RVA exceeds PE32 image bounds";
+            }
+            return false;
+          }
+          const auto orig_hi =
+              xello::base::LoadBigEndian<std::uint16_t>(pe_image.data() + target_rva);
+          const std::uint32_t full = (static_cast<std::uint32_t>(orig_hi) << 16U) + delta;
+          xello::base::StoreBigEndian<std::uint16_t>(pe_image.data() + target_rva,
+                                                     static_cast<std::uint16_t>(full >> 16U));
+          ++fixups;
+          break;
+        }
+
+        case image_rel_based_low: {
+          if (target_rva + 2ULL > pe_image.size()) {
+            if (out_error != nullptr) {
+              *out_error = "IMAGE_REL_BASED_LOW target RVA exceeds PE32 image bounds";
+            }
+            return false;
+          }
+          const auto orig_lo =
+              xello::base::LoadBigEndian<std::uint16_t>(pe_image.data() + target_rva);
+          const auto patched_lo =
+              static_cast<std::uint16_t>((static_cast<std::uint32_t>(orig_lo) + delta) & 0xFFFFU);
+          xello::base::StoreBigEndian<std::uint16_t>(pe_image.data() + target_rva, patched_lo);
+          ++fixups;
+          break;
+        }
+
+        case image_rel_based_highlow: {
+          if (target_rva + 4ULL > pe_image.size()) {
+            if (out_error != nullptr) {
+              *out_error = "IMAGE_REL_BASED_HIGHLOW target RVA exceeds PE32 image bounds";
+            }
+            return false;
+          }
+          const auto orig_val =
+              xello::base::LoadBigEndian<std::uint32_t>(pe_image.data() + target_rva);
+          xello::base::StoreBigEndian<std::uint32_t>(pe_image.data() + target_rva,
+                                                     orig_val + delta);
+          if (out_highlow_rvas != nullptr) {
+            out_highlow_rvas->insert(static_cast<std::uint32_t>(target_rva));
+          }
+          ++fixups;
+          break;
+        }
+
+        case image_rel_based_highadj: {
+          if (entry_off + 2U > block_size) {
+            if (out_error != nullptr) {
+              *out_error = "Truncated IMAGE_REL_BASED_HIGHADJ paired low-offset slot";
+            }
+            return false;
+          }
+          const auto low_signed = static_cast<std::int16_t>(
+              xello::base::LoadLittleEndian<std::uint16_t>(block_ptr + entry_off));
+          entry_off += 2U;
+          if (target_rva + 2ULL > pe_image.size()) {
+            if (out_error != nullptr) {
+              *out_error = "IMAGE_REL_BASED_HIGHADJ target RVA exceeds PE32 image bounds";
+            }
+            return false;
+          }
+          const auto orig_hi =
+              xello::base::LoadBigEndian<std::uint16_t>(pe_image.data() + target_rva);
+          // Reconstruct original 32-bit EA `(orig_hi << 16) + sign_extend(low_signed)`, add
+          // `delta`, and add `0x8000` so the upper 16 bits compensate for PowerPC sign-extended
+          // low immediates (`addi`/`lwz`/`stw`).
+          const std::uint32_t adjusted =
+              (static_cast<std::uint32_t>(orig_hi) << 16U) +
+              static_cast<std::uint32_t>(static_cast<std::int32_t>(low_signed)) + delta + 0x8000U;
+          xello::base::StoreBigEndian<std::uint16_t>(pe_image.data() + target_rva,
+                                                     static_cast<std::uint16_t>(adjusted >> 16U));
+          ++fixups;
+          break;
+        }
+
+        case image_rel_based_dir64: {
+          if (target_rva + 8ULL > pe_image.size()) {
+            if (out_error != nullptr) {
+              *out_error = "IMAGE_REL_BASED_DIR64 target RVA exceeds PE32 image bounds";
+            }
+            return false;
+          }
+          const auto orig_val =
+              xello::base::LoadBigEndian<std::uint64_t>(pe_image.data() + target_rva);
+          const auto signed_delta64 = static_cast<std::uint64_t>(
+              static_cast<std::int64_t>(static_cast<std::int32_t>(delta)));
+          xello::base::StoreBigEndian<std::uint64_t>(pe_image.data() + target_rva,
+                                                     orig_val + signed_delta64);
+          ++fixups;
+          break;
+        }
+
+        default:
+          if (out_error != nullptr) {
+            *out_error = std::format("Unsupported PE32 base relocation type {} at RVA 0x{:X}",
+                                     reloc_type, target_rva);
+          }
+          return false;
+      }
+    }
+
+    block_off += block_size;
+  }
+
+  if (out_fixup_count != nullptr) {
+    *out_fixup_count = fixups;
+  }
+  return true;
+}
+
+void RelocateRawXexHeaderBytes(std::vector<std::byte>& raw_header, std::uint32_t preferred_base,
+                               std::uint32_t actual_base, std::uint32_t image_size,
+                               std::uint32_t delta) {
+  if (raw_header.size() < sizeof(Xex2RawHeader)) {
+    return;
+  }
+  const auto in_pref = [&](std::uint32_t va) noexcept {
+    return va >= preferred_base &&
+           static_cast<std::uint64_t>(va - preferred_base) < static_cast<std::uint64_t>(image_size);
+  };
+
+  const auto sec_off = xello::base::LoadBigEndian<std::uint32_t>(raw_header.data() + 0x10U);
+  const auto opt_count = xello::base::LoadBigEndian<std::uint32_t>(raw_header.data() + 0x14U);
+
+  if (static_cast<std::uint64_t>(sec_off) + sizeof(Xex2RawSecurityInfo) <= raw_header.size()) {
+    xello::base::StoreBigEndian<std::uint32_t>(raw_header.data() + sec_off + 0x110U, actual_base);
+    const auto exp_va =
+        xello::base::LoadBigEndian<std::uint32_t>(raw_header.data() + sec_off + 0x160U);
+    if (in_pref(exp_va)) {
+      xello::base::StoreBigEndian<std::uint32_t>(raw_header.data() + sec_off + 0x160U,
+                                                 exp_va + delta);
+    }
+  }
+
+  const std::uint64_t table_bytes = static_cast<std::uint64_t>(opt_count) * 8ULL;
+  if (sizeof(Xex2RawHeader) + table_bytes > raw_header.size()) {
+    return;
+  }
+
+  for (std::uint32_t i = 0U; i < opt_count; ++i) {
+    const std::size_t off = sizeof(Xex2RawHeader) + (static_cast<std::size_t>(i) * 8U);
+    const auto key = xello::base::LoadBigEndian<std::uint32_t>(raw_header.data() + off);
+    const auto val = xello::base::LoadBigEndian<std::uint32_t>(raw_header.data() + off + 4U);
+    switch (static_cast<Xex2OptHeaderKey>(key)) {
+      case Xex2OptHeaderKey::kImageBaseAddress:
+        xello::base::StoreBigEndian<std::uint32_t>(raw_header.data() + off + 4U, actual_base);
+        break;
+      case Xex2OptHeaderKey::kEntryPoint:
+        if (in_pref(val)) {
+          xello::base::StoreBigEndian<std::uint32_t>(raw_header.data() + off + 4U, val + delta);
+        }
+        break;
+      case Xex2OptHeaderKey::kTlsInfo:
+        if (static_cast<std::uint64_t>(val) + sizeof(Xex2RawTlsInfo) <= raw_header.size()) {
+          const auto raw_addr =
+              xello::base::LoadBigEndian<std::uint32_t>(raw_header.data() + val + 4U);
+          if (in_pref(raw_addr)) {
+            xello::base::StoreBigEndian<std::uint32_t>(raw_header.data() + val + 4U,
+                                                       raw_addr + delta);
+          }
+        }
+        break;
+      case Xex2OptHeaderKey::kResourceInfo:
+        if (static_cast<std::uint64_t>(val) + 4ULL <= raw_header.size()) {
+          const auto total_sz = xello::base::LoadBigEndian<std::uint32_t>(raw_header.data() + val);
+          if (total_sz >= 4U && static_cast<std::uint64_t>(val) + total_sz <= raw_header.size()) {
+            const std::size_t count =
+                static_cast<std::size_t>(total_sz - 4U) / sizeof(Xex2RawResourceEntry);
+            for (std::size_t r = 0U; r < count; ++r) {
+              const std::size_t addr_off =
+                  static_cast<std::size_t>(val) + 4U + (r * sizeof(Xex2RawResourceEntry)) + 8U;
+              const auto res_va =
+                  xello::base::LoadBigEndian<std::uint32_t>(raw_header.data() + addr_off);
+              if (in_pref(res_va)) {
+                xello::base::StoreBigEndian<std::uint32_t>(raw_header.data() + addr_off,
+                                                           res_va + delta);
+              }
+            }
+          }
+        }
+        break;
+      case Xex2OptHeaderKey::kExportsByName:
+        if (static_cast<std::uint64_t>(val) + sizeof(Xex2RawPeExportTable) <= raw_header.size()) {
+          const auto exp_va = xello::base::LoadBigEndian<std::uint32_t>(raw_header.data() + val);
+          if (in_pref(exp_va)) {
+            xello::base::StoreBigEndian<std::uint32_t>(raw_header.data() + val, exp_va + delta);
+          }
+        }
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+void RelocateUnpatchedImageMetadata(std::span<std::byte> relocated_pe,
+                                    const PeHeaderSummary& pe_hdr, std::uint32_t preferred_base,
+                                    std::uint32_t actual_base, std::uint32_t delta,
+                                    const std::unordered_set<std::uint32_t>& highlow_rvas,
+                                    Xex2ParsedHeaders* headers, std::uint32_t* io_entry_point) {
+  const auto in_pref = [&](std::uint32_t va) noexcept {
+    return va >= preferred_base && static_cast<std::uint64_t>(va - preferred_base) <
+                                       static_cast<std::uint64_t>(relocated_pe.size());
+  };
+  const auto in_pref_inclusive = [&](std::uint32_t va) noexcept {
+    return va >= preferred_base && static_cast<std::uint64_t>(va - preferred_base) <=
+                                       static_cast<std::uint64_t>(relocated_pe.size());
+  };
+  const auto in_actual = [&](std::uint32_t va) noexcept {
+    return va >= actual_base && static_cast<std::uint64_t>(va - actual_base) <
+                                    static_cast<std::uint64_t>(relocated_pe.size());
+  };
+
+  // 1. Update PE32 OptionalHeader.ImageBase to the relocated base address.
+  xello::base::StoreLittleEndian<std::uint32_t>(relocated_pe.data() + pe_hdr.opt_offset + 28U,
+                                                actual_base);
+
+  // 2. Relocate .pdata begin_address + inline [fn_begin - 8] / [fn_begin - 4] SEH metadata
+  //    whenever those slots were not already covered by IMAGE_REL_BASED_HIGHLOW.
+  if (pe_hdr.pdata_rva != 0U && pe_hdr.pdata_size >= 8U && pe_hdr.pdata_rva < relocated_pe.size()) {
+    const std::size_t clamped =
+        std::min<std::size_t>(pe_hdr.pdata_size, relocated_pe.size() - pe_hdr.pdata_rva);
+    const std::size_t count = clamped / 8U;
+    for (std::size_t i = 0U; i < count; ++i) {
+      const auto entry_rva = static_cast<std::uint32_t>(pe_hdr.pdata_rva + (i * 8U));
+      auto begin_va = xello::base::LoadBigEndian<std::uint32_t>(relocated_pe.data() + entry_rva);
+      if (!highlow_rvas.contains(entry_rva) && in_pref(begin_va)) {
+        begin_va += delta;
+        xello::base::StoreBigEndian<std::uint32_t>(relocated_pe.data() + entry_rva, begin_va);
+      }
+      const auto info =
+          xello::base::LoadBigEndian<std::uint32_t>(relocated_pe.data() + entry_rva + 4U);
+      const bool has_eh = ((info >> 31U) & 1U) != 0U;
+      if (has_eh && in_actual(begin_va) && (begin_va - actual_base) >= 8U) {
+        const std::uint32_t fn_rva = begin_va - actual_base;
+        const std::uint32_t eh_ptr_rva = fn_rva - 8U;
+        if (!highlow_rvas.contains(eh_ptr_rva)) {
+          const auto eh_va =
+              xello::base::LoadBigEndian<std::uint32_t>(relocated_pe.data() + eh_ptr_rva);
+          if (in_pref(eh_va)) {
+            xello::base::StoreBigEndian<std::uint32_t>(relocated_pe.data() + eh_ptr_rva,
+                                                       eh_va + delta);
+          }
+        }
+        const std::uint32_t eh_data_rva = fn_rva - 4U;
+        if (!highlow_rvas.contains(eh_data_rva)) {
+          const auto eh_data =
+              xello::base::LoadBigEndian<std::uint32_t>(relocated_pe.data() + eh_data_rva);
+          if (in_pref(eh_data)) {
+            xello::base::StoreBigEndian<std::uint32_t>(relocated_pe.data() + eh_data_rva,
+                                                       eh_data + delta);
+          }
+        }
+      }
+    }
+  }
+
+  // 3. Relocate PE32 DataDirectory[9] (IMAGE_TLS_DIRECTORY32) pointers + callback table entries
+  //    whenever those slots were not already covered by IMAGE_REL_BASED_HIGHLOW.
+  if (pe_hdr.tls_rva != 0U && pe_hdr.tls_size >= 12U &&
+      static_cast<std::uint64_t>(pe_hdr.tls_rva) + 12ULL <= relocated_pe.size()) {
+    const auto relocate_tls_ptr = [&](std::uint32_t field_rva, bool inclusive_end) {
+      if (highlow_rvas.contains(field_rva) ||
+          static_cast<std::uint64_t>(field_rva) + 4ULL > relocated_pe.size()) {
+        return;
+      }
+      const auto match = [&](std::uint32_t va) noexcept {
+        return inclusive_end ? in_pref_inclusive(va) : in_pref(va);
+      };
+      const auto be_va = xello::base::LoadBigEndian<std::uint32_t>(relocated_pe.data() + field_rva);
+      if (match(be_va)) {
+        xello::base::StoreBigEndian<std::uint32_t>(relocated_pe.data() + field_rva, be_va + delta);
+        return;
+      }
+      const auto le_va =
+          xello::base::LoadLittleEndian<std::uint32_t>(relocated_pe.data() + field_rva);
+      if (match(le_va)) {
+        xello::base::StoreLittleEndian<std::uint32_t>(relocated_pe.data() + field_rva,
+                                                      le_va + delta);
+      }
+    };
+
+    relocate_tls_ptr(pe_hdr.tls_rva + 0x00U, false);  // StartAddressOfRawData
+    relocate_tls_ptr(pe_hdr.tls_rva + 0x04U, true);   // EndAddressOfRawData
+    relocate_tls_ptr(pe_hdr.tls_rva + 0x08U, false);  // AddressOfIndex
+    if (pe_hdr.tls_size >= 16U &&
+        static_cast<std::uint64_t>(pe_hdr.tls_rva) + 16ULL <= relocated_pe.size()) {
+      relocate_tls_ptr(pe_hdr.tls_rva + 0x0CU, false);  // AddressOfCallBacks
+      const auto be_cb =
+          xello::base::LoadBigEndian<std::uint32_t>(relocated_pe.data() + pe_hdr.tls_rva + 0x0CU);
+      const auto le_cb = xello::base::LoadLittleEndian<std::uint32_t>(relocated_pe.data() +
+                                                                      pe_hdr.tls_rva + 0x0CU);
+      std::uint32_t cb_table_va = 0U;
+      if (in_actual(be_cb)) {
+        cb_table_va = be_cb;
+      } else if (in_actual(le_cb)) {
+        cb_table_va = le_cb;
+      }
+      if (cb_table_va != 0U) {
+        constexpr std::size_t k_max_tls_callbacks = 64U;
+        std::uint32_t rva = cb_table_va - actual_base;
+        for (std::size_t i = 0U; i < k_max_tls_callbacks &&
+                                 static_cast<std::uint64_t>(rva) + 4ULL <= relocated_pe.size();
+             ++i, rva += 4U) {
+          const auto raw = xello::base::LoadBigEndian<std::uint32_t>(relocated_pe.data() + rva);
+          if (raw == 0U) {
+            break;
+          }
+          relocate_tls_ptr(rva, false);
+        }
+      }
+    }
+  }
+
+  // 4. Relocate XEX2 SecurityInfo.export_table VA and its in-image base-address field (+0x20).
+  if (in_pref(headers->security_info.export_table)) {
+    const std::uint32_t exp_rva = headers->security_info.export_table - preferred_base;
+    headers->security_info.export_table += delta;
+    if (static_cast<std::uint64_t>(exp_rva) + 0x2CULL <= relocated_pe.size()) {
+      const auto raw_img_base =
+          xello::base::LoadBigEndian<std::uint32_t>(relocated_pe.data() + exp_rva + 0x20U);
+      if (raw_img_base == (preferred_base >> 16U) && (actual_base & 0xFFFFU) == 0U) {
+        xello::base::StoreBigEndian<std::uint32_t>(relocated_pe.data() + exp_rva + 0x20U,
+                                                   actual_base >> 16U);
+      } else if (raw_img_base == preferred_base) {
+        xello::base::StoreBigEndian<std::uint32_t>(relocated_pe.data() + exp_rva + 0x20U,
+                                                   actual_base);
+      }
+    }
+  }
+
+  // 5. Relocate parsed XEX2 header metadata coherently with actual_base.
+  if (headers->original_base_address == 0U) {
+    headers->original_base_address = preferred_base;
+  }
+  headers->image_base_address = actual_base;
+  headers->security_info.load_address = actual_base;
+  if (io_entry_point != nullptr && in_pref(*io_entry_point)) {
+    *io_entry_point += delta;
+  }
+  if (headers->pe_export_table.has_value() && in_pref(headers->pe_export_table->address)) {
+    headers->pe_export_table->address += delta;
+  }
+  if (headers->tls_info.has_value() && in_pref(headers->tls_info->raw_data_address)) {
+    headers->tls_info->raw_data_address += delta;
+  }
+  for (Xex2ResourceEntry& res : headers->resources) {
+    if (in_pref(res.address)) {
+      res.address += delta;
+    }
+  }
+  for (Xex2ImportLibraryHeader& lib : headers->import_libraries.libraries) {
+    for (std::uint32_t& rec_va : lib.records) {
+      if (in_pref(rec_va)) {
+        rec_va += delta;
+      }
+    }
+  }
+}
+
+[[nodiscard]] bool ParsePeImageMetadata(std::span<const std::byte> pe_image,
+                                        std::uint32_t* io_base_address,
+                                        std::uint32_t* io_entry_point,
+                                        const Xex2ParsedHeaders& headers,
+                                        std::vector<PeSectionInfo>* out_sections,
+                                        std::vector<PdataFunction>* out_pdata,
+                                        std::vector<XexExportEntry>* out_exports,
+                                        PeTlsDirectoryData* out_tls_dir, std::string* out_error) {
   out_sections->clear();
   out_pdata->clear();
   out_exports->clear();
-  if (out_tls_index_va != nullptr) {
-    *out_tls_index_va = 0U;
-  }
-  if (out_tls_callbacks != nullptr) {
-    out_tls_callbacks->clear();
+  if (out_tls_dir != nullptr) {
+    *out_tls_dir = PeTlsDirectoryData{};
   }
 
   if (!HasValidPeMagic(pe_image)) {
@@ -936,9 +1536,10 @@ XexLoadStatus ExtractDeltaLzxBitstream(std::span<const std::byte> xex_bytes,
     }
   }
 
-  // Parse PE32 IMAGE_TLS_DIRECTORY32 (DataDirectory[9]) AddressOfIndex (+0x08) and
-  // AddressOfCallBacks (+0x0C) if present (`[S7-KRN-04]`).
-  if (out_tls_index_va != nullptr || out_tls_callbacks != nullptr) {
+  // Parse PE32 IMAGE_TLS_DIRECTORY32 (DataDirectory[9]) raw data bounds (+0x00/+0x04),
+  // AddressOfIndex (+0x08), AddressOfCallBacks (+0x0C), and SizeOfZeroFill (+0x10) (`[S7-KRN-04]`,
+  // `[P1-LDR-02]`).
+  if (out_tls_dir != nullptr) {
     std::uint32_t tls_dir_rva = 0U;
     std::uint32_t tls_dir_size = 0U;
     if (read_data_dir(9U, &tls_dir_rva, &tls_dir_size) && tls_dir_size >= 12U &&
@@ -948,16 +1549,34 @@ XexLoadStatus ExtractDeltaLzxBitstream(std::span<const std::byte> xex_bytes,
         return va >= base_addr &&
                static_cast<std::uint64_t>(va - base_addr) + 4ULL <= pe_image.size();
       };
-      if (out_tls_index_va != nullptr) {
-        const auto be_idx_va = xello::base::LoadBigEndian<std::uint32_t>(tls_dir + 8U);
-        const auto le_idx_va = xello::base::LoadLittleEndian<std::uint32_t>(tls_dir + 8U);
-        if (in_image(be_idx_va)) {
-          *out_tls_index_va = be_idx_va;
-        } else if (in_image(le_idx_va)) {
-          *out_tls_index_va = le_idx_va;
-        }
+      const auto in_image_inclusive = [&](std::uint32_t va) noexcept {
+        return va >= base_addr && static_cast<std::uint64_t>(va - base_addr) <= pe_image.size();
+      };
+
+      bool dir_is_be = true;
+      const auto be_start = xello::base::LoadBigEndian<std::uint32_t>(tls_dir + 0U);
+      const auto le_start = xello::base::LoadLittleEndian<std::uint32_t>(tls_dir + 0U);
+      const auto be_end = xello::base::LoadBigEndian<std::uint32_t>(tls_dir + 4U);
+      const auto le_end = xello::base::LoadLittleEndian<std::uint32_t>(tls_dir + 4U);
+      if (in_image(be_start) && in_image_inclusive(be_end) && be_end >= be_start) {
+        out_tls_dir->start_raw_data_va = be_start;
+        out_tls_dir->end_raw_data_va = be_end;
+        dir_is_be = true;
+      } else if (in_image(le_start) && in_image_inclusive(le_end) && le_end >= le_start) {
+        out_tls_dir->start_raw_data_va = le_start;
+        out_tls_dir->end_raw_data_va = le_end;
+        dir_is_be = false;
       }
-      if (out_tls_callbacks != nullptr && tls_dir_size >= 16U &&
+
+      const auto be_idx_va = xello::base::LoadBigEndian<std::uint32_t>(tls_dir + 8U);
+      const auto le_idx_va = xello::base::LoadLittleEndian<std::uint32_t>(tls_dir + 8U);
+      if (in_image(be_idx_va)) {
+        out_tls_dir->address_of_index_va = be_idx_va;
+      } else if (in_image(le_idx_va)) {
+        out_tls_dir->address_of_index_va = le_idx_va;
+      }
+
+      if (tls_dir_size >= 16U &&
           static_cast<std::uint64_t>(tls_dir_rva) + 16ULL <= pe_image.size()) {
         const auto be_cb_va = xello::base::LoadBigEndian<std::uint32_t>(tls_dir + 12U);
         const auto le_cb_va = xello::base::LoadLittleEndian<std::uint32_t>(tls_dir + 12U);
@@ -978,13 +1597,23 @@ XexLoadStatus ExtractDeltaLzxBitstream(std::span<const std::byte> xex_bytes,
               break;
             }
             if (in_image(be_fn)) {
-              out_tls_callbacks->push_back(be_fn);
+              out_tls_dir->callbacks.push_back(be_fn);
             } else if (in_image(le_fn)) {
-              out_tls_callbacks->push_back(le_fn);
+              out_tls_dir->callbacks.push_back(le_fn);
             } else {
               break;
             }
           }
+        }
+      }
+
+      if (tls_dir_size >= 20U &&
+          static_cast<std::uint64_t>(tls_dir_rva) + 20ULL <= pe_image.size()) {
+        const auto zf = dir_is_be ? xello::base::LoadBigEndian<std::uint32_t>(tls_dir + 16U)
+                                  : xello::base::LoadLittleEndian<std::uint32_t>(tls_dir + 16U);
+        constexpr std::uint32_t k_max_tls_zero_fill = 16U * 1024U * 1024U;
+        if (zf <= k_max_tls_zero_fill) {
+          out_tls_dir->size_of_zero_fill = zf;
         }
       }
     }
@@ -1388,43 +2017,169 @@ void XexModule::ResetState(std::string_view module_name) {
 XexLoadStatus XexModule::FinalizeLoadedImage(const std::vector<std::byte>& pe_image,
                                              xello::memory::Memory* memory,
                                              std::string* out_error) {
-  std::uint32_t resolved_base = headers_.EffectiveBaseAddress();
+  std::uint32_t preferred_base = headers_.EffectiveBaseAddress();
   std::uint32_t resolved_entry = headers_.entry_point;
+  PeHeaderSummary pe_hdr{};
+  if (!resource_only_) {
+    std::string hdr_err;
+    if (!InspectPeHeader(pe_image, &pe_hdr, &hdr_err)) {
+      if (out_error != nullptr) {
+        *out_error = std::move(hdr_err);
+      }
+      return XexLoadStatus::kInvalidPeImage;
+    }
+    if (preferred_base == 0U) {
+      preferred_base = pe_hdr.image_base;
+    }
+    if (resolved_entry == 0U && pe_hdr.entry_rva != 0U) {
+      resolved_entry = preferred_base + pe_hdr.entry_rva;
+    }
+  }
+
+  image_size_ = static_cast<std::uint32_t>(pe_image.size());
+  std::uint32_t actual_base = preferred_base;
+
+  struct ScopedGuestAllocRollback {
+    xello::memory::Memory* mem = nullptr;
+    std::uint32_t base = 0U;
+    void Dismiss() noexcept { base = 0U; }
+    ~ScopedGuestAllocRollback() {
+      if (mem != nullptr && base != 0U && mem->IsInitialized()) {
+        (void)mem->Deallocate(base);
+      }
+    }
+  };
+  ScopedGuestAllocRollback rollback{};
+
+  if (memory != nullptr && memory->IsInitialized()) {
+    mapped_size_ =
+        xello::base::AlignUp<std::uint32_t>(image_size_, xello::memory::guest_page_size_4k);
+    if (preferred_base != 0U &&
+        memory->AllocateAt(preferred_base, mapped_size_, xello::memory::PageAccess::kReadWrite)) {
+      rollback.mem = memory;
+      rollback.base = preferred_base;
+    } else {
+      // Preferred base overlaps already-mapped pages (or failed fixed reservation): dynamically
+      // relocate onto a conflict-free 64 KiB-aligned guest VA range iff PE32 base relocations
+      // (DataDirectory[5]) are present and not stripped (`[P1-LDR-02]`).
+      const bool relocs_stripped =
+          resource_only_ || preferred_base == 0U ||
+          (pe_hdr.coff_characteristics & image_file_relocs_stripped) != 0U ||
+          pe_hdr.reloc_rva == 0U || pe_hdr.reloc_size == 0U;
+      if (relocs_stripped) {
+        mapped_size_ = 0U;
+        if (out_error != nullptr) {
+          *out_error = std::format(
+              "Preferred base 0x{:08X} overlaps mapped guest memory and PE32 base relocations are "
+              "stripped",
+              preferred_base);
+        }
+        return XexLoadStatus::kMemoryAllocationFailed;
+      }
+      if (pe_hdr.reloc_size < 8U ||
+          static_cast<std::uint64_t>(pe_hdr.reloc_rva) + pe_hdr.reloc_size > pe_image.size()) {
+        mapped_size_ = 0U;
+        if (out_error != nullptr) {
+          *out_error = "PE32 base relocation directory (DataDirectory[5]) exceeds image bounds";
+        }
+        return XexLoadStatus::kInvalidPeImage;
+      }
+
+      actual_base = AllocateRelocatedModuleRange(*memory, preferred_base, mapped_size_);
+      if (actual_base == 0U) {
+        mapped_size_ = 0U;
+        if (out_error != nullptr) {
+          *out_error = std::format(
+              "Failed to allocate conflict-free 64 KiB-aligned guest range for relocated module "
+              "'{}' (preferred=0x{:08X}, size=0x{:X})",
+              name_, preferred_base, mapped_size_);
+        }
+        return XexLoadStatus::kMemoryAllocationFailed;
+      }
+      rollback.mem = memory;
+      rollback.base = actual_base;
+    }
+  }
+
+  std::vector<std::byte> relocated_pe;
+  std::span<const std::byte> effective_pe = pe_image;
+  if (!resource_only_ && actual_base != preferred_base) {
+    const std::uint32_t delta = actual_base - preferred_base;
+    relocated_pe = pe_image;
+    std::unordered_set<std::uint32_t> highlow_rvas;
+    std::size_t fixup_count = 0U;
+    std::string reloc_err;
+    if (!ApplyPeBaseRelocations(relocated_pe, pe_hdr.reloc_rva, pe_hdr.reloc_size, delta,
+                                &highlow_rvas, &fixup_count, &reloc_err)) {
+      mapped_size_ = 0U;
+      if (out_error != nullptr) {
+        *out_error = std::move(reloc_err);
+      }
+      return XexLoadStatus::kInvalidPeImage;
+    }
+
+    RelocateUnpatchedImageMetadata(relocated_pe, pe_hdr, preferred_base, actual_base, delta,
+                                   highlow_rvas, &headers_, &resolved_entry);
+    RelocateRawXexHeaderBytes(raw_xex_header_, preferred_base, actual_base, image_size_, delta);
+    effective_pe = relocated_pe;
+
+    XELLO_LOG_INFO(base::LogCategory::kKernel,
+                   "Relocated XEX2 module '{}' from 0x{:08X} -> 0x{:08X} (delta=0x{:08X}, "
+                   "fixups={})",
+                   name_, preferred_base, actual_base, delta, fixup_count);
+  }
+
+  PeTlsDirectoryData pe_tls_dir{};
   if (!resource_only_) {
     std::string pe_err;
-    if (!ParsePeImageMetadata(pe_image, &resolved_base, &resolved_entry, headers_, &sections_,
-                              &pdata_functions_, &exports_, &tls_index_guest_addr_, &tls_callbacks_,
-                              &pe_err)) {
+    if (!ParsePeImageMetadata(effective_pe, &actual_base, &resolved_entry, headers_, &sections_,
+                              &pdata_functions_, &exports_, &pe_tls_dir, &pe_err)) {
+      mapped_size_ = 0U;
       if (out_error != nullptr) {
         *out_error = std::move(pe_err);
       }
       return XexLoadStatus::kInvalidPeImage;
     }
+    tls_index_guest_addr_ = pe_tls_dir.address_of_index_va;
+    tls_callbacks_ = std::move(pe_tls_dir.callbacks);
+    if (pe_tls_dir.start_raw_data_va != 0U &&
+        pe_tls_dir.end_raw_data_va >= pe_tls_dir.start_raw_data_va) {
+      const std::uint32_t raw_len = pe_tls_dir.end_raw_data_va - pe_tls_dir.start_raw_data_va;
+      const std::uint32_t total_len = raw_len + pe_tls_dir.size_of_zero_fill;
+      if (!headers_.tls_info.has_value()) {
+        headers_.tls_info = Xex2TlsInfo{
+            .slot_count = 0U,
+            .raw_data_address = pe_tls_dir.start_raw_data_va,
+            .data_size = total_len,
+            .raw_data_size = raw_len,
+        };
+      } else if (headers_.tls_info->raw_data_address == 0U) {
+        headers_.tls_info->raw_data_address = pe_tls_dir.start_raw_data_va;
+        if (headers_.tls_info->raw_data_size == 0U) {
+          headers_.tls_info->raw_data_size = raw_len;
+        }
+        if (headers_.tls_info->data_size < total_len) {
+          headers_.tls_info->data_size = total_len;
+        }
+      }
+    }
   }
 
-  base_address_ = resolved_base;
+  base_address_ = actual_base;
   headers_.entry_point = resolved_entry;
-  image_size_ = static_cast<std::uint32_t>(pe_image.size());
 
   if (!resource_only_) {
-    ExtractXexImports(pe_image, base_address_, headers_.import_libraries, &imports_);
+    ExtractXexImports(effective_pe, base_address_, headers_.import_libraries, &imports_);
   }
 
   if (memory != nullptr && memory->IsInitialized()) {
-    mapped_size_ =
-        xello::base::AlignUp<std::uint32_t>(image_size_, xello::memory::guest_page_size_4k);
-    if (!memory->AllocateAt(base_address_, mapped_size_, xello::memory::PageAccess::kReadWrite)) {
-      if (out_error != nullptr) {
-        *out_error = "Failed to allocate guest address range for XEX2 image";
-      }
-      return XexLoadStatus::kMemoryAllocationFailed;
-    }
     memory->ZeroGuest(base_address_, mapped_size_);
-    memory->CopyToGuest(base_address_, pe_image.data(), pe_image.size());
+    memory->CopyToGuest(base_address_, effective_pe.data(), effective_pe.size());
     ApplySectionProtections(*memory, base_address_, mapped_size_, sections_,
                             headers_.security_info.page_descriptors, headers_.EffectivePageSize(),
                             headers_.resources);
     mapped_in_memory_ = true;
+    rollback.Dismiss();
 
     if (headers_.tls_info.has_value() && headers_.tls_info->raw_data_address == 0U &&
         headers_.tls_info->data_size > 0U) {

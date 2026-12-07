@@ -165,6 +165,8 @@ std::string_view RegisterName(std::uint32_t reg_index) noexcept {
       return "SQ_PS_PROGRAM";
     case Register::kSqVsProgram:
       return "SQ_VS_PROGRAM";
+    case Register::kVgtOutputPathCntl:
+      return "VGT_OUTPUT_PATH_CNTL";
     case Register::kVgtHosCntl:
       return "VGT_HOS_CNTL";
     case Register::kVgtHosMaxTessLevel:
@@ -377,6 +379,11 @@ RegisterDirtyFlag ClassifyRegisterDirtyFlag(std::uint32_t reg_index) noexcept {
     case Register::kSqVsProgram:
       return RegisterDirtyFlag::kShaderConfig;
 
+    case Register::kVgtOutputPathCntl:
+    case Register::kVgtHosCntl:
+    case Register::kVgtHosMaxTessLevel:
+    case Register::kVgtHosMinTessLevel:
+    case Register::kVgtHosReuseDepth:
     case Register::kVgtDrawInitiator:
     case Register::kVgtIndxOffset:
     case Register::kVgtMaxVtxIndx:

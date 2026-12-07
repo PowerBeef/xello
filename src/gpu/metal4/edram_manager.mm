@@ -4,6 +4,7 @@
 #include "xello/gpu/metal4/edram_manager.h"
 
 #include "edram/edram_resolve_types.h"
+#include "embedded_edram_tier_sync.h"
 #include "metal4_internal.h"
 #include "xello/base/bit_ops.h"
 #include "xello/base/logging.h"
@@ -84,484 +85,6 @@ struct alignas(16) EdramDepthRectClearParams {
 };
 static_assert(sizeof(EdramDepthRectClearParams) == 16U,
               "EdramDepthRectClearParams MSL layout mismatch");
-
-// Inline MSL 4.1 Tier-A <-> Tier-B 10 MiB raw eDRAM synchronization kernels (compiled lazily
-// via EdramManager's MTL4Compiler using MakeMsl41CompileOptions()).
-constexpr const char* k_edram_tier_sync_msl = R"MSL(
-#include <metal_stdlib>
-using namespace metal;
-
-constant uint kSyncEdramTileCount = 2048u;
-constant uint kSyncEdramTileWidthSamples = 80u;
-constant uint kSyncEdramTileWords = 1280u;
-constant uint kSyncEdramDepthColumnSwap = 40u;
-
-constant uint kSyncRtFmt8_8_8_8 = 0u;
-constant uint kSyncRtFmt8_8_8_8_Gamma = 1u;
-constant uint kSyncRtFmt2_10_10_10 = 2u;
-constant uint kSyncRtFmt2_10_10_10_Float = 3u;
-constant uint kSyncRtFmt16_16 = 4u;
-constant uint kSyncRtFmt16_16_16_16 = 5u;
-constant uint kSyncRtFmt16_16_Float = 6u;
-constant uint kSyncRtFmt16_16_16_16_Float = 7u;
-constant uint kSyncRtFmt2_10_10_10_As16 = 10u;
-constant uint kSyncRtFmt2_10_10_10_Float_As16 = 12u;
-constant uint kSyncRtFmt32_Float = 14u;
-constant uint kSyncRtFmt32_32_Float = 15u;
-
-struct alignas(16) EdramTierSyncParams {
-  uint edram_base;
-  uint edram_pitch_tiles;
-  uint width;
-  uint height;
-
-  uint msaa_samples;
-  uint format;
-  uint mtl_pixel_format_kind;
-  uint buffer_pitch_pixels;
-
-  uint y_offset;
-  uint pad0;
-  uint pad1;
-  uint pad2;
-};
-
-struct alignas(16) EdramTierSyncCombinedMsaaParams {
-  EdramTierSyncParams color;
-  EdramTierSyncParams depth;
-};
-
-inline bool sync_is_64bpp_rt(uint rt_format) {
-  return rt_format == kSyncRtFmt16_16_16_16 || rt_format == kSyncRtFmt16_16_16_16_Float ||
-         rt_format == kSyncRtFmt32_32_Float;
-}
-
-inline uint sync_msaa_count(uint msaa) {
-  if (msaa == 2u) {
-    return 4u;
-  }
-  if (msaa == 1u) {
-    return 2u;
-  }
-  return 1u;
-}
-
-inline uint sync_sample_word_index(uint edram_base, uint pitch_tiles, uint px, uint py,
-                                   uint sample_idx, uint msaa, bool is_64bpp, bool is_depth) {
-  const uint w_shift = 2u - ((msaa == 2u) ? 1u : 0u) - (is_64bpp ? 1u : 0u);
-  const uint tile_w = 20u << w_shift;
-  const uint tile_x = (px / 20u) >> w_shift;
-  const uint local_px = px - tile_x * tile_w;
-
-  const uint h_shift = (msaa == 0u) ? 4u : 3u;
-  const uint tile_y = py >> h_shift;
-  const uint local_py = py & ((1u << h_shift) - 1u);
-
-  const uint tile_idx = (edram_base + tile_y * pitch_tiles + tile_x) & (kSyncEdramTileCount - 1u);
-
-  const uint msaa_x_scale = (msaa == 2u) ? 2u : 1u;
-  const uint msaa_y_scale = (msaa == 0u) ? 1u : 2u;
-  const uint sub_x = (msaa == 2u) ? ((sample_idx >> 1u) & 1u) : 0u;
-  const uint sub_y = (msaa == 0u) ? 0u : (sample_idx & 1u);
-
-  const uint sx = (local_px * msaa_x_scale + sub_x) * (is_64bpp ? 2u : 1u);
-  const uint sy = local_py * msaa_y_scale + sub_y;
-  const uint final_sx = is_depth
-                            ? ((sx < kSyncEdramDepthColumnSwap) ? (sx + kSyncEdramDepthColumnSwap)
-                                                                : (sx - kSyncEdramDepthColumnSwap))
-                            : sx;
-  return tile_idx * kSyncEdramTileWords + sy * kSyncEdramTileWidthSamples + final_sx;
-}
-
-inline uint sync_float32_to_7e3(float x) {
-  const float c = clamp(select(0.0f, x, x > 0.0f), 0.0f, 31.875f);
-  const uint bits = as_type<uint>(c);
-  const uint sub_res = uint(rint(c * 512.0f));
-  const uint shifted = bits - 0x3E000000u;
-  const uint norm_res = min((shifted + 0x7FFFu + ((shifted >> 16u) & 1u)) >> 16u, 0x3FFu);
-  return select(norm_res, sub_res, bits < 0x3E800000u);
-}
-
-inline float sync_7e3_to_float32(uint bits10) {
-  const uint clamped = bits10 & 0x3FFu;
-  const uint e = clamped >> 7u;
-  const uint m = clamped & 0x7Fu;
-  const float sub_val = float(m) * (1.0f / 512.0f);
-  const float norm_val = as_type<float>(((e + 124u) << 23u) | (m << 16u));
-  return select(norm_val, sub_val, e == 0u);
-}
-
-inline uint sync_float32_to_20e4(float x) {
-  const float c = clamp(select(0.0f, x, x > 0.0f), 0.0f, as_type<float>(0x3FFFFFF8u));
-  const uint bits = as_type<uint>(c);
-  const uint sub_res = uint(trunc(c * as_type<float>(0x50800000u)));
-  const uint norm_res = (bits - 0x38000000u) >> 3u;
-  return select(norm_res, sub_res, bits < 0x38800000u);
-}
-
-inline float sync_20e4_to_float32(uint bits24) {
-  const uint d24 = bits24 & 0xFFFFFFu;
-  const float sub_val = float(d24) * as_type<float>(0x2E800000u);
-  const float norm_val = as_type<float>((d24 + 0x07000000u) << 3u);
-  return select(norm_val, sub_val, d24 < 0x100000u);
-}
-
-inline uint sync_pack_unorm(float v, uint max_val) {
-  const float c = clamp(select(0.0f, v, v > 0.0f), 0.0f, 1.0f);
-  return uint(rint(c * float(max_val)));
-}
-
-inline uint sync_pack_unorm24(float v) {
-  const float c = clamp(select(0.0f, v, v > 0.0f), 0.0f, 1.0f);
-  return min(uint(rint(c * 16777215.0f)), 0xFFFFFFu);
-}
-
-inline uint sync_pack_expand16(float v) {
-  if (isnan(v)) {
-    return 0u;
-  }
-  const int s = int(rint(clamp(v, -32.0f, 32.0f) * (32767.0f / 32.0f)));
-  return uint(s) & 0xFFFFu;
-}
-
-inline float sync_unpack_expand16(uint raw16) {
-  const int s = as_type<int>(raw16 << 16u) >> 16;
-  return (s <= -32767) ? -32.0f : (float(s) * (32.0f / 32767.0f));
-}
-
-inline uint2 sync_pack_color_words(float4 c, uint rt_format) {
-  // Tier-A stores k_8_8_8_8_GAMMA already PWL-encoded in RGBA16Float (matching raw eDRAM bytes),
-  // so Tier-A <-> Tier-B sync packs/unpacks 8-bit UNORM directly without double-applying PWL.
-  if (rt_format == kSyncRtFmt8_8_8_8 || rt_format == kSyncRtFmt8_8_8_8_Gamma) {
-    const uint w = sync_pack_unorm(c.r, 255u) | (sync_pack_unorm(c.g, 255u) << 8u) |
-                   (sync_pack_unorm(c.b, 255u) << 16u) | (sync_pack_unorm(c.a, 255u) << 24u);
-    return uint2(w, 0u);
-  }
-  if (rt_format == kSyncRtFmt2_10_10_10 || rt_format == kSyncRtFmt2_10_10_10_As16) {
-    const uint w = sync_pack_unorm(c.r, 1023u) | (sync_pack_unorm(c.g, 1023u) << 10u) |
-                   (sync_pack_unorm(c.b, 1023u) << 20u) | (sync_pack_unorm(c.a, 3u) << 30u);
-    return uint2(w, 0u);
-  }
-  if (rt_format == kSyncRtFmt2_10_10_10_Float || rt_format == kSyncRtFmt2_10_10_10_Float_As16) {
-    const uint w = sync_float32_to_7e3(c.r) | (sync_float32_to_7e3(c.g) << 10u) |
-                   (sync_float32_to_7e3(c.b) << 20u) | (sync_pack_unorm(c.a, 3u) << 30u);
-    return uint2(w, 0u);
-  }
-  if (rt_format == kSyncRtFmt16_16) {
-    const uint w = sync_pack_expand16(c.r) | (sync_pack_expand16(c.g) << 16u);
-    return uint2(w, 0u);
-  }
-  if (rt_format == kSyncRtFmt16_16_16_16) {
-    const uint lo = sync_pack_expand16(c.r) | (sync_pack_expand16(c.g) << 16u);
-    const uint hi = sync_pack_expand16(c.b) | (sync_pack_expand16(c.a) << 16u);
-    return uint2(lo, hi);
-  }
-  if (rt_format == kSyncRtFmt16_16_Float) {
-    const uint w = uint(as_type<ushort>(half(c.r))) | (uint(as_type<ushort>(half(c.g))) << 16u);
-    return uint2(w, 0u);
-  }
-  if (rt_format == kSyncRtFmt16_16_16_16_Float) {
-    const uint lo = uint(as_type<ushort>(half(c.r))) | (uint(as_type<ushort>(half(c.g))) << 16u);
-    const uint hi = uint(as_type<ushort>(half(c.b))) | (uint(as_type<ushort>(half(c.a))) << 16u);
-    return uint2(lo, hi);
-  }
-  if (rt_format == kSyncRtFmt32_Float) {
-    return uint2(as_type<uint>(c.r), 0u);
-  }
-  if (rt_format == kSyncRtFmt32_32_Float) {
-    return uint2(as_type<uint>(c.r), as_type<uint>(c.g));
-  }
-  const uint w = sync_pack_unorm(c.r, 255u) | (sync_pack_unorm(c.g, 255u) << 8u) |
-                 (sync_pack_unorm(c.b, 255u) << 16u) | (sync_pack_unorm(c.a, 255u) << 24u);
-  return uint2(w, 0u);
-}
-
-inline float4 sync_unpack_color_words(uint2 words, uint rt_format) {
-  const uint lo = words.x;
-  const uint hi = words.y;
-  if (rt_format == kSyncRtFmt8_8_8_8 || rt_format == kSyncRtFmt8_8_8_8_Gamma) {
-    return float4(float(lo & 0xFFu), float((lo >> 8u) & 0xFFu), float((lo >> 16u) & 0xFFu),
-                  float((lo >> 24u) & 0xFFu)) * (1.0f / 255.0f);
-  }
-  if (rt_format == kSyncRtFmt2_10_10_10 || rt_format == kSyncRtFmt2_10_10_10_As16) {
-    return float4(float(lo & 0x3FFu) / 1023.0f, float((lo >> 10u) & 0x3FFu) / 1023.0f,
-                  float((lo >> 20u) & 0x3FFu) / 1023.0f, float((lo >> 30u) & 3u) / 3.0f);
-  }
-  if (rt_format == kSyncRtFmt2_10_10_10_Float || rt_format == kSyncRtFmt2_10_10_10_Float_As16) {
-    return float4(sync_7e3_to_float32(lo & 0x3FFu), sync_7e3_to_float32((lo >> 10u) & 0x3FFu),
-                  sync_7e3_to_float32((lo >> 20u) & 0x3FFu), float((lo >> 30u) & 3u) / 3.0f);
-  }
-  if (rt_format == kSyncRtFmt16_16) {
-    return float4(sync_unpack_expand16(lo & 0xFFFFu), sync_unpack_expand16(lo >> 16u), 0.0f, 1.0f);
-  }
-  if (rt_format == kSyncRtFmt16_16_16_16) {
-    return float4(sync_unpack_expand16(lo & 0xFFFFu), sync_unpack_expand16(lo >> 16u),
-                  sync_unpack_expand16(hi & 0xFFFFu), sync_unpack_expand16(hi >> 16u));
-  }
-  if (rt_format == kSyncRtFmt16_16_Float) {
-    return float4(float(as_type<half>(ushort(lo & 0xFFFFu))),
-                  float(as_type<half>(ushort(lo >> 16u))), 0.0f, 1.0f);
-  }
-  if (rt_format == kSyncRtFmt16_16_16_16_Float) {
-    return float4(float(as_type<half>(ushort(lo & 0xFFFFu))),
-                  float(as_type<half>(ushort(lo >> 16u))),
-                  float(as_type<half>(ushort(hi & 0xFFFFu))),
-                  float(as_type<half>(ushort(hi >> 16u))));
-  }
-  if (rt_format == kSyncRtFmt32_Float) {
-    return float4(as_type<float>(lo), 0.0f, 0.0f, 1.0f);
-  }
-  if (rt_format == kSyncRtFmt32_32_Float) {
-    return float4(as_type<float>(lo), as_type<float>(hi), 0.0f, 1.0f);
-  }
-  return float4(float(lo & 0xFFu), float((lo >> 8u) & 0xFFu), float((lo >> 16u) & 0xFFu),
-                float((lo >> 24u) & 0xFFu)) * (1.0f / 255.0f);
-}
-
-kernel void edram_sync_tier_a_color_1x_to_rov(constant EdramTierSyncParams& params [[buffer(0)]],
-                                              device uint* raw_edram [[buffer(1)]],
-                                              texture2d<float, access::read> src_tex [[texture(0)]],
-                                              uint2 gid [[thread_position_in_grid]]) {
-  if (gid.x >= params.width || gid.y >= params.height) {
-    return;
-  }
-  const uint py = params.y_offset + gid.y;
-  const bool is_64bpp = sync_is_64bpp_rt(params.format);
-  const float4 c = src_tex.read(uint2(gid.x, py));
-  const uint2 words = sync_pack_color_words(c, params.format);
-  const uint idx = sync_sample_word_index(params.edram_base, params.edram_pitch_tiles, gid.x,
-                                          py, 0u, params.msaa_samples, is_64bpp, false);
-  raw_edram[idx] = words.x;
-  if (is_64bpp) {
-    raw_edram[idx + 1u] = words.y;
-  }
-}
-
-kernel void edram_sync_tier_a_color_msaa_to_rov(
-    constant EdramTierSyncParams& params [[buffer(0)]], device uint* raw_edram [[buffer(1)]],
-    texture2d_ms<float, access::read> src_tex [[texture(0)]],
-    uint2 gid [[thread_position_in_grid]]) {
-  if (gid.x >= params.width || gid.y >= params.height) {
-    return;
-  }
-  const uint py = params.y_offset + gid.y;
-  const bool is_64bpp = sync_is_64bpp_rt(params.format);
-  const uint sc = sync_msaa_count(params.msaa_samples);
-  for (uint s = 0u; s < sc; ++s) {
-    const float4 c = src_tex.read(uint2(gid.x, py), s);
-    const uint2 words = sync_pack_color_words(c, params.format);
-    const uint idx = sync_sample_word_index(params.edram_base, params.edram_pitch_tiles, gid.x,
-                                            py, s, params.msaa_samples, is_64bpp, false);
-    raw_edram[idx] = words.x;
-    if (is_64bpp) {
-      raw_edram[idx + 1u] = words.y;
-    }
-  }
-}
-
-kernel void edram_sync_tier_a_depth_buf_to_rov(constant EdramTierSyncParams& params [[buffer(0)]],
-                                               device const float* depth_buf [[buffer(1)]],
-                                               device const uchar* stencil_buf [[buffer(2)]],
-                                               device uint* raw_edram [[buffer(3)]],
-                                               uint2 gid [[thread_position_in_grid]]) {
-  if (gid.x >= params.width || gid.y >= params.height) {
-    return;
-  }
-  const uint py = params.y_offset + gid.y;
-  const uint buf_idx = gid.y * params.buffer_pitch_pixels + gid.x;
-  const float z = depth_buf[buf_idx];
-  const uint st = uint(stencil_buf[buf_idx]);
-  const uint d24 = (params.format == 1u) ? sync_float32_to_20e4(z) : sync_pack_unorm24(z);
-  const uint idx = sync_sample_word_index(params.edram_base, params.edram_pitch_tiles, gid.x,
-                                          py, 0u, 0u, false, true);
-  raw_edram[idx] = (d24 << 8u) | (st & 0xFFu);
-}
-
-kernel void edram_sync_tier_a_depth_msaa_to_rov(
-    constant EdramTierSyncParams& params [[buffer(0)]], device uint* raw_edram [[buffer(1)]],
-    texture2d_ms<float, access::read> depth_tex [[texture(0)]],
-    texture2d_ms<uint, access::read> stencil_tex [[texture(1)]],
-    uint2 gid [[thread_position_in_grid]]) {
-  if (gid.x >= params.width || gid.y >= params.height) {
-    return;
-  }
-  const uint py = params.y_offset + gid.y;
-  const uint sc = sync_msaa_count(params.msaa_samples);
-  for (uint s = 0u; s < sc; ++s) {
-    const float z = depth_tex.read(uint2(gid.x, py), s).x;
-    const uint st = stencil_tex.read(uint2(gid.x, py), s).x & 0xFFu;
-    const uint d24 = (params.format == 1u) ? sync_float32_to_20e4(z) : sync_pack_unorm24(z);
-    const uint idx = sync_sample_word_index(params.edram_base, params.edram_pitch_tiles, gid.x,
-                                            py, s, params.msaa_samples, false, true);
-    raw_edram[idx] = (d24 << 8u) | st;
-  }
-}
-
-kernel void edram_sync_rov_to_tier_a_color_buf(constant EdramTierSyncParams& params [[buffer(0)]],
-                                               device const uint* raw_edram [[buffer(1)]],
-                                               device uint* dst_words [[buffer(2)]],
-                                               uint2 gid [[thread_position_in_grid]]) {
-  if (gid.x >= params.width || gid.y >= params.height) {
-    return;
-  }
-  const uint py = params.y_offset + gid.y;
-  const bool is_64bpp = sync_is_64bpp_rt(params.format);
-  const uint idx = sync_sample_word_index(params.edram_base, params.edram_pitch_tiles, gid.x,
-                                          py, 0u, params.msaa_samples, is_64bpp, false);
-  const uint2 raw_words = uint2(raw_edram[idx], is_64bpp ? raw_edram[idx + 1u] : 0u);
-  const float4 c = sync_unpack_color_words(raw_words, params.format);
-
-  const uint px_idx = gid.y * params.buffer_pitch_pixels + gid.x;
-  const uint kind = params.mtl_pixel_format_kind;
-  if (kind == 0u) {
-    dst_words[px_idx] = sync_pack_unorm(c.r, 255u) | (sync_pack_unorm(c.g, 255u) << 8u) |
-                        (sync_pack_unorm(c.b, 255u) << 16u) | (sync_pack_unorm(c.a, 255u) << 24u);
-  } else if (kind == 1u) {
-    dst_words[px_idx] = sync_pack_unorm(c.r, 1023u) | (sync_pack_unorm(c.g, 1023u) << 10u) |
-                        (sync_pack_unorm(c.b, 1023u) << 20u) | (sync_pack_unorm(c.a, 3u) << 30u);
-  } else if (kind == 2u) {
-    const uint base = px_idx * 2u;
-    dst_words[base] = uint(as_type<ushort>(half(c.r))) | (uint(as_type<ushort>(half(c.g))) << 16u);
-    dst_words[base + 1u] =
-        uint(as_type<ushort>(half(c.b))) | (uint(as_type<ushort>(half(c.a))) << 16u);
-  } else if (kind == 3u) {
-    dst_words[px_idx] =
-        uint(as_type<ushort>(half(c.r))) | (uint(as_type<ushort>(half(c.g))) << 16u);
-  } else if (kind == 4u) {
-    dst_words[px_idx] = as_type<uint>(c.r);
-  } else {
-    const uint base = px_idx * 2u;
-    dst_words[base] = as_type<uint>(c.r);
-    dst_words[base + 1u] = as_type<uint>(c.g);
-  }
-}
-
-kernel void edram_sync_rov_to_tier_a_depth_buf(constant EdramTierSyncParams& params [[buffer(0)]],
-                                               device const uint* raw_edram [[buffer(1)]],
-                                               device float* depth_buf [[buffer(2)]],
-                                               device uchar* stencil_buf [[buffer(3)]],
-                                               uint2 gid [[thread_position_in_grid]]) {
-  if (gid.x >= params.width || gid.y >= params.height) {
-    return;
-  }
-  const uint py = params.y_offset + gid.y;
-  const uint idx = sync_sample_word_index(params.edram_base, params.edram_pitch_tiles, gid.x,
-                                          py, 0u, params.msaa_samples, false, true);
-  const uint word = raw_edram[idx];
-  const float z =
-      (params.format == 1u) ? sync_20e4_to_float32(word >> 8u) : (float(word >> 8u) / 16777215.0f);
-  const uint buf_idx = gid.y * params.buffer_pitch_pixels + gid.x;
-  depth_buf[buf_idx] = z;
-  stencil_buf[buf_idx] = uchar(word & 0xFFu);
-}
-
-struct SyncMsaaUnpackStage {
-  float4 position [[position]];
-};
-
-vertex SyncMsaaUnpackStage edram_sync_rov_to_tier_a_msaa_vs(uint vid [[vertex_id]]) {
-  const float2 pos_lut[3] = {float2(-1.0f, -1.0f), float2(3.0f, -1.0f), float2(-1.0f, 3.0f)};
-  SyncMsaaUnpackStage out;
-  out.position = float4(pos_lut[min(vid, 2u)], 0.0f, 1.0f);
-  return out;
-}
-
-fragment float4 edram_sync_rov_to_tier_a_color_msaa_fs(
-    SyncMsaaUnpackStage in [[stage_in]], uint sample_id [[sample_id]],
-    constant EdramTierSyncParams& params [[buffer(0)]],
-    device const uint* raw_edram [[buffer(1)]]) {
-  const uint2 px = uint2(in.position.xy);
-  if (px.x >= params.width || px.y < params.y_offset ||
-      px.y >= (params.y_offset + params.height)) {
-    discard_fragment();
-    return float4(0.0f);
-  }
-  const bool is_64bpp = sync_is_64bpp_rt(params.format);
-  const uint idx = sync_sample_word_index(params.edram_base, params.edram_pitch_tiles, px.x, px.y,
-                                          sample_id, params.msaa_samples, is_64bpp, false);
-  const uint2 raw_words = uint2(raw_edram[idx], is_64bpp ? raw_edram[idx + 1u] : 0u);
-  return sync_unpack_color_words(raw_words, params.format);
-}
-
-struct SyncMsaaDepthOut {
-  float depth [[depth(any)]];
-  uint stencil [[stencil]];
-};
-
-fragment SyncMsaaDepthOut edram_sync_rov_to_tier_a_depth_msaa_fs(
-    SyncMsaaUnpackStage in [[stage_in]], uint sample_id [[sample_id]],
-    constant EdramTierSyncParams& params [[buffer(0)]],
-    device const uint* raw_edram [[buffer(1)]]) {
-  const uint2 px = uint2(in.position.xy);
-  SyncMsaaDepthOut out;
-  out.depth = 0.0f;
-  out.stencil = 0u;
-  if (px.x >= params.width || px.y < params.y_offset ||
-      px.y >= (params.y_offset + params.height)) {
-    discard_fragment();
-    return out;
-  }
-  const uint idx = sync_sample_word_index(params.edram_base, params.edram_pitch_tiles, px.x, px.y,
-                                          sample_id, params.msaa_samples, false, true);
-  const uint word = raw_edram[idx];
-  out.depth = (params.format == 1u) ? sync_20e4_to_float32(word >> 8u)
-                                    : (float(word >> 8u) / 16777215.0f);
-  out.stencil = word & 0xFFu;
-  return out;
-}
-
-struct SyncMsaaColorDepthOut {
-  float4 color0 [[color(0)]];
-  float depth [[depth(any)]];
-  uint stencil [[stencil]];
-};
-
-fragment SyncMsaaColorDepthOut edram_sync_rov_to_tier_a_color_depth_msaa_fs(
-    SyncMsaaUnpackStage in [[stage_in]], uint sample_id [[sample_id]],
-    constant EdramTierSyncCombinedMsaaParams& params [[buffer(0)]],
-    device const uint* raw_edram [[buffer(1)]]) {
-  const uint2 px = uint2(in.position.xy);
-  SyncMsaaColorDepthOut out;
-  out.color0 = float4(0.0f);
-  out.depth = 0.0f;
-  out.stencil = 0u;
-  if (px.x >= params.color.width || px.y < params.color.y_offset ||
-      px.y >= (params.color.y_offset + params.color.height)) {
-    discard_fragment();
-    return out;
-  }
-  const bool is_64bpp = sync_is_64bpp_rt(params.color.format);
-  const uint c_idx = sync_sample_word_index(params.color.edram_base, params.color.edram_pitch_tiles,
-                                            px.x, px.y, sample_id, params.color.msaa_samples,
-                                            is_64bpp, false);
-  const uint2 raw_words = uint2(raw_edram[c_idx], is_64bpp ? raw_edram[c_idx + 1u] : 0u);
-  out.color0 = sync_unpack_color_words(raw_words, params.color.format);
-
-  const uint d_idx = sync_sample_word_index(params.depth.edram_base, params.depth.edram_pitch_tiles,
-                                            px.x, px.y, sample_id, params.depth.msaa_samples,
-                                            false, true);
-  const uint d_word = raw_edram[d_idx];
-  out.depth = (params.depth.format == 1u) ? sync_20e4_to_float32(d_word >> 8u)
-                                          : (float(d_word >> 8u) / 16777215.0f);
-  out.stencil = d_word & 0xFFu;
-  return out;
-}
-
-struct EdramDepthRectClearParams {
-  float clear_depth;
-  uint clear_stencil;
-  uint pad0;
-  uint pad1;
-};
-
-fragment SyncMsaaDepthOut edram_clear_depth_rect_fs(
-    constant EdramDepthRectClearParams& params [[buffer(0)]]) {
-  SyncMsaaDepthOut out;
-  out.depth = params.clear_depth;
-  out.stencil = params.clear_stencil & 0xFFu;
-  return out;
-}
-)MSL";
 
 [[nodiscard]] std::uint32_t MtlColorFormatKind(MTLPixelFormat fmt,
                                                std::uint32_t* out_bpp) noexcept {
@@ -1104,19 +627,44 @@ struct EdramManager::Impl {
       return false;
     }
     @autoreleasepool {
-      MTL4LibraryDescriptor* lib_desc = [[MTL4LibraryDescriptor alloc] init];
-      lib_desc.source = [NSString stringWithUTF8String:k_edram_tier_sync_msl];
-      lib_desc.options = MakeMsl41CompileOptions();
-      lib_desc.name = @"Xello-EdramTierSync";
-      NSError* err = nil;
-      tier_sync_library = [compiler newLibraryWithDescriptor:lib_desc error:&err];
+      if (tier_sync_library == nil && context != nullptr && context->impl() != nullptr &&
+          context->impl()->device != nil) {
+        NSArray<NSString*>* required_fns = @[
+          @"edram_sync_tier_a_color_1x_to_rov",
+          @"edram_sync_tier_a_color_msaa_to_rov",
+          @"edram_sync_tier_a_depth_buf_to_rov",
+          @"edram_sync_tier_a_depth_msaa_to_rov",
+          @"edram_sync_rov_to_tier_a_color_buf",
+          @"edram_sync_rov_to_tier_a_depth_buf",
+          @"edram_sync_rov_to_tier_a_msaa_vs",
+          @"edram_sync_rov_to_tier_a_color_msaa_fs",
+          @"edram_sync_rov_to_tier_a_depth_msaa_fs",
+          @"edram_sync_rov_to_tier_a_color_depth_msaa_fs",
+          @"edram_clear_depth_rect_fs",
+        ];
+        std::string builtin_err;
+        tier_sync_library =
+            LoadBuiltinMetalLibrary(context->impl()->device, compiler,
+                                    "edram/edram_tier_sync.metal", required_fns, &builtin_err);
+      }
       if (tier_sync_library == nil) {
-        XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
-                        "EdramManager: failed to compile Tier-A<->Tier-B sync library: {}",
-                        (err != nil && err.localizedDescription != nil)
-                            ? [err.localizedDescription UTF8String]
-                            : "unknown");
-        return false;
+        MTL4LibraryDescriptor* lib_desc = [[MTL4LibraryDescriptor alloc] init];
+        lib_desc.source =
+            [[NSString alloc] initWithBytes:embedded_shaders::k_edram_tier_sync_msl.data()
+                                     length:embedded_shaders::k_edram_tier_sync_msl.size()
+                                   encoding:NSUTF8StringEncoding];
+        lib_desc.options = MakeMsl41CompileOptions();
+        lib_desc.name = @"Xello-EdramTierSync";
+        NSError* err = nil;
+        tier_sync_library = [compiler newLibraryWithDescriptor:lib_desc error:&err];
+        if (tier_sync_library == nil) {
+          XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                          "EdramManager: failed to compile Tier-A<->Tier-B sync library: {}",
+                          (err != nil && err.localizedDescription != nil)
+                              ? [err.localizedDescription UTF8String]
+                              : "unknown");
+          return false;
+        }
       }
 
       sync_tier_a_color_1x_to_rov_pso = BuildComputePsoFromLibrary(
@@ -3068,6 +2616,16 @@ void EdramManager::AttachRovEngine(EdramRovEngine* rov_engine,
                                    Metal4BarrierTracker* barrier_tracker) noexcept {
   impl_->rov_engine = rov_engine;
   impl_->barrier_tracker = barrier_tracker;
+  // Eagerly pre-warm the 6 Tier-A <-> Tier-B compute sync PSOs at startup instead of compiling
+  // edram_tier_sync.metal lazily on the first steady-state Tier-B transition (>100 ms hitch).
+  if (rov_engine != nullptr && impl_->initialized) {
+    try {
+      (void)impl_->EnsureTierSyncPipelines();
+    } catch (...) {
+      // Non-fatal: reset library handle so EnsureTierSyncPipelines retries cleanly on demand.
+      impl_->tier_sync_library = nil;
+    }
+  }
 }
 
 void EdramManager::AttachTextureCache(TextureCache* texture_cache) noexcept {
@@ -3132,17 +2690,22 @@ bool EdramManager::PrepareRenderPass(const EdramRenderPassRequest& request,
       surface_needs_tier_b_unpack[1] || surface_needs_tier_b_unpack[2] ||
       surface_needs_tier_b_unpack[3];
   const bool rov_available = (impl_->rov_engine != nullptr && impl_->rov_engine->IsInitialized());
+  const EdramModeOverride configured_mode = GetConfiguredEdramModeOverride();
+  const bool effective_force_tier_a =
+      request.force_tier_a || (configured_mode == EdramModeOverride::kTierA);
+  // Keep non-cleared 2x/4x MSAA surfaces resident on Tier-B ROV in auto mode without attributing
+  // internal auto-retention to EdramEscalationReason::kForcedByProfile / tier_b_forced_by_cvar.
   const bool retain_msaa_on_tier_b = (MsaaSampleCount(request.msaa_samples) > 1U) &&
-                                     any_needs_tier_b_unpack && !request.force_tier_a &&
-                                     rov_available;
+                                     any_needs_tier_b_unpack && !effective_force_tier_a &&
+                                     !request.force_tier_b && rov_available &&
+                                     (configured_mode == EdramModeOverride::kAuto);
   const EdramModeOverride mode_override =
-      request.force_tier_a
-          ? EdramModeOverride::kTierA
-          : ((request.force_tier_b || retain_msaa_on_tier_b) ? EdramModeOverride::kTierB
-                                                             : GetConfiguredEdramModeOverride());
+      effective_force_tier_a ? EdramModeOverride::kTierA
+                             : (request.force_tier_b ? EdramModeOverride::kTierB : configured_mode);
 
   // Evaluate and commit pass residency through the unified Two-Tier EdramTierPolicy.
-  const EdramTierDecision decision = policy.BeginRenderPass(eval_desc, mode_override);
+  const EdramTierDecision decision =
+      policy.BeginRenderPass(eval_desc, mode_override, retain_msaa_on_tier_b);
   EdramEscalationReason reason = decision.escalation_reason;
 
   // Preserve telemetry-only diagnostics when EdramManagerConfig::force_tier_b_telemetry is set
@@ -4331,6 +3894,10 @@ EdramTier EdramManager::PredictRenderPassTier(const EdramPassDesc& pass_desc,
   if (!rov_available) {
     return EdramTier::kTierA_NativeTBDR;
   }
+  const EdramModeOverride configured_mode = GetConfiguredEdramModeOverride();
+  if (configured_mode == EdramModeOverride::kTierA) {
+    return EdramTier::kTierA_NativeTBDR;
+  }
   const EdramTierPolicy& policy = impl_->ActiveTierPolicy();
   bool any_needs_tier_b_unpack = SurfaceHasResidentTierTiles(
       policy.tile_tracker(), pass_desc.depth_target, EdramTier::kTierB_BitExactROV);
@@ -4338,12 +3905,188 @@ EdramTier EdramManager::PredictRenderPassTier(const EdramPassDesc& pass_desc,
     any_needs_tier_b_unpack = SurfaceHasResidentTierTiles(
         policy.tile_tracker(), pass_desc.color_targets[i], EdramTier::kTierB_BitExactROV);
   }
-  const bool retain_msaa_on_tier_b =
-      (MsaaSampleCount(msaa_samples) > 1U) && any_needs_tier_b_unpack;
-  const EdramModeOverride mode_override =
-      retain_msaa_on_tier_b ? EdramModeOverride::kTierB : GetConfiguredEdramModeOverride();
-  const EdramTierDecision eval = policy.EvaluateRenderPass(pass_desc, mode_override);
+  const bool retain_msaa_on_tier_b = (MsaaSampleCount(msaa_samples) > 1U) &&
+                                     any_needs_tier_b_unpack &&
+                                     (configured_mode == EdramModeOverride::kAuto);
+  const EdramTierDecision eval =
+      policy.EvaluateRenderPass(pass_desc, configured_mode, retain_msaa_on_tier_b);
   return eval.selected_tier;
+}
+
+bool EdramManager::HasOverlappingLiveTierASurfaces(const EdramPassDesc& pass_desc) const noexcept {
+  if (!impl_->initialized || impl_->live_tier_a_surfaces.empty()) {
+    return false;
+  }
+  std::array<std::uint64_t, edram_tile_count / 64U> claimed_bits{};
+  bool any_surface = false;
+  const auto mark_surf = [&](const EdramSurfaceDesc& sd) noexcept {
+    if (!sd.active || sd.cleared_before_load || sd.TileCount() == 0U) {
+      return;
+    }
+    any_surface = true;
+    const std::uint32_t n = std::min(sd.TileCount(), edram_tile_count);
+    for (std::uint32_t i = 0U; i < n; ++i) {
+      const std::uint32_t tile = (sd.edram_base + i) & (edram_tile_count - 1U);
+      claimed_bits[tile >> 6U] |= (1ULL << (tile & 63U));
+    }
+  };
+  for (const auto& ct : pass_desc.color_targets) {
+    mark_surf(ct);
+  }
+  mark_surf(pass_desc.depth_target);
+  if (!any_surface) {
+    return false;
+  }
+  for (const auto& rec : impl_->live_tier_a_surfaces) {
+    if (rec.texture == nil || rec.texture.storageMode == MTLStorageModeMemoryless ||
+        rec.tile_count == 0U) {
+      continue;
+    }
+    if (SurfaceOverlapsTileSet(rec, claimed_bits)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void EdramManager::RecordInPassRovSurfaceUsage(const EdramPassDesc& pass_desc) noexcept {
+  if (!impl_->initialized) {
+    return;
+  }
+  impl_->ActiveTierPolicy().RecordInPassRovSurfaceUsage(pass_desc);
+  const auto clear_tier_a_owner = [&](const EdramSurfaceDesc& sd) noexcept {
+    if (!sd.active || sd.TileCount() == 0U) {
+      return;
+    }
+    const std::uint32_t n = std::min(sd.TileCount(), edram_tile_count);
+    for (std::uint32_t i = 0U; i < n; ++i) {
+      const std::uint32_t tile = (sd.edram_base + i) & (edram_tile_count - 1U);
+      impl_->tile_tier_a_owner[tile] = nullptr;
+    }
+  };
+  for (const auto& ct : pass_desc.color_targets) {
+    clear_tier_a_owner(ct);
+  }
+  clear_tier_a_owner(pass_desc.depth_target);
+}
+
+bool CanContinueActiveRenderPass(const RenderPassContinuationState& active,
+                                 const RenderPassContinuationRequest& req) noexcept {
+  if (req.req_samples != active.active_sample_count) {
+    return false;
+  }
+
+  // Attachmentless Tier-B ROV encoder continuation:
+  // Zero color/depth Metal attachments are bound (`renderTargetWidth/Height` +
+  // `defaultRasterSampleCount` only), and `XelloRovOmParams` supplies dynamic per-draw
+  // color/depth bases, formats, write masks, and pitches. Keep the open encoder alive across
+  // `depth_active`, `color_mask`, `color_base`/`format`, `depth_base`/`format`, and `pitch`
+  // changes whenever:
+  //   (a) sample count matches and not a fast-clear remap,
+  //   (b) surface pitch & height fit inside the open encoder's canvas bounds,
+  //   (c) zero pending color/depth clears conflict with incoming active bases,
+  //   (d) zero overlapping live Tier-A surfaces require compute materialization,
+  //   (e) ROV is enabled and mode override != kTierA, and
+  //   (f) zero overlapping prior ROV writes in THIS encoder used a different pixel->eDRAM mapping
+  //       (same `(base, pitch_tiles, is_depth, is_64bpp)` is coherent via
+  //       [[raster_order_group(0)]]; disjoint spans have zero overlap; cross-pixel aliases require
+  //       a fresh ROV encoder with a legal Metal 4.1 kConsumerQueue barrier per CRIT-03).
+  if (active.active_pass_is_rov) {
+    if (req.is_fast_clear_remap || !req.rov_enabled ||
+        req.mode_override == EdramModeOverride::kTierA) {
+      return false;
+    }
+    const std::uint32_t need_w =
+        (req.req_canvas_width != 0U) ? req.req_canvas_width : req.eff_pitch_px;
+    const std::uint32_t need_h =
+        (req.req_canvas_height != 0U) ? req.req_canvas_height : req.eff_edram_height;
+    if (need_w > active.active_canvas_width || need_h > active.active_canvas_height) {
+      return false;
+    }
+    if (req.has_pending_clear_conflict || req.has_overlapping_live_tier_a ||
+        req.has_rov_in_pass_layout_alias) {
+      return false;
+    }
+    return true;
+  }
+
+  // Tier-A Native TBDR encoder continuation.
+  if (req.eff_pitch_px != active.active_pitch_px) {
+    return false;
+  }
+  if (req.is_fast_clear_remap) {
+    if (req.eff_edram_height != active.active_edram_height) {
+      return false;
+    }
+  } else if (req.eff_edram_height > active.active_edram_height) {
+    return false;
+  }
+  if (req.has_pending_clear_conflict) {
+    return false;
+  }
+
+  // Color attachment compatibility:
+  // - Open depth-only pass (`active_color_mask == 0`) cannot accept color writes (`color_mask !=
+  // 0`).
+  // - Open color pass (`active_color_mask != 0`) CAN continue across a Z/stencil-only draw
+  //   (`color_mask == 0`, e.g. `EdramMode::kDepthOnly`) as long as a fragment shader is present
+  //   (binding `MTLColorWriteMaskNone` on all active RTs) and the depth base does not alias any
+  //   bound color attachment base (Z-unit color-clear aliasing must escalate to Tier-B ROV).
+  if (active.active_color_mask == 0U && req.color_mask != 0U) {
+    return false;
+  }
+  if (active.active_color_mask != 0U && req.color_mask == 0U) {
+    if (!req.has_active_ps) {
+      return false;
+    }
+    if (req.depth_active) {
+      for (std::uint32_t i = 0U; i < 4U; ++i) {
+        if ((active.active_color_mask & (1U << i)) != 0U &&
+            active.active_color_bases[i] == req.depth_base) {
+          return false;
+        }
+      }
+    }
+  } else {
+    if ((static_cast<std::uint32_t>(req.color_mask) &
+         ~static_cast<std::uint32_t>(active.active_color_mask)) != 0U) {
+      return false;
+    }
+    for (std::uint32_t i = 0U; i < 4U; ++i) {
+      if ((req.color_mask & (1U << i)) != 0U) {
+        if (CanonicalColorRenderTargetFormatId(req.color_formats[i]) !=
+                CanonicalColorRenderTargetFormatId(active.active_color_formats[i]) ||
+            req.color_bases[i] != active.active_color_bases[i]) {
+          return false;
+        }
+      }
+    }
+  }
+
+  // Depth attachment compatibility:
+  // - `active_pass_depth_active == true` -> `depth_active == false` DOES NOT break the render pass
+  //   (the open encoder keeps its bound depth attachment and binds a no-op MTLDepthStencilState).
+  // - `active_pass_depth_active == false` -> `depth_active == true` MUST break so the depth surface
+  //   is properly loaded/tracked/cleared.
+  if (req.depth_active) {
+    if (!active.active_pass_depth_active || req.depth_base != active.active_depth_base ||
+        req.depth_format != active.active_depth_format) {
+      return false;
+    }
+  }
+
+  if (req.rov_enabled) {
+    if (req.mode_override == EdramModeOverride::kTierB) {
+      return false;
+    }
+    if (req.mode_override == EdramModeOverride::kTierA) {
+      return true;
+    }
+    if (req.dual_source_mrt_conflict) {
+      return false;
+    }
+  }
+  return true;
 }
 
 std::uint32_t EdramManager::LiveTierASurfaceHeight(std::uint32_t edram_base, bool is_depth,

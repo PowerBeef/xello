@@ -262,3 +262,64 @@ TEST_CASE("GuestAllocator edge, error, exhaustion, physical dirty, and reinit pa
   alloc.Shutdown();
   CHECK(!alloc.IsInitialized());
 }
+
+TEST_CASE("GuestAllocator P3-ARCH-12: O(1) TLSF multi-slab growth, coalescing, and bin boundaries",
+          "[memory][tlsf][p3-arch-12]") {
+  constexpr std::size_t k_pool_size = 2U * 1024U * 1024U;  // 2 MiB
+  constexpr std::uint32_t k_guest_base = 0x89000000U;
+  alignas(65536) std::vector<std::uint8_t> guest_ram(k_pool_size, 0xA5U);
+
+  xello::memory::GuestAllocator allocator;
+  REQUIRE(allocator.Initialize(k_guest_base, guest_ram.data(), k_pool_size));
+  const std::size_t initial_meta = allocator.MetadataBytes();
+  CHECK(allocator.CheckIntegrity());
+
+  // 1. Force multiple host third_party/tlsf metadata slabs (>1,600 concurrent live allocations)
+  //    and verify zero-touch guest RAM + full CheckIntegrity() (including tlsf_check/pool).
+  constexpr std::size_t k_many_blocks = 1600U;
+  std::vector<std::uint32_t> blocks;
+  blocks.reserve(k_many_blocks);
+  for (std::size_t i = 0U; i < k_many_blocks; ++i) {
+    const std::size_t sz =
+        (i % 4U == 0U) ? 16U : ((i % 4U == 1U) ? 496U : ((i % 4U == 2U) ? 512U : 528U));
+    const std::uint32_t addr = allocator.Allocate(sz, 16U);
+    REQUIRE(addr != 0U);
+    CHECK((addr % 16U) == 0U);
+    blocks.push_back(addr);
+  }
+  CHECK(allocator.AllocationCount() == k_many_blocks);
+  CHECK(allocator.MetadataBytes() > initial_meta);  // Grew host TLSF slabs cleanly!
+  CHECK(allocator.CheckIntegrity());
+
+  // Free even-indexed blocks first (maximally fragmented free list across all TLSF bins), reject
+  // double-free & interior frees, then free odd-indexed blocks to exercise 3-way coalescing.
+  for (std::size_t i = 0U; i < k_many_blocks; i += 2U) {
+    CHECK(allocator.Free(blocks[i]));
+    if (i < 16U) {
+      CHECK_FALSE(allocator.Free(blocks[i]));            // Double-free rejected
+      CHECK_FALSE(allocator.Free(blocks[i + 1U] + 8U));  // Interior address rejected
+    }
+  }
+  CHECK(allocator.AllocationCount() == k_many_blocks / 2U);
+  CHECK(allocator.CheckIntegrity());
+
+  for (std::size_t i = 1U; i < k_many_blocks; i += 2U) {
+    CHECK(allocator.Free(blocks[i]));
+  }
+  CHECK(allocator.AllocationCount() == 0U);
+  CHECK(allocator.UsedBytes() == 0U);
+  CHECK(allocator.CheckIntegrity());
+
+  // Verify 100% coalesced pool accepts a single full-pool allocation and guest RAM was untouched.
+  const std::uint32_t full = allocator.Allocate(k_pool_size, 65536U);
+  REQUIRE(full == k_guest_base);
+  CHECK(allocator.UsedBytes() == k_pool_size);
+  CHECK(allocator.Allocate(16U, 16U) == 0U);
+  CHECK(allocator.Free(full));
+  CHECK(allocator.UsedBytes() == 0U);
+  CHECK(allocator.CheckIntegrity());
+
+  for (const std::uint8_t byte : guest_ram) {
+    REQUIRE(byte == 0xA5U);
+  }
+}

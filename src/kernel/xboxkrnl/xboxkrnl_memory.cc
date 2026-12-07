@@ -1062,9 +1062,16 @@ void RestorePpcRegisters(const SavedPpcRegisters& saved, cpu::ppc::PPCContext* c
   std::memcpy(ctx->v, saved.v.data(), sizeof(ctx->v));
 }
 
-// Restores KernelMode's PPC64 ABI frame on KeLeaveUserMode exit while preserving volatile
-// UserMode argument registers f0..f13 and v0..v13 (which are caller-saved in KernelMode ABI)
-// and restoring KernelMode's callee-saved FPRs f14..f31 and VRs v14..v31 / v64..v127.
+// Restores KernelMode's GPR/control frame on KeLeaveUserMode exit while leaving the live
+// hardware floating-point (`f0..f31`, `fpscr`) and vector (`v0..v127`, `vscr`) register files
+// untouched, matching Xbox 360 hardware (`HvEnterUserMode` / `KeLeaveUserMode` do not save or
+// clobber FPRs/VRs):
+//  - Volatile `f1..f13`/`v2..v13` carry UserMode syscall arguments into KernelMode and return
+//    float/vector results back across `KeEnterUserMode(flags=CONTEXT_CONTROL|CONTEXT_INTEGER)`.
+//  - Callee-saved `f14..f31`/`v14..v31`/`v64..v127` remain live across `sc` -> `KeLeaveUserMode`
+//    -> KernelMode C++ syscall handler (PPC64 ABI) -> `KeContextFromKframes(flags=5)` ->
+//    `KeEnterUserMode(flags=5)` (e.g. XNA `RuntimeHost.xex`), where neither `KTRAP_FRAME` nor
+//    `CONTEXT` carries FPR/VR state.
 void RestoreKernelRegistersOnLeaveUserMode(const SavedPpcRegisters& saved_kernel,
                                            cpu::ppc::PPCContext* ctx) noexcept {
   std::memcpy(ctx->r, saved_kernel.r.data(), sizeof(ctx->r));
@@ -1076,19 +1083,8 @@ void RestoreKernelRegistersOnLeaveUserMode(const SavedPpcRegisters& saved_kernel
   ctx->xer_ca = saved_kernel.xer_ca;
   ctx->xer_byte_count = saved_kernel.xer_byte_count;
   ctx->msr = saved_kernel.msr;
-  ctx->fpscr = saved_kernel.fpscr;
-  ctx->vscr = saved_kernel.vscr;
   ctx->host_return_lr = saved_kernel.host_return_lr;
   ctx->dynamic_blr_target_pc = saved_kernel.dynamic_blr_target_pc;
-  for (std::uint32_t i = 14U; i < cpu::ppc::num_fprs; ++i) {
-    ctx->f[i] = saved_kernel.f[i];
-  }
-  for (std::uint32_t i = 14U; i < 32U; ++i) {
-    ctx->v[i] = saved_kernel.v[i];
-  }
-  for (std::uint32_t i = 64U; i < cpu::ppc::num_vrs; ++i) {
-    ctx->v[i] = saved_kernel.v[i];
-  }
 }
 
 void RecordUserModeFpuSnapshot(KernelState& ks, std::uint32_t thread_id, std::uint32_t trap_iar,
@@ -1725,9 +1721,11 @@ void KeEnterUserMode(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       .trap_frame_va = trap_frame_va,
   });
 
-  // Load initial UserMode architectural state from guest CONTEXT (always load control, integer,
-  // floating-point, and vector registers when `ContextFlags == 0` because callers such as XNA
-  // RuntimeHost leave `ContextFlags == 0` across UserMode entry/re-entry).
+  // Load initial UserMode control + integer registers from guest CONTEXT (always load control +
+  // integer because callers such as XNA RuntimeHost leave `ContextFlags == 0` on initial entry).
+  // Load FPRs/VRs ONLY when explicitly requested by `CONTEXT_FLOATING_POINT` / `CONTEXT_VECTOR` so
+  // callers that leave `ContextFlags == 0` or `CONTEXT_CONTROL | CONTEXT_INTEGER` (0x5) preserve
+  // live hardware FPR/VR state across syscalls and nested UserMode entries.
   const auto flags = mem->Read<std::uint32_t>(context_va + k_ctx_flags_off);
   std::uint32_t user_pc = mem->Read<std::uint32_t>(context_va + k_ctx_iar_off) & ~3U;
   ctx.msr = mem->Read<std::uint32_t>(context_va + k_ctx_msr_off);
@@ -1738,7 +1736,7 @@ void KeEnterUserMode(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   }
   ctx.SetCr(mem->Read<std::uint32_t>(context_va + k_ctx_cr_off));
   ctx.SetXer(mem->Read<std::uint32_t>(context_va + k_ctx_xer_off));
-  if ((flags == 0U || (flags & k_ctx_flag_floating_point) != 0U) &&
+  if ((flags & k_ctx_flag_floating_point) != 0U &&
       IsMemReadable(mem, context_va + k_ctx_fpscr_off, k_ctx_fpr_block_size)) {
     ctx.fpscr = static_cast<std::uint32_t>(mem->Read<std::uint64_t>(context_va + k_ctx_fpscr_off));
     for (std::uint32_t i = 0U; i < cpu::ppc::num_fprs; ++i) {
@@ -1746,7 +1744,7 @@ void KeEnterUserMode(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       ctx.f[i] = std::bit_cast<double>(bits);
     }
   }
-  if ((flags == 0U || (flags & k_ctx_flag_vector) != 0U) &&
+  if ((flags & k_ctx_flag_vector) != 0U &&
       IsMemReadable(mem, context_va + k_ctx_vscr_off, k_ctx_vr_block_size)) {
     ctx.vscr = mem->Read<std::uint32_t>(context_va + k_ctx_vscr_off + 12U);
     for (std::uint32_t i = 0U; i < cpu::ppc::num_vrs; ++i) {

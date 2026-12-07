@@ -1396,7 +1396,7 @@ TEST_CASE(
 TEST_CASE("RegisterName exhaustive coverage and CommandProcessor defensive error paths",
           "[gpu][pm4]") {
   // Exercise every named Xenos register in RegisterName() and ClassifyRegisterDirtyFlag().
-  constexpr std::array<Register, 80> all_named_registers{
+  constexpr std::array<Register, 81> all_named_registers{
       Register::kCpRbBase,
       Register::kCpRbCntl,
       Register::kCpRbRptrAddr,
@@ -1451,6 +1451,7 @@ TEST_CASE("RegisterName exhaustive coverage and CommandProcessor defensive error
       Register::kSqWrapping1,
       Register::kSqPsProgram,
       Register::kSqVsProgram,
+      Register::kVgtOutputPathCntl,
       Register::kVgtHosCntl,
       Register::kVgtHosMaxTessLevel,
       Register::kVgtHosMinTessLevel,
@@ -3797,6 +3798,280 @@ TEST_CASE("Sprint 14 P1-GPU-10: PM4_EVENT_WRITE_EXT 2-word gates 8B write strict
   CHECK(s.packets_processed == 3U);
   cp.ResetStats();
   CHECK(cp.Stats() == CommandProcessorStats{});
+}
+
+TEST_CASE(
+    "Sprint 15: Xenos VGT_HOS registers (0x2284..0x2288), MajorMode::kImplicit patch prim "
+    "normalization (0x10..0x12), and screen-space kCopy resolve rect clipping & predication",
+    "[gpu][common][pm4][sprint15]") {
+  SECTION("Authentic ATI Xenos R500 HOS register addresses and dirty flags") {
+    CHECK(RegIndex(Register::kVgtOutputPathCntl) == 0x2284U);
+    CHECK(RegIndex(Register::kVgtHosCntl) == 0x2285U);
+    CHECK(RegIndex(Register::kVgtHosMaxTessLevel) == 0x2286U);
+    CHECK(RegIndex(Register::kVgtHosMinTessLevel) == 0x2287U);
+    CHECK(RegIndex(Register::kVgtHosReuseDepth) == 0x2288U);
+    CHECK(RegisterName(0x2284U) == "VGT_OUTPUT_PATH_CNTL");
+    CHECK(RegisterName(0x2285U) == "VGT_HOS_CNTL");
+    CHECK(RegisterName(0x2286U) == "VGT_HOS_MAX_TESS_LEVEL");
+    CHECK(RegisterName(0x2287U) == "VGT_HOS_MIN_TESS_LEVEL");
+    CHECK(RegisterName(0x2288U) == "VGT_HOS_REUSE_DEPTH");
+    CHECK(ClassifyRegisterDirtyFlag(0x2284U) == RegisterDirtyFlag::kDraw);
+    CHECK(ClassifyRegisterDirtyFlag(0x2285U) == RegisterDirtyFlag::kDraw);
+    CHECK(ClassifyRegisterDirtyFlag(0x2286U) == RegisterDirtyFlag::kDraw);
+    CHECK(ClassifyRegisterDirtyFlag(0x2287U) == RegisterDirtyFlag::kDraw);
+    CHECK(ClassifyRegisterDirtyFlag(0x2288U) == RegisterDirtyFlag::kDraw);
+  }
+
+  SECTION(
+      "MajorMode::kImplicit 0x10..0x12 normalizes to Line/Triangle/QuadPatch while kExplicit "
+      "stays k2DCopyRectListV0..V2") {
+    xello::memory::Memory mem;
+    REQUIRE(mem.Initialize());
+    RecordingCommandBackend backend;
+    CommandProcessor cp(&mem, &backend);
+
+    auto append_pkt = [](std::vector<std::uint32_t>& out, std::uint32_t hdr,
+                         std::initializer_list<std::uint32_t> payload) {
+      out.push_back(hdr);
+      out.insert(out.end(), payload.begin(), payload.end());
+    };
+    auto make_init = [](std::uint32_t raw_prim, MajorMode mode, std::uint32_t count) {
+      VgtDrawInitiator init{};
+      init.set_prim_type(static_cast<PrimitiveType>(raw_prim));
+      init.set_source_select(IndexSource::kAutoIndex);
+      init.set_major_mode(mode);
+      init.set_num_indices(count);
+      return init.raw;
+    };
+
+    std::vector<std::uint32_t> ib;
+    // Implicit 0x10/0x11/0x12 via PM4_DRAW_INDX & PM4_DRAW_INDX_2 -> Line/Triangle/QuadPatch.
+    append_pkt(ib, Pm4MakeType3Header(Pm4Opcode::kDrawIndx, 2U),
+               {0U, make_init(0x10U, MajorMode::kImplicit, 4U)});
+    append_pkt(ib, Pm4MakeType3Header(Pm4Opcode::kDrawIndx, 2U),
+               {0U, make_init(0x11U, MajorMode::kImplicit, 8U)});
+    append_pkt(ib, Pm4MakeType3Header(Pm4Opcode::kDrawIndx, 2U),
+               {0U, make_init(0x12U, MajorMode::kImplicit, 1024U)});
+    append_pkt(ib, Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 1U),
+               {make_init(0x12U, MajorMode::kImplicit, 16U)});
+    // Explicit 0x10/0x11/0x12 MUST preserve k2DCopyRectListV0..V2.
+    append_pkt(ib, Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 1U),
+               {make_init(0x10U, MajorMode::kExplicit, 3U)});
+    append_pkt(ib, Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 1U),
+               {make_init(0x11U, MajorMode::kExplicit, 3U)});
+    append_pkt(ib, Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 1U),
+               {make_init(0x12U, MajorMode::kExplicit, 3U)});
+    // Legacy synthetic 0x19 kQuadPatch still passes through cleanly.
+    append_pkt(ib, Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 1U),
+               {make_init(0x19U, MajorMode::kImplicit, 4U)});
+
+    constexpr std::uint32_t k_ib_addr = 0xA0100000U;
+    WriteBufferWords(mem, k_ib_addr, ib);
+    REQUIRE(cp.ExecuteIndirectBuffer(k_ib_addr, static_cast<std::uint32_t>(ib.size())));
+
+    const auto draws = backend.Draws();
+    REQUIRE(draws.size() == 8U);
+    CHECK(draws[0].primitive_type == PrimitiveType::kLinePatch);
+    CHECK(draws[1].primitive_type == PrimitiveType::kTrianglePatch);
+    CHECK(draws[2].primitive_type == PrimitiveType::kQuadPatch);
+    CHECK(draws[2].index_count == 1024U);
+    CHECK(draws[3].primitive_type == PrimitiveType::kQuadPatch);
+    CHECK(draws[4].primitive_type == PrimitiveType::k2DCopyRectListV0);
+    CHECK(draws[5].primitive_type == PrimitiveType::k2DCopyRectListV1);
+    CHECK(draws[6].primitive_type == PrimitiveType::k2DCopyRectListV2);
+    CHECK(draws[7].primitive_type == PrimitiveType::kQuadPatch);
+  }
+
+  SECTION(
+      "3-tile predicated tiling screen-space kCopy resolve culls out-of-tile rects and honors "
+      "PM4_SET_PREDICATION") {
+    xello::memory::Memory mem;
+    REQUIRE(mem.Initialize());
+    RecordingCommandBackend backend;
+    CommandProcessor cp(&mem, &backend);
+
+    auto append_pkt = [](std::vector<std::uint32_t>& out, std::uint32_t hdr,
+                         std::initializer_list<std::uint32_t> payload) {
+      out.push_back(hdr);
+      out.insert(out.end(), payload.begin(), payload.end());
+    };
+    auto write_phys_words = [&](std::uint32_t phys, std::span<const std::uint32_t> words,
+                                Endian endian) {
+      auto* dst = mem.TranslatePhysical(phys);
+      for (std::size_t i = 0U; i < words.size(); ++i) {
+        const std::uint32_t raw = GpuEndianSwap32(words[i], endian);
+        std::memcpy(dst + (i * sizeof(std::uint32_t)), &raw, sizeof(raw));
+      }
+    };
+
+    // Authentic 15-dword XDK resolve VS (0x5FD527A90D470A3F):
+    //   vfetch_full r0.xy11, r0.x, vf0 fmt=FMT_32_32_FLOAT stride=2 offset=0; max oPos, r0, r0.
+    constexpr std::array<std::uint32_t, 15U> k_xdk_resolve_vs = {{
+        0x10011002U,
+        0x00001200U,
+        0xC4000000U,
+        0x00000000U,
+        0x1003C200U,
+        0x22000000U,
+        0x00080000U,
+        0x00253B48U,
+        0x00000002U,
+        0xC80F803EU,
+        0x00000000U,
+        0xE2000000U,
+        0x00000000U,
+        0x00000000U,
+        0x00000000U,
+    }};
+    constexpr std::uint32_t k_vs_phys = 0x00110000U;
+    constexpr std::uint32_t k_vb0_phys = 0x00120000U;
+    constexpr std::uint32_t k_vb1_phys = 0x00120100U;
+    constexpr std::uint32_t k_vb2_phys = 0x00120200U;
+    constexpr std::uint32_t k_vb_ogl_phys = 0x00120300U;
+    write_phys_words(k_vs_phys, k_xdk_resolve_vs, Endian::k8in32);
+
+    auto write_rect_vb = [&](std::uint32_t phys, float x0, float y0, float x1, float y1) {
+      const std::array<std::uint32_t, 6U> verts = {{
+          std::bit_cast<std::uint32_t>(x0),
+          std::bit_cast<std::uint32_t>(y0),
+          std::bit_cast<std::uint32_t>(x1),
+          std::bit_cast<std::uint32_t>(y0),
+          std::bit_cast<std::uint32_t>(x1),
+          std::bit_cast<std::uint32_t>(y1),
+      }};
+      write_phys_words(phys, verts, Endian::k8in32);
+    };
+    // 3 horizontal strips for 1280x720 (D3D pixel center -0.5 offset): [0..256), [256..512),
+    // [512..720).
+    write_rect_vb(k_vb0_phys, -0.5F, -0.5F, 1279.5F, 255.5F);
+    write_rect_vb(k_vb1_phys, -0.5F, 255.5F, 1279.5F, 511.5F);
+    write_rect_vb(k_vb2_phys, -0.5F, 511.5F, 1279.5F, 719.5F);
+    write_rect_vb(k_vb_ogl_phys, 0.0F, 0.0F, 320.0F, 192.0F);
+
+    auto make_vfc0 = [](std::uint32_t phys) -> std::array<std::uint32_t, 2U> {
+      return {(phys & ~0x3U) | 3U, (6U << 2U) | static_cast<std::uint32_t>(Endian::k8in32)};
+    };
+    auto make_resolve_draw = []() {
+      VgtDrawInitiator init{};
+      init.set_prim_type(PrimitiveType::kRectangleList);
+      init.set_source_select(IndexSource::kAutoIndex);
+      init.set_num_indices(3U);
+      return init.raw;
+    };
+
+    std::vector<std::uint32_t> ib;
+    // Load XDK resolve VS into instruction memory (PM4_IM_LOAD payload: addr|shader_type,
+    // (start_dwords << 16) | size_dwords).
+    append_pkt(ib, Pm4MakeType3Header(Pm4Opcode::kImLoad, 2U),
+               {k_vs_phys | 0U, static_cast<std::uint32_t>(k_xdk_resolve_vs.size())});
+
+    RbModeControl copy_mc{};
+    copy_mc.set_edram_mode(EdramMode::kCopy);
+    RbCopyControl copy_ctrl{};
+    copy_ctrl.set_color_clear_enable(true);
+    copy_ctrl.set_depth_clear_enable(true);
+    PaSuScModeCntl su_mode{};
+    su_mode.set_vtx_window_offset_enable(true);
+
+    append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kRbModeControl), 1U), {copy_mc.raw});
+    append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kRbCopyControl), 1U), {copy_ctrl.raw});
+    append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kPaClVteCntl), 1U), {0x00000300U});
+    append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kPaSuVtxCntl), 1U), {0x00000004U});
+    append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kPaSuScModeCntl), 1U), {su_mode.raw});
+    append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kPaScScreenScissorTl), 2U),
+               {0U, (8192U << 16U) | 8192U});
+
+    struct TileSpec {
+      std::int32_t woff_y;
+      std::uint32_t top;
+      std::uint32_t bottom;
+      std::uint32_t dest_phys;
+    };
+    const std::array<TileSpec, 3U> tiles = {{
+        {.woff_y = 0, .top = 0U, .bottom = 256U, .dest_phys = 0x16299000U},
+        {.woff_y = -256, .top = 256U, .bottom = 512U, .dest_phys = 0x163D9000U},
+        {.woff_y = -512, .top = 512U, .bottom = 720U, .dest_phys = 0x16519000U},
+    }};
+    const std::array<std::uint32_t, 3U> vbs = {{k_vb0_phys, k_vb1_phys, k_vb2_phys}};
+
+    // Replay all 3 resolve rects inside every tile pass (9 resolve draws -> exactly 3 survive!).
+    for (const TileSpec& tile : tiles) {
+      PaScWindowOffset woff{};
+      woff.set_window_x_offset(0);
+      woff.set_window_y_offset(tile.woff_y);
+      append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kPaScWindowOffset), 1U), {woff.raw});
+      append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kPaScWindowScissorTl), 2U),
+                 {(tile.top << 16U) | 0U, (tile.bottom << 16U) | 1280U});
+      append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kRbCopyDestBase), 1U), {tile.dest_phys});
+      for (const std::uint32_t vb : vbs) {
+        const auto fc = make_vfc0(vb);
+        append_pkt(ib, Pm4MakeType0Header(fetch_const_base, 2U), {fc[0], fc[1]});
+        append_pkt(ib, Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 1U), {make_resolve_draw()});
+      }
+    }
+
+    // Also test OGL pixel center (PA_SU_VTX_CNTL = 0x5) with integer (0..320, 0..192) rect.
+    append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kPaScWindowOffset), 1U), {0U});
+    append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kPaSuVtxCntl), 1U), {0x00000005U});
+    append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kPaScWindowScissorTl), 2U),
+               {0U, (192U << 16U) | 320U});
+    append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kRbCopyDestBase), 1U), {0x17279000U});
+    {
+      const auto fc = make_vfc0(k_vb_ogl_phys);
+      append_pkt(ib, Pm4MakeType0Header(fetch_const_base, 2U), {fc[0], fc[1]});
+      append_pkt(ib, Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 1U), {make_resolve_draw()});
+    }
+
+    // Synthetic NDC resolve (PA_CL_VTE_CNTL = 0x43F) passes through untouched even with stale vf0.
+    append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kPaClVteCntl), 1U), {0x0000043FU});
+    append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kPaScWindowScissorTl), 2U),
+               {0U, (64U << 16U) | 64U});
+    append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kRbCopyDestBase), 1U), {0x17300000U});
+    append_pkt(ib, Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 1U), {make_resolve_draw()});
+
+    // Predicated kCopy resolve MUST be skipped when PM4_SET_PREDICATION is active-skip.
+    constexpr std::uint32_t k_pred_mem_phys = 0x00120400U;
+    write_phys_words(k_pred_mem_phys, std::array<std::uint32_t, 2U>{0U, 0U}, Endian::kNone);
+    append_pkt(
+        ib, Pm4MakeType3Header(Pm4Opcode::kSetPredication, 2U),
+        {k_pred_mem_phys, Pm4MakePredicationControl(Pm4PredicationOp::kBool, /*draw_visible=*/true,
+                                                    /*continue_predication=*/false)});
+    append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kRbCopyDestBase), 1U), {0x17400000U});
+    append_pkt(ib, Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 1U, /*predicate=*/true),
+               {make_resolve_draw()});
+
+    constexpr std::uint32_t k_ib_addr = 0xA0130000U;
+    WriteBufferWords(mem, k_ib_addr, ib);
+    REQUIRE(cp.ExecuteIndirectBuffer(k_ib_addr, static_cast<std::uint32_t>(ib.size())));
+
+    const auto resolves = backend.Resolves();
+    REQUIRE(resolves.size() == 5U);
+    CHECK(resolves[0].copy_dest_base_phys == 0x16299000U);
+    CHECK(resolves[0].window_scissor.left == 0U);
+    CHECK(resolves[0].window_scissor.top == 0U);
+    CHECK(resolves[0].window_scissor.right == 1280U);
+    CHECK(resolves[0].window_scissor.bottom == 256U);
+    CHECK(resolves[0].window_scissor.window_offset_disable);
+
+    CHECK(resolves[1].copy_dest_base_phys == 0x163D9000U);
+    CHECK(resolves[1].window_scissor.top == 0U);
+    CHECK(resolves[1].window_scissor.bottom == 256U);
+    CHECK(resolves[1].window_scissor.window_offset_disable);
+
+    CHECK(resolves[2].copy_dest_base_phys == 0x16519000U);
+    CHECK(resolves[2].window_scissor.top == 0U);
+    CHECK(resolves[2].window_scissor.bottom == 208U);
+    CHECK(resolves[2].window_scissor.window_offset_disable);
+
+    CHECK(resolves[3].copy_dest_base_phys == 0x17279000U);
+    CHECK(resolves[3].window_scissor.right == 320U);
+    CHECK(resolves[3].window_scissor.bottom == 192U);
+
+    CHECK(resolves[4].copy_dest_base_phys == 0x17300000U);
+    CHECK(resolves[4].window_scissor.right == 64U);
+    CHECK(resolves[4].window_scissor.bottom == 64U);
+    CHECK_FALSE(resolves[4].window_scissor.window_offset_disable);
+  }
 }
 
 }  // namespace xello::gpu

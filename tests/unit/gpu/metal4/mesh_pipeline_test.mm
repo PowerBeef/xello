@@ -879,19 +879,47 @@ void ConfigureTessVfc0(RegisterFile& regs, std::uint32_t phys_addr, std::uint32_
   ConfigureTessVfc(regs, 0U, phys_addr, size_dwords, endian);
 }
 
-// Guest domain VS using authentic ATI Xenos R500 QuadPatch ABI:
-//   r0 = (u, v, 0, 0) BARYCENTRIC, r1 = (QUADID, patch_index, 0, 0).
-// Reads 48-byte stride patch records (pos_origin + extent + patch_color) via vfetch r1.y,
-// computes oPos = origin + (u*extent.x, v*extent.y, 0, 0) + c[0], and exports color (modulated by
+// Guest domain VS using authentic ATI Xenos R500 implicit QuadPatch ABI:
+//   r0 = (patch_index, u_sym, v_sym, 0) where u_sym/v_sym in [0, 0.5], r1 = (QUADID, 0, 0, 0).
+// Reads 48-byte stride patch records (pos_origin + extent + patch_color) via vfetch r0.x,
+// reconstructs full (u, v) in [0, 1] using c[2] = (0, 1, 2, 3) + QUADID, computes
+// oPos = origin + (u*extent.x, v*extent.y, 0, 0) + c[0], and exports color (modulated by
 // c[1] when bool b[0]==true) into interpolator oInterp7 (proving > interp3!).
 std::vector<std::uint32_t> BuildGuestDomain48BInterp7VsUcode() {
+  constexpr std::uint8_t k_swiz_xxxx =
+      ucode::EncodeAluSwizzle({ucode::SwizzleChannel::kX, ucode::SwizzleChannel::kX,
+                               ucode::SwizzleChannel::kX, ucode::SwizzleChannel::kX});
+  constexpr std::uint8_t k_swiz_yyyy =
+      ucode::EncodeAluSwizzle({ucode::SwizzleChannel::kY, ucode::SwizzleChannel::kY,
+                               ucode::SwizzleChannel::kY, ucode::SwizzleChannel::kY});
+  constexpr std::uint8_t k_swiz_zzzz =
+      ucode::EncodeAluSwizzle({ucode::SwizzleChannel::kZ, ucode::SwizzleChannel::kZ,
+                               ucode::SwizzleChannel::kZ, ucode::SwizzleChannel::kZ});
+  constexpr std::uint8_t k_swiz_wwww =
+      ucode::EncodeAluSwizzle({ucode::SwizzleChannel::kW, ucode::SwizzleChannel::kW,
+                               ucode::SwizzleChannel::kW, ucode::SwizzleChannel::kW});
+  constexpr std::uint8_t k_swiz_yzyz =
+      ucode::EncodeAluSwizzle({ucode::SwizzleChannel::kY, ucode::SwizzleChannel::kZ,
+                               ucode::SwizzleChannel::kY, ucode::SwizzleChannel::kZ});
+  constexpr std::uint8_t k_swiz_zyzy =
+      ucode::EncodeAluSwizzle({ucode::SwizzleChannel::kZ, ucode::SwizzleChannel::kY,
+                               ucode::SwizzleChannel::kZ, ucode::SwizzleChannel::kY});
+  constexpr std::uint8_t k_swiz_zwzw =
+      ucode::EncodeAluSwizzle({ucode::SwizzleChannel::kZ, ucode::SwizzleChannel::kW,
+                               ucode::SwizzleChannel::kZ, ucode::SwizzleChannel::kW});
+  constexpr std::uint8_t k_swiz_xwxw =
+      ucode::EncodeAluSwizzle({ucode::SwizzleChannel::kX, ucode::SwizzleChannel::kW,
+                               ucode::SwizzleChannel::kX, ucode::SwizzleChannel::kW});
+  constexpr std::uint8_t k_swiz_xyxy =
+      ucode::EncodeAluSwizzle({ucode::SwizzleChannel::kX, ucode::SwizzleChannel::kY,
+                               ucode::SwizzleChannel::kX, ucode::SwizzleChannel::kY});
   const std::uint16_t vf_swiz =
       ucode::EncodeFetchDstSwizzle({ucode::SwizzleChannel::kX, ucode::SwizzleChannel::kY,
                                     ucode::SwizzleChannel::kZ, ucode::SwizzleChannel::kW});
   TessTestUcodeBuilder b;
   const std::uint32_t vf0 = b.AddVFetch(ucode::VertexFetchInstruction{
-      .src_reg = 1U,
-      .src_swiz = 1U,  // r1.y = QuadPatch INDEX
+      .src_reg = 0U,
+      .src_swiz = 0U,  // r0.x = QuadPatch INDEX
       .dst_reg = 2U,
       .dst_swiz = vf_swiz,
       .const_index = 0U,
@@ -901,8 +929,8 @@ std::vector<std::uint32_t> BuildGuestDomain48BInterp7VsUcode() {
       .offset = 0,
   });
   (void)b.AddVFetch(ucode::VertexFetchInstruction{
-      .src_reg = 1U,
-      .src_swiz = 1U,
+      .src_reg = 0U,
+      .src_swiz = 0U,
       .dst_reg = 3U,
       .dst_swiz = vf_swiz,
       .const_index = 0U,
@@ -913,8 +941,8 @@ std::vector<std::uint32_t> BuildGuestDomain48BInterp7VsUcode() {
       .offset = 4,
   });
   (void)b.AddVFetch(ucode::VertexFetchInstruction{
-      .src_reg = 1U,
-      .src_swiz = 1U,
+      .src_reg = 0U,
+      .src_swiz = 0U,
       .dst_reg = 4U,
       .dst_swiz = vf_swiz,
       .const_index = 0U,
@@ -925,12 +953,62 @@ std::vector<std::uint32_t> BuildGuestDomain48BInterp7VsUcode() {
       .offset = 8,
   });
 
-  // r5 = r0.xyzw * r3 (extent) + r2 (origin) -> (origin.x + u*extent.x, origin.y + v*extent.y, ...)
+  // Reconstruct full (u, v) in r6.xy from symmetric r0.yz = (u_sym, v_sym) and r1.x = QUADID:
+  //   r6.xy = (u_sym, v_sym), r6.zw = (1 - u_sym, 1 - v_sym), r7 = QUADID - (0, 1, 2, 3)
+  const std::uint32_t alu_uv = b.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kMax,
+      .vector_dest = 6U,
+      .vector_write_mask = 0x3U,
+      .src_reg = {0U, 0U, 0U},
+      .src_swiz = {k_swiz_yzyz, k_swiz_yzyz, 0x00U},
+  });
+  (void)b.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kAdd,
+      .vector_dest = 6U,
+      .vector_write_mask = 0xCU,
+      .src_reg = {2U, 0U, 0U},
+      .src_is_const = {true, false, false},
+      .src_swiz = {k_swiz_yyyy, k_swiz_yzyz, 0x00U},
+      .src_negate = {false, true, false},
+  });
+  (void)b.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kAdd,
+      .vector_dest = 7U,
+      .vector_write_mask = 0xFU,
+      .src_reg = {1U, 2U, 0U},
+      .src_is_const = {false, true, false},
+      .src_swiz = {k_swiz_xxxx, 0x00U, 0x00U},
+      .src_negate = {false, true, false},
+  });
+  (void)b.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kCndEq,
+      .vector_dest = 6U,
+      .vector_write_mask = 0x3U,
+      .src_reg = {7U, 6U, 6U},
+      .src_swiz = {k_swiz_yyyy, k_swiz_zyzy, k_swiz_xyxy},
+  });
+  (void)b.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kCndEq,
+      .vector_dest = 6U,
+      .vector_write_mask = 0x3U,
+      .src_reg = {7U, 6U, 6U},
+      .src_swiz = {k_swiz_zzzz, k_swiz_zwzw, k_swiz_xyxy},
+  });
+  (void)b.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kCndEq,
+      .vector_dest = 6U,
+      .vector_write_mask = 0x3U,
+      .src_reg = {7U, 6U, 6U},
+      .src_swiz = {k_swiz_wwww, k_swiz_xwxw, k_swiz_xyxy},
+  });
+
+  // r5 = r6 * r3 (extent, zw=0) + r2 (origin) -> (origin.x + u*extent.x, origin.y + v*extent.y,
+  // ...)
   const std::uint32_t alu_pos = b.AddAlu(ucode::AluInstruction{
       .vector_opc = ucode::AluVectorOpcode::kMulAdd,
       .vector_dest = 5U,
       .vector_write_mask = 0xFU,
-      .src_reg = {0U, 3U, 2U},
+      .src_reg = {6U, 3U, 2U},
       .src_swiz = {0x00U, 0x00U, 0x00U},
   });
   (void)b.AddAlu(ucode::AluInstruction{
@@ -963,6 +1041,11 @@ std::vector<std::uint32_t> BuildGuestDomain48BInterp7VsUcode() {
       .address = vf0,
       .count = 3U,
       .serialize = 0x15U,
+  });
+  b.AddCf(ucode::ControlFlowInstruction{
+      .opcode = ucode::ControlFlowOpcode::kExec,
+      .address = alu_uv,
+      .count = 6U,
   });
   b.AddCf(ucode::ControlFlowInstruction{
       .opcode = ucode::ControlFlowOpcode::kAlloc,
@@ -1019,8 +1102,10 @@ std::vector<std::uint32_t> BuildReadInterp7PsUcode() {
   return b.Build();
 }
 
-// Guest domain VS using authentic Xenos QuadPatch ABI (r0=(u,v,0,0), r1=(QUADID,patch_index,0,0))
-// exporting (u, v, QUADID, patch_index + 0.5) via eA/eM0 memexport at slot = u*N + v*N*(N+1)!
+// Guest domain VS using authentic Xenos implicit QuadPatch ABI:
+//   r0 = (patch_index, u_sym, v_sym, 0), r1 = (QUADID, 0, 0, 0).
+// Reconstructs (u, v) via c[2] = (0, 1, 2, 3) and exports (u, v, QUADID + 10, patch_index + 0.5)
+// via eA/eM0 memexport at slot = u*N + v*N*(N+1)!
 std::vector<std::uint32_t> BuildGuestDomainMemExportVsUcode() {
   constexpr std::uint8_t k_swiz_xxxx =
       ucode::EncodeAluSwizzle({ucode::SwizzleChannel::kX, ucode::SwizzleChannel::kX,
@@ -1031,17 +1116,80 @@ std::vector<std::uint32_t> BuildGuestDomainMemExportVsUcode() {
   constexpr std::uint8_t k_swiz_zzzz =
       ucode::EncodeAluSwizzle({ucode::SwizzleChannel::kZ, ucode::SwizzleChannel::kZ,
                                ucode::SwizzleChannel::kZ, ucode::SwizzleChannel::kZ});
+  constexpr std::uint8_t k_swiz_wwww =
+      ucode::EncodeAluSwizzle({ucode::SwizzleChannel::kW, ucode::SwizzleChannel::kW,
+                               ucode::SwizzleChannel::kW, ucode::SwizzleChannel::kW});
+  constexpr std::uint8_t k_swiz_yzyz =
+      ucode::EncodeAluSwizzle({ucode::SwizzleChannel::kY, ucode::SwizzleChannel::kZ,
+                               ucode::SwizzleChannel::kY, ucode::SwizzleChannel::kZ});
+  constexpr std::uint8_t k_swiz_zyzy =
+      ucode::EncodeAluSwizzle({ucode::SwizzleChannel::kZ, ucode::SwizzleChannel::kY,
+                               ucode::SwizzleChannel::kZ, ucode::SwizzleChannel::kY});
+  constexpr std::uint8_t k_swiz_zwzw =
+      ucode::EncodeAluSwizzle({ucode::SwizzleChannel::kZ, ucode::SwizzleChannel::kW,
+                               ucode::SwizzleChannel::kZ, ucode::SwizzleChannel::kW});
+  constexpr std::uint8_t k_swiz_xwxw =
+      ucode::EncodeAluSwizzle({ucode::SwizzleChannel::kX, ucode::SwizzleChannel::kW,
+                               ucode::SwizzleChannel::kX, ucode::SwizzleChannel::kW});
   constexpr std::uint8_t k_swiz_xyxy =
       ucode::EncodeAluSwizzle({ucode::SwizzleChannel::kX, ucode::SwizzleChannel::kY,
                                ucode::SwizzleChannel::kX, ucode::SwizzleChannel::kY});
 
   TessTestUcodeBuilder b;
-  // r2 = r0 * c[0]  -> r2.x = u * N, r2.y = v * N
+  // Reconstruct full (u, v) into r6.xy from r0.yz = (u_sym, v_sym) and r1.x = QUADID.
+  const std::uint32_t uv0 = b.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kMax,
+      .vector_dest = 6U,
+      .vector_write_mask = 0x3U,
+      .src_reg = {0U, 0U, 0U},
+      .src_swiz = {k_swiz_yzyz, k_swiz_yzyz, 0x00U},
+  });
+  (void)b.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kAdd,
+      .vector_dest = 6U,
+      .vector_write_mask = 0xCU,
+      .src_reg = {2U, 0U, 0U},
+      .src_is_const = {true, false, false},
+      .src_swiz = {k_swiz_yyyy, k_swiz_yzyz, 0x00U},
+      .src_negate = {false, true, false},
+  });
+  (void)b.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kAdd,
+      .vector_dest = 7U,
+      .vector_write_mask = 0xFU,
+      .src_reg = {1U, 2U, 0U},
+      .src_is_const = {false, true, false},
+      .src_swiz = {k_swiz_xxxx, 0x00U, 0x00U},
+      .src_negate = {false, true, false},
+  });
+  (void)b.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kCndEq,
+      .vector_dest = 6U,
+      .vector_write_mask = 0x3U,
+      .src_reg = {7U, 6U, 6U},
+      .src_swiz = {k_swiz_yyyy, k_swiz_zyzy, k_swiz_xyxy},
+  });
+  (void)b.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kCndEq,
+      .vector_dest = 6U,
+      .vector_write_mask = 0x3U,
+      .src_reg = {7U, 6U, 6U},
+      .src_swiz = {k_swiz_zzzz, k_swiz_zwzw, k_swiz_xyxy},
+  });
+  (void)b.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kCndEq,
+      .vector_dest = 6U,
+      .vector_write_mask = 0x3U,
+      .src_reg = {7U, 6U, 6U},
+      .src_swiz = {k_swiz_wwww, k_swiz_xwxw, k_swiz_xyxy},
+  });
+
+  // r2 = r6 * c[0]  -> r2.x = u * N, r2.y = v * N
   const std::uint32_t a0 = b.AddAlu(ucode::AluInstruction{
       .vector_opc = ucode::AluVectorOpcode::kMul,
       .vector_dest = 2U,
       .vector_write_mask = 0xFU,
-      .src_reg = {0U, 0U, 0U},
+      .src_reg = {6U, 0U, 0U},
       .src_is_const = {false, true, false},
   });
   // r3 = r2.yyyy * c[0].zzzz + r2.xxxx  -> linear vertex index [0..24]
@@ -1053,22 +1201,31 @@ std::vector<std::uint32_t> BuildGuestDomainMemExportVsUcode() {
       .src_is_const = {false, true, false},
       .src_swiz = {k_swiz_yyyy, k_swiz_zzzz, k_swiz_xxxx},
   });
-  // r4.xy = r0.xy + c[1].xy  -> (u + c1.x, v + c1.y)
+  // r4.xy = r6.xy + c[1].xy  -> (u + c1.x, v + c1.y)
   (void)b.AddAlu(ucode::AluInstruction{
       .vector_opc = ucode::AluVectorOpcode::kAdd,
       .vector_dest = 4U,
       .vector_write_mask = 0x3U,
-      .src_reg = {0U, 1U, 0U},
+      .src_reg = {6U, 1U, 0U},
       .src_is_const = {false, true, false},
   });
-  // r4.zw = r1.xy + c[1].zw  -> (QUADID + c1.z, patch_index + c1.w)
+  // r4.z = r1.x + c[1].z  -> QUADID + c1.z
   (void)b.AddAlu(ucode::AluInstruction{
       .vector_opc = ucode::AluVectorOpcode::kAdd,
       .vector_dest = 4U,
-      .vector_write_mask = 0xCU,
+      .vector_write_mask = 0x4U,
       .src_reg = {1U, 1U, 0U},
       .src_is_const = {false, true, false},
-      .src_swiz = {k_swiz_xyxy, 0x00U, 0x00U},
+      .src_swiz = {k_swiz_xxxx, 0x00U, 0x00U},
+  });
+  // r4.w = r0.x + c[1].w  -> patch_index + c1.w
+  (void)b.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kAdd,
+      .vector_dest = 4U,
+      .vector_write_mask = 0x8U,
+      .src_reg = {0U, 1U, 0U},
+      .src_is_const = {false, true, false},
+      .src_swiz = {k_swiz_xxxx, 0x00U, 0x00U},
   });
 
   const std::uint32_t m0 = b.AddAlu(ucode::AluInstruction{
@@ -1090,8 +1247,13 @@ std::vector<std::uint32_t> BuildGuestDomainMemExportVsUcode() {
 
   b.AddCf(ucode::ControlFlowInstruction{
       .opcode = ucode::ControlFlowOpcode::kExec,
+      .address = uv0,
+      .count = 6U,
+  });
+  b.AddCf(ucode::ControlFlowInstruction{
+      .opcode = ucode::ControlFlowOpcode::kExec,
       .address = a0,
-      .count = 4U,
+      .count = 5U,
   });
   b.AddCf(ucode::ControlFlowInstruction{
       .opcode = ucode::ControlFlowOpcode::kAlloc,
@@ -1244,6 +1406,7 @@ TEST_CASE("Sprint 11: Live Metal 4.1 Guest Domain-Shader Tessellation (xenos_dom
   WriteVsFloat4Const(regs, 0U, {0.0F, 0.0F, 0.0F, 0.0F});
   // b[0] = true multiplies base_color by c[1] = (0.5, 0.5, 1.0, 1.0) -> (0.4, 0.5, 0.4, 1.0)!
   WriteVsFloat4Const(regs, 1U, {0.5F, 0.5F, 1.0F, 1.0F});
+  WriteVsFloat4Const(regs, 2U, {0.0F, 1.0F, 2.0F, 3.0F});
   regs.Write(bool_const_base + 0U, 0x1U);
 
   gpu.OnShaderLoad(ShaderType::kVertex, 0x00100000U, BuildGuestDomain48BInterp7VsUcode());
@@ -1313,6 +1476,7 @@ TEST_CASE("Sprint 11: Live Metal 4.1 Guest Domain-Shader Tessellation (xenos_dom
   gpu.OnShaderLoad(ShaderType::kVertex, 0x00102000U, BuildGuestDomainMemExportVsUcode());
   WriteVsFloat4Const(regs, 0U, {4.0F, 4.0F, 5.0F, 0.0F});
   WriteVsFloat4Const(regs, 1U, {0.0F, 0.0F, 10.0F, 0.5F});
+  WriteVsFloat4Const(regs, 2U, {0.0F, 1.0F, 2.0F, 3.0F});
   const ucode::MemExportStreamDesc cs_stream{
       .base_address_bytes = k_cs_out_phys,
       .max_elements = 25U,
@@ -1372,6 +1536,7 @@ TEST_CASE("Sprint 11: Live Metal 4.1 Guest Domain-Shader Tessellation (xenos_dom
     gpu.OnShaderLoad(ShaderType::kPixel, 0x00101000U, BuildReadInterp7PsUcode());
     WriteVsFloat4Const(regs, 0U, {0.0F, 0.0F, 0.0F, 0.0F});
     WriteVsFloat4Const(regs, 1U, {0.5F, 0.5F, 1.0F, 1.0F});
+    WriteVsFloat4Const(regs, 2U, {0.0F, 1.0F, 2.0F, 3.0F});
     regs.Write(bool_const_base + 0U, 0x1U);
     ConfigureTessVfc0(regs, k_patch_vb, 12U, Endian::k8in32);
     regs.Write(Register::kVgtHosCntl, 0U);  // Discrete

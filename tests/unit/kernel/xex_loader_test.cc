@@ -2277,3 +2277,377 @@ TEST_CASE("Sprint 13 [P1-LDR-01] & ModuleManager: XEX2 default.xexp delta patch 
   std::error_code ec;
   fs::remove_all(tmp_root, ec);
 }
+
+TEST_CASE(
+    "Sprint 15 [P1-LDR-02]: Multi-DLL PE32 PowerPC base relocation (HIGH/LOW/HIGHLOW/HIGHADJ), "
+    "metadata coherence, and stripped-.reloc collision guard",
+    "[kernel][xex][reloc][sprint15]") {
+  // Helper to append a PE32 DataDirectory[5] (.reloc) block and optional IMAGE_TLS_DIRECTORY32
+  // (DataDirectory[9]) + XEX2 resource entry into a Built SyntheticXexOutput's PE image.
+  struct RelocFixup {
+    std::uint16_t type = 0U;      // 0=ABS, 1=HIGH, 2=LOW, 3=HIGHLOW, 4=HIGHADJ
+    std::uint32_t rva = 0U;       // target RVA within PE image
+    std::int16_t highadj_lo = 0;  // signed 16-bit low offset (used iff type == 4)
+  };
+
+  const auto write_reloc_dir = [](std::vector<std::byte>& xex_bytes, std::uint32_t reloc_rva,
+                                  std::span<const RelocFixup> fixups, bool set_stripped_flag) {
+    const auto pe_off = xello::base::LoadBigEndian<std::uint32_t>(xex_bytes.data() + 0x08U);
+    auto* pe_u8 = reinterpret_cast<std::uint8_t*>(xex_bytes.data() + pe_off);
+    constexpr std::size_t k_coff_off = 0x80U + 4U;
+    constexpr std::size_t k_opt_off = 0x80U + 24U;
+
+    if (set_stripped_flag) {
+      const auto chars = xello::base::LoadLittleEndian<std::uint16_t>(pe_u8 + k_coff_off + 18U);
+      StoreLittleEndian<std::uint16_t>(pe_u8 + k_coff_off + 18U,
+                                       static_cast<std::uint16_t>(chars | 0x0001U));
+    }
+
+    // Group fixups by 4 KiB page_rva into standard IMAGE_BASE_RELOCATION blocks.
+    std::vector<std::uint8_t> table;
+    std::size_t idx = 0U;
+    while (idx < fixups.size()) {
+      const std::uint32_t page_rva = fixups[idx].rva & ~0xFFFU;
+      const std::size_t blk_start = table.size();
+      table.resize(blk_start + 8U, 0U);
+      while (idx < fixups.size() && (fixups[idx].rva & ~0xFFFU) == page_rva) {
+        const auto& f = fixups[idx];
+        const auto entry_u32 =
+            ((static_cast<std::uint32_t>(f.type) & 0xFU) << 12U) | (f.rva & 0xFFFU);
+        table.push_back(static_cast<std::uint8_t>(entry_u32 & 0xFFU));
+        table.push_back(static_cast<std::uint8_t>((entry_u32 >> 8U) & 0xFFU));
+        if (f.type == 4U) {
+          const auto lo_u32 = static_cast<std::uint32_t>(static_cast<std::uint16_t>(f.highadj_lo));
+          table.push_back(static_cast<std::uint8_t>(lo_u32 & 0xFFU));
+          table.push_back(static_cast<std::uint8_t>((lo_u32 >> 8U) & 0xFFU));
+        }
+        ++idx;
+      }
+      // Pad block to 32-bit boundary using IMAGE_REL_BASED_ABSOLUTE (0x0000).
+      if ((table.size() & 3U) != 0U) {
+        table.push_back(0U);
+        table.push_back(0U);
+      }
+      const auto blk_size = static_cast<std::uint32_t>(table.size() - blk_start);
+      StoreLittleEndian<std::uint32_t>(table.data() + blk_start + 0U, page_rva);
+      StoreLittleEndian<std::uint32_t>(table.data() + blk_start + 4U, blk_size);
+    }
+
+    REQUIRE(static_cast<std::size_t>(pe_off) + reloc_rva + table.size() <= xex_bytes.size());
+    std::memcpy(pe_u8 + reloc_rva, table.data(), table.size());
+    StoreLittleEndian<std::uint32_t>(pe_u8 + k_opt_off + 96U + (5U * 8U) + 0U, reloc_rva);
+    StoreLittleEndian<std::uint32_t>(pe_u8 + k_opt_off + 96U + (5U * 8U) + 4U,
+                                     static_cast<std::uint32_t>(table.size()));
+  };
+
+  xello::memory::Memory memory;
+  REQUIRE(memory.Initialize());
+  ExportResolver resolver;
+  resolver.RegisterDefaultPhase1Metadata();
+  ModuleManager mgr(&memory, &resolver);
+  XexKeyRing keys;
+
+  constexpr std::uint32_t k_shared_base = 0x84000000U;
+  constexpr std::uint32_t k_dll_size = 0x6000U;
+
+  // 1. Load DLL A at preferred base 0x84000000 (stays at 0x84000000).
+  SyntheticXexOptions opts_a{};
+  opts_a.base_address = k_shared_base;
+  opts_a.image_size = k_dll_size;
+  opts_a.module_flags = Xex2ModuleFlags::kDllModule | Xex2ModuleFlags::kExportsToTitle;
+  opts_a.original_pe_name = "dll_a.dll";
+  opts_a.exports = {
+      SyntheticExportSpec{.ordinal = 1U, .name = "DllAFunc", .fn_rva = 0x1000U},
+      SyntheticExportSpec{.ordinal = 2U, .name = "DllAVar", .fn_rva = 0x3000U},
+  };
+  const auto built_a = BuildSyntheticXex2(opts_a);
+  XexLoadResult res_a{};
+  XexModule* mod_a = mgr.LoadModuleFromBuffer("dll_a.xex", built_a.xex_bytes, keys, &res_a);
+  REQUIRE(mod_a != nullptr);
+  REQUIRE(res_a.ok());
+  REQUIRE(mod_a->base_address() == k_shared_base);
+
+  // Snapshot DLL A's guest image so we can verify zero corruption across subsequent loads/failures.
+  std::vector<std::byte> mod_a_snapshot(k_dll_size);
+  memory.CopyFromGuest(mod_a_snapshot.data(), k_shared_base, k_dll_size);
+
+  // 2. Build DLL B sharing the IDENTICAL preferred base 0x84000000, exercising:
+  //    - HIGH (lis r5, hi), LOW (ori r5, r5, lo), HIGHADJ (lis r6 + lwz -0x8000 / +0x3040),
+  //      HIGHLOW (32-bit pointer in .data, .pdata[0], [fn-8] handler, TLS DataDirectory[9]),
+  //      and ABSOLUTE padding.
+  //    - Also leaves .pdata[1], .pdata[2], and TLS EndAddressOfRawData/callback[0] NOT in .reloc
+  //      so both .reloc-covered AND un-relocated metadata paths are verified with 0 double-relocs!
+  SyntheticXexOptions opts_b{};
+  opts_b.base_address = k_shared_base;
+  opts_b.image_size = k_dll_size;
+  opts_b.module_flags = Xex2ModuleFlags::kDllModule | Xex2ModuleFlags::kExportsToTitle;
+  opts_b.original_pe_name = "dll_b.dll";
+  opts_b.exports = {
+      SyntheticExportSpec{.ordinal = 1U, .name = "DllBFunc", .fn_rva = 0x1000U},
+      SyntheticExportSpec{.ordinal = 2U, .name = "DllBHelper", .fn_rva = 0x1060U},
+  };
+  opts_b.imports = {
+      SyntheticImportSpec{.library = "dll_a.xex",
+                          .ordinal = 1U,
+                          .is_variable = false,
+                          .out_table_va = 0U,
+                          .out_thunk_va = 0U},
+      SyntheticImportSpec{.library = "dll_a.xex",
+                          .ordinal = 2U,
+                          .is_variable = true,
+                          .out_table_va = 0U,
+                          .out_thunk_va = 0U},
+      SyntheticImportSpec{.library = "xboxkrnl.exe",
+                          .ordinal = 0x0003U,
+                          .is_variable = false,
+                          .out_table_va = 0U,
+                          .out_thunk_va = 0U},
+  };
+  auto built_b = BuildSyntheticXex2(opts_b);
+  {
+    const auto pe_off = xello::base::LoadBigEndian<std::uint32_t>(built_b.xex_bytes.data() + 0x08U);
+    auto* pe_u8 = reinterpret_cast<std::uint8_t*>(built_b.xex_bytes.data() + pe_off);
+    constexpr std::size_t k_opt_off = 0x80U + 24U;
+
+    // Code instructions in .text (RVA 0x1000+):
+    //   0x1000: lis r5, 0x8400       (HIGH at 0x1002)
+    //   0x1004: ori r5, r5, 0x3010   (LOW at 0x1006)
+    //   0x1008: lis r6, 0x8400       (HIGHADJ at 0x100A, paired lo = +0x3040)
+    //   0x100C: lwz r7, 0x3040(r6)   (LOW at 0x100E)
+    //   0x1010: lis r8, 0x8401       (HIGHADJ at 0x1012, paired lo = -0x8000 -> 0x84008000)
+    //   0x1014: lwz r9, -0x8000(r8)  (LOW at 0x1016)
+    StoreBigEndian<std::uint32_t>(pe_u8 + 0x1000U, 0x3CA08400U);
+    StoreBigEndian<std::uint32_t>(pe_u8 + 0x1004U, 0x60A53010U);
+    StoreBigEndian<std::uint32_t>(pe_u8 + 0x1008U, 0x3CC08400U);
+    StoreBigEndian<std::uint32_t>(pe_u8 + 0x100CU, 0x80E63040U);
+    StoreBigEndian<std::uint32_t>(pe_u8 + 0x1010U, 0x3D008401U);
+    StoreBigEndian<std::uint32_t>(pe_u8 + 0x1014U, 0x81288000U);
+
+    // Inline SEH handler metadata preceding .pdata[1] (fn at RVA 0x1020 -> [0x1018], [0x101C]).
+    StoreBigEndian<std::uint32_t>(pe_u8 + 0x1018U, k_shared_base + 0x1060U);  // handler VA
+    StoreBigEndian<std::uint32_t>(pe_u8 + 0x101CU, 0xD11B5E42U);              // non-ptr magic tag
+
+    // Global 32-bit pointer in .data at RVA 0x3020 -> 0x84003080.
+    StoreBigEndian<std::uint32_t>(pe_u8 + 0x3020U, k_shared_base + 0x3080U);
+
+    // PE32 DataDirectory[9] IMAGE_TLS_DIRECTORY32 at RVA 0x2800 + callback table at RVA 0x2840.
+    constexpr std::uint32_t k_tls_dir_rva = 0x2800U;
+    constexpr std::uint32_t k_tls_idx_rva = 0x2820U;
+    constexpr std::uint32_t k_tls_cbs_rva = 0x2840U;
+    StoreLittleEndian<std::uint32_t>(pe_u8 + k_opt_off + 96U + (9U * 8U) + 0U, k_tls_dir_rva);
+    StoreLittleEndian<std::uint32_t>(pe_u8 + k_opt_off + 96U + (9U * 8U) + 4U, 24U);
+    StoreBigEndian<std::uint32_t>(pe_u8 + k_tls_dir_rva + 0x00U, k_shared_base + 0x3000U);
+    StoreBigEndian<std::uint32_t>(pe_u8 + k_tls_dir_rva + 0x04U, k_shared_base + 0x3008U);
+    StoreBigEndian<std::uint32_t>(pe_u8 + k_tls_dir_rva + 0x08U, k_shared_base + k_tls_idx_rva);
+    StoreBigEndian<std::uint32_t>(pe_u8 + k_tls_dir_rva + 0x0CU, k_shared_base + k_tls_cbs_rva);
+    StoreBigEndian<std::uint32_t>(pe_u8 + k_tls_dir_rva + 0x10U, 0x18U);  // SizeOfZeroFill
+    StoreBigEndian<std::uint32_t>(pe_u8 + k_tls_cbs_rva + 0x00U, k_shared_base + 0x1060U);
+    StoreBigEndian<std::uint32_t>(pe_u8 + k_tls_cbs_rva + 0x04U, 0U);
+
+    const std::array<RelocFixup, 12> fixups = {{
+        {.type = 0U, .rva = 0x1000U, .highadj_lo = 0},                              // ABSOLUTE
+        {.type = 1U, .rva = 0x1002U, .highadj_lo = 0},                              // HIGH
+        {.type = 2U, .rva = 0x1006U, .highadj_lo = 0},                              // LOW
+        {.type = 4U, .rva = 0x100AU, .highadj_lo = 0x3040},                         // HIGHADJ (+)
+        {.type = 2U, .rva = 0x100EU, .highadj_lo = 0},                              // LOW
+        {.type = 4U, .rva = 0x1012U, .highadj_lo = static_cast<int16_t>(-0x8000)},  // HIGHADJ (-)
+        {.type = 2U, .rva = 0x1016U, .highadj_lo = 0},                              // LOW
+        {.type = 3U, .rva = 0x1018U, .highadj_lo = 0},  // HIGHLOW [fn-8]
+        {.type = 3U, .rva = 0x2800U, .highadj_lo = 0},  // HIGHLOW StartRaw
+        {.type = 3U, .rva = 0x2808U, .highadj_lo = 0},  // HIGHLOW AddrOfIdx
+        {.type = 3U, .rva = 0x3020U, .highadj_lo = 0},  // HIGHLOW .data ptr
+        {.type = 3U, .rva = 0x4000U, .highadj_lo = 0},  // HIGHLOW .pdata[0]
+    }};
+    write_reloc_dir(built_b.xex_bytes, 0x5000U, fixups, /*set_stripped_flag=*/false);
+  }
+
+  XexLoadResult res_b{};
+  XexModule* mod_b = mgr.LoadModuleFromBuffer("dll_b.xex", built_b.xex_bytes, keys, &res_b);
+  INFO(res_b.error_detail);
+  REQUIRE(mod_b != nullptr);
+  REQUIRE(res_b.ok());
+  REQUIRE(mod_b->is_loaded());
+
+  const std::uint32_t base_b = mod_b->base_address();
+  CHECK(base_b != k_shared_base);
+  CHECK((base_b & 0xFFFFU) == 0U);  // 64 KiB aligned
+  CHECK((base_b + mod_b->mapped_size() <= k_shared_base || base_b >= k_shared_base + k_dll_size));
+  const std::uint32_t delta = base_b - k_shared_base;
+  const auto base_b_hi = static_cast<std::uint16_t>(base_b >> 16U);
+
+  // Verify relocated PPC code immediates & .data pointer in guest RAM.
+  CHECK(memory.Read<std::uint32_t>(base_b + 0x1000U) == (0x3CA00000U | base_b_hi));
+  CHECK(memory.Read<std::uint32_t>(base_b + 0x1004U) == 0x60A53010U);
+  CHECK(memory.Read<std::uint32_t>(base_b + 0x1008U) == (0x3CC00000U | base_b_hi));
+  CHECK(memory.Read<std::uint32_t>(base_b + 0x100CU) == 0x80E63040U);
+  // HIGHADJ on -0x8000: (base_b + 0x8000) -> hi = base_b_hi + 1, lo = 0x8000 (-32768).
+  CHECK(memory.Read<std::uint32_t>(base_b + 0x1010U) ==
+        (0x3D000000U | static_cast<std::uint16_t>(base_b_hi + 1U)));
+  CHECK(memory.Read<std::uint32_t>(base_b + 0x1014U) == 0x81288000U);
+  CHECK(memory.Read<std::uint32_t>(base_b + 0x3020U) == base_b + 0x3080U);
+
+  // Verify coherent metadata relocation (with ZERO double-relocation!).
+  CHECK(mod_b->headers().original_base_address == k_shared_base);
+  CHECK(mod_b->entry_point() == base_b + 0x1000U);
+  REQUIRE(mod_b->pdata_functions().size() == 3U);
+  CHECK(mod_b->pdata_functions()[0].begin_address == base_b + 0x1000U);
+  CHECK(mod_b->pdata_functions()[0].end_address == base_b + 0x1020U);
+  CHECK(mod_b->pdata_functions()[1].begin_address == base_b + 0x1020U);
+  CHECK(mod_b->pdata_functions()[2].begin_address == base_b + 0x1060U);
+  CHECK(memory.Read<std::uint32_t>(base_b + 0x1018U) == base_b + 0x1060U);  // relocated once!
+  CHECK(memory.Read<std::uint32_t>(base_b + 0x101CU) == 0xD11B5E42U);       // magic preserved!
+
+  REQUIRE(mod_b->FindExportByOrdinal(1U) != nullptr);
+  CHECK(mod_b->FindExportByOrdinal(1U)->guest_address == base_b + 0x1000U);
+  REQUIRE(mod_b->FindExportByName("DllBHelper") != nullptr);
+  CHECK(mod_b->FindExportByName("DllBHelper")->guest_address == base_b + 0x1060U);
+  REQUIRE(resolver.FindExport("dll_b.xex", 1U) != nullptr);
+  CHECK(resolver.FindExport("dll_b.xex", 1U)->guest_address == base_b + 0x1000U);
+
+  // Verify XEX2 tls_info and PE DataDirectory[9] pointers all relocated cleanly without doubling.
+  REQUIRE(mod_b->headers().tls_info.has_value());
+  CHECK(mod_b->headers().tls_info.value().raw_data_address == base_b + 0x3000U);
+  CHECK(mod_b->tls_index_guest_addr() == base_b + 0x2820U);
+  REQUIRE(mod_b->tls_callbacks().size() == 1U);
+  CHECK(mod_b->tls_callbacks()[0] == base_b + 0x1060U);
+  CHECK(memory.Read<std::uint32_t>(base_b + 0x2800U) == base_b + 0x3000U);
+  CHECK(memory.Read<std::uint32_t>(base_b + 0x2804U) == base_b + 0x3008U);
+  CHECK(memory.Read<std::uint32_t>(base_b + 0x2808U) == base_b + 0x2820U);
+  CHECK(memory.Read<std::uint32_t>(base_b + 0x280CU) == base_b + 0x2840U);
+
+  // Verify imports relocated & patched at DLL B's relocated thunks/IAT slots!
+  const ImportResolutionReport imp_rep = mgr.ResolveImports(*mod_b, nullptr, &keys);
+  CHECK(imp_rep.total_imports == 3U);
+  CHECK(imp_rep.resolved_guest_dll == 2U);
+  CHECK(imp_rep.resolved_hle == 1U);
+  CHECK(imp_rep.unresolved == 0U);
+  for (const auto& imp : mod_b->imports()) {
+    CHECK(mod_b->ContainsGuestAddress(imp.table_guest_addr));
+    if (!imp.is_variable) {
+      CHECK(mod_b->ContainsGuestAddress(imp.thunk_guest_addr));
+    }
+    if (imp.library_name == "dll_a.xex" && imp.ordinal == 1U) {
+      CHECK(memory.Read<std::uint32_t>(imp.table_guest_addr) == k_shared_base + 0x1000U);
+    } else if (imp.library_name == "dll_a.xex" && imp.ordinal == 2U) {
+      CHECK(memory.Read<std::uint32_t>(imp.table_guest_addr) == k_shared_base + 0x3000U);
+    }
+  }
+  (void)delta;
+
+  // 3. Verify HIGHADJ +0x8000 sign-extension carry across non-64-KiB delta (low16 = +0x4000):
+  //    Occupy 0x8402C000, then load DLL C with preferred_base = 0x8402C000 -> relocates to a
+  //    64 KiB-aligned base (0x84040000, delta = +0x14000).
+  REQUIRE(memory.AllocateAt(0x8402C000U, 0x4000U, xello::memory::PageAccess::kReadWrite));
+  {
+    SyntheticXexOptions opts_c{};
+    opts_c.base_address = 0x8402C000U;
+    opts_c.image_size = 0xD000U;
+    opts_c.module_flags = Xex2ModuleFlags::kDllModule | Xex2ModuleFlags::kExportsToTitle;
+    opts_c.original_pe_name = "dll_c.dll";
+    auto built_c = BuildSyntheticXex2(opts_c);
+    const auto pe_off = xello::base::LoadBigEndian<std::uint32_t>(built_c.xex_bytes.data() + 0x08U);
+    auto* pe_u8 = reinterpret_cast<std::uint8_t*>(built_c.xex_bytes.data() + pe_off);
+
+    // Pair 1 (positive -> negative carry): target RVA 0xB000 -> orig VA 0x84037000
+    //   orig_hi = 0x8403, lo = +0x7000. With delta low16 = +0x4000 -> new VA = base_c + 0xB000
+    //   new_hi MUST round up to (base_c >> 16) + 1, new_lo = 0xB000 (-0x5000)!
+    StoreBigEndian<std::uint32_t>(pe_u8 + 0x1000U, 0x3C608403U);  // lis r3, 0x8403
+    StoreBigEndian<std::uint32_t>(pe_u8 + 0x1004U, 0x80837000U);  // lwz r4, +0x7000(r3)
+
+    // Pair 2 (negative -> positive): target RVA 0x1000 -> orig VA 0x8402D000
+    //   orig_hi = 0x8403, lo = -0x3000 (0xD000). With delta low16 = +0x4000 -> new VA = base_c +
+    //   0x1000 new_hi MUST equal (base_c >> 16), new_lo = +0x1000!
+    StoreBigEndian<std::uint32_t>(pe_u8 + 0x1008U, 0x3CA08403U);  // lis r5, 0x8403
+    StoreBigEndian<std::uint32_t>(pe_u8 + 0x100CU, 0x80C5D000U);  // lwz r6, -0x3000(r5)
+
+    const std::array<RelocFixup, 4> fixups_c = {{
+        {.type = 4U, .rva = 0x1002U, .highadj_lo = 0x7000},
+        {.type = 2U, .rva = 0x1006U, .highadj_lo = 0},
+        {.type = 4U, .rva = 0x100AU, .highadj_lo = static_cast<std::int16_t>(-0x3000)},
+        {.type = 2U, .rva = 0x100EU, .highadj_lo = 0},
+    }};
+    write_reloc_dir(built_c.xex_bytes, 0x5000U, fixups_c, /*set_stripped_flag=*/false);
+
+    XexLoadResult res_c{};
+    XexModule* mod_c = mgr.LoadModuleFromBuffer("dll_c.xex", built_c.xex_bytes, keys, &res_c);
+    INFO(res_c.error_detail);
+    REQUIRE(mod_c != nullptr);
+    REQUIRE(res_c.ok());
+    const std::uint32_t base_c = mod_c->base_address();
+    REQUIRE((base_c & 0xFFFFU) == 0U);
+    REQUIRE(((base_c - 0x8402C000U) & 0xFFFFU) == 0x4000U);
+
+    // Verify PPC effective addresses reconstructed from relocated lis + lwz pairs!
+    const auto hi1 =
+        static_cast<std::uint32_t>(memory.Read<std::uint32_t>(base_c + 0x1000U) & 0xFFFFU);
+    const auto lo1 =
+        static_cast<std::int16_t>(memory.Read<std::uint32_t>(base_c + 0x1004U) & 0xFFFFU);
+    CHECK(hi1 == (base_c >> 16U) + 1U);
+    CHECK(lo1 == static_cast<std::int16_t>(-0x5000));
+    CHECK(static_cast<std::uint32_t>((hi1 << 16U) + static_cast<std::int32_t>(lo1)) ==
+          base_c + 0xB000U);
+
+    const auto hi2 =
+        static_cast<std::uint32_t>(memory.Read<std::uint32_t>(base_c + 0x1008U) & 0xFFFFU);
+    const auto lo2 =
+        static_cast<std::int16_t>(memory.Read<std::uint32_t>(base_c + 0x100CU) & 0xFFFFU);
+    CHECK(hi2 == (base_c >> 16U));
+    CHECK(lo2 == static_cast<std::int16_t>(0x1000));
+    CHECK(static_cast<std::uint32_t>((hi2 << 16U) + static_cast<std::int32_t>(lo2)) ==
+          base_c + 0x1000U);
+  }
+  REQUIRE(memory.Deallocate(0x8402C000U));
+
+  // 4. Stripped-.reloc collision guards:
+  //    (a) DataDirectory[5].size == 0 colliding at 0x84000000 -> clean failure, 0 corruption/leak.
+  //    (b) IMAGE_FILE_RELOCS_STRIPPED (0x0001) set even with non-zero DataDirectory[5] -> failure.
+  //    (c) Malformed .reloc (unsupported reloc type) -> failure + allocated pages rolled back!
+  const std::size_t modules_before_failures = mgr.modules().size();
+  const std::uint32_t title_pages_before = memory.title_heap().AllocatedPageCount();
+  {
+    SyntheticXexOptions stripped_opts = opts_a;
+    stripped_opts.original_pe_name = "stripped_a.dll";
+    stripped_opts.exports = {
+        SyntheticExportSpec{.ordinal = 9U, .name = "StrippedExport", .fn_rva = 0x1000U},
+    };
+    const auto stripped_dir = BuildSyntheticXex2(stripped_opts);
+    XexLoadResult fail_res{};
+    CHECK(mgr.LoadModuleFromBuffer("stripped_dir.xex", stripped_dir.xex_bytes, keys, &fail_res) ==
+          nullptr);
+    CHECK(fail_res.status == XexLoadStatus::kMemoryAllocationFailed);
+    CHECK_FALSE(fail_res.image_loaded);
+    CHECK(mgr.FindModule("stripped_dir.xex") == nullptr);
+    CHECK(resolver.FindExport("stripped_dir.xex", 9U) == nullptr);
+
+    auto stripped_flag = BuildSyntheticXex2(stripped_opts);
+    const std::array<RelocFixup, 1> dummy_fixup = {{{.type = 3U, .rva = 0x3020U, .highadj_lo = 0}}};
+    write_reloc_dir(stripped_flag.xex_bytes, 0x5000U, dummy_fixup, /*set_stripped_flag=*/true);
+    fail_res = XexLoadResult{};
+    CHECK(mgr.LoadModuleFromBuffer("stripped_flag.xex", stripped_flag.xex_bytes, keys, &fail_res) ==
+          nullptr);
+    CHECK(fail_res.status == XexLoadStatus::kMemoryAllocationFailed);
+    CHECK_FALSE(fail_res.image_loaded);
+    CHECK(mgr.FindModule("stripped_flag.xex") == nullptr);
+
+    auto bad_reloc = BuildSyntheticXex2(stripped_opts);
+    const std::array<RelocFixup, 1> bad_fixup = {{{.type = 9U, .rva = 0x1000U, .highadj_lo = 0}}};
+    write_reloc_dir(bad_reloc.xex_bytes, 0x5000U, bad_fixup, /*set_stripped_flag=*/false);
+    fail_res = XexLoadResult{};
+    CHECK(mgr.LoadModuleFromBuffer("bad_reloc.xex", bad_reloc.xex_bytes, keys, &fail_res) ==
+          nullptr);
+    CHECK(fail_res.status == XexLoadStatus::kInvalidPeImage);
+    CHECK_FALSE(fail_res.image_loaded);
+    CHECK(mgr.FindModule("bad_reloc.xex") == nullptr);
+  }
+  CHECK(mgr.modules().size() == modules_before_failures);
+  CHECK(memory.title_heap().AllocatedPageCount() == title_pages_before);
+
+  // Confirm Module A at 0x84000000 was NOT corrupted by any relocation or failed collision!
+  std::vector<std::byte> mod_a_after(k_dll_size);
+  memory.CopyFromGuest(mod_a_after.data(), k_shared_base, k_dll_size);
+  CHECK(mod_a_after == mod_a_snapshot);
+
+  mgr.UnloadAll();
+  CHECK(mgr.modules().empty());
+  memory.Shutdown();
+}

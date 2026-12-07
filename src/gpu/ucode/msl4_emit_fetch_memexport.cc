@@ -882,8 +882,14 @@ void EmitTFetchStmt(const IrTFetchStmt& tf, EmitterContext& ctx, std::ostringstr
     }
   } else if (tf.opcode == FetchOpcode::kGetTextureGradients) {
     if (is_pixel) {
+      // Authentic ATI Xenos R500 `getGradients` channel layout: (dfdx(u), dfdy(u), dfdx(v),
+      // dfdy(v)). Retail Loop-Blinn vector-font shaders use `getGradients1D r0.x__y, r2.x` to
+      // fetch `(dfdx(r2.x), dfdy(r2.x))` into `(r0.x, r0.w)`.
       out << ip << std::format("float2 {}_uv = float2({}, {});\n", var, cx, cy);
-      out << ip << std::format("float4 {0} = float4(dfdx({0}_uv), dfdy({0}_uv));\n", var);
+      out << ip << std::format("float2 {}_dx = dfdx({}_uv);\n", var, var);
+      out << ip << std::format("float2 {}_dy = dfdy({}_uv);\n", var, var);
+      out << ip
+          << std::format("float4 {0} = float4({0}_dx.x, {0}_dy.x, {0}_dx.y, {0}_dy.y);\n", var);
     } else {
       out << ip << std::format("float4 {} = float4(0.0f);\n", var);
     }

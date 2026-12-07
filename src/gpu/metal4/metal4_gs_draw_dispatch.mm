@@ -115,12 +115,9 @@ bool Metal4GraphicsSystem::Impl::FlushAndRestoreOnDrawStateLocked(RegisterFile& 
   }
 
   const bool want_rov = raster_enabled && active_pass_is_rov;
-  const bool depth_only = (edram_mode == EdramMode::kDepthOnly);
-  if (last_pipeline_handle == 0U || last_pipeline_key.rov_edram_mode != want_rov ||
-      last_pipeline_key.rasterization_enabled != raster_enabled ||
-      last_pipeline_key.depth_only_pass != depth_only) {
-    const RenderPipelineKey retry_key =
-        BuildRenderPipelineKeyLocked(regs, raster_enabled, want_rov);
+  (void)edram_mode;
+  const RenderPipelineKey retry_key = BuildRenderPipelineKeyLocked(regs, raster_enabled, want_rov);
+  if (last_pipeline_handle == 0U || retry_key != last_pipeline_key) {
     const RenderPipelineLookupResult pso_res = pipeline_cache.GetOrCreateRenderPipeline(retry_key);
     if (!pso_res.ok) {
       return false;
@@ -151,7 +148,31 @@ bool Metal4GraphicsSystem::Impl::FlushAndRestoreOnDrawStateLocked(RegisterFile& 
   return true;
 }
 
-// Sprint #13 P0-GPU-01: Dirty-page-tracked byte-swapped DMA index buffer cache lookup/upload.
+namespace {
+
+// O(1) fence-aware LRU victim selection shared by ResolveCachedDmaIndexBufferLocked and headless
+// unit tests. `lru` stores oldest at front() and MRU at back(); because last_used_fence is
+// monotonically non-decreasing along `lru` in production, the very first entry is already the
+// oldest completed entry (or oldest fallback victim if all entries are in-flight). A bounded
+// 32-entry head probe also handles arbitrary non-monotonic test fences in strict O(1).
+template <typename MapT, typename ListT>
+[[nodiscard]] typename ListT::iterator SelectDmaIndexLruVictim(
+    const MapT& cache, ListT& lru, std::uint64_t completed_fence) noexcept {
+  constexpr std::size_t k_max_probe = 32U;
+  std::size_t probed = 0U;
+  for (auto lit = lru.begin(); lit != lru.end() && probed < k_max_probe; ++lit, ++probed) {
+    const auto mit = cache.find(*lit);
+    if (mit != cache.end() && mit->second.last_used_fence <= completed_fence) {
+      return lit;
+    }
+  }
+  return lru.begin();
+}
+
+}  // namespace
+
+// Sprint #13 P0-GPU-01 / Sprint #15 Wave 1: Dirty-page-tracked byte-swapped DMA index buffer cache
+// with 16,384-entry O(1) intrusive std::list LRU (zero warm heap allocations on cache hit!).
 // Returns a resident GPU address valid for the active command buffer, or 0 if uncacheable
 // (caller falls back to constant-ring staging with flush-and-retry).
 std::uint64_t Metal4GraphicsSystem::Impl::ResolveCachedDmaIndexBufferLocked(
@@ -246,6 +267,7 @@ std::uint64_t Metal4GraphicsSystem::Impl::ResolveCachedDmaIndexBufferLocked(
     if (entry.validated_epoch_sum == epoch_sum) {
       entry.last_used_fence = cur_fence;
       entry.lru_seq = ++index_cache_lru_seq;
+      dma_index_lru.splice(dma_index_lru.end(), dma_index_lru, entry.lru_it);
       index_cache_hits.fetch_add(1U, std::memory_order_relaxed);
       return entry.gpu_address;
     }
@@ -257,6 +279,7 @@ std::uint64_t Metal4GraphicsSystem::Impl::ResolveCachedDmaIndexBufferLocked(
       // False sharing on a 4 KiB physical page: exact index bytes unchanged.
       entry.last_used_fence = cur_fence;
       entry.lru_seq = ++index_cache_lru_seq;
+      dma_index_lru.splice(dma_index_lru.end(), dma_index_lru, entry.lru_it);
       index_cache_hits.fetch_add(1U, std::memory_order_relaxed);
       return entry.gpu_address;
     }
@@ -280,6 +303,7 @@ std::uint64_t Metal4GraphicsSystem::Impl::ResolveCachedDmaIndexBufferLocked(
         id<MTLBuffer> new_buf = [context.impl()->device newBufferWithLength:aligned_out_bytes
                                                                     options:opts];
         if (new_buf == nil) {
+          dma_index_lru.erase(entry.lru_it);
           dma_index_cache.erase(it);
           return 0U;
         }
@@ -295,30 +319,22 @@ std::uint64_t Metal4GraphicsSystem::Impl::ResolveCachedDmaIndexBufferLocked(
     entry.content_crc32 = new_crc;
     entry.last_used_fence = cur_fence;
     entry.lru_seq = ++index_cache_lru_seq;
+    dma_index_lru.splice(dma_index_lru.end(), dma_index_lru, entry.lru_it);
     index_cache_misses.fetch_add(1U, std::memory_order_relaxed);
     return entry.gpu_address;
   }
 
-  // Cache miss: enforce 64 MiB / 2048-entry LRU cap before allocating.
+  // Cache miss: enforce 64 MiB / 16,384-entry O(1) LRU cap before allocating.
   const std::uint64_t completed_fence = context.CompletedFenceValue();
-  while (!dma_index_cache.empty() &&
+  while (!dma_index_lru.empty() &&
          (dma_index_cache_bytes + aligned_out_bytes > k_dma_index_cache_max_bytes ||
           dma_index_cache.size() >= k_dma_index_cache_max_entries)) {
-    auto victim = dma_index_cache.end();
-    auto fallback_victim = dma_index_cache.end();
-    for (auto cit = dma_index_cache.begin(); cit != dma_index_cache.end(); ++cit) {
-      if (fallback_victim == dma_index_cache.end() ||
-          cit->second.lru_seq < fallback_victim->second.lru_seq) {
-        fallback_victim = cit;
-      }
-      if (cit->second.last_used_fence <= completed_fence) {
-        if (victim == dma_index_cache.end() || cit->second.lru_seq < victim->second.lru_seq) {
-          victim = cit;
-        }
-      }
-    }
+    const auto victim_lru_it =
+        SelectDmaIndexLruVictim(dma_index_cache, dma_index_lru, completed_fence);
+    const auto victim = dma_index_cache.find(*victim_lru_it);
+    dma_index_lru.erase(victim_lru_it);
     if (victim == dma_index_cache.end()) {
-      victim = fallback_victim;
+      continue;
     }
     if (victim->second.buffer != nil) {
       context.impl()->RetireAllocation(victim->second.buffer, victim->second.last_used_fence);
@@ -327,6 +343,10 @@ std::uint64_t Metal4GraphicsSystem::Impl::ResolveCachedDmaIndexBufferLocked(
                                 ? (dma_index_cache_bytes - victim->second.alloc_bytes)
                                 : 0U;
     dma_index_cache.erase(victim);
+  }
+
+  if (dma_index_cache.empty()) {
+    dma_index_cache.reserve(2048U);
   }
 
   id<MTLBuffer> buf = nil;
@@ -345,6 +365,7 @@ std::uint64_t Metal4GraphicsSystem::Impl::ResolveCachedDmaIndexBufferLocked(
       memory->physical_ram_backing_rw() + hash_start, hash_len);
   fill_swapped_indices([buf contents]);
 
+  dma_index_lru.push_back(key);
   DmaIndexCacheEntry entry{};
   entry.buffer = buf;
   entry.gpu_address = static_cast<std::uint64_t>(buf.gpuAddress);
@@ -357,6 +378,7 @@ std::uint64_t Metal4GraphicsSystem::Impl::ResolveCachedDmaIndexBufferLocked(
   entry.content_crc32 = crc;
   entry.last_used_fence = cur_fence;
   entry.lru_seq = ++index_cache_lru_seq;
+  entry.lru_it = std::prev(dma_index_lru.end());
 
   const std::uint64_t gpu_addr = entry.gpu_address;
   dma_index_cache.emplace(key, std::move(entry));
@@ -375,10 +397,104 @@ void Metal4GraphicsSystem::Impl::ClearDmaIndexCacheLocked() {
     }
   }
   dma_index_cache.clear();
+  dma_index_lru.clear();
   dma_index_cache_bytes = 0U;
   index_cache_lru_seq = 0U;
   index_page_epochs.clear();
 }
+
+namespace testing {
+
+// Headless CPU-runnable test hook verifying Metal4GraphicsSystem::Impl's exact 16,384-entry
+// k_dma_index_cache_max_entries constant, 64 MiB byte cap, zero-alloc splice-on-hit, and O(1)
+// fence-aware SelectDmaIndexLruVictim eviction order.
+struct DmaIndexLruVerifyResult {
+  std::size_t max_entries = 0U;
+  std::size_t max_bytes = 0U;
+  std::size_t final_entries = 0U;
+  std::size_t evictions = 0U;
+  std::uint32_t first_evicted_phys = 0U;
+  std::uint32_t second_evicted_phys = 0U;
+  bool touched_entry_survived = false;
+  bool inflight_skipped_for_completed = false;
+};
+
+DmaIndexLruVerifyResult VerifyDmaIndexLruPolicyForTest() {
+  using Key = Metal4GraphicsSystem::Impl::DmaIndexCacheKey;
+  using KeyHash = Metal4GraphicsSystem::Impl::DmaIndexCacheKeyHash;
+  struct SimEntry {
+    std::uint64_t last_used_fence = 0U;
+    std::list<Key>::iterator lru_it{};
+  };
+
+  DmaIndexLruVerifyResult out{};
+  out.max_entries = Metal4GraphicsSystem::Impl::k_dma_index_cache_max_entries;
+  out.max_bytes = Metal4GraphicsSystem::Impl::k_dma_index_cache_max_bytes;
+
+  std::unordered_map<Key, SimEntry, KeyHash> cache;
+  std::list<Key> lru;
+  cache.reserve(out.max_entries);
+
+  const auto make_key = [](std::uint32_t idx) noexcept -> Key {
+    return Key{
+        .phys_addr = 0x01000000U + idx * 64U,
+        .byte_size = 64U,
+        .index_type = 0U,
+        .endian = 1U,
+        .promote_strip = 0U,
+        .reserved = 0U,
+    };
+  };
+
+  // Fill to exact k_dma_index_cache_max_entries (16,384): 0 evictions.
+  for (std::uint32_t i = 0U; i < out.max_entries; ++i) {
+    const Key k = make_key(i);
+    lru.push_back(k);
+    // Mark entry 0 as in-flight (fence=20), entry 1 as completed (fence=5), entry 2+ as fence=10.
+    const std::uint64_t f = (i == 0U) ? 20U : ((i == 1U) ? 5U : 10U);
+    cache.emplace(k, SimEntry{.last_used_fence = f, .lru_it = std::prev(lru.end())});
+  }
+
+  // Touch entry 2 (promote to MRU via zero-alloc O(1) splice).
+  const Key touched_key = make_key(2U);
+  {
+    auto it = cache.find(touched_key);
+    if (it != cache.end()) {
+      it->second.last_used_fence = 25U;
+      lru.splice(lru.end(), lru, it->second.lru_it);
+    }
+  }
+
+  // Insert 2 more entries with completed_fence = 12:
+  // - Eviction #1 must skip in-flight entry 0 (fence=20 > 12) and evict entry 1 (fence=5 <= 12)!
+  // - Eviction #2 must skip entry 0 (fence=20 > 12), skip touched entry 2 (now at MRU), and
+  //   evict entry 3 (fence=10 <= 12)!
+  for (std::uint32_t extra = 0U; extra < 2U; ++extra) {
+    const auto victim_lru_it = SelectDmaIndexLruVictim(cache, lru, /*completed_fence=*/12U);
+    const std::uint32_t evicted_phys = victim_lru_it->phys_addr;
+    if (extra == 0U) {
+      out.first_evicted_phys = evicted_phys;
+    } else {
+      out.second_evicted_phys = evicted_phys;
+    }
+    cache.erase(*victim_lru_it);
+    lru.erase(victim_lru_it);
+    ++out.evictions;
+
+    const Key nk = make_key(static_cast<std::uint32_t>(out.max_entries + extra));
+    lru.push_back(nk);
+    cache.emplace(nk, SimEntry{.last_used_fence = 26U + extra, .lru_it = std::prev(lru.end())});
+  }
+
+  out.final_entries = cache.size();
+  out.touched_entry_survived = cache.contains(touched_key);
+  out.inflight_skipped_for_completed = cache.contains(make_key(0U)) &&
+                                       (out.first_evicted_phys == make_key(1U).phys_addr) &&
+                                       (out.second_evicted_phys == make_key(3U).phys_addr);
+  return out;
+}
+
+}  // namespace testing
 
 // D3D9-GAP-07: Executes the guest's translated VS (`xenos_vs_mesh_main`) and guest's translated
 // PS (`active_ps_hash`) on an MTL4MeshRenderPipelineDescriptor for kRectangleList, kQuadList,
@@ -512,10 +628,11 @@ bool Metal4GraphicsSystem::Impl::TryDispatchGuestMeshDrawLocked(
     if (!EnsureRenderEncoderLocked(regs, /*force_tier_a=*/false, fast_clear_remap, &info)) {
       return false;
     }
-    if (key.rov_edram_mode != active_pass_is_rov) {
-      key = BuildRenderPipelineKeyLocked(regs, /*raster_enabled=*/true,
-                                         /*rov_mode=*/active_pass_is_rov,
-                                         /*ps_point_sprite_coord_input=*/is_point);
+    const RenderPipelineKey retry_key =
+        BuildRenderPipelineKeyLocked(regs, /*raster_enabled=*/true, /*rov_mode=*/active_pass_is_rov,
+                                     /*ps_point_sprite_coord_input=*/is_point);
+    if (retry_key != key) {
+      key = retry_key;
       const RenderPipelineLookupResult pso_res = pipeline_cache.GetOrCreateGuestMeshPipeline(key);
       if (!pso_res.ok) {
         return false;
@@ -815,7 +932,7 @@ bool Metal4GraphicsSystem::Impl::TryDispatchGuestTessMeshDrawLocked(const DrawCa
   if (active_render_encoder != nil &&
       barrier_tracker.NeedsRenderEncoderSplitForRead(
           ResourceDomain::kGuestRam, GpuStage::kObject | GpuStage::kMesh | GpuStage::kFragment,
-          /*aliased_read=*/false)) {
+          /*aliased_read=*/true)) {
     EndRenderEncoderLocked();
   }
 
@@ -864,9 +981,10 @@ bool Metal4GraphicsSystem::Impl::TryDispatchGuestTessMeshDrawLocked(const DrawCa
                                    &info)) {
       return false;
     }
-    if (key.rov_edram_mode != active_pass_is_rov) {
-      key = BuildRenderPipelineKeyLocked(regs, /*raster_enabled=*/true,
-                                         /*rov_mode=*/active_pass_is_rov);
+    const RenderPipelineKey retry_key = BuildRenderPipelineKeyLocked(
+        regs, /*raster_enabled=*/true, /*rov_mode=*/active_pass_is_rov);
+    if (retry_key != key) {
+      key = retry_key;
       const RenderPipelineLookupResult pso_res =
           pipeline_cache.GetOrCreateGuestTessPipeline(key, is_line_patch);
       if (!pso_res.ok) {
@@ -929,7 +1047,9 @@ bool Metal4GraphicsSystem::Impl::TryDispatchGuestTessMeshDrawLocked(const DrawCa
   }
 
   (void)EmitReadBarriersOnEncoder(active_render_encoder, &barrier_tracker,
-                                  ResourceDomain::kGuestRam, GpuStage::kObject | GpuStage::kMesh);
+                                  ResourceDomain::kGuestRam,
+                                  GpuStage::kObject | GpuStage::kMesh | GpuStage::kFragment,
+                                  /*aliased_read=*/true);
 
   id<MTL4ArgumentTable> mesh_tbl = context.impl()->vertex_argument_table;
   [mesh_tbl setAddress:tp_slice.gpu_address atIndex:ucode::tess_draw_params_buffer_index];
@@ -1600,11 +1720,15 @@ void Metal4GraphicsSystem::OnDraw(const DrawCallInfo& info) {
                         static_cast<std::uint32_t>(RegisterDirtyFlag::kShaderConfig) |
                         static_cast<std::uint32_t>(RegisterDirtyFlag::kRasterizer))) != 0U;
 
+    const bool effective_depth_only =
+        (edram_mode == EdramMode::kDepthOnly) &&
+        (impl_->active_pass_is_rov || impl_->active_pass_is_attachmentless_memexport ||
+         impl_->active_edram_pass.color_target_mask == 0U);
     if (impl_->pipeline_dirty || impl_->last_bound_pso == nil || blend_or_rt_dirty ||
         spec_gen != impl_->last_seen_spec_gen ||
         impl_->last_pipeline_key.rov_edram_mode != impl_->active_pass_is_rov ||
         impl_->last_pipeline_key.rasterization_enabled != raster_enabled ||
-        impl_->last_pipeline_key.depth_only_pass != (edram_mode == EdramMode::kDepthOnly)) {
+        impl_->last_pipeline_key.depth_only_pass != effective_depth_only) {
       const RenderPipelineKey key =
           impl_->BuildRenderPipelineKeyLocked(regs, raster_enabled, impl_->active_pass_is_rov);
 

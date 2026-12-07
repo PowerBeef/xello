@@ -3148,7 +3148,7 @@ TEST_CASE("Phase 7: Tessellation domain-evaluation mode & Tier-B ROV fragment mo
     CHECK(dom_cs.msl_source.find("inline XelloDomainVertexOut xenos_domain_eval(") !=
           std::string::npos);
     CHECK(dom_cs.msl_source.find("kernel void tess_memexport_kernel(") != std::string::npos);
-    CHECK(dom_cs.msl_source.find("(void)xenos_domain_eval(dom, dom_idx,") != std::string::npos);
+    CHECK(dom_cs.msl_source.find("(void)xenos_domain_eval(dom_r0, dom_idx,") != std::string::npos);
 
     // Invalid: rov_edram_mode on vertex shader fails cleanly.
     MslEmitOptions bad_rov{};
@@ -7296,7 +7296,7 @@ TEST_CASE(
   CHECK(tess_cs.msl_source.find("kernel void xenos_tess_memexport_main(") != std::string::npos);
   CHECK(tess_cs.msl_source.find("uint2 gid [[thread_position_in_grid]],") != std::string::npos);
   CHECK(tess_cs.msl_source.find("xenos_tess_read_adaptive_factors(") != std::string::npos);
-  CHECK(tess_cs.msl_source.find("(void)xenos_domain_eval(dom, dom_idx,") != std::string::npos);
+  CHECK(tess_cs.msl_source.find("(void)xenos_domain_eval(dom_r0, dom_idx,") != std::string::npos);
 
   // 3. Invalid combinations rejected cleanly.
   EmitOptions bad_ps{};
@@ -7661,14 +7661,14 @@ TEST_CASE(
     CHECK(res.msl_source.find("payload.is_cp_indexed = is_cp_indexed;") != std::string::npos);
   }
 
-  // 2. Authentic retail HLSL QuadPatch domain VS consuming BARYCENTRIC (r0.xy), QUADID (r1.x),
-  //    and patch INDEX (r1.y) for indirect patch-record vfetch.
+  // 2. Authentic retail HLSL QuadPatch domain VS consuming INDEX (r0.x), symmetric BARYCENTRIC
+  //    (r0.yz in [0, 0.5]), and QUADID (r1.x) for indirect patch-record vfetch.
   {
     UcodeProgramBuilder b;
     const std::uint32_t vf0 = b.AddVFetchSlot(VertexFetchInstruction{
         .opcode = FetchOpcode::kVertexFetch,
-        .src_reg = 1U,
-        .src_swiz = 1U,  // r1.y = QuadPatch INDEX
+        .src_reg = 0U,
+        .src_swiz = 0U,  // r0.x = QuadPatch INDEX
         .dst_reg = 2U,
         .dst_swiz = k_vf_xyzw,
         .const_index = 0U,
@@ -7707,9 +7707,12 @@ TEST_CASE(
     opts.emit_tess_mesh_vs = true;
     const CompiledShader res = CompileUcodeToMsl4(b.Build(), ShaderType::kVertex, opts);
     REQUIRE(res.ok);
-    CHECK(res.msl_source.find("int(r[1].y)") != std::string::npos);
+    CHECK(res.msl_source.find("int(r[0].x)") != std::string::npos);
+    CHECK(res.msl_source.find("xenos_tess_build_domain_r0(") != std::string::npos);
+    CHECK(res.msl_source.find("return float3(float(patch_index), u_sym, v_sym);") !=
+          std::string::npos);
     CHECK(res.msl_source.find("const uint quad_id = (domain_uvw.y > 0.5f)") != std::string::npos);
-    CHECK(res.msl_source.find("return float4(float(quad_id), float(patch_index), 0.0f, 0.0f);") !=
+    CHECK(res.msl_source.find("return float4(float(quad_id), 0.0f, 0.0f, 0.0f);") !=
           std::string::npos);
   }
 }
@@ -8129,6 +8132,90 @@ TEST_CASE(
     REQUIRE(mesh_no_inv.ok);
     CHECK(mesh_no_inv.msl_source.find("float4 position [[position]];") != std::string::npos);
     CHECK(mesh_no_inv.msl_source.find("[[position, invariant]]") == std::string::npos);
+  }
+}
+
+TEST_CASE(
+    "Sprint 15: Raw XDK QuadPatch domain VS symmetric ABI + adaptive <=0/NaN patch culling "
+    "& raw XDK getGradients1D (dfdx(u), dfdy(u), dfdx(v), dfdy(v)) channel order",
+    "[gpu][ucode][msl4][tess][sprint15]") {
+  SECTION(
+      "Raw XDK adaptive QuadPatch domain VS (0x649C07D6D147F57A) compiles with symmetric "
+      "r0=(patch_index, u_sym, v_sym), r1=(QUADID) and adaptive patch culling") {
+    constexpr std::array<std::uint32_t, 87U> k_retail_quadpatch_vs = {{
+        0xF2556004U, 0x600A1200U, 0x10000000U, 0x00006010U, 0x10161200U, 0x12000001U, 0x00000000U,
+        0x0000C400U, 0xC2000000U, 0x00005017U, 0x001C1200U, 0x22000000U, 0x1DF82000U, 0x001F3A21U,
+        0x00000004U, 0x05F83000U, 0x401F3A21U, 0x00000104U, 0x05F84000U, 0x401F3A21U, 0x00000204U,
+        0x05F85000U, 0x401F3A21U, 0x00000304U, 0xC8090000U, 0x02B1C100U, 0x60140000U, 0xC80F0000U,
+        0x00A0CB00U, 0xE1000000U, 0xC80F0001U, 0x026C0000U, 0xA0011400U, 0x6C100A00U, 0x000000B1U,
+        0xE2000001U, 0xC80F0000U, 0x18DDDD00U, 0xE2000000U, 0x6C100A00U, 0x000000C6U, 0xE2000001U,
+        0xC80F0000U, 0x18777700U, 0xE2000000U, 0x6C100A00U, 0x0000001BU, 0xE2000001U, 0xC80F0000U,
+        0x18AAAA00U, 0xE2000000U, 0xC80F0002U, 0x00006C00U, 0xE1020000U, 0xC80F0002U, 0x0000B100U,
+        0xEB030002U, 0xC80F0002U, 0x0000C600U, 0xEB040002U, 0xC80F0002U, 0x00001B00U, 0xEB050002U,
+        0xC8030000U, 0x00C46CB1U, 0x8B021515U, 0x51081001U, 0x0F1F5FF8U, 0x00004000U, 0xC8020002U,
+        0x016C6CB1U, 0x8B01FFFFU, 0xC801803EU, 0x00000000U, 0xAF020000U, 0xC802803EU, 0x00000000U,
+        0xAF020100U, 0xC804803EU, 0x00000000U, 0xAF020200U, 0xC808803EU, 0x00000000U, 0xAF020300U,
+        0x00000000U, 0x00000000U, 0x00000000U,
+    }};
+
+    EmitOptions mesh_opts{};
+    mesh_opts.emit_tess_mesh_vs = true;
+    const CompiledShader mesh_vs =
+        CompileUcodeToMsl4(k_retail_quadpatch_vs, ShaderType::kVertex, mesh_opts);
+    REQUIRE(mesh_vs.ok);
+    CHECK(mesh_vs.warnings.empty());
+    CHECK(mesh_vs.msl_source.find("int(r[0].x)") != std::string::npos);
+    CHECK(
+        mesh_vs.msl_source.find(
+            "const float u_sym = (domain_uvw.x > 0.5f) ? (1.0f - domain_uvw.x) : domain_uvw.x;") !=
+        std::string::npos);
+    CHECK(mesh_vs.msl_source.find("return float3(float(patch_index), u_sym, v_sym);") !=
+          std::string::npos);
+    CHECK(mesh_vs.msl_source.find("return float4(float(quad_id), 0.0f, 0.0f, 0.0f);") !=
+          std::string::npos);
+    CHECK(mesh_vs.msl_source.find("inline bool xenos_tess_adaptive_patch_culled(") !=
+          std::string::npos);
+    CHECK(mesh_vs.msl_source.find(
+              "if (xenos_tess_adaptive_patch_culled(tess_params.patch_topology, raw_edges)) {") !=
+          std::string::npos);
+
+    EmitOptions comp_opts{};
+    comp_opts.tessellation_domain_mode = true;
+    comp_opts.compute_memexport_mode = true;
+    const CompiledShader comp_vs =
+        CompileUcodeToMsl4(k_retail_quadpatch_vs, ShaderType::kVertex, comp_opts);
+    REQUIRE(comp_vs.ok);
+    CHECK(comp_vs.warnings.empty());
+    CHECK(comp_vs.msl_source.find("xenos_tess_build_domain_r0(") != std::string::npos);
+    CHECK(comp_vs.msl_source.find(
+              "if (xenos_tess_adaptive_patch_culled(tess_params.patch_topology, raw_edges)) {") !=
+          std::string::npos);
+  }
+
+  SECTION(
+      "Raw XDK Loop-Blinn vector-font PS (0x03103E737C1B8284) emits (dfdx(u), dfdy(u), "
+      "dfdx(v), dfdy(v)) for getGradients1D") {
+    constexpr std::array<std::uint32_t, 60U> k_retail_font_grad_ps = {{
+        0x00103003U, 0x00001200U, 0xC4000000U, 0x00006006U, 0x600C1200U, 0x12000000U, 0x00001012U,
+        0x00002200U, 0x00000000U, 0xC8080000U, 0x016C6CB1U, 0xEB000000U, 0xC8010002U, 0x001BC600U,
+        0xE1000000U, 0x00080052U, 0x1F1FF3F8U, 0x00000000U, 0x4C240000U, 0x006C1BB1U, 0xA101FE01U,
+        0xA0108080U, 0x0000006CU, 0xC2000000U, 0xA0208080U, 0x000000B1U, 0xC2000000U, 0xC8010000U,
+        0x001818B1U, 0xD10000FEU, 0xA1220002U, 0x00C6B16CU, 0xE1000080U, 0xC8010000U, 0x04B16CC6U,
+        0x8B02FFFEU, 0xA8200000U, 0x00000041U, 0xC20000FEU, 0x4C400200U, 0x000000B1U, 0xE2000000U,
+        0xC8060000U, 0x00BCB600U, 0xE1020200U, 0xC9020000U, 0x04B16C6CU, 0x8B00FEFEU, 0xC8010000U,
+        0x00C66C00U, 0xE1000000U, 0xA8100000U, 0x00000000U, 0xC2000000U, 0xA0488080U, 0x006CB1C6U,
+        0xC1000000U, 0x00000000U, 0x00000000U, 0x00000000U,
+    }};
+
+    const CompiledShader ps = CompileUcodeToMsl4(k_retail_font_grad_ps, ShaderType::kPixel);
+    REQUIRE(ps.ok);
+    CHECK(ps.warnings.empty());
+    CHECK(ps.msl_source.find("float2 tf_3_dx = dfdx(tf_3_uv);") != std::string::npos);
+    CHECK(ps.msl_source.find("float2 tf_3_dy = dfdy(tf_3_uv);") != std::string::npos);
+    CHECK(ps.msl_source.find("float4 tf_3 = float4(tf_3_dx.x, tf_3_dy.x, tf_3_dx.y, tf_3_dy.y);") !=
+          std::string::npos);
+    CHECK(ps.msl_source.find("r[0].x = tf_3.x;") != std::string::npos);
+    CHECK(ps.msl_source.find("r[0].w = tf_3.y;") != std::string::npos);
   }
 }
 

@@ -13,7 +13,9 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include <system_error>
 
 namespace xello::gpu {
@@ -129,6 +131,150 @@ bool ResolveWriteBackAddress(const xello::memory::Memory& memory, std::uint32_t 
     }
   }
   return found_exec && found_end;
+}
+
+// Normalizes authentic ATI Xenos R500 `VGT_DRAW_INITIATOR::prim_type` codes under
+// `MajorMode::kImplicit` (`0x10..0x12` = line/triangle/quad patch), preserving
+// `MajorMode::kExplicit` `k2DCopyRectListV0..V2` (`0x10..0x12`) and synthetic patch codes
+// (`0x17..0x19`).
+[[nodiscard]] constexpr PrimitiveType NormalizeDrawPrimitiveType(PrimitiveType prim,
+                                                                 MajorMode major_mode) noexcept {
+  if (major_mode == MajorMode::kImplicit) {
+    switch (static_cast<std::uint32_t>(prim)) {
+      case 0x10U:
+        return PrimitiveType::kLinePatch;
+      case 0x11U:
+        return PrimitiveType::kTrianglePatch;
+      case 0x12U:
+        return PrimitiveType::kQuadPatch;
+      default:
+        break;
+    }
+  }
+  return prim;
+}
+
+struct ParsedPassthroughResolveVFetch {
+  bool valid = false;
+  std::uint8_t vf_slot = 0U;
+  std::uint8_t stride_dwords = 2U;
+  std::int32_t offset_dwords = 0;
+};
+
+// Lightweight R500 vertex-shader inspector (zero dependency on gpu-ucode) that identifies
+// pass-through screen-space resolve vertex shaders (single `vfetch_full` float32 XY -> `max oPos`)
+// and returns the exact fetch constant slot, stride, and offset.
+[[nodiscard]] ParsedPassthroughResolveVFetch ExtractPassthroughResolveVFetch(
+    std::span<const std::uint32_t> dwords) noexcept {
+  ParsedPassthroughResolveVFetch out{};
+  if (dwords.size() < 6U || (dwords.size() % 3U) != 0U) {
+    return out;
+  }
+  const auto total_slots = static_cast<std::uint32_t>(dwords.size() / 3U);
+  std::uint32_t min_clause_slot = total_slots;
+  bool has_vfetch = false;
+  std::uint8_t vf_dst_reg = 0U;
+  bool has_pos_export = false;
+
+  for (std::uint32_t slot = 0U; slot < min_clause_slot; ++slot) {
+    const std::uint32_t d0 = dwords[slot * 3U];
+    const std::uint32_t d1 = dwords[slot * 3U + 1U];
+    const std::uint32_t d2 = dwords[slot * 3U + 2U];
+    const std::array<std::pair<std::uint32_t, std::uint32_t>, 2U> pair = {{
+        {d0, d1 & 0xFFFFU},
+        {(d1 >> 16U) | (d2 << 16U), d2 >> 16U},
+    }};
+    for (const auto& [w0, w1] : pair) {
+      const std::uint32_t opc = (w1 >> 12U) & 0xFU;
+      if (!IsExecControlFlowOpcode(opc)) {
+        continue;
+      }
+      const std::uint32_t addr = w0 & 0xFFFU;
+      const std::uint32_t count = (w0 >> 12U) & 0x7U;
+      const std::uint32_t serialize = (w0 >> 16U) & 0xFFFU;
+      if (count > 6U || (count > 0U && (addr == 0U || addr + count > total_slots))) {
+        return {};
+      }
+      if (addr > 0U) {
+        min_clause_slot = std::min(min_clause_slot, addr);
+      }
+      for (std::uint32_t i = 0U; i < count; ++i) {
+        const std::uint32_t s = addr + i;
+        const std::uint32_t sd0 = dwords[s * 3U];
+        const std::uint32_t sd1 = dwords[s * 3U + 1U];
+        const std::uint32_t sd2 = dwords[s * 3U + 2U];
+        const bool is_fetch = ((serialize >> (i * 2U)) & 1U) != 0U;
+        if (is_fetch) {
+          if (has_vfetch) {
+            return {};
+          }
+          const std::uint32_t fetch_opc = sd0 & 0x1FU;
+          const bool must_be_one = ((sd0 >> 19U) & 1U) != 0U;
+          const bool is_mini = (((sd1 >> 30U) & 1U) != 0U) || !must_be_one;
+          if (fetch_opc != 0U || is_mini) {
+            return {};
+          }
+          // Require float32 XY format: FMT_32_32_FLOAT (0x25), FMT_32_32_32_FLOAT (0x39), or
+          // FMT_32_32_32_32_FLOAT (0x22), with identity XY destination swizzle (ch0=0, ch1=1).
+          const std::uint32_t fmt = (sd1 >> 16U) & 0x3FU;
+          if (fmt != 0x25U && fmt != 0x39U && fmt != 0x22U) {
+            return {};
+          }
+          const std::uint32_t dst_swiz = sd1 & 0xFFFU;
+          if ((dst_swiz & 0x7U) != 0U || ((dst_swiz >> 3U) & 0x7U) != 1U) {
+            return {};
+          }
+          const std::uint32_t const_index = (sd0 >> 20U) & 0x1FU;
+          const std::uint32_t const_index_sel = (sd0 >> 25U) & 0x3U;
+          const std::uint32_t vf_slot = (const_index * 3U) + const_index_sel;
+          const std::uint32_t stride = sd2 & 0xFFU;
+          if (vf_slot >= 96U || stride < 2U) {
+            return {};
+          }
+          const std::uint32_t raw_off = (sd2 >> 8U) & 0x7FFFFFU;
+          const auto offset = static_cast<std::int32_t>(
+              (raw_off & 0x400000U) != 0U ? (raw_off | 0xFF800000U) : raw_off);
+          has_vfetch = true;
+          vf_dst_reg = static_cast<std::uint8_t>((sd0 >> 12U) & 0x3FU);
+          out.vf_slot = static_cast<std::uint8_t>(vf_slot);
+          out.stride_dwords = static_cast<std::uint8_t>(stride);
+          out.offset_dwords = offset;
+        } else {
+          const std::uint32_t vec_wmask = (sd0 >> 16U) & 0xFU;
+          const std::uint32_t sca_wmask = (sd0 >> 20U) & 0xFU;
+          if (vec_wmask == 0U && sca_wmask == 0U) {
+            continue;  // Pure alu_nop
+          }
+          const bool export_data = ((sd0 >> 15U) & 1U) != 0U;
+          const std::uint32_t vec_dest = sd0 & 0x3FU;
+          const std::uint32_t vec_opc = (sd2 >> 24U) & 0x1FU;
+          const bool src0_gpr = ((sd2 >> 31U) & 1U) != 0U;
+          const bool src1_gpr = ((sd2 >> 30U) & 1U) != 0U;
+          const std::uint32_t src0_reg = (sd2 >> 16U) & 0x3FU;
+          const std::uint32_t src1_reg = (sd2 >> 8U) & 0x3FU;
+          const bool src0_neg = ((sd1 >> 26U) & 1U) != 0U;
+          const bool src1_neg = ((sd1 >> 25U) & 1U) != 0U;
+          const std::uint32_t src0_swiz = (sd1 >> 16U) & 0xFFU;
+          const std::uint32_t src1_swiz = (sd1 >> 8U) & 0xFFU;
+          // Accept direct pass-through `max oPos, r_dst, r_dst` (vec_opc == 2 == kMax, no negate,
+          // identity .xy swizzle). Any transforming ALU op disqualifies CPU-side rect extraction.
+          if (!has_vfetch || has_pos_export || !export_data || vec_dest != 62U ||
+              (vec_wmask & 0x3U) != 0x3U || vec_opc != 2U || !src0_gpr || !src1_gpr ||
+              src0_reg != vf_dst_reg || src1_reg != vf_dst_reg || src0_neg || src1_neg ||
+              (src0_swiz & 0xFU) != 0U || (src1_swiz & 0xFU) != 0U) {
+            return {};
+          }
+          has_pos_export = true;
+        }
+      }
+      if (IsEndControlFlowOpcode(opc)) {
+        break;
+      }
+    }
+  }
+
+  out.valid = has_vfetch && has_pos_export;
+  return out;
 }
 
 // Resolves PM4_SET_CONSTANT / PM4_SET_CONSTANT2 / PM4_LOAD_ALU_CONSTANT target register base &
@@ -504,6 +650,7 @@ void CommandProcessor::Reset() noexcept {
     zpd_fallback_sample_count_ = 0U;
     im_loaded_end_.fill(0U);
     im_has_base_chunk_.fill(false);
+    vs_resolve_vfetch_ = ResolveVsFetchDesc{};
     register_file_.Reset();
   }
   ResetStats();
@@ -1970,6 +2117,16 @@ void CommandProcessor::CommitInstructionMemoryLoad(ShaderType shader_type, std::
     }
   }
 
+  if (shader_type == ShaderType::kVertex) {
+    const ParsedPassthroughResolveVFetch parsed = ExtractPassthroughResolveVFetch(delivery_span);
+    vs_resolve_vfetch_ = ResolveVsFetchDesc{
+        .valid = parsed.valid,
+        .vf_slot = parsed.vf_slot,
+        .stride_dwords = parsed.stride_dwords,
+        .offset_dwords = parsed.offset_dwords,
+    };
+  }
+
   stats_.shaders_loaded.fetch_add(1U, std::memory_order_relaxed);
   if (ICommandBackend* backend = backend_.load(std::memory_order_acquire); backend != nullptr) {
     backend->OnShaderLoad(shader_type, guest_addr, delivery_span);
@@ -2060,7 +2217,7 @@ void CommandProcessor::ExecuteDrawIndx(std::span<const std::uint32_t> payload, b
   register_file_.Write(Register::kVgtDrawInitiator, initiator_raw);
 
   DrawCallInfo info{};
-  info.primitive_type = initiator.prim_type();
+  info.primitive_type = NormalizeDrawPrimitiveType(initiator.prim_type(), initiator.major_mode());
   info.major_mode = initiator.major_mode();
   info.index_source = initiator.source_select();
   info.index_format = initiator.index_size();
@@ -2155,7 +2312,7 @@ void CommandProcessor::ExecuteDrawIndx2(std::span<const std::uint32_t> payload, 
   register_file_.Write(Register::kVgtDrawInitiator, initiator_raw);
 
   DrawCallInfo info{};
-  info.primitive_type = initiator.prim_type();
+  info.primitive_type = NormalizeDrawPrimitiveType(initiator.prim_type(), initiator.major_mode());
   info.major_mode = initiator.major_mode();
   info.index_source = initiator.source_select();
   info.index_format = initiator.index_size();
@@ -2283,18 +2440,6 @@ void CommandProcessor::ExecuteXeSwap(std::span<const std::uint32_t> payload) {
 }
 
 void CommandProcessor::DispatchDrawOrResolve(const DrawCallInfo& draw_info, bool predicated) {
-  const EdramMode mode = register_file_.rb_mode_control().edram_mode();
-  ICommandBackend* backend = backend_.load(std::memory_order_acquire);
-
-  if (mode == EdramMode::kCopy) {
-    stats_.resolves_dispatched.fetch_add(1U, std::memory_order_relaxed);
-    if (backend != nullptr) {
-      const ResolveInfo resolve = BuildResolveInfo();
-      backend->OnResolve(resolve);
-    }
-    return;
-  }
-
   if (predicated) {
     const std::uint32_t pstate = predication_state_.load(std::memory_order_relaxed);
     constexpr std::uint32_t k_active_and_skip =
@@ -2307,10 +2452,161 @@ void CommandProcessor::DispatchDrawOrResolve(const DrawCallInfo& draw_info, bool
     }
   }
 
+  const EdramMode mode = register_file_.rb_mode_control().edram_mode();
+  ICommandBackend* backend = backend_.load(std::memory_order_acquire);
+
+  if (mode == EdramMode::kCopy) {
+    ResolveInfo resolve = BuildResolveInfo();
+    if (!ClipResolveToDrawRect(draw_info, &resolve)) {
+      return;
+    }
+    stats_.resolves_dispatched.fetch_add(1U, std::memory_order_relaxed);
+    if (backend != nullptr) {
+      backend->OnResolve(resolve);
+    }
+    return;
+  }
+
   stats_.draws_dispatched.fetch_add(1U, std::memory_order_relaxed);
   if (backend != nullptr) {
     backend->OnDraw(draw_info);
   }
+}
+
+bool CommandProcessor::ClipResolveToDrawRect(const DrawCallInfo& draw_info,
+                                             ResolveInfo* resolve) const noexcept {
+  if (resolve == nullptr || memory_ == nullptr || !memory_->IsInitialized()) {
+    return true;
+  }
+  if (draw_info.primitive_type != PrimitiveType::kRectangleList ||
+      draw_info.index_source != IndexSource::kAutoIndex || draw_info.index_count < 3U) {
+    return true;
+  }
+
+  // Only extract screen-space coordinates when VTE bypasses viewport XY scaling (`VTX_XY_FMT=1`,
+  // `VPORT_{X,Y}_SCALE_ENA=0`, standard `PA_CL_VTE_CNTL = 0x300` for XDK D3D9 `Resolve()`).
+  // Synthetic golden streams leave `PA_CL_VTE_CNTL = 0x43F` (NDC) and pass through untouched.
+  const PaClVteCntl vte = register_file_.pa_cl_vte_cntl();
+  if (!vte.vtx_xy_fmt() || vte.vport_x_scale_ena() || vte.vport_y_scale_ena()) {
+    return true;
+  }
+
+  ResolveVsFetchDesc vf_desc{};
+  if (im_loaded_end_[0] > 0U) {
+    if (!vs_resolve_vfetch_.valid) {
+      return true;
+    }
+    vf_desc = vs_resolve_vfetch_;
+  } else {
+    vf_desc = ResolveVsFetchDesc{
+        .valid = true,
+        .vf_slot = 0U,
+        .stride_dwords = 2U,
+        .offset_dwords = 0,
+    };
+  }
+
+  const VertexFetchConstant vfc = register_file_.GetVertexFetchConstant(vf_desc.vf_slot);
+  if (vfc.type() != 3U || vf_desc.stride_dwords < 2U || vfc.size_dwords() < 6U) {
+    return true;
+  }
+
+  std::uint32_t vb_phys = 0U;
+  if (!NormalizePhysicalAddress(vfc.address(), &vb_phys)) {
+    return true;
+  }
+
+  const std::uint32_t rect_verts = std::min<std::uint32_t>((draw_info.index_count / 3U) * 3U, 192U);
+  float min_x = std::numeric_limits<float>::infinity();
+  float max_x = -std::numeric_limits<float>::infinity();
+  float min_y = std::numeric_limits<float>::infinity();
+  float max_y = -std::numeric_limits<float>::infinity();
+
+  for (std::uint32_t v = 0U; v < rect_verts; ++v) {
+    const std::int64_t dw_idx =
+        (static_cast<std::int64_t>(draw_info.base_vertex) + static_cast<std::int64_t>(v)) *
+            static_cast<std::int64_t>(vf_desc.stride_dwords) +
+        static_cast<std::int64_t>(vf_desc.offset_dwords);
+    if (dw_idx < 0 || static_cast<std::uint64_t>(dw_idx) + 2ULL > vfc.size_dwords()) {
+      return true;
+    }
+    const std::uint64_t byte_off = static_cast<std::uint64_t>(vb_phys) +
+                                   static_cast<std::uint64_t>(dw_idx) * sizeof(std::uint32_t);
+    if (byte_off + 8ULL > xello::memory::physical_ram_size) {
+      return true;
+    }
+    std::uint32_t xw = 0U;
+    std::uint32_t yw = 0U;
+    if (!ReadPhysicalWord(static_cast<std::uint32_t>(byte_off), vfc.endian(), &xw) ||
+        !ReadPhysicalWord(static_cast<std::uint32_t>(byte_off + 4ULL), vfc.endian(), &yw)) {
+      return true;
+    }
+    const auto vx = std::bit_cast<float>(xw);
+    const auto vy = std::bit_cast<float>(yw);
+    if (!std::isfinite(vx) || !std::isfinite(vy)) {
+      return true;
+    }
+    min_x = std::min(min_x, vx);
+    max_x = std::max(max_x, vx);
+    min_y = std::min(min_y, vy);
+    max_y = std::max(max_y, vy);
+  }
+
+  if (min_x >= max_x || min_y >= max_y) {
+    return false;
+  }
+
+  // Exact top-left pixel coverage for PA_SU_VTX_CNTL::pix_center (0 = D3D center at i,
+  // 1 = OGL center at i + 0.5): pixel i is covered iff min <= i + half < max.
+  const double half = register_file_.pa_su_vtx_cntl().pix_center() ? 0.5 : 0.0;
+  const auto rect_l = static_cast<std::int64_t>(std::ceil(static_cast<double>(min_x) - half));
+  const auto rect_t = static_cast<std::int64_t>(std::ceil(static_cast<double>(min_y) - half));
+  const auto rect_r = static_cast<std::int64_t>(std::ceil(static_cast<double>(max_x) - half));
+  const auto rect_b = static_cast<std::int64_t>(std::ceil(static_cast<double>(max_y) - half));
+  if (rect_l >= rect_r || rect_t >= rect_b) {
+    return false;
+  }
+
+  // Convert both vertex rectangle and window scissor into eDRAM screen coordinates.
+  const std::int64_t wx = resolve->window_offset.window_x_offset();
+  const std::int64_t wy = resolve->window_offset.window_y_offset();
+  const bool vtx_woff = register_file_.pa_su_sc_mode_cntl().vtx_window_offset_enable();
+  std::int64_t scr_l = rect_l + (vtx_woff ? wx : 0);
+  std::int64_t scr_t = rect_t + (vtx_woff ? wy : 0);
+  std::int64_t scr_r = rect_r + (vtx_woff ? wx : 0);
+  std::int64_t scr_b = rect_b + (vtx_woff ? wy : 0);
+
+  if (resolve->window_scissor.right > resolve->window_scissor.left &&
+      resolve->window_scissor.bottom > resolve->window_scissor.top) {
+    const std::int64_t w_ox = resolve->window_scissor.window_offset_disable ? 0 : wx;
+    const std::int64_t w_oy = resolve->window_scissor.window_offset_disable ? 0 : wy;
+    scr_l = std::max(scr_l, static_cast<std::int64_t>(resolve->window_scissor.left) + w_ox);
+    scr_t = std::max(scr_t, static_cast<std::int64_t>(resolve->window_scissor.top) + w_oy);
+    scr_r = std::min(scr_r, static_cast<std::int64_t>(resolve->window_scissor.right) + w_ox);
+    scr_b = std::min(scr_b, static_cast<std::int64_t>(resolve->window_scissor.bottom) + w_oy);
+  }
+
+  if (resolve->screen_scissor.right > resolve->screen_scissor.left &&
+      resolve->screen_scissor.bottom > resolve->screen_scissor.top) {
+    scr_l = std::max(scr_l, static_cast<std::int64_t>(resolve->screen_scissor.left));
+    scr_t = std::max(scr_t, static_cast<std::int64_t>(resolve->screen_scissor.top));
+    scr_r = std::min(scr_r, static_cast<std::int64_t>(resolve->screen_scissor.right));
+    scr_b = std::min(scr_b, static_cast<std::int64_t>(resolve->screen_scissor.bottom));
+  }
+
+  scr_l = std::max<std::int64_t>(scr_l, 0);
+  scr_t = std::max<std::int64_t>(scr_t, 0);
+  if (scr_l >= scr_r || scr_t >= scr_b) {
+    return false;
+  }
+
+  resolve->window_scissor.left = static_cast<std::uint16_t>(std::min<std::int64_t>(scr_l, 0x3FFF));
+  resolve->window_scissor.top = static_cast<std::uint16_t>(std::min<std::int64_t>(scr_t, 0x3FFF));
+  resolve->window_scissor.right = static_cast<std::uint16_t>(std::min<std::int64_t>(scr_r, 0x3FFF));
+  resolve->window_scissor.bottom =
+      static_cast<std::uint16_t>(std::min<std::int64_t>(scr_b, 0x3FFF));
+  resolve->window_scissor.window_offset_disable = true;
+  return true;
 }
 
 ResolveInfo CommandProcessor::BuildResolveInfo() const noexcept {

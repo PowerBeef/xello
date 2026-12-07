@@ -19,6 +19,7 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <list>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -140,6 +141,7 @@ struct CachedTextureEntry {
   bool pending_gpu_upload = false;
   std::uint64_t last_used_seq = 0U;
   std::uint64_t last_used_fence = 0U;
+  std::list<TextureCacheKey>::iterator lru_it{};
 };
 
 [[nodiscard]] MTLTextureSwizzle ToMtlSwizzle(SwizzleChannel ch) noexcept {
@@ -589,11 +591,17 @@ struct TextureCache::Impl {
   std::array<std::uint32_t, xello::memory::physical_page_count_4k> gpu_write_epochs{};
 
   std::unordered_map<TextureCacheKey, CachedTextureEntry, TextureCacheKeyHash> textures;
+  std::list<TextureCacheKey> lru_list;
   std::unordered_map<SamplerKey, id<MTLSamplerState>, SamplerKeyHash> samplers;
 
   std::uint64_t lru_seq = 0U;
   std::uint64_t resident_bytes = 0U;
   TextureCacheStats stats{};
+
+  void TouchEntryLru(CachedTextureEntry& entry) noexcept {
+    entry.last_used_seq = ++lru_seq;
+    lru_list.splice(lru_list.end(), lru_list, entry.lru_it);
+  }
 
   [[nodiscard]] bool EffectiveClearMemoryPageState() const noexcept {
     if (has_clear_page_state_override) {
@@ -937,54 +945,41 @@ struct TextureCache::Impl {
                          : static_cast<std::size_t>(config.max_cached_textures);
 
     while (resident_bytes > target_bytes || textures.size() > max_entries) {
-      auto candidate = textures.end();
-      // Pass 1: prefer evicting entries already retired on the GPU timeline.
-      for (auto it = textures.begin(); it != textures.end(); ++it) {
-        if (protect_key != nullptr && it->first == *protect_key) {
+      // Sprint #15: Intrusive oldest-first LRU list gives O(1) eviction in the steady-state case
+      // (first non-protected entry is already GPU-retired) and single-pass fallback across
+      // submitted / in-flight entries without O(N^2) hash-table scans.
+      auto candidate_completed = textures.end();
+      auto candidate_submitted = textures.end();
+      auto candidate_oldest = textures.end();
+      for (const TextureCacheKey& lru_key : lru_list) {
+        if (protect_key != nullptr && lru_key == *protect_key) {
           continue;
         }
-        if (it->second.last_used_fence <= completed) {
-          if (candidate == textures.end() ||
-              it->second.last_used_seq < candidate->second.last_used_seq) {
-            candidate = it;
-          }
+        const auto map_it = textures.find(lru_key);
+        if (map_it == textures.end()) {
+          continue;
         }
-      }
-
-      // Pass 2: evict already-submitted (previous-frame) entries via the fence-tagged deferred
-      // retirement queue with ZERO CPU stall.
-      if (candidate == textures.end()) {
-        for (auto it = textures.begin(); it != textures.end(); ++it) {
-          if (protect_key != nullptr && it->first == *protect_key) {
-            continue;
-          }
-          if (it->second.last_used_fence <= submitted) {
-            if (candidate == textures.end() ||
-                it->second.last_used_seq < candidate->second.last_used_seq) {
-              candidate = it;
-            }
-          }
+        if (candidate_oldest == textures.end()) {
+          candidate_oldest = map_it;
         }
-      }
-
-      // Pass 3: if cache capacity / byte budget is still exceeded by entries referenced in the
-      // current uncommitted frame, evict the oldest non-protected entry WITHOUT blocking or calling
-      // WaitForFence (eliminating the 2,000 ms uncommitted-fence self-deadlock!). Its MTLTexture
-      // residency and MTLTextureViewPool slot remain alive inside Metal4Context's fence-tagged
-      // DeferredRetirementQueue until `completed_fence >= retire_fence`.
-      if (candidate == textures.end()) {
-        for (auto it = textures.begin(); it != textures.end(); ++it) {
-          if (protect_key != nullptr && it->first == *protect_key) {
-            continue;
-          }
-          if (candidate == textures.end() ||
-              it->second.last_used_seq < candidate->second.last_used_seq) {
-            candidate = it;
-          }
-        }
-        if (candidate == textures.end()) {
+        if (map_it->second.last_used_fence <= completed) {
+          candidate_completed = map_it;
           break;
         }
+        if (candidate_submitted == textures.end() && map_it->second.last_used_fence <= submitted) {
+          candidate_submitted = map_it;
+        }
+      }
+
+      // Pass 1: retired on GPU timeline; Pass 2: already-submitted (previous-frame) via deferred
+      // retirement queue with ZERO CPU stall; Pass 3: oldest non-protected entry in current frame
+      // without blocking or calling WaitForFence (eliminating the uncommitted-fence self-deadlock).
+      const auto candidate =
+          (candidate_completed != textures.end())
+              ? candidate_completed
+              : ((candidate_submitted != textures.end()) ? candidate_submitted : candidate_oldest);
+      if (candidate == textures.end()) {
+        break;
       }
 
       const std::uint64_t retire_fence = candidate->second.last_used_fence;
@@ -999,6 +994,7 @@ struct TextureCache::Impl {
       resident_bytes = (resident_bytes >= candidate->second.resident_bytes)
                            ? (resident_bytes - candidate->second.resident_bytes)
                            : 0U;
+      lru_list.erase(candidate->second.lru_it);
       textures.erase(candidate);
       ++evicted;
       ++stats.lru_evictions;
@@ -1483,8 +1479,11 @@ struct TextureCache::Impl {
       entry.last_used_seq = ++lru_seq;
       entry.last_used_fence = context->LastSubmittedFenceValue() + 1U;
 
+      lru_list.push_back(key);
+      entry.lru_it = std::prev(lru_list.end());
       const auto [it, inserted] = textures.emplace(key, std::move(entry));
       if (!inserted) {
+        lru_list.pop_back();
         context->impl()->RetireAllocation(tex, 0U);
         context->impl()->RetirePersistentViewSlot(view_slot, 0U);
         return &it->second;
@@ -1704,6 +1703,7 @@ void TextureCache::Shutdown() {
       (void)impl_->context->DrainCompletedRetirements();
     }
     impl_->textures.clear();
+    impl_->lru_list.clear();
     impl_->samplers.clear();
     impl_->linear_staging_buf = nil;
     impl_->linear_staging_bytes = 0U;
@@ -1826,7 +1826,7 @@ TextureResolveResult TextureCache::ResolveTexture(const TextureFetchConstant& tf
   const MTLResourceID view_id = impl_->ResolveViewIdForEntry(*entry, swizzle_word, clamped_lod);
   const MTLResourceID sampler_id = impl_->GetOrCreateSamplerId(tfc);
 
-  entry->last_used_seq = ++impl_->lru_seq;
+  impl_->TouchEntryLru(*entry);
   entry->last_used_fence =
       (current_fence != 0U) ? current_fence : (impl_->context->LastSubmittedFenceValue() + 1U);
   impl_->NoteStagingUsageAndMaybeTrim(resolve_staging_bytes);
@@ -1887,6 +1887,7 @@ void TextureCache::ClearAll() {
   }
   (void)impl_->context->DrainCompletedRetirements();
   impl_->textures.clear();
+  impl_->lru_list.clear();
   impl_->resident_bytes = 0U;
   impl_->stats.cached_texture_count = 0U;
   impl_->stats.resident_bytes = 0U;
@@ -1998,7 +1999,7 @@ BoundTextureHandle ResolveTextureBindingInternal(TextureCache& cache,
   out.sampler_id = impl->GetOrCreateSamplerId(tfc);
   out.valid = true;
 
-  entry->last_used_seq = ++impl->lru_seq;
+  impl->TouchEntryLru(*entry);
   entry->last_used_fence =
       (current_fence != 0U) ? current_fence : (impl->context->LastSubmittedFenceValue() + 1U);
   impl->NoteStagingUsageAndMaybeTrim(resolve_staging_bytes);
@@ -2101,7 +2102,7 @@ ResolvedFrontbufferTexture ResolveFrontbufferTextureInternal(TextureCache& cache
     }
   }
 
-  entry->last_used_seq = ++impl->lru_seq;
+  impl->TouchEntryLru(*entry);
   entry->last_used_fence =
       (current_fence != 0U) ? current_fence : (impl->context->LastSubmittedFenceValue() + 1U);
   impl->NoteStagingUsageAndMaybeTrim(resolve_staging_bytes);

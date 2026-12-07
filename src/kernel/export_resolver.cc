@@ -611,6 +611,7 @@ constexpr OrdinalSeed xam_ordinals[] = {
     {0x02ECU, "XamIsUIActive", ExportType::kFunction},
     {0x02EEU, "XamUserCreateAchievementEnumerator", ExportType::kFunction},
     {0x02EFU, "XamReadTile", ExportType::kFunction},
+    {0x02F0U, "XamWriteGamerTile", ExportType::kFunction},
     {0x02F3U, "XamUserCreateTitlesPlayedEnumerator", ExportType::kFunction},
     {0x02F5U, "XamReadTileToTexture", ExportType::kFunction},
     {0x02F7U, "XamUserCreateStatsEnumerator", ExportType::kFunction},
@@ -975,7 +976,7 @@ XexModule* ModuleManager::LoadModuleFromBuffer(std::string_view name,
   if (out_result != nullptr) {
     *out_result = result;
   }
-  if (!result.headers_parsed || !mod->is_loaded()) {
+  if (!result.ok() || !result.headers_parsed || !mod->is_loaded()) {
     return nullptr;
   }
   if (resolver_ != nullptr && !mod->exports().empty()) {
@@ -997,7 +998,7 @@ XexModule* ModuleManager::LoadModuleFromVfs(std::string_view vfs_path,
   if (out_result != nullptr) {
     *out_result = result;
   }
-  if (!result.headers_parsed || !mod->is_loaded()) {
+  if (!result.ok() || !result.headers_parsed || !mod->is_loaded()) {
     return nullptr;
   }
   if (resolver_ != nullptr && !mod->exports().empty()) {
@@ -1019,7 +1020,7 @@ XexModule* ModuleManager::LoadModuleFromHostFile(const std::filesystem::path& pa
   if (out_result != nullptr) {
     *out_result = result;
   }
-  if (!result.headers_parsed || !mod->is_loaded()) {
+  if (!result.ok() || !result.headers_parsed || !mod->is_loaded()) {
     return nullptr;
   }
   if (resolver_ != nullptr && !mod->exports().empty()) {
@@ -1114,6 +1115,10 @@ void ModuleManager::ResolveImportsInternal(XexModule& module,
           if (resolver_ != nullptr) {
             found = resolver_->FindExport(norm_lib, imp.ordinal);
           }
+        } else {
+          XELLO_LOG_WARN(base::LogCategory::kKernel,
+                         "ModuleManager: failed loading dependent DLL '{}' ({}): {}",
+                         candidate_path, ToString(dep_res.status), dep_res.error_detail);
         }
       } else if (missing_libs_seen.insert(norm_lib).second) {
         report->missing_libraries.push_back(imp.library_name);

@@ -1968,10 +1968,10 @@ A64GuestFrameUnwindResult ComputeGuestUnwindState(const A64GuestUnwindRequest& r
   result.faulting_host_pc = host_pc;
   result.faulting_host_fp = host_fp;
 
-  auto record_pdata_match = [&](std::uint32_t pc, A64GuestUnwindFrame* frame) noexcept {
+  auto record_pdata_match = [&](std::uint32_t pc, A64GuestUnwindFrame* frame) noexcept -> bool {
     const GuestPdataEntry* pdata = LookupPdataEntry(request.pdata_entries, pc);
     if (pdata == nullptr) {
-      return;
+      return false;
     }
     if (frame != nullptr) {
       if (frame->guest_func_start == 0U) {
@@ -1986,6 +1986,7 @@ A64GuestFrameUnwindResult ComputeGuestUnwindState(const A64GuestUnwindRequest& r
       result.matched_pdata_end = pdata->end_address;
       result.matched_handler_addr = pdata->handler_address;
     }
+    return true;
   };
 
   auto resolve_host_frame = [&](std::uintptr_t pc, std::uintptr_t fp) {
@@ -1997,14 +1998,24 @@ A64GuestFrameUnwindResult ComputeGuestUnwindState(const A64GuestUnwindRequest& r
     }
     if (request.symbol_table != nullptr) {
       if (const auto sym = request.symbol_table->LookupHostPc(pc); sym.has_value()) {
+        // [P2-CPU-10]: Honor XDK PGO/LTCG functions with outlined pre-entry basic blocks
+        // (GuestSpanStart() < guest_addr): compute bounding span from GuestSpanStart() so
+        // guest_func_end never overflows into subsequent functions, while matching .pdata against
+        // the function entry point guest_addr first (falling back to span_start if needed).
+        const std::uint32_t span_start = sym->GuestSpanStart();
+        const std::uint64_t span_end64 = std::min<std::uint64_t>(
+            static_cast<std::uint64_t>(span_start) + static_cast<std::uint64_t>(sym->guest_size),
+            0xFFFFFFFFULL);
         frame.in_jit_code = true;
         frame.guest_pc = sym->guest_addr;
-        frame.guest_func_start = sym->guest_addr;
-        frame.guest_func_end = sym->guest_addr + sym->guest_size;
+        frame.guest_func_start = span_start;
+        frame.guest_func_end = static_cast<std::uint32_t>(span_end64);
         if (result.faulting_guest_pc == 0U) {
           result.faulting_guest_pc = sym->guest_addr;
         }
-        record_pdata_match(sym->guest_addr, &frame);
+        if (!record_pdata_match(sym->guest_addr, &frame) && span_start != sym->guest_addr) {
+          (void)record_pdata_match(span_start, &frame);
+        }
       }
     }
     return frame;

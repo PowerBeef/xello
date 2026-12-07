@@ -237,6 +237,24 @@ struct GuestWsaData {
 };
 static_assert(sizeof(GuestWsaData) == 0x190U);
 
+// Retail Xbox 360 XAM cache file context header (`XamCacheOpenFile` / `XamCacheCloseFile`,
+// ordinals 0x02B4 / 0x02B5). Retail titles allocate 0x248-byte zeroed contexts whose leading
+// 24 bytes hold the guest handle, cache file type, flags, and 64-bit cache key.
+inline constexpr std::size_t xam_cache_file_context_bytes = 0x248U;
+
+struct GuestXamCacheFileHeader {
+  base::be<std::uint32_t> handle;     // 0x00: guest kernel handle (0 when closed)
+  base::be<std::uint32_t> file_type;  // 0x04: XAM_CACHE_FILE_TYPE (e.g. 0x18)
+  base::be<std::uint32_t> flags;      // 0x08: optional flags / status
+  base::be<std::uint32_t> reserved;   // 0x0C: alignment / reserved
+  base::be<std::uint64_t> key;        // 0x10: 64-bit cache entry key
+};
+static_assert(sizeof(GuestXamCacheFileHeader) == 0x18U);
+static_assert(offsetof(GuestXamCacheFileHeader, file_type) == 0x04U);
+static_assert(offsetof(GuestXamCacheFileHeader, key) == 0x10U);
+static_assert(std::is_standard_layout_v<GuestXamCacheFileHeader>);
+static_assert(std::is_trivially_copyable_v<GuestXamCacheFileHeader>);
+
 // ============================================================================
 // Pluggable System UI Dialog Bridge (Headless Auto-Dismiss or Native UI Hook)
 // ============================================================================
@@ -461,6 +479,25 @@ class XamState {
   [[nodiscard]] bool ReleaseVoiceContext(std::uint32_t guest_ptr);
   [[nodiscard]] bool HasVoiceContext(std::uint32_t guest_ptr) const;
 
+  // Clean-room per-KernelState XAM cache file tracking (XamCacheOpenFile/CloseFile/Reset).
+  struct OpenCacheHandleInfo {
+    std::uint32_t file_type = 0U;
+    std::uint64_t key = 0ULL;
+  };
+  struct CacheRuntimeState {
+    std::unordered_map<std::uint32_t, OpenCacheHandleInfo> open_handles;
+    std::unordered_map<std::uint32_t, std::unordered_set<std::uint64_t>> entries_by_type;
+    std::uint32_t reset_count = 0U;
+  };
+
+  void TrackCacheHandle(std::uint32_t handle, std::uint32_t file_type, std::uint64_t key);
+  bool UntrackCacheHandle(std::uint32_t handle, bool remove_cached_entry = false);
+  [[nodiscard]] bool HasOpenCacheHandle(std::uint32_t handle) const;
+  [[nodiscard]] std::size_t OpenCacheHandleCount() const;
+  [[nodiscard]] std::size_t CachedEntryCount(std::uint32_t file_type) const;
+  std::size_t ResetCacheEntries(std::uint32_t file_type);
+  [[nodiscard]] std::uint32_t cache_reset_count() const noexcept;
+
   // Clean-room per-KernelState Xbox 360 Avatar runtime state (1000-byte XAVATAR_METADATA slots).
   static constexpr std::size_t avatar_metadata_bytes = 0x3E8U;
   struct AvatarRuntimeState {
@@ -554,6 +591,7 @@ class XamState {
   LaunchTitleRequest launch_title_request_{};
   OptionalSystemAssetsResult optional_system_assets_{};
   std::vector<std::uint32_t> voice_contexts_;
+  CacheRuntimeState cache_state_{};
   AvatarRuntimeState avatar_state_{};
   XmpRuntimeState xmp_state_{};
   XgiRuntimeState xgi_state_{};

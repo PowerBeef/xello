@@ -578,69 +578,220 @@ bool Metal4GraphicsSystem::Impl::RenderPassConfigMatchesActive(
       (fast_clear_remap != FastClearRemapMode::kNone) ? (raw_pitch * 2U) : raw_pitch;
   const std::uint32_t eff_edram_h = ComputeEffectiveEdramHeight(
       regs, edram_rt_width, edram_rt_height, eff_msaa, eff_pitch, fast_clear_remap);
+  const std::uint8_t mask = EffectivePassColorMaskLocked(regs);
+  const RbDepthInfo di = regs.rb_depth_info();
+  const bool depth_active = IsDepthStencilActive(regs);
 
-  const std::uint8_t req_samples = EdramManager::MsaaSampleCount(eff_msaa);
-  if (req_samples != active_edram_pass.sample_count) {
+  // Never skip synthetic first-frame clear in harnesses that have not issued guest resolves.
+  if (!has_seen_guest_resolve &&
+      ((mask != 0U && !frame_cleared_color) || (depth_active && !frame_cleared_depth))) {
     return false;
   }
-  if (eff_pitch != active_pass_pitch_px) {
-    return false;
-  }
-  // Mid-pass sub-viewports (minimaps/HUD portraits inside an already-open render pass) must NOT
-  // break the active pass or shrink its eDRAM surface height; only break on fast-clear height
-  // changes or when a draw expands beyond `active_pass_edram_height`.
-  if (fast_clear_remap != FastClearRemapMode::kNone) {
-    if (active_pass_is_rov || eff_edram_h != active_pass_edram_height) {
+
+  RenderPassContinuationState active_state{};
+  active_state.active_pass_is_rov = active_pass_is_rov;
+  active_state.active_pass_depth_active = active_pass_depth_active;
+  active_state.active_sample_count = active_edram_pass.sample_count;
+  active_state.active_color_mask = active_edram_pass.color_target_mask;
+  active_state.active_pitch_px = active_pass_pitch_px;
+  active_state.active_edram_height = active_pass_edram_height;
+  active_state.active_canvas_width = active_pass_canvas_width;
+  active_state.active_canvas_height = active_pass_canvas_height;
+  active_state.active_color_bases = active_pass_color_bases;
+  active_state.active_color_formats = active_edram_pass.color_formats;
+  active_state.active_depth_base = active_pass_depth_base;
+  active_state.active_depth_format = active_edram_pass.depth_format;
+
+  const bool rov_enabled = config.enable_tier_b_rov && edram_rov_engine.IsInitialized();
+
+  RenderPassContinuationRequest req{};
+  req.is_fast_clear_remap = (fast_clear_remap != FastClearRemapMode::kNone);
+  req.has_active_ps = (active_ps_hash != 0U);
+  req.depth_active = depth_active;
+  req.dual_source_mrt_conflict = !active_pass_is_rov && AnalyzeDualSourceState(regs).mrt_conflict;
+  req.rov_enabled = rov_enabled;
+  req.req_samples = EdramManager::MsaaSampleCount(eff_msaa);
+  req.color_mask = mask;
+  req.eff_pitch_px = eff_pitch;
+  req.eff_edram_height = eff_edram_h;
+  req.req_canvas_width = std::max(rt_width, std::min(edram_rt_width, eff_pitch));
+  req.req_canvas_height = std::max(rt_height, std::min(edram_rt_height, eff_edram_h));
+  req.depth_base = di.depth_base();
+  req.depth_format = di.depth_format();
+  req.mode_override = rov_enabled ? GetFastEdramModeOverride() : EdramModeOverride::kAuto;
+
+  EdramPassDesc incoming_desc{};
+  const bool has_any_pending_clears =
+      !pending_color_clears.empty() || !pending_depth_clears.empty();
+  const auto surface_conflicts_pending_clear = [&](const EdramSurfaceDesc& sd) noexcept -> bool {
+    if (!has_any_pending_clears || !sd.active) {
       return false;
     }
-  } else if (eff_edram_h > active_pass_edram_height) {
-    return false;
-  }
-  const std::uint8_t mask = EffectivePassColorMaskLocked(regs);
-  if ((mask == 0U) != (active_edram_pass.color_target_mask == 0U)) {
-    return false;
-  }
-  if ((static_cast<std::uint32_t>(mask) &
-       ~static_cast<std::uint32_t>(active_edram_pass.color_target_mask)) != 0U) {
-    return false;
-  }
+    // Match EnsureRenderEncoderLocked's exact-base clear consumption (`find(edram_base)`): breaking
+    // the open encoder for a non-matching base whose conservative tile span happens to overlap
+    // would leave the pending clear unconsumed and thrash encoder creation on every single draw.
+    return pending_color_clears.contains(sd.edram_base) ||
+           pending_depth_clears.contains(sd.edram_base);
+  };
+
   for (std::uint32_t i = 0U; i < 4U; ++i) {
     if ((mask & (1U << i)) != 0U) {
       const RbColorInfo ci = regs.rb_color_info(i);
-      if (pending_color_clears.contains(ci.color_base()) ||
-          pending_depth_clears.contains(ci.color_base()) ||
-          CanonicalColorRenderTargetFormatId(ci.color_format()) !=
-              CanonicalColorRenderTargetFormatId(active_edram_pass.color_formats[i]) ||
-          ci.color_base() != active_pass_color_bases[i]) {
-        return false;
+      req.color_bases[i] = ci.color_base();
+      req.color_formats[i] = ci.color_format();
+      incoming_desc.color_targets[i] = EdramSurfaceDesc{
+          .active = true,
+          .is_depth = false,
+          .cleared_before_load = false,
+          .edram_base = ci.color_base(),
+          .pitch_pixels = eff_pitch,
+          .height_pixels = eff_edram_h,
+          .msaa_samples = eff_msaa,
+          .color_format = ci.color_format(),
+      };
+      if (surface_conflicts_pending_clear(incoming_desc.color_targets[i])) {
+        req.has_pending_clear_conflict = true;
+      }
+      if (active_pass_is_rov && !req.has_rov_in_pass_layout_alias) {
+        const RovInPassSurfaceSpan span = MakeRovInPassSurfaceSpan(incoming_desc.color_targets[i]);
+        if (RovSpansAliasWithDifferentMapping(active_rov_written_spans, span)) {
+          req.has_rov_in_pass_layout_alias = true;
+        }
       }
     }
   }
+  if (depth_active) {
+    incoming_desc.depth_target = EdramSurfaceDesc{
+        .active = true,
+        .is_depth = true,
+        .cleared_before_load = false,
+        .edram_base = di.depth_base(),
+        .pitch_pixels = eff_pitch,
+        .height_pixels = eff_edram_h,
+        .msaa_samples = eff_msaa,
+        .depth_format = di.depth_format(),
+    };
+    if (surface_conflicts_pending_clear(incoming_desc.depth_target)) {
+      req.has_pending_clear_conflict = true;
+    }
+    if (active_pass_is_rov && !req.has_rov_in_pass_layout_alias) {
+      const RovInPassSurfaceSpan span = MakeRovInPassSurfaceSpan(incoming_desc.depth_target);
+      if (RovSpansAliasWithDifferentMapping(active_rov_written_spans, span)) {
+        req.has_rov_in_pass_layout_alias = true;
+      }
+    }
+  }
+  if (active_pass_is_rov && !req.has_pending_clear_conflict && !req.has_rov_in_pass_layout_alias) {
+    req.has_overlapping_live_tier_a = edram_manager.HasOverlappingLiveTierASurfaces(incoming_desc);
+  }
+  return CanContinueActiveRenderPass(active_state, req);
+}
+
+void Metal4GraphicsSystem::Impl::UpdateContinuedRovEncoderStateLocked(
+    const RegisterFile& regs, FastClearRemapMode fast_clear_remap) {
+  if (!active_pass_is_rov) {
+    return;
+  }
+  const RbSurfaceInfo surf_info = regs.rb_surface_info();
+  const MsaaSamples eff_msaa =
+      (fast_clear_remap == FastClearRemapMode::kTo1x)
+          ? MsaaSamples::k1X
+          : ((fast_clear_remap == FastClearRemapMode::kTo2x) ? MsaaSamples::k2X
+                                                             : surf_info.msaa_samples());
+  const std::uint32_t raw_pitch =
+      (surf_info.surface_pitch() != 0U) ? surf_info.surface_pitch() : edram_rt_width;
+  const std::uint32_t eff_pitch =
+      (fast_clear_remap != FastClearRemapMode::kNone) ? (raw_pitch * 2U) : raw_pitch;
+  const std::uint32_t eff_edram_h = ComputeEffectiveEdramHeight(
+      regs, edram_rt_width, edram_rt_height, eff_msaa, eff_pitch, fast_clear_remap);
+  const std::uint8_t mask = EffectivePassColorMaskLocked(regs);
   const RbDepthInfo di = regs.rb_depth_info();
   const bool depth_active = IsDepthStencilActive(regs);
-  if (depth_active != active_pass_depth_active ||
-      (depth_active && (pending_depth_clears.contains(di.depth_base()) ||
-                        pending_color_clears.contains(di.depth_base()) ||
-                        di.depth_base() != active_pass_depth_base ||
-                        di.depth_format() != active_edram_pass.depth_format))) {
-    return false;
-  }
-  if (config.enable_tier_b_rov && edram_rov_engine.IsInitialized()) {
-    const EdramModeOverride mode_ov = GetFastEdramModeOverride();
-    if (active_pass_is_rov) {
-      return mode_ov != EdramModeOverride::kTierA;
-    }
-    if (mode_ov == EdramModeOverride::kTierB) {
-      return false;
-    }
-    if (mode_ov == EdramModeOverride::kTierA) {
-      return true;
-    }
-    if (AnalyzeDualSourceState(regs).mrt_conflict) {
-      return false;
+
+  bool changed = (eff_pitch != active_pass_pitch_px) || (eff_edram_h > active_pass_edram_height) ||
+                 (mask != active_edram_pass.color_target_mask) ||
+                 (depth_active != active_pass_depth_active);
+  if (!changed) {
+    for (std::uint32_t i = 0U; i < 4U; ++i) {
+      if ((mask & (1U << i)) != 0U) {
+        const RbColorInfo ci = regs.rb_color_info(i);
+        if (ci.color_base() != active_pass_color_bases[i] ||
+            ci.color_format() != active_edram_pass.color_formats[i]) {
+          changed = true;
+          break;
+        }
+      }
     }
   }
-  return true;
+  if (!changed && depth_active &&
+      (di.depth_base() != active_pass_depth_base ||
+       di.depth_format() != active_edram_pass.depth_format)) {
+    changed = true;
+  }
+  if (!changed) {
+    return;
+  }
+
+  auto record_span_unique = [&](const RovInPassSurfaceSpan& span) {
+    if (span.tile_count == 0U) {
+      return;
+    }
+    for (RovInPassSurfaceSpan& existing : active_rov_written_spans) {
+      if (existing.SamePixelMapping(span)) {
+        existing.tile_count = std::max(existing.tile_count, span.tile_count);
+        return;
+      }
+    }
+    active_rov_written_spans.push_back(span);
+  };
+
+  EdramPassDesc incoming_desc{};
+  active_edram_pass.color_target_mask = mask;
+  for (std::uint32_t i = 0U; i < 4U; ++i) {
+    if ((mask & (1U << i)) != 0U) {
+      const RbColorInfo ci = regs.rb_color_info(i);
+      active_pass_color_bases[i] = ci.color_base();
+      active_edram_pass.color_formats[i] = ci.color_format();
+      incoming_desc.color_targets[i] = EdramSurfaceDesc{
+          .active = true,
+          .is_depth = false,
+          .cleared_before_load = false,
+          .edram_base = ci.color_base(),
+          .pitch_pixels = eff_pitch,
+          .height_pixels = eff_edram_h,
+          .msaa_samples = eff_msaa,
+          .color_format = ci.color_format(),
+      };
+      record_span_unique(MakeRovInPassSurfaceSpan(incoming_desc.color_targets[i]));
+    }
+  }
+  active_pass_depth_active = depth_active;
+  if (depth_active) {
+    active_pass_depth_base = di.depth_base();
+    active_edram_pass.depth_format = di.depth_format();
+    incoming_desc.depth_target = EdramSurfaceDesc{
+        .active = true,
+        .is_depth = true,
+        .cleared_before_load = false,
+        .edram_base = di.depth_base(),
+        .pitch_pixels = eff_pitch,
+        .height_pixels = eff_edram_h,
+        .msaa_samples = eff_msaa,
+        .depth_format = di.depth_format(),
+    };
+    record_span_unique(MakeRovInPassSurfaceSpan(incoming_desc.depth_target));
+  }
+  active_pass_pitch_px = eff_pitch;
+  active_pass_edram_height = std::max(active_pass_edram_height, eff_edram_h);
+  if (mask != 0U) {
+    frame_cleared_color = true;
+  }
+  if (depth_active) {
+    frame_cleared_depth = true;
+  }
+
+  edram_manager.RecordInPassRovSurfaceUsage(incoming_desc);
+  SyncTierPolicyStatsLocked();
 }
 
 // Opens a lightweight attachmentless Metal 4.1 render encoder for pure vertex-only memexport
@@ -698,6 +849,16 @@ bool Metal4GraphicsSystem::Impl::EnsureAttachmentlessMemexportEncoderLocked() {
   return true;
 }
 
+namespace testing {
+[[nodiscard]] FullSurfaceOverwriteKind DetectXenosFullSurfaceOverwriteWithMask(
+    const DrawCallInfo* info, const RegisterFile& regs, std::uint32_t rt_width,
+    std::uint32_t rt_height, MsaaSamples eff_msaa, std::uint32_t eff_pitch_px,
+    std::uint32_t eff_edram_h, FastClearRemapMode fast_clear_remap, bool ps_uses_kill,
+    const xello::memory::Memory* memory, std::uint32_t vfetch_slot,
+    std::uint32_t vfetch_stride_dwords, std::uint32_t vfetch_offset_dwords,
+    std::uint8_t active_color_mask) noexcept;
+}  // namespace testing
+
 bool Metal4GraphicsSystem::Impl::EnsureRenderEncoderLocked(const RegisterFile& regs,
                                                            bool force_tier_a,
                                                            FastClearRemapMode fast_clear_remap,
@@ -709,6 +870,9 @@ bool Metal4GraphicsSystem::Impl::EnsureRenderEncoderLocked(const RegisterFile& r
   if (active_render_encoder != nil) {
     if ((!force_tier_a || !active_pass_is_rov) &&
         RenderPassConfigMatchesActive(regs, fast_clear_remap)) {
+      if (active_pass_is_rov) {
+        UpdateContinuedRovEncoderStateLocked(regs, fast_clear_remap);
+      }
       return true;
     }
     EndRenderEncoderLocked();
@@ -874,10 +1038,10 @@ bool Metal4GraphicsSystem::Impl::EnsureRenderEncoderLocked(const RegisterFile& r
       }
     }
   }
-  const FullSurfaceOverwriteKind overwrite_kind =
-      DetectXenosFullSurfaceOverwrite(draw_info, regs, edram_rt_width, edram_rt_height, msaa,
-                                      pitch_px, eff_edram_h, fast_clear_remap, active_ps_uses_kill,
-                                      memory, vfetch_slot, vfetch_stride_dw, vfetch_offset_dw);
+  const FullSurfaceOverwriteKind overwrite_kind = testing::DetectXenosFullSurfaceOverwriteWithMask(
+      draw_info, regs, edram_rt_width, edram_rt_height, msaa, pitch_px, eff_edram_h,
+      fast_clear_remap, active_ps_uses_kill, memory, vfetch_slot, vfetch_stride_dw,
+      vfetch_offset_dw, color_mask);
   const std::uint32_t tile_h_px = (msaa == MsaaSamples::k1X) ? 16U : 8U;
   const bool height_tile_aligned = ((eff_edram_h % tile_h_px) == 0U);
   const EdramTileTracker& tracker = edram_manager.tier_policy().tile_tracker();
@@ -1083,10 +1247,29 @@ bool Metal4GraphicsSystem::Impl::EnsureRenderEncoderLocked(const RegisterFile& r
   barrier_tracker.BeginEncoder(EncoderDomain::kRender);
   if (active_pass_is_rov) {
     active_render_encoder.label = @"Xello-TierB-ROV-TranslatedPass";
+    if (active_rov_written_spans.capacity() < 16U) {
+      active_rov_written_spans.reserve(16U);
+    }
+    active_rov_written_spans.clear();
+    for (const auto& ct : pass_req.pass_desc.color_targets) {
+      if (ct.active) {
+        const RovInPassSurfaceSpan span = MakeRovInPassSurfaceSpan(ct);
+        if (span.tile_count > 0U) {
+          active_rov_written_spans.push_back(span);
+        }
+      }
+    }
+    if (pass_req.pass_desc.depth_target.active) {
+      const RovInPassSurfaceSpan span = MakeRovInPassSurfaceSpan(pass_req.pass_desc.depth_target);
+      if (span.tile_count > 0U) {
+        active_rov_written_spans.push_back(span);
+      }
+    }
     (void)EmitReadBarriersOnEncoder(active_render_encoder, &barrier_tracker,
                                     ResourceDomain::kEdramBuffer, GpuStage::kFragment,
                                     /*aliased_read=*/true);
   } else {
+    active_rov_written_spans.clear();
     color_texture = GetEdramActiveColorTexture(edram_manager, 0U);
     (void)EmitReadBarriersOnEncoder(active_render_encoder, &barrier_tracker,
                                     ResourceDomain::kRenderTarget, GpuStage::kFragment,
@@ -1119,10 +1302,14 @@ bool Metal4GraphicsSystem::Impl::EnsureRenderEncoderLocked(const RegisterFile& r
                                  atStages:MTLRenderStageFragment];
   if (!active_pass_is_rov) {
     [active_render_encoder setColorAttachmentMap:color_attachment_map];
-    if (depth_bounds_min > 0.0F || depth_bounds_max < 1.0F) {
+    const bool want_bounds = depth_active && (depth_bounds_min > 0.0F || depth_bounds_max < 1.0F);
+    if (want_bounds) {
       ApplyEdramDepthBounds(edram_manager, active_render_encoder, depth_bounds_min,
                             depth_bounds_max);
     }
+    last_depth_bounds_enabled = want_bounds;
+  } else {
+    last_depth_bounds_enabled = false;
   }
 
   last_bound_pso = nil;
@@ -1400,12 +1587,15 @@ FastClearRemapMode DetectXenos4xMsaaFastClear(const DrawCallInfo& info, const Re
   return FastClearRemapMode::kTo1x;
 }
 
-FullSurfaceOverwriteKind DetectXenosFullSurfaceOverwrite(
+namespace {
+
+[[nodiscard]] FullSurfaceOverwriteKind DetectXenosFullSurfaceOverwriteImpl(
     const DrawCallInfo* info, const RegisterFile& regs, std::uint32_t rt_width,
     std::uint32_t rt_height, MsaaSamples eff_msaa, std::uint32_t eff_pitch_px,
     std::uint32_t eff_edram_h, FastClearRemapMode fast_clear_remap, bool ps_uses_kill,
     const xello::memory::Memory* memory, std::uint32_t vfetch_slot,
-    std::uint32_t vfetch_stride_dwords, std::uint32_t vfetch_offset_dwords) noexcept {
+    std::uint32_t vfetch_stride_dwords, std::uint32_t vfetch_offset_dwords,
+    std::uint8_t active_color_mask) noexcept {
   if (eff_pitch_px == 0U || eff_edram_h == 0U || rt_width == 0U || rt_height == 0U) {
     return FullSurfaceOverwriteKind::kNone;
   }
@@ -1428,55 +1618,30 @@ FullSurfaceOverwriteKind DetectXenosFullSurfaceOverwrite(
     return FullSurfaceOverwriteKind::kNone;
   }
 
-  const ViewportState vp = regs.GetViewport();
-  const float vp_w_f = std::abs(vp.x_scale) * 2.0F;
-  const float vp_h_f = std::abs(vp.y_scale) * 2.0F;
-  if (!std::isfinite(vp_w_f) || !std::isfinite(vp_h_f) || !std::isfinite(vp.x_offset) ||
-      !std::isfinite(vp.y_offset) || vp_w_f < 16.0F || vp_h_f < 16.0F) {
-    return FullSurfaceOverwriteKind::kNone;
-  }
-  const auto vp_w = static_cast<std::uint32_t>(std::lround(vp_w_f));
-  const auto vp_h = static_cast<std::uint32_t>(std::lround(vp_h_f));
-  const double wx = su_mode.vtx_window_offset_enable()
-                        ? static_cast<double>(regs.pa_sc_window_offset().window_x_offset())
-                        : 0.0;
-  const double wy = su_mode.vtx_window_offset_enable()
-                        ? static_cast<double>(regs.pa_sc_window_offset().window_y_offset())
-                        : 0.0;
-  const double vp_left =
-      (static_cast<double>(vp.x_offset) + wx) - static_cast<double>(std::abs(vp.x_scale));
-  const double vp_top =
-      (static_cast<double>(vp.y_offset) + wy) - static_cast<double>(std::abs(vp.y_scale));
-  if (vp_left > 0.5 || vp_top > 0.5) {
-    return FullSurfaceOverwriteKind::kNone;
-  }
-
-  // Xenos pads surface_pitch up to tile-width multiples (80 px @ 1x/2x, 40 px @ 4x), so logical
-  // targets like 768x768 (pitch=800) or 1024x1024 (pitch=1040) align cleanly via AlignUp(vp_w).
-  const std::uint32_t tile_w_px = (eff_msaa == MsaaSamples::k4X) ? 40U : 80U;
-  if (xello::base::AlignUp(vp_w, tile_w_px) < eff_pitch_px || vp_h < eff_edram_h) {
-    return FullSurfaceOverwriteKind::kNone;
-  }
-  const std::uint32_t req_w = std::min(rt_width, vp_w);
-  const std::uint32_t req_h = std::min(rt_height, eff_edram_h);
-  if (sc.width < req_w || sc.height < req_h) {
-    return FullSurfaceOverwriteKind::kNone;
-  }
-
   const PaClVteCntl vte = regs.pa_cl_vte_cntl();
   const RbDepthControl dc = regs.rb_depth_control();
   const bool depth_active = IsDepthStencilActive(regs);
   const RbColorMask cm = regs.rb_color_mask();
   bool any_enabled_rt = false;
+  bool any_32bpp_rt = false;
+  bool any_64bpp_rt = false;
   bool all_enabled_rts_opaque_full_write = false;
   if (edram_mode != EdramMode::kDepthOnly) {
     bool all_ok = true;
     for (std::uint32_t rt = 0U; rt < 4U; ++rt) {
+      if ((active_color_mask & (1U << rt)) == 0U) {
+        continue;
+      }
       const std::uint8_t wm = cm.write_mask(rt);
       if (wm == 0U) {
         continue;
       }
       any_enabled_rt = true;
+      if (IsColorRenderTargetFormat64Bpp(regs.rb_color_info(rt).color_format())) {
+        any_64bpp_rt = true;
+      } else {
+        any_32bpp_rt = true;
+      }
       const RbBlendControl bc = regs.rb_blend_control(rt);
       if (wm != 0xFU || (bc.raw != 0U && bc.IsBlendEnabled())) {
         all_ok = false;
@@ -1485,6 +1650,65 @@ FullSurfaceOverwriteKind DetectXenosFullSurfaceOverwrite(
     }
     all_enabled_rts_opaque_full_write = any_enabled_rt && all_ok;
   }
+
+  // Xenos pads surface_pitch up to tile-width multiples (80 px @ 1x/2x 32-bpp, 40 px @ 4x 32-bpp
+  // or 1x/2x 64-bpp, 20 px @ 4x 64-bpp), so logical targets like 768x768 (pitch=800),
+  // 1024x1024 (pitch=1040), and 1152x640 (pitch=1200) align cleanly via AlignUp(w, tile_w_px).
+  const bool pure_64bpp_surface =
+      (edram_mode != EdramMode::kDepthOnly) && any_64bpp_rt && !any_32bpp_rt && !depth_active;
+  const std::uint32_t tile_w_px = EdramTileDimensions(eff_msaa, pure_64bpp_surface).width_px;
+
+  const double wx = su_mode.vtx_window_offset_enable()
+                        ? static_cast<double>(regs.pa_sc_window_offset().window_x_offset())
+                        : 0.0;
+  const double wy = su_mode.vtx_window_offset_enable()
+                        ? static_cast<double>(regs.pa_sc_window_offset().window_y_offset())
+                        : 0.0;
+
+  // Pre-transformed screen-space draws (`vtx_xy_fmt == 1 && !vport_{x,y}_scale_ena`) bypass
+  // PA_CL_VPORT_{X,Y}SCALE/OFFSET in Xenos hardware, so do not reject them on stale viewport regs
+  // when scissor + verified screen-space vertices cover the full target.
+  const bool screen_space_bypass =
+      vte.vtx_xy_fmt() && !vte.vport_x_scale_ena() && !vte.vport_y_scale_ena();
+  const ViewportState vp = regs.GetViewport();
+  const float vp_w_f = std::abs(vp.x_scale) * 2.0F;
+  const float vp_h_f = std::abs(vp.y_scale) * 2.0F;
+  const bool vp_finite = std::isfinite(vp_w_f) && std::isfinite(vp_h_f) &&
+                         std::isfinite(vp.x_offset) && std::isfinite(vp.y_offset) &&
+                         vp_w_f >= 16.0F && vp_h_f >= 16.0F;
+  std::uint32_t req_w = 0U;
+  const std::uint32_t req_h = std::min(rt_height, eff_edram_h);
+  if (vp_finite) {
+    const auto vp_w = static_cast<std::uint32_t>(std::lround(vp_w_f));
+    const auto vp_h = static_cast<std::uint32_t>(std::lround(vp_h_f));
+    const double vp_left =
+        (static_cast<double>(vp.x_offset) + wx) - static_cast<double>(std::abs(vp.x_scale));
+    const double vp_top =
+        (static_cast<double>(vp.y_offset) + wy) - static_cast<double>(std::abs(vp.y_scale));
+    const bool vp_covers_target = (vp_left <= 0.5) && (vp_top <= 0.5) &&
+                                  (xello::base::AlignUp(vp_w, tile_w_px) >= eff_pitch_px) &&
+                                  (vp_h >= eff_edram_h);
+    if (vp_covers_target) {
+      req_w = std::min(rt_width, vp_w);
+    } else if (!screen_space_bypass) {
+      return FullSurfaceOverwriteKind::kNone;
+    }
+  } else if (!screen_space_bypass) {
+    return FullSurfaceOverwriteKind::kNone;
+  }
+
+  if (req_w == 0U) {
+    // Screen-space viewport bypass fallback: require scissor to cover the tile-aligned surface.
+    if (xello::base::AlignUp(static_cast<std::uint32_t>(sc.width), tile_w_px) < eff_pitch_px ||
+        sc.height < req_h) {
+      return FullSurfaceOverwriteKind::kNone;
+    }
+    req_w = std::min<std::uint32_t>({rt_width, static_cast<std::uint32_t>(sc.width), eff_pitch_px});
+  }
+  if (sc.width < req_w || sc.height < req_h) {
+    return FullSurfaceOverwriteKind::kNone;
+  }
+
   const bool z_always_pass = !dc.z_enable() || (dc.z_func() == CompareFunction::kAlways);
   const bool st_always_pass =
       !dc.stencil_enable() ||
@@ -1502,10 +1726,10 @@ FullSurfaceOverwriteKind DetectXenosFullSurfaceOverwrite(
 
   // Case 1 & 2: Authentic Xenos 4x-MSAA remapped fast-clear OR 1x/2x-MSAA full-surface
   // screen-space kRectangleList clear.
-  const bool is_1x2x_screen_rect_clear =
-      (fast_clear_remap == FastClearRemapMode::kNone) && (info != nullptr) &&
-      (info->primitive_type == PrimitiveType::kRectangleList) && (info->index_count == 3U) &&
-      vte.vtx_xy_fmt() && !vte.vport_x_scale_ena() && !vte.vport_y_scale_ena();
+  const bool is_1x2x_screen_rect_clear = (fast_clear_remap == FastClearRemapMode::kNone) &&
+                                         (info != nullptr) &&
+                                         (info->primitive_type == PrimitiveType::kRectangleList) &&
+                                         (info->index_count == 3U) && screen_space_bypass;
   if (fast_clear_remap != FastClearRemapMode::kNone || is_1x2x_screen_rect_clear) {
     if ((is_1x2x_screen_rect_clear && ps_uses_kill) ||
         (!all_enabled_rts_opaque_full_write && !depth_full_write)) {
@@ -1586,6 +1810,36 @@ FullSurfaceOverwriteKind DetectXenosFullSurfaceOverwrite(
   return FullSurfaceOverwriteKind::kOpaqueFullscreenPostFx;
 }
 
+}  // namespace
+
+FullSurfaceOverwriteKind DetectXenosFullSurfaceOverwrite(
+    const DrawCallInfo* info, const RegisterFile& regs, std::uint32_t rt_width,
+    std::uint32_t rt_height, MsaaSamples eff_msaa, std::uint32_t eff_pitch_px,
+    std::uint32_t eff_edram_h, FastClearRemapMode fast_clear_remap, bool ps_uses_kill,
+    const xello::memory::Memory* memory, std::uint32_t vfetch_slot,
+    std::uint32_t vfetch_stride_dwords, std::uint32_t vfetch_offset_dwords) noexcept {
+  return DetectXenosFullSurfaceOverwriteImpl(
+      info, regs, rt_width, rt_height, eff_msaa, eff_pitch_px, eff_edram_h, fast_clear_remap,
+      ps_uses_kill, memory, vfetch_slot, vfetch_stride_dwords, vfetch_offset_dwords, 0xFU);
+}
+
+namespace testing {
+
+FullSurfaceOverwriteKind DetectXenosFullSurfaceOverwriteWithMask(
+    const DrawCallInfo* info, const RegisterFile& regs, std::uint32_t rt_width,
+    std::uint32_t rt_height, MsaaSamples eff_msaa, std::uint32_t eff_pitch_px,
+    std::uint32_t eff_edram_h, FastClearRemapMode fast_clear_remap, bool ps_uses_kill,
+    const xello::memory::Memory* memory, std::uint32_t vfetch_slot,
+    std::uint32_t vfetch_stride_dwords, std::uint32_t vfetch_offset_dwords,
+    std::uint8_t active_color_mask) noexcept {
+  return DetectXenosFullSurfaceOverwriteImpl(
+      info, regs, rt_width, rt_height, eff_msaa, eff_pitch_px, eff_edram_h, fast_clear_remap,
+      ps_uses_kill, memory, vfetch_slot, vfetch_stride_dwords, vfetch_offset_dwords,
+      active_color_mask);
+}
+
+}  // namespace testing
+
 void Metal4GraphicsSystem::OnResolve(const ResolveInfo& info) {
   impl_->resolves_executed.fetch_add(1U, std::memory_order_relaxed);
   @autoreleasepool {
@@ -1604,12 +1858,21 @@ void Metal4GraphicsSystem::OnResolve(const ResolveInfo& info) {
     const std::uint32_t resolve_rt_idx = info.copy_control.copy_src_select() & 3U;
     const std::uint32_t src_base = info.is_depth_source() ? info.source_depth_info.depth_base()
                                                           : info.source_color_info.color_base();
-    const bool active_enc_owns_src =
+    bool active_enc_owns_src =
         (impl_->active_render_encoder != nil) && !impl_->active_pass_is_attachmentless_memexport &&
         (info.is_depth_source()
              ? (impl_->active_pass_depth_active && impl_->active_pass_depth_base == src_base)
              : (((impl_->active_edram_pass.color_target_mask & (1U << resolve_rt_idx)) != 0U) &&
                 (impl_->active_pass_color_bases[resolve_rt_idx] == src_base)));
+    if (!active_enc_owns_src && impl_->active_render_encoder != nil && impl_->active_pass_is_rov) {
+      const std::uint32_t masked_src_base = src_base & (edram_tile_count - 1U);
+      for (const RovInPassSurfaceSpan& sp : impl_->active_rov_written_spans) {
+        if (sp.is_depth == info.is_depth_source() && sp.edram_base == masked_src_base) {
+          active_enc_owns_src = true;
+          break;
+        }
+      }
+    }
     const MsaaSamples src_msaa = info.surface_info.msaa_samples();
     bool was_rov = active_enc_owns_src && impl_->active_pass_is_rov;
     bool cross_role_alias = false;
@@ -1848,10 +2111,15 @@ void Metal4GraphicsSystem::OnResolve(const ResolveInfo& info) {
       // on-chip Memoryless tile contents.
       const bool open_memoryless_pass =
           (impl_->active_render_encoder != nil) && impl_->active_edram_pass.color_is_memoryless;
+      const std::uint32_t raw_dest_phys =
+          info.copy_dest_base_phys & xello::memory::physical_address_mask;
       const bool is_gpu_consumed_rt =
           (dest_base_bytes != 0U &&
            (impl_->gpu_sampled_resolve_targets.contains(dest_base_bytes) ||
             impl_->gpu_sampled_resolve_targets.contains(dest_base_bytes & 0xFFFFF000U))) ||
+          (raw_dest_phys != 0U &&
+           (impl_->gpu_sampled_resolve_targets.contains(raw_dest_phys) ||
+            impl_->gpu_sampled_resolve_targets.contains(raw_dest_phys & 0xFFFFF000U))) ||
           IsHdrOrFloatResolveFormat(dest_format);
       const bool auto_small_color_readback = (configured_mode == ReadbackMode::kAuto) &&
                                              !open_memoryless_pass && !info.is_depth_source() &&
@@ -2116,7 +2384,7 @@ void Metal4GraphicsSystem::OnResolve(const ResolveInfo& info) {
     if (impl_->context.HasGuestRamBuffer() && has_copy) {
       const bool active_enc_has_rt =
           (impl_->active_render_encoder != nil) &&
-          !impl_->active_pass_is_attachmentless_memexport &&
+          !impl_->active_pass_is_attachmentless_memexport && !impl_->active_pass_is_rov &&
           ((impl_->active_edram_pass.color_target_mask & (1U << resolve_rt_idx)) != 0U) &&
           (impl_->active_pass_color_bases[resolve_rt_idx] == info.source_color_info.color_base());
       const bool reopened_for_resolve = !active_enc_has_rt;

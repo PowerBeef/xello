@@ -277,6 +277,8 @@ class CommandProcessor {
 
   void DispatchDrawOrResolve(const DrawCallInfo& draw_info, bool predicated = false);
   [[nodiscard]] ResolveInfo BuildResolveInfo() const noexcept;
+  [[nodiscard]] bool ClipResolveToDrawRect(const DrawCallInfo& draw_info,
+                                           ResolveInfo* resolve) const noexcept;
   [[nodiscard]] bool IsPredicatePassing() const noexcept;
 
   xello::memory::Memory* memory_ = nullptr;
@@ -330,6 +332,17 @@ class CommandProcessor {
   std::array<std::array<std::uint32_t, max_instruction_memory_dwords>, 2U> im_store_{};
   std::array<std::uint32_t, 2U> im_loaded_end_{};
   std::array<bool, 2U> im_has_base_chunk_{};
+
+  // Parsed pass-through vertex fetch metadata for the currently loaded vertex shader so
+  // screen-space `EdramMode::kCopy` `kRectangleList` resolves clip accurately to their rasterized
+  // vertices (eliminating out-of-tile predicated resolve overwrites & premature clears).
+  struct ResolveVsFetchDesc {
+    bool valid = false;
+    std::uint8_t vf_slot = 0U;
+    std::uint8_t stride_dwords = 2U;
+    std::int32_t offset_dwords = 0;
+  };
+  ResolveVsFetchDesc vs_resolve_vfetch_{};
 
   // Lock-free relaxed counters for hot per-packet / per-draw stats (eliminates 20,000+ mutex
   // lock/unlock pairs per frame while keeping CommandProcessorStats snapshot reads TSan-clean).

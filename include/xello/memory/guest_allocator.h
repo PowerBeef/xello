@@ -3,22 +3,23 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <map>
+#include <memory>
 #include <mutex>
-#include <set>
 #include <unordered_map>
-#include <utility>
+#include <vector>
 
 namespace xello::memory {
 
 class Memory;
 
-// Out-of-band host-side guest heap allocator for kernel shims, KPCR/KTHREAD blocks,
-// XMA context buffers, and internal staging metadata.
-// All block, free-list, and allocation metadata resides exclusively in host memory keyed by
-// guest addresses — zero host pointers or headers are ever stored inside guest-writable RAM.
+// Out-of-band host-side O(1) Two-Level Segregated Fit (TLSF) guest heap allocator for kernel
+// shims, KPCR/KTHREAD blocks, XMA context buffers, and internal staging metadata.
+// All block headers, TLSF bitmaps, segregated free lists, and allocation metadata reside
+// exclusively in host memory (backed by third_party/tlsf host slabs) — zero host pointers or
+// headers are ever read from or written to guest-writable RAM.
 class GuestAllocator {
  public:
   GuestAllocator() = default;
@@ -57,12 +58,47 @@ class GuestAllocator {
   [[nodiscard]] std::size_t AllocationCount() const noexcept;
   [[nodiscard]] std::size_t MetadataBytes() const noexcept;
 
-  // Verifies host-side allocator free-interval, coalescing, and allocation partition invariants.
+  // Verifies host-side TLSF bitmaps, segregated free lists, host tlsf slab integrity, and
+  // maximally coalesced physical interval partition invariants.
   [[nodiscard]] bool CheckIntegrity() const;
 
  private:
-  void InsertFreeIntervalLocked(std::uint64_t addr, std::uint64_t size);
-  void RemoveFreeIntervalLocked(std::map<std::uint64_t, std::uint64_t>::iterator addr_it);
+  static constexpr std::uint32_t k_align_log2 = 4U;  // 16-byte minimum granule
+  static constexpr std::uint32_t k_sl_log2 = 5U;     // 32 second-level linear subdivisions
+  static constexpr std::uint32_t k_sl_count = 1U << k_sl_log2;
+  static constexpr std::uint32_t k_fl_shift = k_align_log2 + k_sl_log2;  // 9 -> small < 512 B
+  static constexpr std::uint32_t k_fl_count = 25U;  // Covers [16 B .. 4 GiB] in O(1)
+
+  struct BlockNode {
+    std::uint64_t addr = 0ULL;
+    std::uint64_t size = 0ULL;
+    BlockNode* prev_phys = nullptr;
+    BlockNode* next_phys = nullptr;
+    BlockNode* prev_free = nullptr;
+    BlockNode* next_free = nullptr;
+    bool is_free = false;
+    std::uint8_t fl = 0U;
+    std::uint8_t sl = 0U;
+  };
+
+  void ResetLocked() noexcept;
+  [[nodiscard]] bool InitNodePoolLocked();
+  [[nodiscard]] bool GrowNodePoolLocked();
+  [[nodiscard]] BlockNode* AllocNodeLocked();
+  void FreeNodeLocked(BlockNode* node) noexcept;
+
+  static void MappingInsert(std::uint64_t size, std::uint32_t* out_fl,
+                            std::uint32_t* out_sl) noexcept;
+  static void MappingSearch(std::uint64_t size, std::uint32_t* out_fl,
+                            std::uint32_t* out_sl) noexcept;
+
+  void InsertFreeBlockLocked(BlockNode* block) noexcept;
+  void UnlinkFreeBlockLocked(BlockNode* block) noexcept;
+  [[nodiscard]] BlockNode* SearchSuitableBinLocked(std::uint32_t fl,
+                                                   std::uint32_t sl) const noexcept;
+  [[nodiscard]] BlockNode* FindSuitableFreeBlockLocked(
+      std::uint64_t alloc_size, std::uint64_t alignment,
+      std::uint64_t* out_aligned_addr) const noexcept;
 
   mutable std::mutex mutex_;
   bool initialized_ = false;
@@ -73,13 +109,27 @@ class GuestAllocator {
   std::size_t used_bytes_ = 0U;
   std::size_t peak_bytes_ = 0U;
   std::size_t allocation_count_ = 0U;
+  std::size_t live_node_count_ = 0U;
 
-  // Maximally coalesced free intervals keyed by 64-bit guest start address -> byte length.
-  std::map<std::uint64_t, std::uint64_t> free_by_addr_;
-  // Size-ordered index of the same free intervals: {byte length, guest start address}.
-  std::set<std::pair<std::uint64_t, std::uint64_t>> free_by_size_;
-  // Live allocations keyed by exact 32-bit guest address -> allocated byte length.
-  std::unordered_map<std::uint32_t, std::uint64_t> allocations_;
+  // Out-of-band host slab pool managed by third_party/tlsf (opaque tlsf_t / pool_t handles so
+  // <tlsf.h> stays strictly PRIVATE in src/memory/guest_allocator.cc).
+  void* node_tlsf_ = nullptr;
+  std::vector<void*> node_pools_;
+  std::vector<std::unique_ptr<std::uint64_t[]>> node_slabs_;
+  std::size_t node_slab_bytes_ = 0U;
+
+  // Physical doubly-linked list spanning [guest_base_, guest_base_ + pool_size_) for O(1)
+  // immediate boundary-tag coalescing.
+  BlockNode* head_phys_ = nullptr;
+  BlockNode* tail_phys_ = nullptr;
+
+  // O(1) TLSF two-level bitmaps & intrusive segregated free lists.
+  std::uint32_t fl_bitmap_ = 0U;
+  std::array<std::uint32_t, k_fl_count> sl_bitmap_{};
+  std::array<std::array<BlockNode*, k_sl_count>, k_fl_count> free_heads_{};
+
+  // O(1) live allocation lookup keyed by exact 32-bit guest address -> host BlockNode*.
+  std::unordered_map<std::uint32_t, BlockNode*> allocations_;
 };
 
 }  // namespace xello::memory

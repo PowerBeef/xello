@@ -164,6 +164,34 @@ struct EdramTierPolicyStats {
   [[nodiscard]] constexpr bool operator==(const EdramTierPolicyStats&) const noexcept = default;
 };
 
+// Tracks an active eDRAM surface span written inside an open attachmentless Tier-B ROV encoder.
+// Same (edram_base, pitch_tiles, is_depth, is_64bpp) is pixel-coherent via
+// [[raster_order_group(0)]]; disjoint tile intervals have zero byte overlap; overlapping tiles with
+// a DIFFERENT mapping require closing and reopening the ROV encoder for a legal Metal 4.1
+// kConsumerQueue barrier (CRIT-03: MTL4RenderCommandEncoder::barrierAfterEncoderStages forbids
+// MTLStageFragment).
+struct RovInPassSurfaceSpan {
+  std::uint32_t edram_base = 0U;  // masked to [0, edram_tile_count)
+  std::uint32_t tile_count = 0U;  // [0, edram_tile_count]
+  std::uint32_t pitch_tiles = 0U;
+  bool is_depth = false;
+  bool is_64bpp = false;
+
+  [[nodiscard]] constexpr bool SamePixelMapping(const RovInPassSurfaceSpan& other) const noexcept {
+    return edram_base == other.edram_base && pitch_tiles == other.pitch_tiles &&
+           is_depth == other.is_depth && is_64bpp == other.is_64bpp;
+  }
+
+  [[nodiscard]] constexpr bool operator==(const RovInPassSurfaceSpan&) const noexcept = default;
+};
+
+[[nodiscard]] RovInPassSurfaceSpan MakeRovInPassSurfaceSpan(
+    const EdramSurfaceDesc& surface) noexcept;
+
+[[nodiscard]] bool RovSpansAliasWithDifferentMapping(
+    std::span<const RovInPassSurfaceSpan> written_spans,
+    const RovInPassSurfaceSpan& incoming) noexcept;
+
 // Pure C++23 Two-Tier 10 MiB eDRAM escalation & de-escalation state machine.
 // Wraps EdramTileTracker (TileOwnership[2048]) + `gpu.edram_mode` override + cross-tier sync
 // detection so EdramManager (Wave 7B) can promote passes to Tier-B ROV and de-escalate cleanly
@@ -175,15 +203,25 @@ class EdramTierPolicy {
   void Reset() noexcept;
 
   // Non-mutating evaluation of `pass` under an explicit mode override or live `gpu.edram_mode`.
+  // When `retain_tier_b_if_resident == true` under `EdramModeOverride::kAuto`, keeps the pass on
+  // Tier-B ROV (e.g. live non-cleared 2x/4x MSAA surfaces already resident in Tier-B) WITHOUT
+  // stamping `EdramEscalationReason::kForcedByProfile` or incrementing
+  // `tier_b_forced_by_cvar_passes`.
   [[nodiscard]] EdramTierDecision EvaluateRenderPass(
-      const EdramPassDesc& pass, EdramModeOverride mode_override) const noexcept;
+      const EdramPassDesc& pass, EdramModeOverride mode_override,
+      bool retain_tier_b_if_resident = false) const noexcept;
   [[nodiscard]] EdramTierDecision EvaluateRenderPass(const EdramPassDesc& pass) const noexcept;
 
   // Evaluates `pass`, commits updated TileOwnership[2048] residency for the selected tier, and
   // updates escalation/de-escalation telemetry.
-  EdramTierDecision BeginRenderPass(const EdramPassDesc& pass,
-                                    EdramModeOverride mode_override) noexcept;
+  EdramTierDecision BeginRenderPass(const EdramPassDesc& pass, EdramModeOverride mode_override,
+                                    bool retain_tier_b_if_resident = false) noexcept;
   EdramTierDecision BeginRenderPass(const EdramPassDesc& pass) noexcept;
+
+  // Updates TileOwnership[2048] in-place for additional surfaces touched while continuing an
+  // already-open attachmentless Tier-B ROV render encoder (no encoder break or pass-count
+  // inflation).
+  void RecordInPassRovSurfaceUsage(const EdramPassDesc& pass) noexcept;
 
   // Resets tile ownership to TileRole::kFree on full/partial/resolve clears so subsequent passes
   // de-escalate cleanly back to Tier-A Native TBDR.

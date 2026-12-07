@@ -3367,4 +3367,755 @@ TEST_CASE("Sprint 14 Wave 2: Live MSAA auto de-escalation, fused unpack, disjoin
   restore_mode();
 }
 
+namespace testing {
+[[nodiscard]] FullSurfaceOverwriteKind DetectXenosFullSurfaceOverwriteWithMask(
+    const DrawCallInfo* info, const RegisterFile& regs, std::uint32_t rt_width,
+    std::uint32_t rt_height, MsaaSamples eff_msaa, std::uint32_t eff_pitch_px,
+    std::uint32_t eff_edram_h, FastClearRemapMode fast_clear_remap, bool ps_uses_kill,
+    const xello::memory::Memory* memory, std::uint32_t vfetch_slot,
+    std::uint32_t vfetch_stride_dwords, std::uint32_t vfetch_offset_dwords,
+    std::uint8_t active_color_mask) noexcept;
+}  // namespace testing
+
+TEST_CASE("Sprint 15: RenderPassContinuation, ROV in-pass span aliasing, MSAA retention & "
+          "fullscreen overwrite",
+          "[gpu][metal4][edram][rov][sprint15]") {
+  // 1. Pure-C++ CanContinueActiveRenderPass matrix (Tier-A + Attachmentless Tier-B ROV).
+  {
+    RenderPassContinuationState active{};
+    active.active_pass_is_rov = false;
+    active.active_pass_depth_active = true;
+    active.active_sample_count = 1U;
+    active.active_color_mask = 0x1U;
+    active.active_pitch_px = 1280U;
+    active.active_edram_height = 720U;
+    active.active_canvas_width = 1280U;
+    active.active_canvas_height = 720U;
+    active.active_color_bases[0] = 0U;
+    active.active_color_formats[0] = ColorRenderTargetFormat::k_8_8_8_8;
+    active.active_depth_base = 1000U;
+    active.active_depth_format = DepthRenderTargetFormat::kD24FS8;
+
+    RenderPassContinuationRequest req{};
+    req.has_active_ps = true;
+    req.depth_active = true;
+    req.req_samples = 1U;
+    req.color_mask = 0x1U;
+    req.eff_pitch_px = 1280U;
+    req.eff_edram_height = 720U;
+    req.color_bases[0] = 0U;
+    req.color_formats[0] = ColorRenderTargetFormat::k_8_8_8_8;
+    req.depth_base = 1000U;
+    req.depth_format = DepthRenderTargetFormat::kD24FS8;
+
+    CHECK(CanContinueActiveRenderPass(active, req));
+
+    // Tier-A depth_active: true -> false keeps open encoder + depth attachment alive!
+    RenderPassContinuationRequest no_depth = req;
+    no_depth.depth_active = false;
+    CHECK(CanContinueActiveRenderPass(active, no_depth));
+
+    // Tier-A color_mask == 0 mid-color-pass (Z/stencil-only draw) keeps open color pass alive!
+    RenderPassContinuationRequest z_only = req;
+    z_only.color_mask = 0U;
+    CHECK(CanContinueActiveRenderPass(active, z_only));
+
+    // Z/stencil-only draw without an active PS must break so depth-only pipeline has no color RTs.
+    RenderPassContinuationRequest z_only_no_ps = z_only;
+    z_only_no_ps.has_active_ps = false;
+    CHECK_FALSE(CanContinueActiveRenderPass(active, z_only_no_ps));
+
+    // Cross-role depth alias against a bound color base must break for Tier-B ROV escalation.
+    RenderPassContinuationRequest z_only_alias = z_only;
+    z_only_alias.depth_base = 0U;
+    CHECK_FALSE(CanContinueActiveRenderPass(active, z_only_alias));
+
+    // Tier-A depth_active: false -> true MUST break to attach depth texture.
+    RenderPassContinuationState active_no_depth = active;
+    active_no_depth.active_pass_depth_active = false;
+    CHECK_FALSE(CanContinueActiveRenderPass(active_no_depth, req));
+
+    // Tier-A color_mask: 0 -> non-zero MUST break to attach color texture.
+    RenderPassContinuationState active_depth_only = active;
+    active_depth_only.active_color_mask = 0U;
+    CHECK_FALSE(CanContinueActiveRenderPass(active_depth_only, req));
+
+    // Dual-source MRT conflict breaks cleanly.
+    RenderPassContinuationRequest dual_conflict = req;
+    dual_conflict.dual_source_mrt_conflict = true;
+    CHECK_FALSE(CanContinueActiveRenderPass(active, dual_conflict));
+
+    // Attachmentless Tier-B ROV continuation across depth_active, color_mask, bases, formats &
+    // pitch changes within the open ROV canvas!
+    RenderPassContinuationState rov_active = active;
+    rov_active.active_pass_is_rov = true;
+    rov_active.active_sample_count = 2U;
+
+    RenderPassContinuationRequest rov_req = req;
+    rov_req.req_samples = 2U;
+    rov_req.depth_active = false;
+    rov_req.color_mask = 0x3U;
+    rov_req.color_bases[0] = 128U;
+    rov_req.color_bases[1] = 384U;
+    rov_req.color_formats[0] = ColorRenderTargetFormat::k_16_16_16_16_FLOAT;
+    rov_req.color_formats[1] = ColorRenderTargetFormat::k_2_10_10_10_FLOAT;
+    rov_req.depth_base = 800U;
+    rov_req.eff_pitch_px = 640U;
+    rov_req.eff_edram_height = 480U;
+    CHECK(CanContinueActiveRenderPass(rov_active, rov_req));
+
+    // Sample count mismatch breaks ROV encoder.
+    RenderPassContinuationRequest rov_bad_msaa = rov_req;
+    rov_bad_msaa.req_samples = 1U;
+    CHECK_FALSE(CanContinueActiveRenderPass(rov_active, rov_bad_msaa));
+
+    // Canvas overflow breaks ROV encoder when the clamped pass canvas must grow, while an
+    // unclamped pitch/height that maps to the already-active clamped canvas continues cleanly.
+    RenderPassContinuationRequest rov_overflow = rov_req;
+    rov_overflow.eff_pitch_px = 1360U;
+    CHECK_FALSE(CanContinueActiveRenderPass(rov_active, rov_overflow));
+    RenderPassContinuationRequest rov_clamped_fit = rov_overflow;
+    rov_clamped_fit.req_canvas_width = 1280U;
+    rov_clamped_fit.req_canvas_height = 720U;
+    CHECK(CanContinueActiveRenderPass(rov_active, rov_clamped_fit));
+
+    // Fast-clear remap, pending clear conflict, overlapping live Tier-A, CRIT-03 layout alias,
+    // and explicit kTierA override all break the ROV encoder cleanly.
+    RenderPassContinuationRequest rov_fcr = rov_req;
+    rov_fcr.is_fast_clear_remap = true;
+    CHECK_FALSE(CanContinueActiveRenderPass(rov_active, rov_fcr));
+
+    RenderPassContinuationRequest rov_clear = rov_req;
+    rov_clear.has_pending_clear_conflict = true;
+    CHECK_FALSE(CanContinueActiveRenderPass(rov_active, rov_clear));
+
+    RenderPassContinuationRequest rov_tier_a_ovl = rov_req;
+    rov_tier_a_ovl.has_overlapping_live_tier_a = true;
+    CHECK_FALSE(CanContinueActiveRenderPass(rov_active, rov_tier_a_ovl));
+
+    RenderPassContinuationRequest rov_alias = rov_req;
+    rov_alias.has_rov_in_pass_layout_alias = true;
+    CHECK_FALSE(CanContinueActiveRenderPass(rov_active, rov_alias));
+
+    RenderPassContinuationRequest rov_force_a = rov_req;
+    rov_force_a.mode_override = EdramModeOverride::kTierA;
+    CHECK_FALSE(CanContinueActiveRenderPass(rov_active, rov_force_a));
+  }
+
+  // 2. RovSpansAliasWithDifferentMapping (CRIT-03 Metal 4.1 TBDR coherence).
+  {
+    const RovInPassSurfaceSpan c0{.edram_base = 0U,
+                                  .tile_count = 640U,
+                                  .pitch_tiles = 16U,
+                                  .is_depth = false,
+                                  .is_64bpp = false};
+    const RovInPassSurfaceSpan c0_same = c0;
+    const RovInPassSurfaceSpan c1_disjoint{.edram_base = 640U,
+                                           .tile_count = 640U,
+                                           .pitch_tiles = 8U,
+                                           .is_depth = true,
+                                           .is_64bpp = true};
+    const RovInPassSurfaceSpan d0_colswap{.edram_base = 0U,
+                                          .tile_count = 640U,
+                                          .pitch_tiles = 16U,
+                                          .is_depth = true,
+                                          .is_64bpp = false};
+    const RovInPassSurfaceSpan c0_pitch8{.edram_base = 0U,
+                                         .tile_count = 320U,
+                                         .pitch_tiles = 8U,
+                                         .is_depth = false,
+                                         .is_64bpp = false};
+    const RovInPassSurfaceSpan c0_64bpp{.edram_base = 0U,
+                                        .tile_count = 640U,
+                                        .pitch_tiles = 16U,
+                                        .is_depth = false,
+                                        .is_64bpp = true};
+    const RovInPassSurfaceSpan c0_shifted{.edram_base = 160U,
+                                          .tile_count = 320U,
+                                          .pitch_tiles = 16U,
+                                          .is_depth = false,
+                                          .is_64bpp = false};
+    const RovInPassSurfaceSpan wrap_a{.edram_base = 2040U,
+                                      .tile_count = 16U,
+                                      .pitch_tiles = 4U,
+                                      .is_depth = false,
+                                      .is_64bpp = false};
+    const RovInPassSurfaceSpan wrap_b{.edram_base = 4U,
+                                      .tile_count = 8U,
+                                      .pitch_tiles = 4U,
+                                      .is_depth = false,
+                                      .is_64bpp = false};
+
+    const auto one = [](const RovInPassSurfaceSpan& sp) noexcept {
+      return std::span<const RovInPassSurfaceSpan>(&sp, 1U);
+    };
+    CHECK_FALSE(RovSpansAliasWithDifferentMapping(one(c0), c0_same));
+    CHECK_FALSE(RovSpansAliasWithDifferentMapping(one(c0), c1_disjoint));
+    CHECK(RovSpansAliasWithDifferentMapping(one(c0), d0_colswap));
+    CHECK(RovSpansAliasWithDifferentMapping(one(c0), c0_pitch8));
+    CHECK(RovSpansAliasWithDifferentMapping(one(c0), c0_64bpp));
+    CHECK(RovSpansAliasWithDifferentMapping(one(c0), c0_shifted));
+    CHECK(RovSpansAliasWithDifferentMapping(one(wrap_a), wrap_b));
+
+    // Repeating an already-active surface from a simultaneous {color, depth} pair whose
+    // conservative predicated-tiling spans overlap must NOT self-alias and split every draw,
+    // while introducing a genuinely new cross-role alias at the depth base MUST still split.
+    const RovInPassSurfaceSpan mcla_c0{.edram_base = 0U,
+                                       .tile_count = 1440U,
+                                       .pitch_tiles = 16U,
+                                       .is_depth = false,
+                                       .is_64bpp = false};
+    const RovInPassSurfaceSpan mcla_ds{.edram_base = 1024U,
+                                       .tile_count = 720U,
+                                       .pitch_tiles = 16U,
+                                       .is_depth = true,
+                                       .is_64bpp = false};
+    const std::array<RovInPassSurfaceSpan, 2U> simultaneous_pair = {mcla_c0, mcla_ds};
+    CHECK_FALSE(RovSpansAliasWithDifferentMapping(simultaneous_pair, mcla_c0));
+    CHECK_FALSE(RovSpansAliasWithDifferentMapping(simultaneous_pair, mcla_ds));
+    const RovInPassSurfaceSpan new_color_at_depth{.edram_base = 1024U,
+                                                  .tile_count = 720U,
+                                                  .pitch_tiles = 16U,
+                                                  .is_depth = false,
+                                                  .is_64bpp = false};
+    CHECK(RovSpansAliasWithDifferentMapping(simultaneous_pair, new_color_at_depth));
+  }
+
+  // 3. EdramTierPolicy MSAA Tier-B auto-retention (no misleading kForcedByProfile) &
+  //    RecordInPassRovSurfaceUsage (zero extra tier_b_passes).
+  {
+    EdramTierPolicy policy;
+    EdramPassDesc p_msaa{};
+    p_msaa.color_targets[0] = EdramSurfaceDesc{
+        .active = true,
+        .is_depth = false,
+        .cleared_before_load = false,
+        .edram_base = 0U,
+        .pitch_pixels = 1280U,
+        .height_pixels = 360U,
+        .msaa_samples = MsaaSamples::k2X,
+        .color_format = ColorRenderTargetFormat::k_8_8_8_8,
+    };
+
+    // Establish surface on Tier-B first.
+    const EdramTierDecision d0 = policy.BeginRenderPass(p_msaa, EdramModeOverride::kTierB);
+    REQUIRE(d0.selected_tier == EdramTier::kTierB_BitExactROV);
+    const EdramTierPolicyStats before = policy.Stats();
+
+    // Auto-retain MSAA Tier-B without stamping kForcedByProfile or tier_b_forced_by_cvar_passes!
+    const EdramTierDecision d_ret = policy.BeginRenderPass(p_msaa, EdramModeOverride::kAuto,
+                                                           /*retain_tier_b_if_resident=*/true);
+    CHECK(d_ret.selected_tier == EdramTier::kTierB_BitExactROV);
+    CHECK(d_ret.escalation_reason == EdramEscalationReason::kNone);
+    CHECK(policy.Stats().tier_b_forced_by_cvar_passes == before.tier_b_forced_by_cvar_passes);
+    CHECK(policy.Stats().tier_b_passes == before.tier_b_passes + 1U);
+
+    // Explicit kTierA override must still win over retain_tier_b_if_resident.
+    const EdramTierDecision d_force_a = policy.EvaluateRenderPass(
+        p_msaa, EdramModeOverride::kTierA, /*retain_tier_b_if_resident=*/true);
+    CHECK(d_force_a.selected_tier == EdramTier::kTierA_NativeTBDR);
+
+    // RecordInPassRovSurfaceUsage updates EdramTileTracker without incrementing tier_b_passes.
+    EdramPassDesc p_disjoint{};
+    p_disjoint.color_targets[0] = EdramSurfaceDesc{
+        .active = true,
+        .is_depth = false,
+        .cleared_before_load = false,
+        .edram_base = 1200U,
+        .pitch_pixels = 320U,
+        .height_pixels = 64U,
+        .msaa_samples = MsaaSamples::k2X,
+        .color_format = ColorRenderTargetFormat::k_8_8_8_8,
+    };
+    policy.RecordInPassRovSurfaceUsage(p_disjoint);
+    CHECK(policy.Stats().tier_b_passes == before.tier_b_passes + 1U);
+    CHECK(policy.tile_tracker().tile(1200U).resident_tier == EdramTier::kTierB_BitExactROV);
+  }
+
+  // 4. DetectXenosFullSurfaceOverwriteWithMask: inactive RT stale blend filtering & screen-space
+  //    viewport bypass on sub-HD 1152x640 (pitch 1200).
+  {
+    xello::memory::Memory mem;
+    REQUIRE(mem.Initialize());
+    RegisterFile regs;
+
+    // 4a. NDC fullscreen triangle strip with stale blend on inactive RT1.
+    constexpr std::uint32_t k_vb_ndc = 0x00410000U;
+    const std::array<float, 8U> ndc_quad = {
+        -1.0F, 1.0F, 1.0F, 1.0F, -1.0F, -1.0F, 1.0F, -1.0F,
+    };
+    auto* dst = reinterpret_cast<std::uint32_t*>(mem.TranslatePhysical(k_vb_ndc));
+    for (std::size_t i = 0U; i < ndc_quad.size(); ++i) {
+      dst[i] = GpuEndianSwap32(std::bit_cast<std::uint32_t>(ndc_quad[i]), Endian::k8in32);
+    }
+    regs.Write(Register::kSqFetchConstBase, k_vb_ndc | 3U);
+    regs.Write(static_cast<Register>(static_cast<std::uint32_t>(Register::kSqFetchConstBase) + 1U),
+               static_cast<std::uint32_t>(Endian::k8in32) | (8U << 2U));
+
+    RbModeControl mc{};
+    mc.set_edram_mode(EdramMode::kColorDepth);
+    regs.Write(Register::kRbModeControl, mc.raw);
+    regs.Write(Register::kRbColorMask, 0x0000FFFFU);      // All 4 RTs write-masked
+    regs.Write(Register::kRbBlendControl0, 0x00000000U);  // RT0 opaque
+    RbBlendControl bc1{};
+    bc1.set_color_src_blend(BlendFactor::kSrcAlpha);
+    bc1.set_color_dest_blend(BlendFactor::kOneMinusSrcAlpha);
+    regs.Write(Register::kRbBlendControl1, bc1.raw);  // Stale alpha blend on inactive RT1!
+    regs.Write(Register::kRbDepthControl, 0x00000000U);
+    regs.Write(Register::kRbColorControl, 0x00000000U);
+
+    PaClVteCntl vte{};
+    vte.set_vport_x_scale_ena(true);
+    vte.set_vport_x_offset_ena(true);
+    vte.set_vport_y_scale_ena(true);
+    vte.set_vport_y_offset_ena(true);
+    regs.Write(Register::kPaClVteCntl, vte.raw);
+    regs.Write(Register::kPaClVportXScale, std::bit_cast<std::uint32_t>(640.0F));
+    regs.Write(Register::kPaClVportXOffset, std::bit_cast<std::uint32_t>(640.0F));
+    regs.Write(Register::kPaClVportYScale, std::bit_cast<std::uint32_t>(-360.0F));
+    regs.Write(Register::kPaClVportYOffset, std::bit_cast<std::uint32_t>(360.0F));
+    regs.Write(Register::kPaScWindowScissorTl, 0U);
+    regs.Write(Register::kPaScWindowScissorBr, (720U << 16U) | 1280U);
+    regs.Write(Register::kPaScScreenScissorTl, 0U);
+    regs.Write(Register::kPaScScreenScissorBr, (720U << 16U) | 1280U);
+
+    DrawCallInfo strip{};
+    strip.primitive_type = PrimitiveType::kTriangleStrip;
+    strip.index_source = IndexSource::kAutoIndex;
+    strip.index_count = 4U;
+
+    // Mask=0x1 (RT0 active only): ignores stale RT1 blend -> detects fullscreen opaque post-FX!
+    CHECK(testing::DetectXenosFullSurfaceOverwriteWithMask(
+              &strip, regs, 1280U, 720U, MsaaSamples::k1X, 1280U, 720U, FastClearRemapMode::kNone,
+              /*ps_uses_kill=*/false, &mem, 0U, 2U, 0U,
+              /*active_color_mask=*/0x1U) == FullSurfaceOverwriteKind::kOpaqueFullscreenPostFx);
+    // Mask=0x3 (RT0+RT1 active): honors RT1 blend -> returns kNone!
+    CHECK(testing::DetectXenosFullSurfaceOverwriteWithMask(
+              &strip, regs, 1280U, 720U, MsaaSamples::k1X, 1280U, 720U, FastClearRemapMode::kNone,
+              /*ps_uses_kill=*/false, &mem, 0U, 2U, 0U,
+              /*active_color_mask=*/0x3U) == FullSurfaceOverwriteKind::kNone);
+
+    // 4b. Pre-transformed screen-space fullscreen quad on 1152x640 (pitch 1200) with stale 0
+    //     viewport registers.
+    constexpr std::uint32_t k_vb_ss = 0x00411000U;
+    const std::array<float, 8U> ss_quad = {
+        0.0F, 0.0F, 1152.0F, 0.0F, 0.0F, 640.0F, 1152.0F, 640.0F,
+    };
+    auto* ss_dst = reinterpret_cast<std::uint32_t*>(mem.TranslatePhysical(k_vb_ss));
+    for (std::size_t i = 0U; i < ss_quad.size(); ++i) {
+      ss_dst[i] = GpuEndianSwap32(std::bit_cast<std::uint32_t>(ss_quad[i]), Endian::k8in32);
+    }
+    regs.Write(Register::kSqFetchConstBase, k_vb_ss | 3U);
+    PaClVteCntl vte_ss{};
+    vte_ss.set_vtx_xy_fmt(true);
+    vte_ss.set_vport_x_scale_ena(false);
+    vte_ss.set_vport_y_scale_ena(false);
+    regs.Write(Register::kPaClVteCntl, vte_ss.raw);
+    regs.Write(Register::kPaClVportXScale, 0U);
+    regs.Write(Register::kPaClVportYScale, 0U);
+    regs.Write(Register::kPaScWindowScissorBr, (640U << 16U) | 1152U);
+    regs.Write(Register::kPaScScreenScissorBr, (640U << 16U) | 1152U);
+
+    CHECK(testing::DetectXenosFullSurfaceOverwriteWithMask(
+              &strip, regs, 1152U, 640U, MsaaSamples::k1X, 1200U, 640U, FastClearRemapMode::kNone,
+              /*ps_uses_kill=*/false, &mem, 0U, 2U, 0U,
+              /*active_color_mask=*/0x1U) == FullSurfaceOverwriteKind::kOpaqueFullscreenPostFx);
+
+    // Partial scissor rejects overwrite cleanly.
+    regs.Write(Register::kPaScWindowScissorBr, (640U << 16U) | 600U);
+    CHECK(testing::DetectXenosFullSurfaceOverwriteWithMask(
+              &strip, regs, 1152U, 640U, MsaaSamples::k1X, 1200U, 640U, FastClearRemapMode::kNone,
+              /*ps_uses_kill=*/false, &mem, 0U, 2U, 0U,
+              /*active_color_mask=*/0x1U) == FullSurfaceOverwriteKind::kNone);
+  }
+}
+
+TEST_CASE("Sprint 15: Sub-HD 1152x640 dual-7e3 HDR eDRAM tile math & resolve contract "
+          "(Halo 3/ODST prep)",
+          "[gpu][metal4][edram][halo3_prep][sprint15]") {
+  // 1152x640 1x MSAA 32-bpp tile geometry:
+  //   tile = 80x16 px -> pitch_tiles = ceil(1152/80) = 15 (1200 px aligned),
+  //   height_tiles = ceil(640/16) = 40 -> 600 tiles per surface.
+  const EdramTileSize tile_1x_32 = EdramTileDimensions(MsaaSamples::k1X, /*is_64bpp=*/false);
+  CHECK(tile_1x_32.width_px == 80U);
+  CHECK(tile_1x_32.height_px == 16U);
+  CHECK(EdramSurfacePitchTiles(1152U, MsaaSamples::k1X, false) == 15U);
+  CHECK(EdramSurfacePitchTiles(1200U, MsaaSamples::k1X, false) == 15U);
+  CHECK(EdramSurfaceHeightTiles(640U, MsaaSamples::k1X, false) == 40U);
+
+  // Pitfall #14: BOTH 7e3 formats (k_2_10_10_10_FLOAT and k_2_10_10_10_FLOAT_AS_16_16_16_16) are
+  // 32-bpp in 10 MiB Xenos eDRAM (600 tiles each, identical canonical FormatId).
+  CHECK_FALSE(IsColorRenderTargetFormat64Bpp(ColorRenderTargetFormat::k_2_10_10_10_FLOAT));
+  CHECK_FALSE(
+      IsColorRenderTargetFormat64Bpp(ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16));
+
+  EdramSurfaceDesc rt0_7e3{};
+  rt0_7e3.active = true;
+  rt0_7e3.edram_base = 0U;
+  rt0_7e3.pitch_pixels = 1200U;
+  rt0_7e3.height_pixels = 640U;
+  rt0_7e3.msaa_samples = MsaaSamples::k1X;
+  rt0_7e3.color_format = ColorRenderTargetFormat::k_2_10_10_10_FLOAT;
+
+  EdramSurfaceDesc rt1_7e3_as16 = rt0_7e3;
+  rt1_7e3_as16.edram_base = 600U;
+  rt1_7e3_as16.color_format = ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16;
+
+  EdramSurfaceDesc depth_20e4{};
+  depth_20e4.active = true;
+  depth_20e4.is_depth = true;
+  depth_20e4.edram_base = 1200U;
+  depth_20e4.pitch_pixels = 1200U;
+  depth_20e4.height_pixels = 640U;
+  depth_20e4.msaa_samples = MsaaSamples::k1X;
+  depth_20e4.depth_format = DepthRenderTargetFormat::kD24FS8;
+
+  CHECK(rt0_7e3.TileCount() == 600U);
+  CHECK(rt1_7e3_as16.TileCount() == 600U);
+  CHECK(depth_20e4.TileCount() == 600U);
+  CHECK(rt0_7e3.FormatId() == rt1_7e3_as16.FormatId());
+  CHECK(rt0_7e3.TileCount() + rt1_7e3_as16.TileCount() + depth_20e4.TileCount() == 1800U);
+  CHECK(1800U <= edram_tile_count);
+
+  // Dual-7e3 MRT (RT0 [0..599] + RT1 [600..1199]) + D24FS8 [1200..1799] must stay 100% on
+  // Tier-A Native TBDR with ZERO tile overlap and ZERO Tier-B escalations.
+  EdramTierPolicy policy;
+  EdramPassDesc dual_7e3_pass{};
+  dual_7e3_pass.color_targets[0] = rt0_7e3;
+  dual_7e3_pass.color_targets[1] = rt1_7e3_as16;
+  dual_7e3_pass.depth_target = depth_20e4;
+
+  const EdramTierDecision dec = policy.BeginRenderPass(dual_7e3_pass, EdramModeOverride::kAuto);
+  CHECK(dec.selected_tier == EdramTier::kTierA_NativeTBDR);
+  CHECK(dec.escalation_reason == EdramEscalationReason::kNone);
+  CHECK_FALSE(dec.has_intrapass_aliasing);
+  CHECK(policy.Stats().tier_a_passes == 1U);
+  CHECK(policy.Stats().tier_b_passes == 0U);
+
+  // BuildColorResolveRequest contract for 1152x640 dual-7e3 exposure-biased resolves (+3 / -3).
+  for (const std::int32_t bias : {3, -3}) {
+    ResolveInfo rinfo{};
+    rinfo.copy_control.set_copy_src_select(0U);
+    rinfo.copy_dest_base_phys = 0x01000000U;
+    rinfo.copy_dest_pitch.set_copy_dest_pitch(1152U);
+    rinfo.copy_dest_pitch.set_copy_dest_height(640U);
+    rinfo.copy_dest_info.set_copy_dest_format(ColorFormat::k_2_10_10_10_FLOAT);
+    rinfo.copy_dest_info.set_copy_dest_endian(Endian::k8in32);
+    rinfo.copy_dest_info.set_copy_dest_exp_bias(bias);
+    rinfo.surface_info.set_surface_pitch(1200U);
+    rinfo.surface_info.set_msaa_samples(MsaaSamples::k1X);
+    rinfo.source_color_info.set_color_base(0U);
+    rinfo.source_color_info.set_color_format(ColorRenderTargetFormat::k_2_10_10_10_FLOAT);
+    rinfo.window_scissor = ScissorRect{.left = 0U, .top = 0U, .right = 1152U, .bottom = 640U};
+
+    const EdramColorResolveRequest creq =
+        EdramManager::BuildColorResolveRequest(rinfo, /*rt_width=*/1280U, /*rt_height=*/720U);
+    CHECK(creq.rect_x == 0U);
+    CHECK(creq.rect_y == 0U);
+    CHECK(creq.rect_width == 1152U);
+    CHECK(creq.rect_height == 640U);
+    CHECK(creq.dest_pitch_pixels == 1152U);
+    CHECK(creq.src_rt_format == ColorRenderTargetFormat::k_2_10_10_10_FLOAT);
+    CHECK(creq.dest_format == ColorFormat::k_2_10_10_10_FLOAT);
+    CHECK(creq.exp_bias == bias);
+  }
+}
+
+TEST_CASE("Sprint 15: Live Metal 4.1 Tier-A depth_active/color_mask==0 & Tier-B ROV continuation",
+          "[gpu][metal4][edram][rov][sprint15]") {
+  if (!RequireLiveMetal4Device()) {
+    SKIP("Live Metal 4.1 device unavailable in sandboxed ctest.");
+  }
+
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+
+  RegisterEdramModeCVar();
+  auto& cvars = xello::base::CVarRegistry::Instance();
+  const auto prev_mode = cvars.Get<std::string>("gpu.edram_mode").value_or("auto");
+  const auto restore_mode = [&]() {
+    (void)cvars.Set<std::string>("gpu.edram_mode", prev_mode,
+                                 xello::base::CVarSource::kRuntimeOverride);
+  };
+
+  constexpr std::array<std::uint32_t, 27U> k_xdk_pos_col_vs = {
+      0x30052003U, 0x00001200U, 0xC4000000U, 0x00001005U, 0x00001200U, 0xC2000000U, 0x00001006U,
+      0x10071200U, 0x22000000U, 0x30081000U, 0x00393A88U, 0x00000007U, 0x00080000U, 0x40263688U,
+      0x00000300U, 0xC80F8000U, 0x00000000U, 0xE2000000U, 0xC80F803EU, 0x00000000U, 0xE2010100U,
+      0xC8000000U, 0x00000000U, 0xE2000000U, 0x00000000U, 0x00000000U, 0x00000000U,
+  };
+  constexpr std::array<std::uint32_t, 9U> k_xdk_passthrough_ps = {
+      0x00000000U, 0x1001C400U, 0x22000000U, 0xC80F8000U, 0x00000000U,
+      0xE2000000U, 0x00000000U, 0x00000000U, 0x00000000U,
+  };
+
+  struct V7 {
+    float x, y, z, r, g, b, a;
+  };
+  constexpr std::uint32_t k_w = 80U;
+  constexpr std::uint32_t k_h = 32U;
+
+  // Upload 3 fullscreen quads: Quad 0 = RED (Z=0.5), Quad 1 = GREEN (Z=0.9), Quad 2 = BLUE (Z=0.2).
+  constexpr std::uint32_t k_vb_phys = 0x00462000U;
+  const auto make_v7 = [](float x, float y, float z, float r, float g, float b,
+                          float a) noexcept -> V7 {
+    return V7{.x = x, .y = y, .z = z, .r = r, .g = g, .b = b, .a = a};
+  };
+  const std::array<V7, 18U> verts = {{
+      // Quad 0: RED at Z=0.5
+      make_v7(-1.0F, 1.0F, 0.5F, 1.0F, 0.0F, 0.0F, 1.0F),
+      make_v7(1.0F, 1.0F, 0.5F, 1.0F, 0.0F, 0.0F, 1.0F),
+      make_v7(-1.0F, -1.0F, 0.5F, 1.0F, 0.0F, 0.0F, 1.0F),
+      make_v7(1.0F, 1.0F, 0.5F, 1.0F, 0.0F, 0.0F, 1.0F),
+      make_v7(1.0F, -1.0F, 0.5F, 1.0F, 0.0F, 0.0F, 1.0F),
+      make_v7(-1.0F, -1.0F, 0.5F, 1.0F, 0.0F, 0.0F, 1.0F),
+      // Quad 1: GREEN at Z=0.9 (farther than 0.5 — only overwrites RED if depth test is disabled!)
+      make_v7(-1.0F, 1.0F, 0.9F, 0.0F, 1.0F, 0.0F, 1.0F),
+      make_v7(1.0F, 1.0F, 0.9F, 0.0F, 1.0F, 0.0F, 1.0F),
+      make_v7(-1.0F, -1.0F, 0.9F, 0.0F, 1.0F, 0.0F, 1.0F),
+      make_v7(1.0F, 1.0F, 0.9F, 0.0F, 1.0F, 0.0F, 1.0F),
+      make_v7(1.0F, -1.0F, 0.9F, 0.0F, 1.0F, 0.0F, 1.0F),
+      make_v7(-1.0F, -1.0F, 0.9F, 0.0F, 1.0F, 0.0F, 1.0F),
+      // Quad 2: BLUE at Z=0.2 (used for kDepthOnly Z-write on Tier-A + 2nd ROV RT)
+      make_v7(-1.0F, 1.0F, 0.2F, 0.0F, 0.0F, 1.0F, 1.0F),
+      make_v7(1.0F, 1.0F, 0.2F, 0.0F, 0.0F, 1.0F, 1.0F),
+      make_v7(-1.0F, -1.0F, 0.2F, 0.0F, 0.0F, 1.0F, 1.0F),
+      make_v7(1.0F, 1.0F, 0.2F, 0.0F, 0.0F, 1.0F, 1.0F),
+      make_v7(1.0F, -1.0F, 0.2F, 0.0F, 0.0F, 1.0F, 1.0F),
+      make_v7(-1.0F, -1.0F, 0.2F, 0.0F, 0.0F, 1.0F, 1.0F),
+  }};
+  auto* v_dst = reinterpret_cast<std::uint32_t*>(mem.TranslatePhysical(k_vb_phys));
+  const auto* v_src = reinterpret_cast<const std::uint32_t*>(verts.data());
+  for (std::size_t i = 0U; i < verts.size() * 7U; ++i) {
+    v_dst[i] = GpuEndianSwap32(v_src[i], Endian::k8in32);
+  }
+
+  const auto configure_common_regs = [&](RegisterFile& regs, RbSurfaceInfo si) {
+    regs.Write(Register::kRbSurfaceInfo, si.raw);
+    regs.Write(Register::kSqFetchConstBase, k_vb_phys | 3U);
+    regs.Write(static_cast<Register>(static_cast<std::uint32_t>(Register::kSqFetchConstBase) + 1U),
+               static_cast<std::uint32_t>(Endian::k8in32) |
+                   (static_cast<std::uint32_t>(verts.size() * 7U) << 2U));
+    PaClVteCntl vte{};
+    vte.set_vport_x_scale_ena(true);
+    vte.set_vport_x_offset_ena(true);
+    vte.set_vport_y_scale_ena(true);
+    vte.set_vport_y_offset_ena(true);
+    vte.set_vport_z_scale_ena(true);
+    vte.set_vport_z_offset_ena(true);
+    regs.Write(Register::kPaClVteCntl, vte.raw);
+    regs.Write(Register::kPaClVportXScale,
+               std::bit_cast<std::uint32_t>(static_cast<float>(k_w) * 0.5F));
+    regs.Write(Register::kPaClVportXOffset,
+               std::bit_cast<std::uint32_t>(static_cast<float>(k_w) * 0.5F));
+    regs.Write(Register::kPaClVportYScale,
+               std::bit_cast<std::uint32_t>(-static_cast<float>(k_h) * 0.5F));
+    regs.Write(Register::kPaClVportYOffset,
+               std::bit_cast<std::uint32_t>(static_cast<float>(k_h) * 0.5F));
+    regs.Write(Register::kPaClVportZScale, std::bit_cast<std::uint32_t>(1.0F));
+    regs.Write(Register::kPaClVportZOffset, std::bit_cast<std::uint32_t>(0.0F));
+    regs.Write(Register::kPaScWindowScissorTl, 0U);
+    regs.Write(Register::kPaScWindowScissorBr, (k_h << 16U) | k_w);
+    regs.Write(Register::kPaScScreenScissorTl, 0U);
+    regs.Write(Register::kPaScScreenScissorBr, (k_h << 16U) | k_w);
+  };
+
+  // Part A: Tier-A depth_active: true -> false & kDepthOnly mid-color-pass keep 1 single pass!
+  {
+    REQUIRE(cvars.Set<std::string>("gpu.edram_mode", "auto",
+                                   xello::base::CVarSource::kRuntimeOverride));
+    Metal4GraphicsConfig cfg{};
+    cfg.default_width = k_w;
+    cfg.default_height = k_h;
+    cfg.enable_vblank_thread = false;
+    cfg.start_command_processor_thread = false;
+    cfg.enable_mmio_hooks = false;
+    cfg.enable_readback_capture = false;
+    cfg.enable_tier_b_rov = true;
+    cfg.edram_config.prefer_memoryless_transient = false;
+
+    Metal4GraphicsSystem gpu(cfg);
+    REQUIRE(gpu.Initialize(&mem));
+    gpu.OnShaderLoad(ShaderType::kVertex, 0x00100000U, k_xdk_pos_col_vs);
+    gpu.OnShaderLoad(ShaderType::kPixel, 0x00101000U, k_xdk_passthrough_ps);
+
+    RegisterFile& regs = gpu.command_processor()->register_file();
+    RbSurfaceInfo si{};
+    si.set_surface_pitch(k_w);
+    si.set_msaa_samples(MsaaSamples::k1X);
+    configure_common_regs(regs, si);
+
+    RbColorInfo ci0{};
+    ci0.set_color_base(0U);
+    ci0.set_color_format(ColorRenderTargetFormat::k_8_8_8_8);
+    RbDepthInfo di0{};
+    di0.set_depth_base(64U);
+    di0.set_depth_format(DepthRenderTargetFormat::kD24S8);
+    regs.Write(Register::kRbColorInfo, ci0.raw);
+    regs.Write(Register::kRbDepthInfo, di0.raw);
+    regs.Write(Register::kRbColorMask, 0x0000000FU);
+
+    RbModeControl mc{};
+    mc.set_edram_mode(EdramMode::kColorDepth);
+    regs.Write(Register::kRbModeControl, mc.raw);
+
+    // Draw 1: depth_active = true (LESS, write Z=0.5), draws RED.
+    RbDepthControl dc{};
+    dc.set_z_enable(true);
+    dc.set_z_write_enable(true);
+    dc.set_z_func(CompareFunction::kLessEqual);
+    regs.Write(Register::kRbDepthControl, dc.raw);
+    gpu.OnDraw(DrawCallInfo{.primitive_type = PrimitiveType::kTriangleList,
+                            .index_source = IndexSource::kAutoIndex,
+                            .index_count = 6U,
+                            .base_vertex = 0});
+    const std::uint64_t passes_after_d1 = gpu.Stats().tier_a_passes;
+    REQUIRE(passes_after_d1 == 1U);
+
+    // Draw 2: depth_active = false, draws GREEN at Z=0.9 (must pass via no-op DSS, ZERO pass
+    // break!).
+    regs.Write(Register::kRbDepthControl, 0x00000000U);
+    gpu.OnDraw(DrawCallInfo{.primitive_type = PrimitiveType::kTriangleList,
+                            .index_source = IndexSource::kAutoIndex,
+                            .index_count = 6U,
+                            .base_vertex = 6});
+    CHECK(gpu.Stats().tier_a_passes == passes_after_d1);
+
+    // Draw 3: kDepthOnly (color_mask == 0 effective) with BLUE quad at Z=0.2 (must NOT clobber
+    // GREEN color attachment, and ZERO pass break!).
+    mc.set_edram_mode(EdramMode::kDepthOnly);
+    regs.Write(Register::kRbModeControl, mc.raw);
+    regs.Write(Register::kRbDepthControl, dc.raw);
+    gpu.OnDraw(DrawCallInfo{.primitive_type = PrimitiveType::kTriangleList,
+                            .index_source = IndexSource::kAutoIndex,
+                            .index_count = 6U,
+                            .base_vertex = 12});
+    CHECK(gpu.Stats().tier_a_passes == passes_after_d1);
+
+    constexpr std::uint32_t k_res_a = 0x00472000U;
+    std::memset(mem.TranslatePhysical(k_res_a), 0, 0x8000U);
+    ResolveInfo res{};
+    res.copy_control.set_copy_src_select(0U);
+    res.copy_dest_base_phys = k_res_a;
+    res.copy_dest_pitch.set_copy_dest_pitch(k_w);
+    res.copy_dest_pitch.set_copy_dest_height(k_h);
+    res.copy_dest_info.set_copy_dest_format(ColorFormat::k_8_8_8_8);
+    res.copy_dest_info.set_copy_dest_endian(Endian::kNone);
+    res.surface_info = si;
+    res.source_color_info = ci0;
+    res.window_scissor = ScissorRect{.left = 0U, .top = 0U, .right = k_w, .bottom = k_h};
+    gpu.OnResolve(res);
+    gpu.FlushAndWaitForIdle();
+
+    const auto* out_u32 = reinterpret_cast<const std::uint32_t*>(mem.TranslatePhysical(k_res_a));
+    const std::uint32_t off = TiledOffset2D(40U, 16U, xello::base::AlignUp(k_w, 32U), 4U);
+    const std::uint32_t px = out_u32[off >> 2U];
+    CHECK((px & 0xFFU) <= 5U);
+    CHECK(((px >> 8U) & 0xFFU) >= 250U);
+    CHECK(((px >> 16U) & 0xFFU) <= 5U);
+    gpu.Shutdown();
+  }
+
+  // Part B: Attachmentless Tier-B ROV continuation across color_base + depth_active keeps 1 pass!
+  {
+    REQUIRE(cvars.Set<std::string>("gpu.edram_mode", "tier_b",
+                                   xello::base::CVarSource::kRuntimeOverride));
+    Metal4GraphicsConfig cfg{};
+    cfg.default_width = k_w;
+    cfg.default_height = k_h;
+    cfg.enable_vblank_thread = false;
+    cfg.start_command_processor_thread = false;
+    cfg.enable_mmio_hooks = false;
+    cfg.enable_readback_capture = false;
+    cfg.enable_tier_b_rov = true;
+    cfg.edram_config.prefer_memoryless_transient = false;
+
+    Metal4GraphicsSystem gpu(cfg);
+    REQUIRE(gpu.Initialize(&mem));
+    gpu.OnShaderLoad(ShaderType::kVertex, 0x00100000U, k_xdk_pos_col_vs);
+    gpu.OnShaderLoad(ShaderType::kPixel, 0x00101000U, k_xdk_passthrough_ps);
+
+    RegisterFile& regs = gpu.command_processor()->register_file();
+    RbSurfaceInfo si{};
+    si.set_surface_pitch(k_w);
+    si.set_msaa_samples(MsaaSamples::k1X);
+    configure_common_regs(regs, si);
+
+    RbModeControl mc{};
+    mc.set_edram_mode(EdramMode::kColorDepth);
+    regs.Write(Register::kRbModeControl, mc.raw);
+    regs.Write(Register::kRbColorMask, 0x0000000FU);
+
+    RbColorInfo ci_a{};
+    ci_a.set_color_base(0U);
+    ci_a.set_color_format(ColorRenderTargetFormat::k_8_8_8_8);
+    RbColorInfo ci_b{};
+    ci_b.set_color_base(128U);
+    ci_b.set_color_format(ColorRenderTargetFormat::k_8_8_8_8);
+    RbDepthInfo di0{};
+    di0.set_depth_base(64U);
+    di0.set_depth_format(DepthRenderTargetFormat::kD24S8);
+
+    // Draw 1: c0(b=0) + depth(b=64, depth_active=true) -> RED.
+    regs.Write(Register::kRbColorInfo, ci_a.raw);
+    regs.Write(Register::kRbDepthInfo, di0.raw);
+    RbDepthControl dc{};
+    dc.set_z_enable(true);
+    dc.set_z_write_enable(true);
+    dc.set_z_func(CompareFunction::kAlways);
+    regs.Write(Register::kRbDepthControl, dc.raw);
+    gpu.OnDraw(DrawCallInfo{.primitive_type = PrimitiveType::kTriangleList,
+                            .index_source = IndexSource::kAutoIndex,
+                            .index_count = 6U,
+                            .base_vertex = 0});
+    const std::uint64_t rov_passes_after_d1 = gpu.Stats().tier_b_passes;
+    REQUIRE(rov_passes_after_d1 == 1U);
+
+    // Draw 2: disjoint c0(b=128) + depth_active=false -> BLUE in the SAME attachmentless ROV pass!
+    regs.Write(Register::kRbColorInfo, ci_b.raw);
+    regs.Write(Register::kRbDepthControl, 0x00000000U);
+    gpu.OnDraw(DrawCallInfo{.primitive_type = PrimitiveType::kTriangleList,
+                            .index_source = IndexSource::kAutoIndex,
+                            .index_count = 6U,
+                            .base_vertex = 12});
+    CHECK(gpu.Stats().tier_b_passes == rov_passes_after_d1);
+
+    constexpr std::uint32_t k_res_b0 = 0x00474000U;
+    constexpr std::uint32_t k_res_b1 = 0x00478000U;
+    std::memset(mem.TranslatePhysical(k_res_b0), 0, 0x8000U);
+    std::memset(mem.TranslatePhysical(k_res_b1), 0, 0x8000U);
+
+    ResolveInfo res{};
+    res.copy_control.set_copy_src_select(0U);
+    res.copy_dest_pitch.set_copy_dest_pitch(k_w);
+    res.copy_dest_pitch.set_copy_dest_height(k_h);
+    res.copy_dest_info.set_copy_dest_format(ColorFormat::k_8_8_8_8);
+    res.copy_dest_info.set_copy_dest_endian(Endian::kNone);
+    res.surface_info = si;
+    res.window_scissor = ScissorRect{.left = 0U, .top = 0U, .right = k_w, .bottom = k_h};
+
+    res.copy_dest_base_phys = k_res_b0;
+    res.source_color_info = ci_a;
+    gpu.OnResolve(res);
+
+    res.copy_dest_base_phys = k_res_b1;
+    res.source_color_info = ci_b;
+    gpu.OnResolve(res);
+    gpu.FlushAndWaitForIdle();
+
+    const std::uint32_t off = TiledOffset2D(40U, 16U, xello::base::AlignUp(k_w, 32U), 4U);
+    const std::uint32_t px_a =
+        reinterpret_cast<const std::uint32_t*>(mem.TranslatePhysical(k_res_b0))[off >> 2U];
+    const std::uint32_t px_b =
+        reinterpret_cast<const std::uint32_t*>(mem.TranslatePhysical(k_res_b1))[off >> 2U];
+    CHECK((px_a & 0xFFU) >= 250U);
+    CHECK(((px_a >> 8U) & 0xFFU) <= 5U);
+    CHECK(((px_b >> 16U) & 0xFFU) >= 250U);
+    CHECK((px_b & 0xFFU) <= 5U);
+    gpu.Shutdown();
+  }
+
+  restore_mode();
+}
+
 }  // namespace xello::gpu::metal4

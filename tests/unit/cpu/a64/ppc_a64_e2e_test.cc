@@ -1072,7 +1072,9 @@ TEST_CASE("PPC64->A64 E2E: Scalar FPU, NaN, rounding modes, fsel, frsp, FEAT_FRI
     CHECK(ctx.cr_fields[4] == cr_so_mask);
     CHECK(ctx.cr_fields[5] == 0xAU);
     const auto mffs_val = static_cast<std::uint32_t>(std::bit_cast<std::uint64_t>(ctx.f[10]));
-    CHECK(mffs_val == 0xA0000002U);
+    // [P2-PPC-09]: Preceding `fcmpu cr4, f5(NaN), f1(1.0)` sets FPSCR[16:19] (FPCC = FU = 0x1 ->
+    // host bits [15:12] = 0x00001000) alongside field 0 = 0xA and RN = 2.
+    CHECK(mffs_val == 0xA0001002U);
     CHECK((ctx.fpscr & 0xF0000000U) == 0x20000000U);  // bits 31, 28 cleared by mcrfs!
     CHECK((ctx.fpscr & 0x3U) == 2U);
   }

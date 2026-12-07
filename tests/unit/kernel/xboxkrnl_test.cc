@@ -3548,7 +3548,7 @@ TEST_CASE("P0-11 RtlUnwind walks PPC stack frames, invokes .pdata handler, and r
   };
   auto write_le32 = [](std::vector<std::byte>& buf, std::size_t off, std::uint32_t v) {
     buf[off + 0U] = static_cast<std::byte>(v & 0xFFU);
-    buf[off + 1U] = static_cast<std::byte>((v >> 8U) & 0xFFU);
+    buf[off + 1U] = static_cast<std::byte>((static_cast<std::uint32_t>(v) >> 8U) & 0xFFU);
     buf[off + 2U] = static_cast<std::byte>((v >> 16U) & 0xFFU);
     buf[off + 3U] = static_cast<std::byte>((v >> 24U) & 0xFFU);
   };
@@ -8378,10 +8378,16 @@ TEST_CASE(
   };
   WriteGuestWords(fx.mem, trap_va, trap_handler);
 
-  // Prepare full 0xA40 CONTEXT with ContextFlags == 0 (matching XNA RuntimeHost!).
+  // Prepare full 0xA40 CONTEXT with explicit CONTROL|INTEGER|FLOATING_POINT|VECTOR (0x27) so
+  // KeEnterUserMode loads initial FPR/VR state, and verify KeLeaveUserMode preserves live UserMode
+  // FPRs (both callee-saved f14 and volatile f1) rather than clobbering them, while explicit
+  // KeContextFromKframes + KeEnterUserMode(0x27) recovers the snapshotted outer FPR+VR state even
+  // after an intervening nested run clobbers f14/f1.
+  constexpr std::uint32_t k_ctx_full_flags = 0x00000027U;
   const std::uint32_t ctx_va = fx.scratch + 0x3000U;
   const std::uint32_t nested_ctx_va = fx.scratch + 0x4000U;
   fx.mem.ZeroGuest(ctx_va, 0xA40U);
+  fx.mem.Write<std::uint32_t>(ctx_va + 0x000U, k_ctx_full_flags);
   fx.mem.Write<std::uint32_t>(ctx_va + 0x008U, 0x20000000U);                // Iar
   fx.mem.Write<std::uint64_t>(ctx_va + 0x018U + (1U * 8U), 0x2001F000ULL);  // r1 (SP)
   fx.mem.Write<std::uint64_t>(ctx_va + 0x128U + (14U * 8U),
@@ -8397,7 +8403,7 @@ TEST_CASE(
   fx.mem.Write<std::uint32_t>(nested_ctx_va + 0x008U, 0x20000100U);                // Iar
   fx.mem.Write<std::uint64_t>(nested_ctx_va + 0x018U + (1U * 8U), 0x2001E000ULL);  // distinct SP
 
-  double kernel_f14_after_leave = 0.0;
+  double live_f14_after_leave = 0.0;
   double live_f1_after_leave = 0.0;
   std::uint32_t st1 = 0xFFFFFFFFU;
   std::uint32_t st_nested = 0xFFFFFFFFU;
@@ -8409,12 +8415,12 @@ TEST_CASE(
     ctx = fx.MakeCtx({});
     KeFlushUserModeCurrentTb(fx.ks, ctx);
 
-    // 1. Enter outer UserMode with ContextFlags == 0 and distinct kernel callee-saved f14.
+    // 1. Enter outer UserMode with ContextFlags == 0x27 and distinct pre-existing kernel f14.
     ctx = fx.MakeCtx({ctx_va, trap_va, 0U, 0U});
     ctx.f[14] = 42.25;
     KeEnterUserMode(fx.ks, ctx);
     st1 = static_cast<std::uint32_t>(ctx.r[3]);
-    kernel_f14_after_leave = ctx.f[14];
+    live_f14_after_leave = ctx.f[14];
     live_f1_after_leave = ctx.f[1];
 
     // Copy outer KTRAP_FRAME onto local buffer (just like XNA RuntimeHost does!).
@@ -8429,12 +8435,13 @@ TEST_CASE(
     st_nested = static_cast<std::uint32_t>(ctx.r[3]);
 
     // 3. Reconstruct outer CONTEXT via KeContextFromKframes(trap_copy_va, ctx_va) with
-    //    ContextFlags == 0 (after zeroing ctx_va first so nothing comes from stale memory!).
+    //    explicit full flags (0x27) after zeroing ctx_va first so values come from snapshot!
     fx.mem.ZeroGuest(ctx_va, 0xA40U);
+    fx.mem.Write<std::uint32_t>(ctx_va + 0x000U, k_ctx_full_flags);
     ctx = fx.MakeCtx({trap_copy_va, ctx_va});
     KeContextFromKframes(fx.ks, ctx);
 
-    // 4. Resume outer UserMode with ContextFlags == 0: it stores f14, f1, v14 to data page.
+    // 4. Resume outer UserMode with ContextFlags == 0x27: it stores f14, f1, v14 to data page.
     ctx = fx.MakeCtx({ctx_va, trap_va, 0U, 0U});
     KeEnterUserMode(fx.ks, ctx);
     st2 = static_cast<std::uint32_t>(ctx.r[3]);
@@ -8450,7 +8457,9 @@ TEST_CASE(
   CHECK(st1 == 1U);
   CHECK(st_nested == 0U);
   CHECK(st2 == 0U);
-  CHECK(kernel_f14_after_leave == 42.25);
+  // Real Xbox 360 KeLeaveUserMode preserves live hardware FPRs (both callee-saved f14 and volatile
+  // f1) rather than clobbering them with stale pre-entry kernel registers.
+  CHECK(live_f14_after_leave == 1.0);
   CHECK(live_f1_after_leave == 0.75);
 
   // Verify resumed UserMode observed exact preserved f14 == 1.0, f1 == 0.75, and v14!
@@ -8515,8 +8524,8 @@ TEST_CASE(
   REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
   const auto client_idx = mem.Read<std::uint32_t>(out_client_idx);
 
-  const std::uint32_t table_phys_le = mem.Read<std::uint32_t>(
-      xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_context_array_ptr);
+  const auto table_phys_le = mem.Read<std::uint32_t>(xello::apu::xma_mmio_base_addr +
+                                                     xello::apu::xma_mmio_context_array_ptr);
   const std::uint32_t table_phys = std::byteswap(table_phys_le);
   REQUIRE(table_phys != 0U);
   CHECK((table_phys & 0xFFFFU) == 0U);  // 64 KiB aligned
@@ -8730,7 +8739,7 @@ TEST_CASE(
           const std::uint32_t exc_ptrs = ArgGuestAddr(hctx, 0U);
           g_seh_trace->filter_seen_frame = ArgGuestAddr(hctx, 1U);
           if (exc_ptrs != 0U) {
-            const std::uint32_t exc_rec = ks.memory()->Read<std::uint32_t>(exc_ptrs + 0x00U);
+            const auto exc_rec = ks.memory()->Read<std::uint32_t>(exc_ptrs + 0x00U);
             if (exc_rec != 0U) {
               g_seh_trace->filter_seen_code = ks.memory()->Read<std::uint32_t>(exc_rec + 0x00U);
             }
@@ -8801,11 +8810,11 @@ TEST_CASE(
   };
   auto write_le16 = [](std::vector<std::byte>& buf, std::size_t off, std::uint16_t v) {
     buf[off + 0U] = static_cast<std::byte>(v & 0xFFU);
-    buf[off + 1U] = static_cast<std::byte>((v >> 8U) & 0xFFU);
+    buf[off + 1U] = static_cast<std::byte>((static_cast<std::uint32_t>(v) >> 8U) & 0xFFU);
   };
   auto write_le32 = [](std::vector<std::byte>& buf, std::size_t off, std::uint32_t v) {
     buf[off + 0U] = static_cast<std::byte>(v & 0xFFU);
-    buf[off + 1U] = static_cast<std::byte>((v >> 8U) & 0xFFU);
+    buf[off + 1U] = static_cast<std::byte>((static_cast<std::uint32_t>(v) >> 8U) & 0xFFU);
     buf[off + 2U] = static_cast<std::byte>((v >> 16U) & 0xFFU);
     buf[off + 3U] = static_cast<std::byte>((v >> 24U) & 0xFFU);
   };
@@ -9225,8 +9234,8 @@ TEST_CASE(
     //     *(u32*)(log_va + 12 + r10 * 8) = r4 (create)
     //     *(u32*)(log_va + 0) = r10 + 1
     //     blr
-    const std::uint16_t log_hi = static_cast<std::uint16_t>((log_va >> 16U) & 0xFFFFU);
-    const std::uint16_t log_lo = static_cast<std::uint16_t>(log_va & 0xFFFFU);
+    const auto log_hi = static_cast<std::uint16_t>((log_va >> 16U) & 0xFFFFU);
+    const auto log_lo = static_cast<std::uint16_t>(log_va & 0xFFFFU);
     const std::array<std::uint32_t, 9> cb_insns = {
         0x3D200000U | log_hi,  // lis r9, log_hi
         0x61290000U | log_lo,  // ori r9, r9, log_lo
@@ -9647,5 +9656,257 @@ TEST_CASE("Sprint 14 Wave 2: xboxkrnl LDI LZX decompression suite & PsCamDeviceR
   }
 
   (void)fx.mem.Deallocate(work_va);
+  CHECK(fx.ks.object_table().ActiveHandleCount() == 0U);
+}
+
+TEST_CASE(
+    "Sprint 15: UserMode KeEnterUserMode/KeLeaveUserMode preserves live FPR+VR across "
+    "ContextFlags=0x5 (CONTROL|INTEGER) syscalls and ContextFlags=0x0 nested entries",
+    "[kernel][xboxkrnl][sprint15]") {
+  XboxkrnlFixture fx(/*init_backend=*/true);
+
+  const ExportEntry* exp_leave_um = fx.ks.export_resolver().FindExport("xboxkrnl.exe", 0x007EU);
+  REQUIRE(exp_leave_um != nullptr);
+  REQUIRE(exp_leave_um->guest_address != 0U);
+
+  const std::uint32_t pt_va =
+      fx.mem.AllocatePhysical(0x2000U, 0x2000U, xello::memory::PageAccess::kReadWrite);
+  const std::uint32_t um_code_phys_va =
+      fx.mem.AllocatePhysical(0x10000U, 0x10000U, xello::memory::PageAccess::kReadWrite);
+  const std::uint32_t um_data_phys_va =
+      fx.mem.AllocatePhysical(0x10000U, 0x10000U, xello::memory::PageAccess::kReadWrite);
+  REQUIRE(pt_va != 0U);
+  REQUIRE(um_code_phys_va != 0U);
+  REQUIRE(um_data_phys_va != 0U);
+
+  const std::uint32_t pt_phys = xello::memory::Memory::PhysicalMirrorToPhysical(pt_va);
+  const std::uint32_t code_phys = xello::memory::Memory::PhysicalMirrorToPhysical(um_code_phys_va);
+  const std::uint32_t data_phys = xello::memory::Memory::PhysicalMirrorToPhysical(um_data_phys_va);
+  fx.mem.ZeroGuest(pt_va, 0x2000U);
+  fx.mem.ZeroGuest(um_code_phys_va, 0x10000U);
+  fx.mem.ZeroGuest(um_data_phys_va, 0x10000U);
+
+  const std::uint32_t page_dir_va = fx.scratch + 0x1000U;
+  fx.mem.ZeroGuest(page_dir_va, 0x1000U);
+  fx.mem.Write<std::uint16_t>(page_dir_va + 0x800U + (4U * 2U),
+                              static_cast<std::uint16_t>(pt_phys >> 13U));
+  fx.mem.Write<std::uint32_t>(pt_va + 0U, (code_phys & 0x1FFF0000U) | 0x3U);
+  fx.mem.Write<std::uint32_t>(pt_va + 4U, (data_phys & 0x1FFF0000U) | 0x6U);
+
+  // Seed UserMode data inputs at 0x20010080: f14=0.153, f31=-7.25, f1=0.875, v14={...}.
+  fx.mem.Write<std::uint64_t>(um_data_phys_va + 0x80U, std::bit_cast<std::uint64_t>(0.153));
+  fx.mem.Write<std::uint64_t>(um_data_phys_va + 0x88U, std::bit_cast<std::uint64_t>(-7.25));
+  fx.mem.Write<std::uint64_t>(um_data_phys_va + 0x90U, std::bit_cast<std::uint64_t>(0.875));
+  fx.mem.Write<std::uint32_t>(um_data_phys_va + 0xA0U, 0x11223344U);
+  fx.mem.Write<std::uint32_t>(um_data_phys_va + 0xA4U, 0x55667788U);
+  fx.mem.Write<std::uint32_t>(um_data_phys_va + 0xA8U, 0x99AABBCCU);
+  fx.mem.Write<std::uint32_t>(um_data_phys_va + 0xACU, 0xDDEEFF00U);
+
+  constexpr std::uint32_t ppc_lfd_f14_80_r8 = (50U << 26U) | (14U << 21U) | (8U << 16U) | 0x80U;
+  constexpr std::uint32_t ppc_lfd_f31_88_r8 = (50U << 26U) | (31U << 21U) | (8U << 16U) | 0x88U;
+  constexpr std::uint32_t ppc_lfd_f1_90_r8 = (50U << 26U) | (1U << 21U) | (8U << 16U) | 0x90U;
+  constexpr std::uint32_t ppc_lvx_v14_r9_r8 =
+      (31U << 26U) | (14U << 21U) | (9U << 16U) | (8U << 11U) | (103U << 1U);
+  constexpr std::uint32_t ppc_stfd_f14_0_r8 = (54U << 26U) | (14U << 21U) | (8U << 16U) | 0x00U;
+  constexpr std::uint32_t ppc_stfd_f31_8_r8 = (54U << 26U) | (31U << 21U) | (8U << 16U) | 0x08U;
+  constexpr std::uint32_t ppc_stfd_f1_10_r8 = (54U << 26U) | (1U << 21U) | (8U << 16U) | 0x10U;
+  constexpr std::uint32_t ppc_stvx_v14_r9_r8 =
+      (31U << 26U) | (14U << 21U) | (9U << 16U) | (8U << 11U) | (231U << 1U);
+
+  // Outer UserMode program at 0x20000000: loads f14, f31, f1, v14; executes `sc` (id=0xDB);
+  // after resuming via ContextFlags=0x5, stores f14, f31, f1, v14 to 0x20010000..0x2001002F.
+  const std::array<std::uint32_t, 17> um_outer = {
+      PpcAddis(8U, 0U, 0x2001),
+      ppc_lfd_f14_80_r8,
+      ppc_lfd_f31_88_r8,
+      ppc_lfd_f1_90_r8,
+      PpcAddi(9U, 0U, 0xA0),
+      ppc_lvx_v14_r9_r8,
+      PpcAddis(0U, 0U, 0x00DB),
+      ppc_sc,
+      PpcAddis(8U, 0U, 0x2001),
+      ppc_stfd_f14_0_r8,
+      ppc_stfd_f31_8_r8,
+      ppc_stfd_f1_10_r8,
+      PpcAddi(9U, 0U, 0x20),
+      ppc_stvx_v14_r9_r8,
+      0x3C00FFFFU,
+      ppc_sc,
+      ppc_blr,
+  };
+  WriteGuestWords(fx.mem, um_code_phys_va + 0x000U, um_outer);
+
+  // ABI-compliant nested UserMode helper at 0x20000100: touches only r3, returns via exit trap.
+  const std::array<std::uint32_t, 4> um_nested_clean = {
+      PpcAddi(3U, 0U, 99),
+      0x3C00FFFFU,
+      ppc_sc,
+      ppc_blr,
+  };
+  WriteGuestWords(fx.mem, um_code_phys_va + 0x100U, um_nested_clean);
+
+  const std::uint32_t trap_copy_va = fx.scratch + 0x2000U;
+  const std::uint32_t trap_ptr_slot = fx.scratch + 0x2200U;
+  const std::uint32_t trap_va =
+      fx.mem.AllocateVirtual(0x1000U, 0x1000U, xello::memory::PageAccess::kExecuteReadWrite);
+  REQUIRE(trap_va != 0U);
+  constexpr std::uint32_t ppc_mflr_r0 = 0x7C0802A6U;
+  constexpr std::uint32_t ppc_mtctr_r12 = 0x7D8903A6U;
+  constexpr std::uint32_t ppc_bctrl = 0x4E800421U;
+  constexpr std::uint32_t ppc_stwu_r1_m64 = 0x9421FFC0U;
+  constexpr std::uint32_t ppc_cmpw_r5_r6 = 0x7C053000U;
+  const auto ppc_bne = [](std::int16_t disp) noexcept {
+    return (16U << 26U) | (4U << 21U) | (2U << 16U) | (static_cast<std::uint16_t>(disp) & 0xFFFCU);
+  };
+  const std::uint32_t fn_leave = exp_leave_um->guest_address;
+  const std::array<std::uint32_t, 18> trap_handler = {
+      ppc_mflr_r0,
+      PpcStw(0U, 1U, 8),
+      ppc_stwu_r1_m64,
+      PpcAddis(7U, 0U, static_cast<std::int16_t>(trap_ptr_slot >> 16U)),
+      PpcOri(7U, 7U, static_cast<std::uint16_t>(trap_ptr_slot & 0xFFFFU)),
+      PpcStw(4U, 7U, 0),
+      PpcLwz(5U, 4U, 0x54),
+      PpcAddis(6U, 0U, 0x00DB),
+      ppc_cmpw_r5_r6,
+      PpcAddi(3U, 0U, 1),
+      ppc_bne(8),
+      0x48000008U,
+      PpcAddi(3U, 0U, 0),
+      PpcAddis(12U, 0U, static_cast<std::int16_t>(fn_leave >> 16U)),
+      PpcOri(12U, 12U, static_cast<std::uint16_t>(fn_leave & 0xFFFFU)),
+      ppc_mtctr_r12,
+      ppc_bctrl,
+      ppc_blr,
+  };
+  WriteGuestWords(fx.mem, trap_va, trap_handler);
+
+  constexpr std::uint32_t k_ctx_ctrl_int_flags = 0x00000005U;
+  const std::uint32_t ctx_va = fx.scratch + 0x3000U;
+  const std::uint32_t nested_ctx_va = fx.scratch + 0x4000U;
+  fx.mem.ZeroGuest(ctx_va, 0xA40U);
+  fx.mem.Write<std::uint32_t>(ctx_va + 0x000U, 0U);                         // initial flags == 0
+  fx.mem.Write<std::uint32_t>(ctx_va + 0x008U, 0x20000000U);                // Iar
+  fx.mem.Write<std::uint64_t>(ctx_va + 0x018U + (1U * 8U), 0x2001F000ULL);  // SP
+
+  fx.mem.ZeroGuest(nested_ctx_va, 0xA40U);
+  fx.mem.Write<std::uint32_t>(nested_ctx_va + 0x000U, 0U);                         // flags == 0
+  fx.mem.Write<std::uint32_t>(nested_ctx_va + 0x008U, 0x20000100U);                // Iar
+  fx.mem.Write<std::uint64_t>(nested_ctx_va + 0x018U + (1U * 8U), 0x2001E000ULL);  // SP
+
+  double kernel_seen_f1 = 0.0;
+  double kernel_seen_f14 = 0.0;
+  double kernel_seen_f31 = 0.0;
+  std::uint32_t st1 = 0xFFFFFFFFU;
+  std::uint32_t st_nested = 0xFFFFFFFFU;
+  std::uint32_t st2 = 0xFFFFFFFFU;
+
+  auto thr = MakeObject<XHostThread>(&fx.ks, "s15-um-flags5-fpu", [&](XHostThread& /*self*/) {
+    auto ctx = fx.MakeCtx({0U, page_dir_va});
+    KeCreateUserMode(fx.ks, ctx);
+    ctx = fx.MakeCtx({});
+    KeFlushUserModeCurrentTb(fx.ks, ctx);
+
+    // 1. Initial entry into outer UserMode (flags == 0); pre-entry kernel f14 is 0.0.
+    ctx = fx.MakeCtx({ctx_va, trap_va, 0U, 0U});
+    KeEnterUserMode(fx.ks, ctx);
+    st1 = static_cast<std::uint32_t>(ctx.r[3]);
+    kernel_seen_f1 = ctx.f[1];
+    kernel_seen_f14 = ctx.f[14];
+    kernel_seen_f31 = ctx.f[31];
+
+    const auto tf_va = fx.mem.Read<std::uint32_t>(trap_ptr_slot);
+    std::array<std::uint8_t, 0x1C0U> tf_bytes{};
+    fx.mem.CopyFromGuest(tf_bytes.data(), tf_va, tf_bytes.size());
+    fx.mem.CopyToGuest(trap_copy_va, tf_bytes.data(), tf_bytes.size());
+
+    // 2. Execute nested UserMode call with ContextFlags == 0 (all-zero FPR/VR slots in CONTEXT):
+    //    must NOT zero out the live outer callee-saved f14/f31/v14!
+    ctx.r[3] = nested_ctx_va;
+    ctx.r[4] = trap_va;
+    ctx.r[5] = 0ULL;
+    ctx.r[6] = 0ULL;
+    KeEnterUserMode(fx.ks, ctx);
+    st_nested = static_cast<std::uint32_t>(ctx.r[3]);
+
+    // 3. Emulate KernelMode syscall handler returning a float in f1 (3.5), then calling
+    //    KeContextFromKframes + KeEnterUserMode with ContextFlags == 0x5 (CONTROL | INTEGER) and
+    //    zeroed CONTEXT FPR/VR slots (exact RuntimeHost.xex 0x822f3030 sequence).
+    ctx.f[1] = 3.5;
+    fx.mem.ZeroGuest(ctx_va, 0xA40U);
+    fx.mem.Write<std::uint32_t>(ctx_va + 0x000U, k_ctx_ctrl_int_flags);
+    ctx.r[3] = trap_copy_va;
+    ctx.r[4] = ctx_va;
+    KeContextFromKframes(fx.ks, ctx);
+
+    ctx.r[3] = ctx_va;
+    ctx.r[4] = trap_va;
+    ctx.r[5] = 0ULL;
+    ctx.r[6] = 0ULL;
+    KeEnterUserMode(fx.ks, ctx);
+    st2 = static_cast<std::uint32_t>(ctx.r[3]);
+
+    ctx = fx.MakeCtx({0U});
+    KeDeleteUserMode(fx.ks, ctx);
+    return 0U;
+  });
+  REQUIRE(thr->Create(/*register_in_kernel=*/true));
+  thr->Join();
+  thr->MarkDetached();
+
+  CHECK(st1 == 1U);
+  CHECK(st_nested == 0U);
+  CHECK(st2 == 0U);
+  CHECK(kernel_seen_f1 == 0.875);
+  CHECK(kernel_seen_f14 == 0.153);
+  CHECK(kernel_seen_f31 == -7.25);
+
+  CHECK(std::bit_cast<double>(fx.mem.Read<std::uint64_t>(um_data_phys_va + 0x00U)) == 0.153);
+  CHECK(std::bit_cast<double>(fx.mem.Read<std::uint64_t>(um_data_phys_va + 0x08U)) == -7.25);
+  CHECK(std::bit_cast<double>(fx.mem.Read<std::uint64_t>(um_data_phys_va + 0x10U)) == 3.5);
+  CHECK(fx.mem.Read<std::uint32_t>(um_data_phys_va + 0x20U) == 0x11223344U);
+  CHECK(fx.mem.Read<std::uint32_t>(um_data_phys_va + 0x24U) == 0x55667788U);
+  CHECK(fx.mem.Read<std::uint32_t>(um_data_phys_va + 0x28U) == 0x99AABBCCU);
+  CHECK(fx.mem.Read<std::uint32_t>(um_data_phys_va + 0x2CU) == 0xDDEEFF00U);
+
+  REQUIRE(fx.mem.Deallocate(trap_va));
+  REQUIRE(fx.mem.Deallocate(pt_va));
+  REQUIRE(fx.mem.Deallocate(um_code_phys_va));
+  REQUIRE(fx.mem.Deallocate(um_data_phys_va));
+  CHECK(fx.ks.object_table().ActiveHandleCount() == 0U);
+}
+
+TEST_CASE("Sprint 15: XamWriteGamerTile (0x02F0) sync, overlapped, and invalid overlapped",
+          "[kernel][xam][sprint15]") {
+  XboxkrnlFixture fx(/*init_backend=*/false);
+  REQUIRE(xello::kernel::xam::RegisterXamExports(fx.ks) > 0U);
+
+  const ExportEntry* exp = fx.ks.export_resolver().FindExport("xam.xex", 0x02F0U);
+  REQUIRE(exp != nullptr);
+  REQUIRE(exp->implemented);
+  REQUIRE(exp->hle_id != 0U);
+  REQUIRE(std::string_view(exp->name) == "XamWriteGamerTile");
+
+  const std::uint32_t ov_va = fx.scratch + 0x200U;
+  fx.mem.ZeroGuest(ov_va, 0x20U);
+
+  auto dispatch_xam = [&](std::initializer_list<std::uint64_t> args) {
+    auto ctx = fx.MakeCtx(args);
+    fx.ks.hle_dispatcher().DispatchExternCall(
+        &ctx, HleThunkDispatcher::hle_extern_id_base | static_cast<std::uint64_t>(exp->hle_id));
+    return static_cast<std::uint32_t>(ctx.r[3]);
+  };
+
+  // Synchronous call (overlapped == 0) returns ERROR_SUCCESS.
+  CHECK(dispatch_xam({0U, 0U, 0x00020001U, 0x00010001U, 1U, 0U}) == 0U);
+
+  // Overlapped call returns ERROR_IO_PENDING (0x3E5) and completes with ERROR_SUCCESS.
+  CHECK(dispatch_xam({0U, 0U, 0x00020001U, 0x00010001U, 1U, ov_va}) == 0x000003E5U);
+  CHECK(fx.mem.Read<std::uint32_t>(ov_va + 0x00U) == 0U);
+  CHECK(fx.mem.Read<std::uint32_t>(ov_va + 0x04U) == 0U);
+  CHECK(fx.mem.Read<std::uint32_t>(ov_va + 0x18U) == 0U);
+
+  // Unmapped overlapped pointer returns ERROR_INVALID_PARAMETER (0x57).
+  CHECK(dispatch_xam({0U, 0U, 0x00020001U, 0x00010001U, 1U, 0x12340000U}) == 0x00000057U);
   CHECK(fx.ks.object_table().ActiveHandleCount() == 0U);
 }

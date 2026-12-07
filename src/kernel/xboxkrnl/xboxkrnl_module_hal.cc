@@ -23,6 +23,7 @@
 #include <future>
 #include <mutex>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
@@ -260,22 +261,50 @@ void XexLoadImage(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   }
 
   XexModule* mod = ks.module_manager().FindModule(name);
+  std::vector<std::string> newly_loaded_deps;
+  XexLoadResult res{};
+  bool load_attempted = false;
   if (mod == nullptr && ks.vfs() != nullptr) {
     XexKeyRing keys;
-    XexLoadResult res{};
     std::string vfs_path = name;
     if (ks.vfs()->ResolvePath(vfs_path) == nullptr) {
       vfs_path = "game:\\" + name;
     }
+    load_attempted = (ks.vfs()->ResolvePath(vfs_path) != nullptr);
     mod = ks.module_manager().LoadModuleFromVfs(vfs_path, *ks.vfs(), keys, &res);
     if (mod != nullptr && mod->is_loaded()) {
-      (void)ks.module_manager().ResolveImports(*mod, ks.vfs(), &keys);
+      const ImportResolutionReport imp_report =
+          ks.module_manager().ResolveImports(*mod, ks.vfs(), &keys);
+      newly_loaded_deps = imp_report.loaded_dependent_modules;
     }
   }
 
   if (mod == nullptr || !mod->is_loaded()) {
+    if (out_handle_ptr != 0U) {
+      mem->Write<std::uint32_t>(out_handle_ptr, 0U);
+    }
+    if (load_attempted) {
+      if (res.status == XexLoadStatus::kMemoryAllocationFailed) {
+        ReturnStatus(ctx, x_status_conflicting_addresses);
+        return;
+      }
+      if (res.status != XexLoadStatus::kIoError) {
+        ReturnStatus(ctx, x_status_invalid_image_format);
+        return;
+      }
+    }
     ReturnStatus(ctx, x_status_no_such_file);
     return;
+  }
+
+  // Initialize LDR entries, unique negative-offset static TLS slots, and DllMain/TLS callbacks
+  // for any transitively loaded dependent DLLs (deepest dependency first) before `mod` attaches.
+  for (const auto& dep_name : std::views::reverse(newly_loaded_deps)) {
+    if (XexModule* dep = ks.module_manager().FindModule(dep_name);
+        dep != nullptr && dep != mod && dep->is_loaded()) {
+      const std::uint32_t dep_handle = EnsureModuleLdrEntry(ks, dep);
+      InvokeDllAttachCallbacks(ks, dep, dep_handle, module_flags);
+    }
   }
 
   const std::uint32_t handle = EnsureModuleLdrEntry(ks, mod);
@@ -317,20 +346,36 @@ void XexLoadImageFromMemory(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   }
 
   XexModule* mod = ks.module_manager().FindModule(name);
+  std::vector<std::string> newly_loaded_deps;
+  XexLoadResult res{};
   if (mod == nullptr || !mod->is_loaded()) {
     std::vector<std::byte> xex_bytes(buf_size);
     mem->CopyFromGuest(xex_bytes.data(), buf_ptr, buf_size);
     XexKeyRing keys;
-    XexLoadResult res{};
     mod = ks.module_manager().LoadModuleFromBuffer(name, xex_bytes, keys, &res);
     if (mod != nullptr && mod->is_loaded()) {
-      (void)ks.module_manager().ResolveImports(*mod, ks.vfs(), &keys);
+      const ImportResolutionReport imp_report =
+          ks.module_manager().ResolveImports(*mod, ks.vfs(), &keys);
+      newly_loaded_deps = imp_report.loaded_dependent_modules;
     }
   }
 
   if (mod == nullptr || !mod->is_loaded()) {
-    ReturnStatus(ctx, x_status_invalid_image_format);
+    if (out_handle_ptr != 0U) {
+      mem->Write<std::uint32_t>(out_handle_ptr, 0U);
+    }
+    ReturnStatus(ctx, (res.status == XexLoadStatus::kMemoryAllocationFailed)
+                          ? x_status_conflicting_addresses
+                          : x_status_invalid_image_format);
     return;
+  }
+
+  for (const auto& dep_name : std::views::reverse(newly_loaded_deps)) {
+    if (XexModule* dep = ks.module_manager().FindModule(dep_name);
+        dep != nullptr && dep != mod && dep->is_loaded()) {
+      const std::uint32_t dep_handle = EnsureModuleLdrEntry(ks, dep);
+      InvokeDllAttachCallbacks(ks, dep, dep_handle, module_flags);
+    }
   }
 
   const std::uint32_t handle = EnsureModuleLdrEntry(ks, mod);

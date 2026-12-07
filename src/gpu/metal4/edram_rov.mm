@@ -520,6 +520,98 @@ EdramModeOverride GetConfiguredEdramModeOverride() noexcept {
   }
 }
 
+RovInPassSurfaceSpan MakeRovInPassSurfaceSpan(const EdramSurfaceDesc& surface) noexcept {
+  RovInPassSurfaceSpan span{};
+  if (!surface.active) {
+    return span;
+  }
+  const bool is_64bpp = !surface.is_depth && IsColorRenderTargetFormat64Bpp(surface.color_format);
+  span.edram_base = surface.edram_base & (edram_tile_count - 1U);
+  span.tile_count = std::min(surface.TileCount(), edram_tile_count);
+  span.pitch_tiles = std::max<std::uint32_t>(
+      1U, EdramSurfacePitchTiles(surface.pitch_pixels, surface.msaa_samples, is_64bpp));
+  span.is_depth = surface.is_depth;
+  span.is_64bpp = is_64bpp;
+  return span;
+}
+
+namespace {
+
+[[nodiscard]] constexpr bool LinearIntervalsOverlap(std::uint32_t a0, std::uint32_t a1,
+                                                    std::uint32_t b0, std::uint32_t b1) noexcept {
+  return (a0 < b1) && (b0 < a1);
+}
+
+[[nodiscard]] constexpr bool WrappedTileSpansOverlap(std::uint32_t a_base, std::uint32_t a_count,
+                                                     std::uint32_t b_base,
+                                                     std::uint32_t b_count) noexcept {
+  if (a_count == 0U || b_count == 0U) {
+    return false;
+  }
+  const std::uint32_t a0 = a_base & (edram_tile_count - 1U);
+  const std::uint32_t b0 = b_base & (edram_tile_count - 1U);
+  const std::uint32_t a_n = std::min(a_count, edram_tile_count);
+  const std::uint32_t b_n = std::min(b_count, edram_tile_count);
+  if (a_n >= edram_tile_count || b_n >= edram_tile_count) {
+    return true;
+  }
+  const std::uint32_t a_end = a0 + a_n;
+  const std::uint32_t b_end = b0 + b_n;
+  if (a_end <= edram_tile_count && b_end <= edram_tile_count) {
+    return LinearIntervalsOverlap(a0, a_end, b0, b_end);
+  }
+  // Split each potentially-wrapping interval into at most 2 linear sub-intervals in [0, 2048).
+  const std::array<std::pair<std::uint32_t, std::uint32_t>, 2U> seg_a = {{
+      {a0, std::min(a_end, edram_tile_count)},
+      {0U, (a_end > edram_tile_count) ? (a_end - edram_tile_count) : 0U},
+  }};
+  const std::array<std::pair<std::uint32_t, std::uint32_t>, 2U> seg_b = {{
+      {b0, std::min(b_end, edram_tile_count)},
+      {0U, (b_end > edram_tile_count) ? (b_end - edram_tile_count) : 0U},
+  }};
+  for (const auto& [sa0, sa1] : seg_a) {
+    if (sa0 >= sa1) {
+      continue;
+    }
+    for (const auto& [sb0, sb1] : seg_b) {
+      if (sb0 < sb1 && LinearIntervalsOverlap(sa0, sa1, sb0, sb1)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+bool RovSpansAliasWithDifferentMapping(std::span<const RovInPassSurfaceSpan> written_spans,
+                                       const RovInPassSurfaceSpan& incoming) noexcept {
+  if (incoming.tile_count == 0U || written_spans.empty()) {
+    return false;
+  }
+  // If this exact pixel->eDRAM surface mapping is already live in the open ROV encoder,
+  // repeating it is coherent via [[raster_order_group(0)]] (never false-alias against a
+  // sibling RT/depth target bound in the same pass whose conservative tile span overlaps).
+  for (const RovInPassSurfaceSpan& prev : written_spans) {
+    if (prev.SamePixelMapping(incoming)) {
+      return false;
+    }
+  }
+  for (const RovInPassSurfaceSpan& prev : written_spans) {
+    if (prev.tile_count == 0U) {
+      continue;
+    }
+    if (!WrappedTileSpansOverlap(prev.edram_base, prev.tile_count, incoming.edram_base,
+                                 incoming.tile_count)) {
+      continue;
+    }
+    if (!prev.SamePixelMapping(incoming)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void EdramTierPolicy::Reset() noexcept {
   tracker_.Reset();
   stats_ = EdramTierPolicyStats{};
@@ -528,7 +620,8 @@ void EdramTierPolicy::Reset() noexcept {
 }
 
 EdramTierDecision EdramTierPolicy::EvaluateRenderPass(
-    const EdramPassDesc& pass, EdramModeOverride mode_override) const noexcept {
+    const EdramPassDesc& pass, EdramModeOverride mode_override,
+    bool retain_tier_b_if_resident) const noexcept {
   EdramEscalationReason natural_reason = EdramEscalationReason::kNone;
   const EdramTier natural_tier = tracker_.SelectRenderPassEdramTier(pass, &natural_reason);
 
@@ -543,7 +636,8 @@ EdramTierDecision EdramTierPolicy::EvaluateRenderPass(
 
   switch (mode_override) {
     case EdramModeOverride::kAuto:
-      decision.selected_tier = natural_tier;
+      decision.selected_tier =
+          retain_tier_b_if_resident ? EdramTier::kTierB_BitExactROV : natural_tier;
       break;
     case EdramModeOverride::kTierA:
       decision.selected_tier = EdramTier::kTierA_NativeTBDR;
@@ -601,12 +695,14 @@ EdramTierDecision EdramTierPolicy::EvaluateRenderPass(
 }
 
 EdramTierDecision EdramTierPolicy::EvaluateRenderPass(const EdramPassDesc& pass) const noexcept {
-  return EvaluateRenderPass(pass, GetConfiguredEdramModeOverride());
+  return EvaluateRenderPass(pass, GetConfiguredEdramModeOverride(), false);
 }
 
 EdramTierDecision EdramTierPolicy::BeginRenderPass(const EdramPassDesc& pass,
-                                                   EdramModeOverride mode_override) noexcept {
-  const EdramTierDecision decision = EvaluateRenderPass(pass, mode_override);
+                                                   EdramModeOverride mode_override,
+                                                   bool retain_tier_b_if_resident) noexcept {
+  const EdramTierDecision decision =
+      EvaluateRenderPass(pass, mode_override, retain_tier_b_if_resident);
   tracker_.CommitRenderPass(pass, decision.selected_tier);
 
   if (decision.selected_tier == EdramTier::kTierA_NativeTBDR) {
@@ -651,7 +747,14 @@ EdramTierDecision EdramTierPolicy::BeginRenderPass(const EdramPassDesc& pass,
 }
 
 EdramTierDecision EdramTierPolicy::BeginRenderPass(const EdramPassDesc& pass) noexcept {
-  return BeginRenderPass(pass, GetConfiguredEdramModeOverride());
+  return BeginRenderPass(pass, GetConfiguredEdramModeOverride(), false);
+}
+
+void EdramTierPolicy::RecordInPassRovSurfaceUsage(const EdramPassDesc& pass) noexcept {
+  tracker_.CommitRenderPass(pass, EdramTier::kTierB_BitExactROV);
+  stats_.tracker = tracker_.stats();
+  last_executed_tier_ = EdramTier::kTierB_BitExactROV;
+  has_executed_pass_ = true;
 }
 
 void EdramTierPolicy::NotifyClearTiles(std::uint32_t tile_begin,

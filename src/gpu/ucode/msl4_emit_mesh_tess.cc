@@ -333,6 +333,18 @@ void EmitTessDomainHelpers(std::ostringstream& out, bool emit_mesh_harness, bool
   out << "  }\n";
   out << "}\n\n";
 
+  out << "inline float3 xenos_tess_build_domain_r0(uint patch_topology,\n";
+  out << "                                         uint patch_index,\n";
+  out << "                                         uint is_cp_indexed,\n";
+  out << "                                         float3 domain_uvw) {\n";
+  out << "  if (is_cp_indexed == 0u && patch_topology == kXenosTessTopoQuad) {\n";
+  out << "    const float u_sym = (domain_uvw.x > 0.5f) ? (1.0f - domain_uvw.x) : domain_uvw.x;\n";
+  out << "    const float v_sym = (domain_uvw.y > 0.5f) ? (1.0f - domain_uvw.y) : domain_uvw.y;\n";
+  out << "    return float3(float(patch_index), u_sym, v_sym);\n";
+  out << "  }\n";
+  out << "  return domain_uvw;\n";
+  out << "}\n\n";
+
   out << "inline float4 xenos_tess_build_domain_indices(uint patch_topology,\n";
   out << "                                              uint patch_index,\n";
   out << "                                              uint4 cp_indices,\n";
@@ -344,9 +356,24 @@ void EmitTessDomainHelpers(std::ostringstream& out, bool emit_mesh_harness, bool
   out << "  if (patch_topology == kXenosTessTopoQuad) {\n";
   out << "    const uint quad_id = (domain_uvw.y > 0.5f) ? ((domain_uvw.x > 0.5f) ? 2u : 3u)\n";
   out << "                                               : ((domain_uvw.x > 0.5f) ? 1u : 0u);\n";
-  out << "    return float4(float(quad_id), float(patch_index), 0.0f, 0.0f);\n";
+  out << "    return float4(float(quad_id), 0.0f, 0.0f, 0.0f);\n";
   out << "  }\n";
   out << "  return float4(float(patch_index), 0.0f, 0.0f, 0.0f);\n";
+  out << "}\n\n";
+
+  out << "inline bool xenos_tess_adaptive_patch_culled(uint patch_topology, float4 raw_edges) {\n";
+  out << "  if (patch_topology == kXenosTessTopoLine) {\n";
+  out << "    return isnan(raw_edges.x) || (raw_edges.x <= 0.0f);\n";
+  out << "  }\n";
+  out << "  if (patch_topology == kXenosTessTopoTriangle) {\n";
+  out << "    return isnan(raw_edges.x) || (raw_edges.x <= 0.0f) ||\n";
+  out << "           isnan(raw_edges.y) || (raw_edges.y <= 0.0f) ||\n";
+  out << "           isnan(raw_edges.z) || (raw_edges.z <= 0.0f);\n";
+  out << "  }\n";
+  out << "  return isnan(raw_edges.x) || (raw_edges.x <= 0.0f) ||\n";
+  out << "         isnan(raw_edges.y) || (raw_edges.y <= 0.0f) ||\n";
+  out << "         isnan(raw_edges.z) || (raw_edges.z <= 0.0f) ||\n";
+  out << "         isnan(raw_edges.w) || (raw_edges.w <= 0.0f);\n";
   out << "}\n\n";
 
   out << "inline float xenos_tess_clamp_factor(float raw_f, float min_lvl, float max_lvl) {\n";
@@ -678,7 +705,7 @@ void EmitTessMeshEntries(const EmitterContext& ctx, std::string_view entry,
   const ShaderMetadata& meta = ctx.module.metadata;
   const bool memexport_active = ctx.memexport_active;
   std::vector<std::string> tm_decls;
-  std::string tm_args = "dom, dom_idx, sys, float_consts, fetch_consts, guest_ram";
+  std::string tm_args = "dom_r0, dom_idx, sys, float_consts, fetch_consts, guest_ram";
   for (const auto& tb : meta.texture_bindings) {
     tm_decls.push_back(std::format("    {} tex_{} [[texture({})]]", TextureTypeMsl(tb.dimension),
                                    tb.fetch_slot, texture_binding_base + tb.fetch_slot));
@@ -734,6 +761,11 @@ void EmitTessMeshEntries(const EmitterContext& ctx, std::string_view entry,
   out << "      raw_edges = tess_params.edge_factors;\n";
   out << "      raw_in_u = tess_params.inside_factor_u;\n";
   out << "      raw_in_v = tess_params.inside_factor_v;\n";
+  out << "    }\n";
+  out << "    if (xenos_tess_adaptive_patch_culled(tess_params.patch_topology, raw_edges)) {\n";
+  out << "      payload.total_mesh_tgs = 0u;\n";
+  out << "      out_grid.set_threadgroups_per_grid(uint3(0u, 1u, 1u));\n";
+  out << "      return;\n";
   out << "    }\n";
   out << "  }\n";
   out << "  const float4 ce = float4(\n";
@@ -883,6 +915,8 @@ void EmitTessMeshEntries(const EmitterContext& ctx, std::string_view entry,
   out << "        const float v = xenos_tess_eval_coord(v0 + lv, payload.inside_seg_v, "
          "payload.clamped_inside_v, payload.tess_mode);\n";
   out << "        const float3 dom = float3(u, v, 0.0f);\n";
+  out << "        const float3 dom_r0 = xenos_tess_build_domain_r0(\n";
+  out << "            payload.patch_topology, payload.patch_index, payload.is_cp_indexed, dom);\n";
   out << "        const float4 dom_idx = xenos_tess_build_domain_indices(\n";
   out << "            payload.patch_topology, payload.patch_index, payload.cp_indices,\n";
   out << "            payload.is_cp_indexed, dom);\n";
@@ -924,6 +958,8 @@ void EmitTessMeshEntries(const EmitterContext& ctx, std::string_view entry,
   out << "          else { uv = float2(0.0f, 1.0f - t); }\n";
   out << "        }\n";
   out << "        const float3 dom = float3(uv.x, uv.y, 0.0f);\n";
+  out << "        const float3 dom_r0 = xenos_tess_build_domain_r0(\n";
+  out << "            payload.patch_topology, payload.patch_index, payload.is_cp_indexed, dom);\n";
   out << "        const float4 dom_idx = xenos_tess_build_domain_indices(\n";
   out << "            payload.patch_topology, payload.patch_index, payload.cp_indices,\n";
   out << "            payload.is_cp_indexed, dom);\n";
@@ -960,6 +996,8 @@ void EmitTessMeshEntries(const EmitterContext& ctx, std::string_view entry,
   out << "        const float v = xenos_tess_eval_coord(1u + v0 + lv, payload.inside_seg_v, "
          "payload.clamped_inside_v, payload.tess_mode);\n";
   out << "        const float3 dom = float3(u, v, 0.0f);\n";
+  out << "        const float3 dom_r0 = xenos_tess_build_domain_r0(\n";
+  out << "            payload.patch_topology, payload.patch_index, payload.is_cp_indexed, dom);\n";
   out << "        const float4 dom_idx = xenos_tess_build_domain_indices(\n";
   out << "            payload.patch_topology, payload.patch_index, payload.cp_indices,\n";
   out << "            payload.is_cp_indexed, dom);\n";
@@ -1026,6 +1064,8 @@ void EmitTessMeshEntries(const EmitterContext& ctx, std::string_view entry,
   out << "        }\n";
   out << "      }\n";
   out << "      const float3 dom = float3(uv.x, uv.y, 0.0f);\n";
+  out << "      const float3 dom_r0 = xenos_tess_build_domain_r0(\n";
+  out << "          payload.patch_topology, payload.patch_index, payload.is_cp_indexed, dom);\n";
   out << "      const float4 dom_idx = xenos_tess_build_domain_indices(\n";
   out << "          payload.patch_topology, payload.patch_index, payload.cp_indices,\n";
   out << "          payload.is_cp_indexed, dom);\n";
@@ -1093,6 +1133,8 @@ void EmitTessMeshEntries(const EmitterContext& ctx, std::string_view entry,
   out << "      const float3 dom = (u_raw / sum) * corner_a + (v_raw / sum) * corner_b + (w_raw "
          "/ "
          "sum) * corner_c;\n";
+  out << "      const float3 dom_r0 = xenos_tess_build_domain_r0(\n";
+  out << "          payload.patch_topology, payload.patch_index, payload.is_cp_indexed, dom);\n";
   out << "      const float4 dom_idx = xenos_tess_build_domain_indices(\n";
   out << "          payload.patch_topology, payload.patch_index, payload.cp_indices,\n";
   out << "          payload.is_cp_indexed, dom);\n";
@@ -1130,6 +1172,8 @@ void EmitTessMeshEntries(const EmitterContext& ctx, std::string_view entry,
   out << "        else if (side == 1u) { dom = float3(0.0f, 1.0f - t, t); }\n";
   out << "        else { dom = float3(t, 0.0f, 1.0f - t); }\n";
   out << "      }\n";
+  out << "      const float3 dom_r0 = xenos_tess_build_domain_r0(\n";
+  out << "          payload.patch_topology, payload.patch_index, payload.is_cp_indexed, dom);\n";
   out << "      const float4 dom_idx = xenos_tess_build_domain_indices(\n";
   out << "          payload.patch_topology, payload.patch_index, payload.cp_indices,\n";
   out << "          payload.is_cp_indexed, dom);\n";
@@ -1182,6 +1226,8 @@ void EmitTessMeshEntries(const EmitterContext& ctx, std::string_view entry,
   out << "      const float t = (m_inner > 0u) ? (float(k) / float(m_inner)) : 0.0f;\n";
   out << "      dom = mix(in_s, in_e, t);\n";
   out << "    }\n";
+  out << "    const float3 dom_r0 = xenos_tess_build_domain_r0(\n";
+  out << "        payload.patch_topology, payload.patch_index, payload.is_cp_indexed, dom);\n";
   out << "    const float4 dom_idx = xenos_tess_build_domain_indices(\n";
   out << "        payload.patch_topology, payload.patch_index, payload.cp_indices,\n";
   out << "        payload.is_cp_indexed, dom);\n";
@@ -1242,6 +1288,8 @@ void EmitTessMeshEntries(const EmitterContext& ctx, std::string_view entry,
   out << "    const float u = xenos_tess_eval_coord(vi, segs, payload.clamped_edge_factors.x, "
          "payload.tess_mode);\n";
   out << "    const float3 dom = float3(u, 0.0f, 0.0f);\n";
+  out << "    const float3 dom_r0 = xenos_tess_build_domain_r0(\n";
+  out << "        payload.patch_topology, payload.patch_index, payload.is_cp_indexed, dom);\n";
   out << "    const float4 dom_idx = xenos_tess_build_domain_indices(\n";
   out << "        payload.patch_topology, payload.patch_index, payload.cp_indices,\n";
   out << "        payload.is_cp_indexed, dom);\n";
@@ -1273,7 +1321,7 @@ void EmitTessComputeEntry(const EmitterContext& ctx, std::string_view entry,
   out << std::format("    constant XelloTessDrawParams& tess_params [[buffer({})]],\n",
                      tess_draw_params_buffer_index);
   std::vector<std::string> k_decls;
-  std::string k_args = "dom, dom_idx, sys, float_consts, fetch_consts, guest_ram";
+  std::string k_args = "dom_r0, dom_idx, sys, float_consts, fetch_consts, guest_ram";
   for (const auto& tb : meta.texture_bindings) {
     k_decls.push_back(std::format("    {} tex_{} [[texture({})]]", TextureTypeMsl(tb.dimension),
                                   tb.fetch_slot, texture_binding_base + tb.fetch_slot));
@@ -1311,6 +1359,9 @@ void EmitTessComputeEntry(const EmitterContext& ctx, std::string_view entry,
   out << "      raw_edges = tess_params.edge_factors;\n";
   out << "      raw_u = tess_params.inside_factor_u;\n";
   out << "      raw_v = tess_params.inside_factor_v;\n";
+  out << "    }\n";
+  out << "    if (xenos_tess_adaptive_patch_culled(tess_params.patch_topology, raw_edges)) {\n";
+  out << "      return;\n";
   out << "    }\n";
   out << "  }\n";
   out << "  const float cu = xenos_tess_clamp_factor(\n";
@@ -1359,6 +1410,8 @@ void EmitTessComputeEntry(const EmitterContext& ctx, std::string_view entry,
   out << "  xenos_tess_resolve_patch_indices(guest_ram, tess_immediate_data, tess_params,\n";
   out << "                                   patch_id, patch_index, cp_indices, "
          "is_cp_indexed);\n";
+  out << "  const float3 dom_r0 = xenos_tess_build_domain_r0(\n";
+  out << "      tess_params.patch_topology, patch_index, is_cp_indexed, dom);\n";
   out << "  const float4 dom_idx = xenos_tess_build_domain_indices(\n";
   out << "      tess_params.patch_topology, patch_index, cp_indices, is_cp_indexed, dom);\n";
   out << std::format("  (void){}({});\n", domain_fn_name, k_args);

@@ -63,6 +63,7 @@ static_assert(std::is_trivially_copyable_v<Vec128>);
 inline constexpr std::uint64_t ppc_internal_sync_fpcr_extern_id = 0xFFFF'FFFE'0000'0001ULL;
 inline constexpr std::uint64_t ppc_internal_icbi_extern_id = 0xFFFF'FFFE'0000'0002ULL;
 inline constexpr std::uint64_t ppc_internal_sync_vscr_extern_id = 0xFFFF'FFFE'0000'0003ULL;
+inline constexpr std::uint64_t ppc_internal_fold_vscr_sat_extern_id = 0xFFFF'FFFE'0000'0004ULL;
 
 // Xenon PowerPC 64-bit + VMX128 per-hardware-thread architectural context.
 // Aligned to Apple Silicon & Xenon's exact 128-byte cache line size to eliminate

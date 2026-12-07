@@ -329,10 +329,28 @@ bool A64HirInstructionLowerer<RelocPolicy>::EmitCtrlInstr(const hir::HIRInstr* i
     }
 
     case hir::Opcode::kCallExtern: {
-      // Lower internal PPC FPSCR / VSCR sync calls inline without GuestToHostThunk (BUG-05).
+      // Lower internal PPC FPSCR / VSCR sync & lazy FPSR.QC fold inline without GuestToHostThunk.
       if (instr->src1.offset == ppc::ppc_internal_sync_vscr_extern_id) {
         EmitSyncVmxFpcr();
+        // [P2-PPC-09]: Clear ARM64 sticky FPSR.QC (bit 27) on mtvscr so subsequent mfvscr sees the
+        // exact SAT bit written to PPCContext::vscr plus only post-mtvscr hardware saturations.
+        EmitMrsFpsr(cg.x16);
+        const FastLabelId qc_clear_done = AllocFastLabel();
+        EmitFastTbz(cg.w16, 27U, qc_clear_done);
+        EmitAndImmSafe(cg.x16, cg.x16, ~(1ULL << 27U));
+        EmitMsrFpsr(cg.x16);
+        BindFastLabel(qc_clear_done);
         SetCurrentFpcrMode(FpcrMode::kVmx);
+        return true;
+      }
+      if (instr->src1.offset == ppc::ppc_internal_fold_vscr_sat_extern_id) {
+        // [P2-PPC-09]: Lazily fold ARM64 sticky FPSR.QC (bit 27) into PPCContext::vscr.SAT (bit 0)
+        // without touching x18 or altering host FPCR (preserving VSCR.NJ=1 / FPCR.AH=1).
+        EmitMrsFpsr(cg.x16);
+        cg.ubfx(cg.w16, cg.w16, 27U, 1U);
+        cg.ldr(cg.w17, ptr(cg.x19, static_cast<std::uint32_t>(ppc::OffsetOfVscr())));
+        cg.orr(cg.w17, cg.w17, cg.w16);
+        cg.str(cg.w17, ptr(cg.x19, static_cast<std::uint32_t>(ppc::OffsetOfVscr())));
         return true;
       }
       if (instr->src1.offset == ppc::ppc_internal_sync_fpcr_extern_id) {

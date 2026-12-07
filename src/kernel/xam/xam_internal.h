@@ -612,6 +612,31 @@ class XamTaskObject final : public XObject {
   std::atomic<bool> cancelled_{false};
 };
 
+// Concrete kernel object backing XamCacheOpenFile (@692) / XamCacheCloseFile (@693).
+class XamCacheFileObject final : public XObject {
+ public:
+  static constexpr ObjectType object_type = ObjectType::kFile;
+
+  XamCacheFileObject(KernelState* ks, std::uint32_t file_type, std::uint64_t cache_key,
+                     std::uint32_t guest_entry_ptr) noexcept
+      : XObject(ks, ObjectType::kFile),
+        file_type_(file_type),
+        cache_key_(cache_key),
+        guest_entry_ptr_(guest_entry_ptr) {}
+
+  ~XamCacheFileObject() override = default;
+
+  [[nodiscard]] bool IsWaitable() const noexcept override { return false; }
+  [[nodiscard]] std::uint32_t file_type() const noexcept { return file_type_; }
+  [[nodiscard]] std::uint64_t cache_key() const noexcept { return cache_key_; }
+  [[nodiscard]] std::uint32_t guest_entry_ptr() const noexcept { return guest_entry_ptr_; }
+
+ private:
+  std::uint32_t file_type_ = 0U;
+  std::uint64_t cache_key_ = 0ULL;
+  std::uint32_t guest_entry_ptr_ = 0U;
+};
+
 // Shuts down and detaches any WSA async overlapped/event hub bound to `ks` (idempotent).
 void ShutdownXamNet(KernelState& ks);
 
