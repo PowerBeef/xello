@@ -1327,28 +1327,77 @@ NeuralOpticalFlowEncodeResult NeuralOpticalFlowEstimator::Encode(
                                           (impl_->l0_height + 15U) / 16U, 1U)
         threadsPerThreadgroup:MTLSizeMake(16U, 16U, 1U)];
 
-    [enc endEncoding];
-
-    // Optional future .mtlpackage network dispatch via MTL4MachineLearningCommandEncoder.
-    if (impl_->ml_pipeline_state != nil && impl_->ml_intermediates_heap != nil &&
-        impl_->ml_arg_table != nil) {
-      id<MTL4MachineLearningCommandEncoder> ml_enc = [cmd_buf machineLearningCommandEncoder];
-      if (ml_enc != nil) {
-        ml_enc.label = @"Xello-NeuralOpticalFlow-OptionalMLPackage";
-        [ml_enc setPipelineState:impl_->ml_pipeline_state];
-        [ml_enc setArgumentTable:impl_->ml_arg_table];
-        [ml_enc dispatchNetworkWithIntermediatesHeap:impl_->ml_intermediates_heap];
-        [ml_enc endEncoding];
-        ++impl_->stats.ml_encoder_dispatches;
-      }
-    }
-
     if (barrier_tracker != nullptr) {
       barrier_tracker->RecordWrite(ResourceDomain::kTextureCache, GpuStage::kDispatch,
                                    /*resource_aliased=*/false);
       barrier_tracker->RecordWrite(ResourceDomain::kRenderTarget, GpuStage::kDispatch,
                                    /*resource_aliased=*/false);
+    }
+    [enc endEncoding];
+    if (barrier_tracker != nullptr) {
       barrier_tracker->EndEncoder();
+    }
+
+    // Optional future .mtlpackage network dispatch via MTL4MachineLearningCommandEncoder.
+    // [P2-GPU-16] Wire Metal4BarrierTracker and explicit MTLStageMachineLearning barriers around
+    // the ML encoder so upstream compute outputs are visible before network execution and ML
+    // writes are synchronized before downstream MetalFX / Present passes.
+    if (impl_->ml_pipeline_state != nil && impl_->ml_intermediates_heap != nil &&
+        impl_->ml_arg_table != nil) {
+      id<MTL4MachineLearningCommandEncoder> ml_enc = [cmd_buf machineLearningCommandEncoder];
+      if (ml_enc != nil) {
+        if (impl_->context != nullptr && impl_->context->IsCaptureActive()) {
+          ml_enc.label = @"Xello-NeuralOpticalFlow-OptionalMLPackage";
+        }
+        if (barrier_tracker != nullptr) {
+          barrier_tracker->BeginEncoder(EncoderDomain::kCompute);
+          std::array<BarrierRecord, 2U> tex_barriers{};
+          std::array<BarrierRecord, 2U> rt_barriers{};
+          const std::size_t tex_cnt =
+              barrier_tracker->PlanReadBarriers(ResourceDomain::kTextureCache, GpuStage::kDispatch,
+                                                /*aliased_read=*/false, tex_barriers);
+          const std::size_t rt_cnt =
+              barrier_tracker->PlanReadBarriers(ResourceDomain::kRenderTarget, GpuStage::kDispatch,
+                                                /*aliased_read=*/false, rt_barriers);
+          MTLStages after_stages = 0;
+          for (std::size_t bi = 0U; bi < tex_cnt; ++bi) {
+            after_stages |= ToMtlStages(tex_barriers[bi].after_stages);
+          }
+          for (std::size_t bi = 0U; bi < rt_cnt; ++bi) {
+            after_stages |= ToMtlStages(rt_barriers[bi].after_stages);
+          }
+          if (after_stages == 0) {
+            after_stages = MTLStageDispatch;
+          }
+          [ml_enc barrierAfterQueueStages:after_stages
+                             beforeStages:MTLStageMachineLearning
+                        visibilityOptions:MTL4VisibilityOptionDevice];
+        } else {
+          [ml_enc barrierAfterQueueStages:MTLStageDispatch
+                             beforeStages:MTLStageMachineLearning
+                        visibilityOptions:MTL4VisibilityOptionDevice];
+        }
+
+        [ml_enc setPipelineState:impl_->ml_pipeline_state];
+        [ml_enc setArgumentTable:impl_->ml_arg_table];
+        [ml_enc dispatchNetworkWithIntermediatesHeap:impl_->ml_intermediates_heap];
+
+        // Producer barrier so downstream MetalFX / Present passes observe ML network writes.
+        [ml_enc barrierAfterStages:MTLStageMachineLearning
+                 beforeQueueStages:(MTLStageDispatch | MTLStageFragment | MTLStageBlit)
+                 visibilityOptions:MTL4VisibilityOptionDevice];
+        if (barrier_tracker != nullptr) {
+          barrier_tracker->RecordWrite(ResourceDomain::kTextureCache, GpuStage::kDispatch,
+                                       /*resource_aliased=*/false);
+          barrier_tracker->RecordWrite(ResourceDomain::kRenderTarget, GpuStage::kDispatch,
+                                       /*resource_aliased=*/false);
+        }
+        [ml_enc endEncoding];
+        if (barrier_tracker != nullptr) {
+          barrier_tracker->EndEncoder();
+        }
+        ++impl_->stats.ml_encoder_dispatches;
+      }
     }
 
     impl_->last_written_scene_cut_slot = sc_slot;

@@ -159,6 +159,7 @@ struct EdramTierPolicyStats {
   std::uint64_t clear_deescalation_events = 0U;
   std::uint32_t seen_escalation_reasons_mask = 0U;
   std::uint32_t last_escalation_reason_mask = 0U;
+  std::array<std::uint64_t, edram_escalation_reason_bit_count> escalation_reason_counts{};
 
   [[nodiscard]] constexpr bool operator==(const EdramTierPolicyStats&) const noexcept = default;
 };
@@ -277,7 +278,35 @@ struct EdramRovDepthState {
   bool ps_export_z = false;
   std::uint32_t subtile_offset_x = 0U;
   std::uint32_t subtile_offset_y = 0U;
+
+  // [P1-GPU-11] Raw Xenos PA_SU_POLY_OFFSET_{FRONT,BACK}_{SCALE,OFFSET} register state.
+  // Scale values are in Xenos 1/16-pixel subpixel units and are normalized by 1/16 inside
+  // NormalizeRovPolyOffset / BuildDrawParams to match edram_rov_om.metal dfdx/dfdy slope units.
+  bool poly_offset_front_enable = false;
+  bool poly_offset_back_enable = false;
+  bool poly_offset_separate_back = false;
+  float poly_offset_front_scale = 0.0F;
+  float poly_offset_front_offset = 0.0F;
+  float poly_offset_back_scale = 0.0F;
+  float poly_offset_back_offset = 0.0F;
 };
+
+// Pure C++23 normalized polygon-offset state packed into shaders::EdramRovDrawParams by
+// EdramRovEngine::EncodeRovDraw (matches shaders/edram/edram_rov_om.metal).
+struct EdramRovNormalizedPolyOffset {
+  std::uint32_t depth_flags = 0U;
+  float scale = 0.0F;
+  float offset = 0.0F;
+  std::uint32_t back_packed_half2 = 0U;
+
+  [[nodiscard]] constexpr bool operator==(const EdramRovNormalizedPolyOffset&) const noexcept =
+      default;
+};
+
+// Normalizes raw Xenos PA_SU_POLY_OFFSET_* fields on EdramRovDepthState (applying the exact 1/16
+// PA_SU subpixel slope divisor and NaN/Inf sanitization) into ROV shader parameter layout.
+[[nodiscard]] EdramRovNormalizedPolyOffset NormalizeRovPolyOffset(
+    const EdramRovDepthState& depth) noexcept;
 
 struct EdramRovDrawRequest {
   std::uint32_t surface_width = 80U;
@@ -476,6 +505,8 @@ struct EdramRovStats {
   std::uint64_t direct_rov_draws = 0U;
   std::uint64_t imageblock_rov_draws = 0U;
   std::uint64_t passes_begun = 0U;
+  std::uint64_t imageblock_cached_passes = 0U;
+  std::uint64_t direct_rov_passes = 0U;
   std::uint64_t clears_encoded = 0U;
   std::uint64_t color_resolves_encoded = 0U;
   std::uint64_t depth_resolves_encoded = 0U;

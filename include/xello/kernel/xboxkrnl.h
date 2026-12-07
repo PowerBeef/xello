@@ -299,6 +299,21 @@ void AbandonCriticalSectionsOwnedBy(KernelState& ks, std::uint32_t kthread_guest
 // priority order (safe & idempotent; never recurses on re-entrant termination requests).
 void InvokeTitleTerminateNotifications(KernelState& ks);
 
+// Xbox 360 XTHREAD_NOTIFICATION layout (12 bytes):
+//   +0x00: LIST_ENTRY (Flink, Blink)
+//   +0x08: PEX_THREAD_NOTIFICATION_ROUTINE Routine
+struct GuestExThreadNotification {
+  base::be<std::uint32_t> list_flink;
+  base::be<std::uint32_t> list_blink;
+  base::be<std::uint32_t> routine;
+};
+static_assert(sizeof(GuestExThreadNotification) == 12U);
+static_assert(std::is_trivially_copyable_v<GuestExThreadNotification>);
+
+// Invokes all registered ExRegisterThreadNotification routines on `thread` for thread creation
+// (`create == true`) or thread exit (`create == false`).
+void InvokeThreadNotifications(KernelState& ks, XThread& thread, bool create);
+
 struct GuestRtlCriticalSection {
   GuestDispatcherHeader header;
   base::be<std::int32_t> lock_count;
@@ -900,5 +915,10 @@ void XUsbcamSetView(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XUsbcamGetView(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XUsbcamCreate(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XUsbcamDestroy(KernelState& ks, cpu::ppc::PPCContext& ctx);
+
+// Xbox 360 Event Tracing (ETX / ETW telemetry producer stubs)
+void EtxProducerLogEvent(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void EtxProducerRegister(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void EtxProducerUnregister(KernelState& ks, cpu::ppc::PPCContext& ctx);
 
 }  // namespace xello::kernel::xboxkrnl

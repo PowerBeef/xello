@@ -39,15 +39,7 @@ constexpr std::array<std::uint8_t, 67> offline_tile_png = {
     0x45U, 0x4EU, 0x44U, 0xAEU, 0x42U, 0x60U, 0x82U,
 };
 
-[[nodiscard]] constexpr std::uint32_t ToOverlappedExtendedError(std::uint32_t err) noexcept {
-  if (err == x_error_success) {
-    return 0U;
-  }
-  if ((err & 0x80000000U) != 0U) {
-    return err;
-  }
-  return 0x80070000U | (err & 0xFFFFU);
-}
+using detail::ToOverlappedExtendedError;
 
 [[nodiscard]] bool TryParseHexSlice(std::string_view hex, std::uint32_t* out_value) noexcept {
   if (hex.empty() || hex.size() > 8U || out_value == nullptr) {
@@ -158,6 +150,86 @@ class XEmptyStatsEnumerator final : public detail::XEnumerator {
       : XEnumerator(ks, Kind::kStats, std::max(1U, max_count), 64U) {}
 };
 
+// Authentic Xbox 360 XamProfileEnumerate output record (0x188 bytes / 392 bytes):
+//   +0x00 (8 B):   be<uint64_t> xuid_offline (local profile XUID)
+//   +0x08 (0x17C): XAMACCOUNTINFO (reserved/live flags, UTF-16BE gamertag[16], xuid_online, ...)
+//   +0x184 (4 B):  be<uint32_t> device_id (XCONTENTDEVICEID)
+struct GuestXamProfileEnumerateInfo {
+  base::be<std::uint64_t> xuid_offline{0ULL};
+  base::be<std::uint32_t> account_reserved_flags{0U};
+  base::be<std::uint32_t> account_live_flags{0U};
+  base::be<std::uint16_t> gamertag[16]{};
+  base::be<std::uint64_t> xuid_online{0ULL};
+  base::be<std::uint32_t> cached_user_flags{0U};
+  std::uint8_t account_reserved_34[0x148]{};
+  base::be<std::uint32_t> device_id{0U};
+};
+static_assert(sizeof(GuestXamProfileEnumerateInfo) == 0x188U);
+static_assert(offsetof(GuestXamProfileEnumerateInfo, xuid_offline) == 0x00U);
+static_assert(offsetof(GuestXamProfileEnumerateInfo, gamertag) == 0x10U);
+static_assert(offsetof(GuestXamProfileEnumerateInfo, xuid_online) == 0x30U);
+static_assert(offsetof(GuestXamProfileEnumerateInfo, device_id) == 0x184U);
+static_assert(std::is_trivially_copyable_v<GuestXamProfileEnumerateInfo>);
+
+class XProfileEnumerator final : public detail::XEnumerator {
+ public:
+  XProfileEnumerator(KernelState* ks, std::vector<UserProfile> profiles, std::uint32_t device_id)
+      : XEnumerator(ks, Kind::kGeneric, 1U,
+                    static_cast<std::uint32_t>(sizeof(GuestXamProfileEnumerateInfo))),
+        profiles_(std::move(profiles)),
+        device_id_(device_id) {}
+
+  std::uint32_t WriteNextBatch(memory::Memory& memory, std::uint32_t buffer_ptr,
+                               std::uint32_t buffer_size, std::uint32_t* out_count) override {
+    std::scoped_lock lock(enum_mutex_);
+    if (out_count != nullptr) {
+      *out_count = 0U;
+    }
+    if (cursor_ >= profiles_.size()) {
+      return x_error_no_more_files;
+    }
+    if (buffer_ptr == 0U || buffer_size < sizeof(GuestXamProfileEnumerateInfo)) {
+      return x_error_insufficient_buffer;
+    }
+
+    const std::size_t remaining = profiles_.size() - cursor_;
+    const std::size_t max_by_capacity = buffer_size / sizeof(GuestXamProfileEnumerateInfo);
+    const std::size_t count =
+        std::min({remaining, static_cast<std::size_t>(items_per_enumerate_), max_by_capacity});
+    if (count == 0U) {
+      return x_error_insufficient_buffer;
+    }
+
+    const std::uint32_t resolved_device_id =
+        (device_id_ != 0U) ? device_id_ : storage_device_id_hdd;
+    for (std::size_t i = 0U; i < count; ++i) {
+      const UserProfile& prof = profiles_[cursor_ + i];
+      GuestXamProfileEnumerateInfo guest{};
+      guest.xuid_offline = prof.xuid;
+      guest.account_live_flags =
+          IsOnlineCapableXuid(prof.xuid) ? x_user_info_flag_live_enabled : 0U;
+      (void)detail::EncodeUtf16BeBuffer(guest.gamertag, 16U, prof.gamertag);
+      guest.xuid_online = IsOnlineCapableXuid(prof.xuid) ? prof.xuid : 0ULL;
+      guest.cached_user_flags = (prof.country & 0xFFU) | ((prof.language & 0xFFU) << 8U);
+      guest.device_id = resolved_device_id;
+
+      const std::uint32_t dst =
+          buffer_ptr + static_cast<std::uint32_t>(i * sizeof(GuestXamProfileEnumerateInfo));
+      memory.CopyToGuest(dst, &guest, sizeof(guest));
+    }
+
+    cursor_ += count;
+    if (out_count != nullptr) {
+      *out_count = static_cast<std::uint32_t>(count);
+    }
+    return x_error_success;
+  }
+
+ private:
+  std::vector<UserProfile> profiles_;
+  std::uint32_t device_id_ = 0U;
+};
+
 [[nodiscard]] std::uint32_t ResolveEffectiveUserIndex(const ProfileManager& pm,
                                                       std::uint32_t user_index) noexcept {
   if (user_index == user_index_any) {
@@ -206,7 +278,7 @@ void HandleReadProfileSettingsCommon(KernelState& ks, cpu::ppc::PPCContext& ctx,
         ReturnU32(ctx, x_error_invalid_parameter);
         return;
       }
-      CompleteOverlapped(ks, overlapped_ptr, err, (err == x_error_success) ? 0U : err, 0U);
+      CompleteOverlapped(ks, overlapped_ptr, err, detail::ToOverlappedExtendedError(err), 0U);
       ReturnU32(ctx, x_error_io_pending);
     } else {
       ReturnU32(ctx, err);
@@ -537,7 +609,7 @@ void XamUserAreUsersFriends_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     }
   }
   if (overlapped_ptr != 0U) {
-    CompleteOverlapped(ks, overlapped_ptr, err, (err == x_error_success) ? 0U : err, 0U);
+    CompleteOverlapped(ks, overlapped_ptr, err, detail::ToOverlappedExtendedError(err), 0U);
     ReturnU32(ctx, x_error_io_pending);
     return;
   }
@@ -616,7 +688,7 @@ void XamUserWriteProfileSettings_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx
 
   const auto finish = [&](std::uint32_t err) {
     if (overlapped_ptr != 0U) {
-      CompleteOverlapped(ks, overlapped_ptr, err, (err == x_error_success) ? 0U : err, 0U);
+      CompleteOverlapped(ks, overlapped_ptr, err, detail::ToOverlappedExtendedError(err), 0U);
       ReturnU32(ctx, x_error_io_pending);
     } else {
       ReturnU32(ctx, err);
@@ -1096,6 +1168,91 @@ void XamUserCreateTitlesPlayedEnumerator_Shim(KernelState& ks, cpu::ppc::PPCCont
   ReturnU32(ctx, x_error_success);
 }
 
+// Ordinal 0x0231 (561): DWORD XamProfileCreateEnumerator(device_id, out_handle_ptr)
+void XamProfileCreateEnumerator_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t device_id = ArgU32(ctx, 0U);
+  const std::uint32_t out_handle_ptr = ArgGuestAddr(ctx, 1U);
+
+  if (out_handle_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized() ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), out_handle_ptr, sizeof(std::uint32_t),
+                                      /*require_write=*/true)) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+
+  std::vector<UserProfile> profiles;
+  if (device_id == 0U || device_id == storage_device_id_hdd) {
+    const ProfileManager& pm = GetXamState(ks).profile_manager();
+    for (std::uint32_t slot = 0U; slot < max_user_slots; ++slot) {
+      if (const auto prof = pm.GetProfile(slot); prof.has_value()) {
+        profiles.push_back(*prof);
+      }
+    }
+  }
+
+  auto enumerator = MakeObject<XProfileEnumerator>(&ks, std::move(profiles), device_id);
+  enumerator->SetHeaderMetadata(detail::xam_app_id_xam, 0U, 0U, user_index_any, device_id);
+
+  std::uint32_t handle = x_invalid_handle_value;
+  if (ks.object_table().AddHandle(enumerator, &handle) != x_status_success) {
+    ReturnU32(ctx, x_error_not_enough_memory);
+    return;
+  }
+  enumerator->SetHandle(handle);
+
+  ks.memory()->Write<std::uint32_t>(out_handle_ptr, handle);
+  ReturnU32(ctx, x_error_success);
+}
+
+// Ordinal 0x0232 (562): DWORD XamProfileEnumerate(handle, flags, buffer_ptr, overlapped_ptr)
+void XamProfileEnumerate_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t handle = ArgU32(ctx, 0U);
+  const std::uint32_t flags = ArgU32(ctx, 1U);
+  const std::uint32_t buffer_ptr = ArgGuestAddr(ctx, 2U);
+  const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 3U);
+  (void)flags;
+
+  const auto finish = [&](std::uint32_t err, std::uint32_t items_written) {
+    if (overlapped_ptr != 0U) {
+      if (ks.memory() == nullptr ||
+          !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                          /*require_write=*/true)) {
+        ReturnU32(ctx, x_error_invalid_parameter);
+        return;
+      }
+      CompleteOverlapped(ks, overlapped_ptr, err, ToOverlappedExtendedError(err), items_written);
+      ReturnU32(ctx, x_error_io_pending);
+    } else {
+      ReturnU32(ctx, err);
+    }
+  };
+
+  if (ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
+    finish(x_error_invalid_parameter, 0U);
+    return;
+  }
+
+  ObjectRef<XObject> obj = ks.object_table().LookupObject(handle);
+  auto* enumerator = dynamic_cast<detail::XEnumerator*>(obj.Get());
+  if (enumerator == nullptr) {
+    finish(x_error_invalid_handle, 0U);
+    return;
+  }
+
+  if (buffer_ptr == 0U || !detail::IsGuestRangeAccessible(*ks.memory(), buffer_ptr,
+                                                          sizeof(GuestXamProfileEnumerateInfo),
+                                                          /*require_write=*/true)) {
+    finish(x_error_invalid_parameter, 0U);
+    return;
+  }
+
+  std::uint32_t items_written = 0U;
+  const std::uint32_t err = enumerator->WriteNextBatch(
+      *ks.memory(), buffer_ptr, static_cast<std::uint32_t>(sizeof(GuestXamProfileEnumerateInfo)),
+      &items_written);
+  finish(err, items_written);
+}
+
 }  // namespace
 
 std::size_t RegisterXamUserExports(KernelState& ks) {
@@ -1125,6 +1282,9 @@ std::size_t RegisterXamUserExports(KernelState& ks) {
   detail::RegisterHleOrdinal(ks, lib, 0x0227U, "XamUserGetSigninInfo", &XamUserGetSigninInfo_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x022AU, "XamUserReadProfileSettingsEx",
                              &XamUserReadProfileSettingsEx_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0231U, "XamProfileCreateEnumerator",
+                             &XamProfileCreateEnumerator_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0232U, "XamProfileEnumerate", &XamProfileEnumerate_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x02EEU, "XamUserCreateAchievementEnumerator",
                              &XamUserCreateAchievementEnumerator_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x02EFU, "XamReadTile", &XamReadTile_Shim);
@@ -1134,7 +1294,7 @@ std::size_t RegisterXamUserExports(KernelState& ks) {
   detail::RegisterHleOrdinal(ks, lib, 0x02F7U, "XamUserCreateStatsEnumerator",
                              &XamUserCreateStatsEnumerator_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x030AU, "XamParseGamerTileKey", &XamParseGamerTileKey_Shim);
-  return 20U;
+  return 22U;
 }
 
 }  // namespace xello::kernel::xam

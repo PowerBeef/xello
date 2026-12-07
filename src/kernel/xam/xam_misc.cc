@@ -15,7 +15,9 @@
 #include "xam_internal.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -48,15 +50,56 @@ constexpr std::uint32_t xam_msg_content_query_volume_device_type = 0x00020021U;
 constexpr std::uint32_t xam_msg_enable_inactivity_processing = 0x00021012U;
 constexpr std::uint32_t xmp_msg_override_bg_music = 0x00070002U;
 constexpr std::uint32_t xmp_msg_restore_bg_music = 0x00070003U;
+constexpr std::uint32_t xmp_msg_play_title_playlist = 0x00070004U;
+constexpr std::uint32_t xmp_msg_stop = 0x00070005U;
+constexpr std::uint32_t xmp_msg_pause = 0x00070006U;
+constexpr std::uint32_t xmp_msg_next = 0x00070007U;
+constexpr std::uint32_t xmp_msg_previous = 0x00070008U;
 constexpr std::uint32_t xmp_msg_get_status = 0x00070009U;
 constexpr std::uint32_t xmp_msg_get_volume = 0x0007000AU;
-constexpr std::uint32_t xmp_msg_set_volume = 0x0007000BU;
+constexpr std::uint32_t xmp_msg_get_or_set_volume_b = 0x0007000BU;
+constexpr std::uint32_t xmp_msg_set_volume_c = 0x0007000CU;
+constexpr std::uint32_t xmp_msg_create_title_playlist = 0x0007000DU;
+constexpr std::uint32_t xmp_msg_create_user_playlist = 0x0007000EU;
+constexpr std::uint32_t xmp_msg_set_playback_mode = 0x00070011U;
+constexpr std::uint32_t xmp_msg_delete_title_playlist = 0x00070013U;
+constexpr std::uint32_t xmp_msg_get_info = 0x00070014U;
 constexpr std::uint32_t xmp_msg_set_playback_controller = 0x0007001AU;
 constexpr std::uint32_t xmp_msg_get_playback_controller = 0x0007001BU;
+constexpr std::uint32_t xmp_msg_get_current_song = 0x0007001CU;
 constexpr std::uint32_t xmp_msg_set_playback_behavior = 0x00070029U;
+constexpr std::uint32_t xmp_msg_play_title_playlist_ex = 0x0007002BU;
+constexpr std::uint32_t xmp_msg_create_title_playlist_ex = 0x0007002EU;
+constexpr std::uint32_t xmp_msg_get_playlist_status = 0x00070038U;
+constexpr std::uint32_t xmp_msg_capture_output = 0x0007003DU;
+constexpr std::uint32_t xmp_msg_set_state_ex = 0x00070044U;
+constexpr std::uint32_t xmp_msg_query_state_ex = 0x00070052U;
 constexpr std::uint32_t xmp_state_idle = 0U;
+constexpr std::uint32_t xmp_state_paused = 2U;
 constexpr std::uint32_t xmp_controller_title = 0U;
-constexpr std::uint32_t xmp_volume_one_bits = 0x3F800000U;  // IEEE-754 1.0f
+
+constexpr std::uint32_t xgi_msg_user_set_context = 0x000B0006U;
+constexpr std::uint32_t xgi_msg_user_set_property = 0x000B0007U;
+constexpr std::uint32_t xgi_msg_user_write_achievements = 0x000B0008U;
+constexpr std::uint32_t xgi_msg_session_create = 0x000B0010U;
+constexpr std::uint32_t xgi_msg_session_delete = 0x000B0011U;
+constexpr std::uint32_t xgi_msg_session_join = 0x000B0012U;
+constexpr std::uint32_t xgi_msg_session_leave = 0x000B0013U;
+constexpr std::uint32_t xgi_msg_session_start = 0x000B0014U;
+constexpr std::uint32_t xgi_msg_session_end = 0x000B0015U;
+constexpr std::uint32_t xgi_msg_session_arbitration_register = 0x000B0016U;
+constexpr std::uint32_t xgi_msg_session_search = 0x000B0017U;
+constexpr std::uint32_t xgi_msg_session_modify = 0x000B0018U;
+constexpr std::uint32_t xgi_msg_session_migrate_host = 0x000B001AU;
+constexpr std::uint32_t xgi_msg_session_flush_stats = 0x000B001BU;
+constexpr std::uint32_t xgi_msg_session_write_stats = 0x000B001CU;
+constexpr std::uint32_t xgi_msg_session_get_details = 0x000B001DU;
+constexpr std::uint32_t xgi_msg_session_get_details_ex = 0x000B001EU;
+constexpr std::uint32_t xgi_msg_user_set_context_ex = 0x000B0021U;
+constexpr std::uint32_t xgi_msg_session_modify_skill = 0x000B0025U;
+constexpr std::uint32_t xgi_msg_session_query_ext = 0x000B0026U;
+constexpr std::size_t xgi_max_property_bytes = 4096U;
+constexpr std::uint32_t xgi_max_achievement_batch = 256U;
 constexpr std::size_t max_xam_task_workers = 4U;
 constexpr std::uint32_t xam_task_worker_stack_size = 128U * 1024U;
 
@@ -280,33 +323,42 @@ std::shared_ptr<XamState> BindXamState(KernelState& ks, const XamConfig& config)
 // Notification Ordinals
 // ============================================================================
 
-// Ordinal 0x028A (650): XamNotifyCreateListener(mask)
-void XamNotifyCreateListener_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
-  const std::uint64_t mask = ArgU64(ctx, 0U);
+std::uint32_t CreateNotifyListenerHandle(KernelState& ks, std::uint64_t mask,
+                                         std::uint32_t max_version) {
   auto listener = MakeObject<XNotifyListener>(&ks);
-  (void)listener->Initialize(mask, 0U);
+  (void)listener->Initialize(mask, max_version);
+
+  // Authentic Xbox 360 cold-boot behavior (`[P1-KRN-03.1]`): when a newly created listener
+  // subscribes to `XNOTIFY_SYSTEM` and at least one local profile slot is already signed in
+  // before the title registered its listener, seed an initial `XN_SYS_SIGNINCHANGED` carrying
+  // the current signed-in slot bitmask on this listener alone (without spamming peer listeners).
+  if ((mask & x_notify_area_system) != 0ULL) {
+    if (const XamState* xam = FindXamState(ks); xam != nullptr) {
+      const std::uint32_t signed_in_mask = xam->profile_manager().GetSignedInMask();
+      if (signed_in_mask != 0U) {
+        listener->EnqueueNotification(x_notify_sys_signin_changed, signed_in_mask);
+      }
+    }
+  }
 
   std::uint32_t handle = x_invalid_handle_value;
   if (ks.object_table().AddHandle(listener, &handle) != x_status_success) {
-    ReturnU32(ctx, 0U);
-    return;
+    return 0U;
   }
-  ReturnU32(ctx, handle);
+  return handle;
+}
+
+// Ordinal 0x028A (650): XamNotifyCreateListener(mask)
+void XamNotifyCreateListener_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint64_t mask = ArgU64(ctx, 0U);
+  ReturnU32(ctx, CreateNotifyListenerHandle(ks, mask, 0U));
 }
 
 // Ordinal 0x0291 (657): XamNotifyCreateListenerInternal(mask, unk, max_version)
 void XamNotifyCreateListenerInternal_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint64_t mask = ArgU64(ctx, 0U);
   const std::uint32_t max_version = ArgU32(ctx, 2U);
-  auto listener = MakeObject<XNotifyListener>(&ks);
-  (void)listener->Initialize(mask, max_version);
-
-  std::uint32_t handle = x_invalid_handle_value;
-  if (ks.object_table().AddHandle(listener, &handle) != x_status_success) {
-    ReturnU32(ctx, 0U);
-    return;
-  }
-  ReturnU32(ctx, handle);
+  ReturnU32(ctx, CreateNotifyListenerHandle(ks, mask, max_version));
 }
 
 // Ordinal 0x028B (651): XNotifyGetNext(handle, match_id, out_id_ptr, out_param_ptr)
@@ -451,7 +503,7 @@ void ExecuteSystemUiDialog(
     EmitUiResultNotifications(ks, xam, dialog_kind, resp);
     (void)ks.BroadcastNotification(x_notify_sys_ui, 0U);
     if (overlapped_ptr != 0U) {
-      const std::uint32_t ext_err = (result_code == x_error_success) ? 0U : result_code;
+      const std::uint32_t ext_err = detail::ToOverlappedExtendedError(result_code);
       CompleteOverlapped(ks, overlapped_ptr, result_code, ext_err, 0U, caller_tid);
       ReturnU32(ctx, x_error_io_pending);
       return;
@@ -473,8 +525,7 @@ void ExecuteSystemUiDialog(
             EmitUiResultNotifications(live_ks, *live_xam, dialog_kind, resp);
           }
           (void)live_ks.BroadcastNotification(x_notify_sys_ui, 0U);
-          const std::uint32_t ext_err =
-              (resp.result_code == x_error_success) ? 0U : resp.result_code;
+          const std::uint32_t ext_err = detail::ToOverlappedExtendedError(resp.result_code);
           CompleteOverlapped(live_ks, overlapped_ptr, resp.result_code, ext_err, 0U, caller_tid);
         });
     ReturnU32(ctx, x_error_io_pending);
@@ -890,6 +941,19 @@ void XamMediaVerificationCreate_Shim(KernelState& /*ks*/, cpu::ppc::PPCContext& 
   ReturnU32(ctx, x_error_success);
 }
 
+// Ordinal 0x0482 (1154): HRESULT XamXlfsInitializeUploadQueue(params_ptr, out_queue_handle_ptr)
+// Offline Xbox Live File Share upload queue initializer: zeroes optional output handle and
+// returns S_OK cleanly without networking.
+void XamXlfsInitializeUploadQueue_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t out_handle_ptr = ArgGuestAddr(ctx, 1U);
+  if (out_handle_ptr != 0U && ks.memory() != nullptr && ks.memory()->IsInitialized() &&
+      detail::IsGuestRangeAccessible(*ks.memory(), out_handle_ptr, sizeof(std::uint32_t),
+                                     /*require_write=*/true)) {
+    ks.memory()->Write<std::uint32_t>(out_handle_ptr, 0U);
+  }
+  ReturnHResult(ctx, x_error_success);
+}
+
 // ============================================================================
 // Xbox LIVE Party Ordinals (0x0AFF, 0x0B00, 0x0B0B, 0x0B10)
 // ============================================================================
@@ -948,6 +1012,598 @@ void XamPartyGetBandwidth_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 // Overlapped Result, Memory, ExecutionId, Locale/Language, Loader & Tasks
 // ============================================================================
 
+// Populates a clean-room deterministic 60-byte Xbox 360 XSESSION_INFO
+// (8-byte XNKID + 36-byte XNADDR + 16-byte XNKEY) for offline sessions.
+[[nodiscard]] std::array<std::uint8_t, detail::XSessionObject::session_info_bytes>
+MakeOfflineSessionInfo(std::uint64_t nonce) noexcept {
+  std::array<std::uint8_t, detail::XSessionObject::session_info_bytes> info{};
+  // XNKID (0x00..0x07): mark local/system-link high nibble 0xAE + nonce mix.
+  info[0] = 0xAEU;
+  for (std::size_t i = 1U; i < 8U; ++i) {
+    info[i] = static_cast<std::uint8_t>((nonce >> ((7U - i) * 8U)) & 0xFFU);
+  }
+  // XNADDR (0x08..0x2B): ina = 127.0.0.1, inaOnline = 127.0.0.1, wPortOnline = 3074 (BE),
+  // abEnet = deterministic local MAC, abOnline = nonce-derived offline token.
+  info[0x08] = 127U;
+  info[0x0B] = 1U;
+  info[0x0C] = 127U;
+  info[0x0F] = 1U;
+  info[0x10] = 0x0CU;  // 3074 >> 8
+  info[0x11] = 0x02U;  // 3074 & 0xFF
+  info[0x12] = 0x02U;  // Locally administered unicast MAC
+  info[0x13] = 0x58U;  // 'X'
+  info[0x14] = 0x45U;  // 'E'
+  info[0x15] = 0x4CU;  // 'L'
+  info[0x16] = static_cast<std::uint8_t>((nonce >> 8U) & 0xFFU);
+  info[0x17] = static_cast<std::uint8_t>(nonce & 0xFFU);
+  // XNKEY (0x2C..0x3B): deterministic non-zero 16-byte offline session key.
+  for (std::size_t i = 0U; i < 16U; ++i) {
+    info[0x2CU + i] = static_cast<std::uint8_t>(((nonce >> ((i % 8U) * 8U)) ^ (0x5AU + i)) & 0xFFU);
+  }
+  return info;
+}
+
+[[nodiscard]] ObjectRef<detail::XSessionObject> ResolveSessionObject(KernelState& ks,
+                                                                     std::uint32_t obj_or_handle) {
+  if (obj_or_handle == 0U) {
+    return {};
+  }
+  if (ObjectRef<XObject> by_guest = ks.object_table().LookupByGuestPtr(obj_or_handle); by_guest) {
+    if (auto* sess = dynamic_cast<detail::XSessionObject*>(by_guest.Get()); sess != nullptr) {
+      return RetainObject(sess);
+    }
+  }
+  if (ObjectRef<XObject> by_handle = ks.object_table().LookupObject(obj_or_handle); by_handle) {
+    if (auto* sess = dynamic_cast<detail::XSessionObject*>(by_handle.Get()); sess != nullptr) {
+      return RetainObject(sess);
+    }
+  }
+  return {};
+}
+
+// Shared clean-room XMP (app 0xFA) dispatcher used by both XMsgInProcessCall and
+// XMsgStartIORequest[Ex]. Returns a Win32 X_ERROR_* code (`x_error_success` on handled opcodes,
+// `x_error_call_not_implemented` for unsupported sub-opcodes).
+[[nodiscard]] std::uint32_t DispatchXmpMessage(KernelState& ks, std::uint32_t message,
+                                               std::uint32_t buffer_ptr, std::uint32_t buffer_len) {
+  memory::Memory* mem = ks.memory();
+  XamState& xam = GetXamState(ks);
+  const auto has_buf = [&](std::uint32_t needed) -> bool {
+    return mem != nullptr && mem->IsInitialized() && buffer_ptr != 0U &&
+           (buffer_len == 0U || buffer_len >= needed) &&
+           detail::IsGuestRangeAccessible(*mem, buffer_ptr, needed, /*require_write=*/false);
+  };
+
+  switch (message) {
+    case xmp_msg_override_bg_music:
+      xam.XmpSetPlaybackController(xmp_controller_title);
+      return x_error_success;
+    case xmp_msg_restore_bg_music:
+      xam.XmpSetPlaybackController(xmp_controller_title);
+      xam.XmpSetPlaybackState(xmp_state_idle);
+      return x_error_success;
+    case xmp_msg_play_title_playlist:
+    case xmp_msg_play_title_playlist_ex:
+    case xmp_msg_stop:
+      // No title audio stream synthesizer in XMP; stay cleanly stopped/idle so titles never stall
+      // waiting on background XMP progress.
+      xam.XmpSetPlaybackState(xmp_state_idle);
+      return x_error_success;
+    case xmp_msg_pause:
+      xam.XmpSetPlaybackState(xmp_state_paused);
+      return x_error_success;
+    case xmp_msg_next:
+    case xmp_msg_previous:
+      return x_error_success;
+    case xmp_msg_get_status: {
+      // struct { uint32_t client; uint32_t out_state_ptr; }
+      if (has_buf(8U)) {
+        const auto out_state_ptr = mem->Read<std::uint32_t>(buffer_ptr + 4U);
+        if (out_state_ptr != 0U &&
+            detail::IsGuestRangeAccessible(*mem, out_state_ptr, 4U, /*require_write=*/true)) {
+          mem->Write<std::uint32_t>(out_state_ptr, xam.XmpGetPlaybackState());
+        }
+      }
+      return x_error_success;
+    }
+    case xmp_msg_get_volume: {
+      // struct { uint32_t client; uint32_t out_volume_ptr; }
+      if (has_buf(8U)) {
+        const auto out_volume_ptr = mem->Read<std::uint32_t>(buffer_ptr + 4U);
+        if (out_volume_ptr != 0U &&
+            detail::IsGuestRangeAccessible(*mem, out_volume_ptr, 4U, /*require_write=*/true)) {
+          mem->Write<std::uint32_t>(out_volume_ptr,
+                                    std::bit_cast<std::uint32_t>(xam.XmpGetVolume()));
+        }
+      }
+      return x_error_success;
+    }
+    case xmp_msg_get_or_set_volume_b: {
+      // Retail XDK `XMPGetVolume` sends 0x0007000B with `{client, out_volume_ptr}` via
+      // XMsgInProcessCall, while some synthetic callers pass a float volume directly at `+4`.
+      if (has_buf(8U)) {
+        const auto word1 = mem->Read<std::uint32_t>(buffer_ptr + 4U);
+        if (word1 != 0U &&
+            detail::IsGuestRangeAccessible(*mem, word1, 4U, /*require_write=*/true)) {
+          mem->Write<std::uint32_t>(word1, std::bit_cast<std::uint32_t>(xam.XmpGetVolume()));
+        } else {
+          xam.XmpSetVolume(std::bit_cast<float>(word1));
+        }
+      }
+      return x_error_success;
+    }
+    case xmp_msg_set_volume_c: {
+      // Retail XDK `XMPSetVolume` sends 0x0007000C with `{uint32_t client; float volume;}`.
+      if (has_buf(8U)) {
+        const auto vol_bits = mem->Read<std::uint32_t>(buffer_ptr + 4U);
+        xam.XmpSetVolume(std::bit_cast<float>(vol_bits));
+      }
+      return x_error_success;
+    }
+    case xmp_msg_create_title_playlist:
+    case xmp_msg_create_user_playlist:
+    case xmp_msg_create_title_playlist_ex: {
+      const std::uint32_t playlist_handle = xam.XmpCreatePlaylist();
+      // Retail XDK `XMPCreateTitlePlaylist` (36 B) stores `out_handle_ptr` at `+0x20`; smaller
+      // 12 B variant (`0x0007000E`/`0x0007002E`) stores `out_handle_ptr` at `+0x08`.
+      if (has_buf(36U)) {
+        const auto out_handle_ptr = mem->Read<std::uint32_t>(buffer_ptr + 0x20U);
+        if (out_handle_ptr != 0U &&
+            detail::IsGuestRangeAccessible(*mem, out_handle_ptr, 4U, /*require_write=*/true)) {
+          mem->Write<std::uint32_t>(out_handle_ptr, playlist_handle);
+        }
+      } else if (has_buf(12U)) {
+        const auto out_handle_ptr = mem->Read<std::uint32_t>(buffer_ptr + 0x08U);
+        if (out_handle_ptr != 0U &&
+            detail::IsGuestRangeAccessible(*mem, out_handle_ptr, 4U, /*require_write=*/true)) {
+          mem->Write<std::uint32_t>(out_handle_ptr, playlist_handle);
+        }
+      }
+      return x_error_success;
+    }
+    case xmp_msg_delete_title_playlist: {
+      // struct { uint32_t client; uint32_t playlist_handle; }
+      if (has_buf(8U)) {
+        const auto handle = mem->Read<std::uint32_t>(buffer_ptr + 4U);
+        (void)xam.XmpDeletePlaylist(handle);
+      }
+      return x_error_success;
+    }
+    case xmp_msg_set_playback_controller: {
+      // struct { uint32_t client; uint32_t controller; ... }
+      if (has_buf(8U)) {
+        const auto ctrl = mem->Read<std::uint32_t>(buffer_ptr + 4U);
+        xam.XmpSetPlaybackController((ctrl <= 1U) ? ctrl : xmp_controller_title);
+      }
+      return x_error_success;
+    }
+    case xmp_msg_get_playback_controller: {
+      // struct { uint32_t client; uint32_t out_controller_ptr; uint32_t out_locked_ptr; }
+      if (has_buf(12U)) {
+        const auto out_controller_ptr = mem->Read<std::uint32_t>(buffer_ptr + 4U);
+        const auto out_locked_ptr = mem->Read<std::uint32_t>(buffer_ptr + 8U);
+        if (out_controller_ptr != 0U &&
+            detail::IsGuestRangeAccessible(*mem, out_controller_ptr, 4U, /*require_write=*/true)) {
+          mem->Write<std::uint32_t>(out_controller_ptr, xam.XmpGetPlaybackController());
+        }
+        if (out_locked_ptr != 0U &&
+            detail::IsGuestRangeAccessible(*mem, out_locked_ptr, 4U, /*require_write=*/true)) {
+          mem->Write<std::uint32_t>(out_locked_ptr, 0U);
+        }
+      }
+      return x_error_success;
+    }
+    case xmp_msg_set_playback_behavior: {
+      if (has_buf(8U)) {
+        xam.XmpSetPlaybackBehavior(mem->Read<std::uint32_t>(buffer_ptr + 4U));
+      }
+      return x_error_success;
+    }
+    case xmp_msg_set_playback_mode:
+    case xmp_msg_get_info:
+    case xmp_msg_get_current_song:
+    case xmp_msg_get_playlist_status:
+    case xmp_msg_capture_output:
+    case xmp_msg_set_state_ex:
+    case xmp_msg_query_state_ex: {
+      // Zero any writable trailing output pointer if present so callers see deterministic state.
+      if (has_buf(12U) && message == xmp_msg_get_playlist_status) {
+        const auto out_ptr = mem->Read<std::uint32_t>(buffer_ptr + 8U);
+        if (out_ptr != 0U &&
+            detail::IsGuestRangeAccessible(*mem, out_ptr, 4U, /*require_write=*/true)) {
+          mem->Write<std::uint32_t>(out_ptr, 0U);
+        }
+      }
+      return x_error_success;
+    }
+    default:
+      return x_error_call_not_implemented;
+  }
+}
+
+// Clean-room XGI (app 0xFB) IPC dispatcher for XMsgStartIORequest[Ex]: offline sessions,
+// achievements, and user contexts/properties (`[P1-KRN-03.3]`).
+[[nodiscard]] std::uint32_t DispatchXgiMessage(KernelState& ks, std::uint32_t message,
+                                               std::uint32_t buffer_ptr, std::uint32_t buffer_len) {
+  memory::Memory* mem = ks.memory();
+  XamState& xam = GetXamState(ks);
+  const auto has_buf = [&](std::uint32_t needed) -> bool {
+    return mem != nullptr && mem->IsInitialized() && buffer_ptr != 0U && buffer_len >= needed &&
+           detail::IsGuestRangeAccessible(*mem, buffer_ptr, needed, /*require_write=*/false);
+  };
+
+  switch (message) {
+    case xgi_msg_user_set_context:
+    case xgi_msg_user_set_context_ex: {
+      // { uint32_t user_index (+0x00), pad/xuid, uint32_t context_id (+0x10), uint32_t value
+      // (+0x14) }
+      if (!has_buf(24U)) {
+        return x_error_invalid_parameter;
+      }
+      const auto user_index = mem->Read<std::uint32_t>(buffer_ptr + 0x00U);
+      const auto context_id = mem->Read<std::uint32_t>(buffer_ptr + 0x10U);
+      const auto value = mem->Read<std::uint32_t>(buffer_ptr + 0x14U);
+      if (user_index < max_user_slots) {
+        xam.XgiSetUserContext(user_index, context_id, value);
+      }
+      return x_error_success;
+    }
+    case xgi_msg_user_set_property: {
+      // { uint32_t user_index (+0x00), ..., uint32_t prop_id (+0x10), uint32_t size (+0x14),
+      //   uint32_t data_ptr (+0x18) }
+      if (!has_buf(28U)) {
+        return x_error_invalid_parameter;
+      }
+      const auto user_index = mem->Read<std::uint32_t>(buffer_ptr + 0x00U);
+      const auto prop_id = mem->Read<std::uint32_t>(buffer_ptr + 0x10U);
+      const auto data_size = mem->Read<std::uint32_t>(buffer_ptr + 0x14U);
+      const auto data_ptr = mem->Read<std::uint32_t>(buffer_ptr + 0x18U);
+      if (user_index < max_user_slots) {
+        std::vector<std::uint8_t> bytes;
+        if (data_size > 0U && data_size <= xgi_max_property_bytes && data_ptr != 0U &&
+            detail::IsGuestRangeAccessible(*mem, data_ptr, data_size, /*require_write=*/false)) {
+          bytes.resize(data_size);
+          mem->CopyFromGuest(bytes.data(), data_ptr, data_size);
+        }
+        xam.XgiSetUserProperty(user_index, prop_id, std::move(bytes));
+      }
+      return x_error_success;
+    }
+    case xgi_msg_user_write_achievements: {
+      // { uint32_t count (+0x00), uint32_t achievements_ptr (+0x04) }
+      // Each XUSER_ACHIEVEMENT entry is 8 bytes: { be<uint32_t> user_index, be<uint32_t> ach_id }.
+      if (!has_buf(8U)) {
+        return x_error_invalid_parameter;
+      }
+      const auto count =
+          std::min(mem->Read<std::uint32_t>(buffer_ptr + 0x00U), xgi_max_achievement_batch);
+      const auto entries_ptr = mem->Read<std::uint32_t>(buffer_ptr + 0x04U);
+      if (count > 0U) {
+        if (entries_ptr == 0U ||
+            !detail::IsGuestRangeAccessible(*mem, entries_ptr, static_cast<std::size_t>(count) * 8U,
+                                            /*require_write=*/false)) {
+          return x_error_invalid_parameter;
+        }
+        for (std::uint32_t i = 0U; i < count; ++i) {
+          const std::uint32_t entry_va = entries_ptr + (i * 8U);
+          const auto user_index = mem->Read<std::uint32_t>(entry_va + 0x00U);
+          const auto ach_id = mem->Read<std::uint32_t>(entry_va + 0x04U);
+          (void)xam.profile_manager().UnlockAchievement(user_index, ks.title_id(), ach_id);
+        }
+      }
+      return x_error_success;
+    }
+    case xgi_msg_session_create: {
+      // XGI_SESSION_CREATE (28 B):
+      //   +0x00: uint32_t session_obj_ptr (from XamSessionRefObjByHandle, or handle)
+      //   +0x04: uint32_t flags
+      //   +0x08: uint32_t max_public_slots
+      //   +0x0C: uint32_t max_private_slots
+      //   +0x10: uint32_t user_index
+      //   +0x14: uint32_t out_session_info_ptr (60-byte XSESSION_INFO)
+      //   +0x18: uint32_t out_nonce_ptr (8-byte uint64_t)
+      if (!has_buf(28U)) {
+        return x_error_invalid_parameter;
+      }
+      const auto obj_ref = mem->Read<std::uint32_t>(buffer_ptr + 0x00U);
+      const auto flags = mem->Read<std::uint32_t>(buffer_ptr + 0x04U);
+      const auto max_public = mem->Read<std::uint32_t>(buffer_ptr + 0x08U);
+      const auto max_private = mem->Read<std::uint32_t>(buffer_ptr + 0x0CU);
+      const auto user_index = mem->Read<std::uint32_t>(buffer_ptr + 0x10U);
+      const auto info_ptr = mem->Read<std::uint32_t>(buffer_ptr + 0x14U);
+      const auto nonce_ptr = mem->Read<std::uint32_t>(buffer_ptr + 0x18U);
+
+      ObjectRef<detail::XSessionObject> session = ResolveSessionObject(ks, obj_ref);
+      const std::uint64_t nonce = xam.XgiAllocateSessionNonce();
+      const auto session_info = MakeOfflineSessionInfo(nonce);
+      if (session) {
+        session->Configure(flags, user_index, max_public, max_private, nonce, session_info);
+      } else if (obj_ref != 0U &&
+                 detail::IsGuestRangeAccessible(*mem, obj_ref, sizeof(std::uint32_t),
+                                                /*require_write=*/true)) {
+        // Direct synthetic callers may pass an out_handle_ptr at +0x00 without calling @790 first.
+        auto fresh = MakeObject<detail::XSessionObject>(&ks);
+        std::uint32_t handle = x_invalid_handle_value;
+        if (ks.object_table().AddHandle(fresh, &handle) != x_status_success) {
+          return x_error_not_enough_memory;
+        }
+        fresh->SetHandle(handle);
+        fresh->Configure(flags, user_index, max_public, max_private, nonce, session_info);
+        mem->Write<std::uint32_t>(obj_ref, handle);
+      }
+
+      if (info_ptr != 0U && detail::IsGuestRangeAccessible(*mem, info_ptr, session_info.size(),
+                                                           /*require_write=*/true)) {
+        mem->CopyToGuest(info_ptr, session_info.data(), session_info.size());
+      }
+      if (nonce_ptr != 0U && detail::IsGuestRangeAccessible(*mem, nonce_ptr, sizeof(std::uint64_t),
+                                                            /*require_write=*/true)) {
+        mem->Write<std::uint64_t>(nonce_ptr, nonce);
+      }
+      return x_error_success;
+    }
+    case xgi_msg_session_delete: {
+      if (!has_buf(4U)) {
+        return x_error_invalid_parameter;
+      }
+      if (auto session = ResolveSessionObject(ks, mem->Read<std::uint32_t>(buffer_ptr + 0x00U));
+          session) {
+        session->MarkDeleted();
+      }
+      return x_error_success;
+    }
+    case xgi_msg_session_join: {
+      // { uint32_t obj_ref (+0x00), uint32_t user_count (+0x04), ... }
+      if (!has_buf(8U)) {
+        return x_error_invalid_parameter;
+      }
+      if (auto session = ResolveSessionObject(ks, mem->Read<std::uint32_t>(buffer_ptr + 0x00U));
+          session) {
+        const auto count =
+            std::max<std::uint32_t>(1U, mem->Read<std::uint32_t>(buffer_ptr + 0x04U));
+        session->JoinMembers(count);
+      }
+      return x_error_success;
+    }
+    case xgi_msg_session_leave: {
+      if (!has_buf(8U)) {
+        return x_error_invalid_parameter;
+      }
+      if (auto session = ResolveSessionObject(ks, mem->Read<std::uint32_t>(buffer_ptr + 0x00U));
+          session) {
+        const auto count =
+            std::max<std::uint32_t>(1U, mem->Read<std::uint32_t>(buffer_ptr + 0x04U));
+        session->LeaveMembers(count);
+      }
+      return x_error_success;
+    }
+    case xgi_msg_session_start: {
+      if (!has_buf(4U)) {
+        return x_error_invalid_parameter;
+      }
+      if (auto session = ResolveSessionObject(ks, mem->Read<std::uint32_t>(buffer_ptr + 0x00U));
+          session) {
+        session->Start();
+      }
+      return x_error_success;
+    }
+    case xgi_msg_session_end: {
+      if (!has_buf(4U)) {
+        return x_error_invalid_parameter;
+      }
+      if (auto session = ResolveSessionObject(ks, mem->Read<std::uint32_t>(buffer_ptr + 0x00U));
+          session) {
+        session->End();
+      }
+      return x_error_success;
+    }
+    case xgi_msg_session_modify: {
+      // { uint32_t obj_ref (+0x00), uint32_t flags (+0x04), uint32_t max_pub (+0x08),
+      //   uint32_t max_priv (+0x0C) }
+      if (!has_buf(16U)) {
+        return x_error_invalid_parameter;
+      }
+      if (auto session = ResolveSessionObject(ks, mem->Read<std::uint32_t>(buffer_ptr + 0x00U));
+          session) {
+        session->Modify(mem->Read<std::uint32_t>(buffer_ptr + 0x04U),
+                        mem->Read<std::uint32_t>(buffer_ptr + 0x08U),
+                        mem->Read<std::uint32_t>(buffer_ptr + 0x0CU));
+      }
+      return x_error_success;
+    }
+    case xgi_msg_session_migrate_host: {
+      // { uint32_t obj_ref (+0x00), uint32_t user_index (+0x04), ...,
+      //   uint32_t out_session_info_ptr (+0x10 or +0x14) }
+      if (!has_buf(20U)) {
+        return x_error_invalid_parameter;
+      }
+      const auto obj_ref = mem->Read<std::uint32_t>(buffer_ptr + 0x00U);
+      const std::uint64_t nonce = xam.XgiAllocateSessionNonce();
+      const auto new_info = MakeOfflineSessionInfo(nonce);
+      if (auto session = ResolveSessionObject(ks, obj_ref); session) {
+        session->UpdateSessionInfo(new_info);
+      }
+      for (const std::uint32_t off : {0x10U, 0x14U}) {
+        if (buffer_len >= off + 4U) {
+          const auto info_ptr = mem->Read<std::uint32_t>(buffer_ptr + off);
+          if (info_ptr != 0U && detail::IsGuestRangeAccessible(*mem, info_ptr, new_info.size(),
+                                                               /*require_write=*/true)) {
+            mem->CopyToGuest(info_ptr, new_info.data(), new_info.size());
+            break;
+          }
+        }
+      }
+      return x_error_success;
+    }
+    case xgi_msg_session_get_details:
+    case xgi_msg_session_get_details_ex: {
+      // XGI_SESSION_GET_DETAILS (20..24 B):
+      //   +0x00: uint32_t obj_ref
+      //   +0x04: uint32_t buffer_size (or inout_size_ptr)
+      //   +0x08: uint32_t out_details_ptr (XSESSION_LOCAL_DETAILS, >= 0x70 bytes)
+      if (!has_buf(12U)) {
+        return x_error_invalid_parameter;
+      }
+      const auto obj_ref = mem->Read<std::uint32_t>(buffer_ptr + 0x00U);
+      const auto size_or_ptr = mem->Read<std::uint32_t>(buffer_ptr + 0x04U);
+      const auto details_ptr = mem->Read<std::uint32_t>(buffer_ptr + 0x08U);
+      std::uint32_t details_cap = size_or_ptr;
+      if (size_or_ptr != 0U &&
+          detail::IsGuestRangeAccessible(*mem, size_or_ptr, sizeof(std::uint32_t),
+                                         /*require_write=*/true)) {
+        details_cap = mem->Read<std::uint32_t>(size_or_ptr);
+        constexpr std::uint32_t k_local_details_min_bytes = 0x70U;
+        if (details_cap < k_local_details_min_bytes) {
+          mem->Write<std::uint32_t>(size_or_ptr, k_local_details_min_bytes);
+          return x_error_insufficient_buffer;
+        }
+        mem->Write<std::uint32_t>(size_or_ptr, k_local_details_min_bytes);
+      }
+      constexpr std::uint32_t k_local_details_bytes = 0x70U;
+      if (details_ptr != 0U && details_cap >= k_local_details_bytes &&
+          detail::IsGuestRangeAccessible(*mem, details_ptr, k_local_details_bytes,
+                                         /*require_write=*/true)) {
+        mem->ZeroGuest(details_ptr, k_local_details_bytes);
+        if (auto session = ResolveSessionObject(ks, obj_ref); session) {
+          const auto snap = session->Snapshot();
+          // XSESSION_LOCAL_DETAILS layout (big-endian):
+          //   +0x00 user_index, +0x04 game_type, +0x08 game_mode, +0x0C flags,
+          //   +0x10 max_public_slots, +0x14 max_private_slots, +0x18 avail_public,
+          //   +0x1C avail_private, +0x20 actual_member_count, +0x24 returned_member_count,
+          //   +0x28 state, +0x30 nonce (u64), +0x38 XSESSION_INFO (60 B, 0x38..0x73).
+          mem->Write<std::uint32_t>(details_ptr + 0x00U, snap.user_index);
+          mem->Write<std::uint32_t>(details_ptr + 0x0CU, snap.flags);
+          mem->Write<std::uint32_t>(details_ptr + 0x10U, snap.max_public_slots);
+          mem->Write<std::uint32_t>(details_ptr + 0x14U, snap.max_private_slots);
+          mem->Write<std::uint32_t>(details_ptr + 0x18U,
+                                    (snap.max_public_slots > snap.member_count)
+                                        ? (snap.max_public_slots - snap.member_count)
+                                        : 0U);
+          mem->Write<std::uint32_t>(details_ptr + 0x1CU, snap.max_private_slots);
+          mem->Write<std::uint32_t>(details_ptr + 0x20U, snap.member_count);
+          mem->Write<std::uint32_t>(details_ptr + 0x28U, snap.started ? 1U : 0U);
+          mem->Write<std::uint64_t>(details_ptr + 0x30U, snap.nonce);
+          if (details_cap >= 0x38U + snap.session_info.size() &&
+              detail::IsGuestRangeAccessible(*mem, details_ptr + 0x38U, snap.session_info.size(),
+                                             /*require_write=*/true)) {
+            mem->CopyToGuest(details_ptr + 0x38U, snap.session_info.data(),
+                             snap.session_info.size());
+          }
+        }
+      }
+      return x_error_success;
+    }
+    case xgi_msg_session_arbitration_register:
+    case xgi_msg_session_search:
+    case xgi_msg_session_flush_stats:
+    case xgi_msg_session_write_stats:
+    case xgi_msg_session_modify_skill:
+    case xgi_msg_session_query_ext:
+      return x_error_success;
+    default:
+      return x_error_call_not_implemented;
+  }
+}
+
+// Ordinal 0x0316 (790): DWORD XamSessionCreateHandle(out_handle_ptr)
+void XamSessionCreateHandle_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t out_handle_ptr = ArgGuestAddr(ctx, 0U);
+  if (out_handle_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized() ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), out_handle_ptr, sizeof(std::uint32_t),
+                                      /*require_write=*/true)) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+  auto session = MakeObject<detail::XSessionObject>(&ks);
+  std::uint32_t handle = x_invalid_handle_value;
+  if (ks.object_table().AddHandle(session, &handle) != x_status_success) {
+    ReturnU32(ctx, x_error_not_enough_memory);
+    return;
+  }
+  session->SetHandle(handle);
+  ks.memory()->Write<std::uint32_t>(out_handle_ptr, handle);
+  ReturnU32(ctx, x_error_success);
+}
+
+// Ordinal 0x0317 (791): DWORD XamSessionRefObjByHandle(handle, out_obj_ptr)
+void XamSessionRefObjByHandle_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t handle = ArgU32(ctx, 0U);
+  const std::uint32_t out_obj_ptr = ArgGuestAddr(ctx, 1U);
+  if (out_obj_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized() ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), out_obj_ptr, sizeof(std::uint32_t),
+                                      /*require_write=*/true)) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+  ObjectRef<XObject> obj = ks.object_table().LookupObject(handle);
+  auto* session = dynamic_cast<detail::XSessionObject*>(obj.Get());
+  if (session == nullptr) {
+    ReturnU32(ctx, x_error_invalid_handle);
+    return;
+  }
+  const std::uint32_t priv_ptr = session->EnsurePrivateBuffer();
+  if (priv_ptr == 0U) {
+    ReturnU32(ctx, x_error_not_enough_memory);
+    return;
+  }
+  // Authentic Xbox 360 contract: callers release `*out_obj_ptr` via `ObDereferenceObject`.
+  session->RetainPointerReference();
+  ks.memory()->Write<std::uint32_t>(out_obj_ptr, priv_ptr);
+  ReturnU32(ctx, x_error_success);
+}
+
+// ============================================================================
+// Kinect / NUI Disconnected Ordinals (17559 Sensor Block — `[P1-KRN-03.4]`)
+// ============================================================================
+
+// Ordinal 0x0686 (1670): HRESULT XamXStudioRequest / NUI Studio Request
+void XamXStudioRequest_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t out_ptr = ArgGuestAddr(ctx, 1U);
+  if (out_ptr != 0U && ks.memory() != nullptr && ks.memory()->IsInitialized() &&
+      detail::IsGuestRangeAccessible(*ks.memory(), out_ptr, sizeof(std::uint32_t),
+                                     /*require_write=*/true)) {
+    ks.memory()->Write<std::uint32_t>(out_ptr, 0U);
+  }
+  ReturnHResult(ctx, x_e_nui_device_not_connected);
+}
+
+// Ordinal 0x07E1 (2017): HRESULT XamNuiGetDepthCalibration / NUI System Config
+void XamNuiGetDepthCalibration_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t out_ptr = ArgGuestAddr(ctx, 0U);
+  if (out_ptr != 0U && ks.memory() != nullptr && ks.memory()->IsInitialized() &&
+      detail::IsGuestRangeAccessible(*ks.memory(), out_ptr, 16U, /*require_write=*/true)) {
+    ks.memory()->ZeroGuest(out_ptr, 16U);
+  }
+  ReturnHResult(ctx, x_e_nui_device_not_connected);
+}
+
+// Ordinal 0x086D (2157): HRESULT XamNuiCameraTiltSetCallback
+void XamNuiCameraTiltSetCallback_Shim(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+  ReturnHResult(ctx, x_e_nui_device_not_connected);
+}
+
+// Ordinal 0x0885 (2181): HRESULT XamNuiGetDeviceStatus(status_ptr)
+// Xbox 360 X_NUI_DEVICE_STATUS (24 bytes): dwStatus sits at +0x0C and MUST carry
+// E_NUI_DEVICE_NOT_CONNECTED (0x83010001) so callers inspecting status->dwStatus never treat
+// a zeroed struct as S_OK (Kinect attached).
+void XamNuiGetDeviceStatus_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t status_ptr = ArgGuestAddr(ctx, 0U);
+  constexpr std::uint32_t k_nui_device_status_bytes = 24U;
+  if (status_ptr != 0U && ks.memory() != nullptr && ks.memory()->IsInitialized() &&
+      detail::IsGuestRangeAccessible(*ks.memory(), status_ptr, k_nui_device_status_bytes,
+                                     /*require_write=*/true)) {
+    ks.memory()->ZeroGuest(status_ptr, k_nui_device_status_bytes);
+    ks.memory()->Write<std::uint32_t>(status_ptr + 0x0CU, x_e_nui_device_not_connected);
+  }
+  ReturnHResult(ctx, x_e_nui_device_not_connected);
+}
+
+// Clean-room handler for remaining 17559 NUI sensor ordinals: never report S_OK when no Kinect
+// sensor is attached on macOS.
+void XamNuiDeviceNotConnected_Shim(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+  ReturnHResult(ctx, x_e_nui_device_not_connected);
+}
+
 // Ordinal 0x01F4 (500):
 //   HRESULT XMsgInProcessCall(app_id, message, arg1, arg2)
 // Synchronous in-process message dispatch to built-in XAM system apps (notably 0xFA = XMP
@@ -958,68 +1614,14 @@ void XMsgInProcessCall_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t arg1 = ArgGuestAddr(ctx, 2U);
 
   if (app_id == x_app_id_xmp) {
-    memory::Memory* mem = ks.memory();
-    switch (message) {
-      case xmp_msg_get_status: {
-        // arg1 -> struct { uint32_t client; uint32_t out_state_ptr; }
-        if (mem != nullptr && mem->IsInitialized() && arg1 != 0U &&
-            detail::IsGuestRangeAccessible(*mem, arg1, 8U, /*require_write=*/false)) {
-          const auto out_state_ptr = mem->Read<std::uint32_t>(arg1 + 4U);
-          if (out_state_ptr != 0U &&
-              detail::IsGuestRangeAccessible(*mem, out_state_ptr, 4U, /*require_write=*/true)) {
-            mem->Write<std::uint32_t>(out_state_ptr, xmp_state_idle);
-          }
-        }
-        ReturnHResult(ctx, x_error_success);
-        return;
-      }
-      case xmp_msg_get_volume: {
-        // arg1 -> struct { uint32_t client; uint32_t out_volume_ptr; }
-        if (mem != nullptr && mem->IsInitialized() && arg1 != 0U &&
-            detail::IsGuestRangeAccessible(*mem, arg1, 8U, /*require_write=*/false)) {
-          const auto out_volume_ptr = mem->Read<std::uint32_t>(arg1 + 4U);
-          if (out_volume_ptr != 0U &&
-              detail::IsGuestRangeAccessible(*mem, out_volume_ptr, 4U, /*require_write=*/true)) {
-            mem->Write<std::uint32_t>(out_volume_ptr, xmp_volume_one_bits);
-          }
-        }
-        ReturnHResult(ctx, x_error_success);
-        return;
-      }
-      case xmp_msg_get_playback_controller: {
-        // arg1 -> struct { uint32_t client; uint32_t out_controller_ptr; uint32_t out_locked_ptr; }
-        // Title owns playback control (controller = 0, locked = 0) when no guide music is active.
-        if (mem != nullptr && mem->IsInitialized() && arg1 != 0U &&
-            detail::IsGuestRangeAccessible(*mem, arg1, 12U, /*require_write=*/false)) {
-          const auto out_controller_ptr = mem->Read<std::uint32_t>(arg1 + 4U);
-          const auto out_locked_ptr = mem->Read<std::uint32_t>(arg1 + 8U);
-          if (out_controller_ptr != 0U &&
-              detail::IsGuestRangeAccessible(*mem, out_controller_ptr, 4U,
-                                             /*require_write=*/true)) {
-            mem->Write<std::uint32_t>(out_controller_ptr, xmp_controller_title);
-          }
-          if (out_locked_ptr != 0U &&
-              detail::IsGuestRangeAccessible(*mem, out_locked_ptr, 4U, /*require_write=*/true)) {
-            mem->Write<std::uint32_t>(out_locked_ptr, 0U);
-          }
-        }
-        ReturnHResult(ctx, x_error_success);
-        return;
-      }
-      case xmp_msg_override_bg_music:
-      case xmp_msg_restore_bg_music:
-      case xmp_msg_set_volume:
-      case xmp_msg_set_playback_controller:
-      case xmp_msg_set_playback_behavior:
-        ReturnHResult(ctx, x_error_success);
-        return;
-      default:
-        // Unrecognized XMP control message: succeed harmlessly when in XMP 0x0007xxxx family.
-        if ((message & 0xFFFF0000U) == 0x00070000U) {
-          ReturnHResult(ctx, x_error_success);
-          return;
-        }
-        break;
+    const std::uint32_t err = DispatchXmpMessage(ks, message, arg1, /*buffer_len=*/0U);
+    if (err == x_error_success) {
+      ReturnHResult(ctx, x_error_success);
+      return;
+    }
+    if (err != x_error_call_not_implemented) {
+      ReturnHResult(ctx, detail::ToOverlappedExtendedError(err));
+      return;
     }
   } else if (app_id == x_app_id_xam) {
     if (message == xam_msg_enable_inactivity_processing) {
@@ -1087,15 +1689,33 @@ void XMsgStartIORequest_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
                   "XMsgStartIORequest(app=0x{:X}, msg=0x{:08X}, ov=0x{:08X}, len={})", app_id,
                   message, overlapped_ptr, buffer_len);
 
-  // XContentQueryVolumeDeviceType (app=0xFE, msg=0x00020021):
-  //   0x00..0x3F: char root_name[64]
-  //   0x40:       uint32_t process_type_flag
-  //   0x44:       uint32_t out_device_type_ptr (XCONTENTDEVICETYPE_HDD=1, MU=2)
-  //   0x48:       uint32_t overlapped_ptr
-  if (app_id == x_app_id_xam && message == xam_msg_content_query_volume_device_type &&
-      ks.memory() != nullptr && ks.memory()->IsInitialized() && buffer_ptr != 0U &&
-      buffer_len >= 0x48U &&
-      detail::IsGuestRangeAccessible(*ks.memory(), buffer_ptr, 0x48U, /*require_write=*/false)) {
+  if (overlapped_ptr != 0U &&
+      (ks.memory() == nullptr ||
+       !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                       /*require_write=*/true))) {
+    XELLO_LOG_WARN(base::LogCategory::kKernel,
+                   "XMsgStartIORequest: unmapped or read-only overlapped_ptr 0x{:08X}",
+                   overlapped_ptr);
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+
+  std::uint32_t result_err = x_error_success;
+
+  if (app_id == x_app_id_xmp) {
+    result_err = DispatchXmpMessage(ks, message, buffer_ptr, buffer_len);
+  } else if (app_id == x_app_id_xgi) {
+    result_err = DispatchXgiMessage(ks, message, buffer_ptr, buffer_len);
+  } else if (app_id == x_app_id_xam && message == xam_msg_content_query_volume_device_type &&
+             ks.memory() != nullptr && ks.memory()->IsInitialized() && buffer_ptr != 0U &&
+             buffer_len >= 0x48U &&
+             detail::IsGuestRangeAccessible(*ks.memory(), buffer_ptr, 0x48U,
+                                            /*require_write=*/false)) {
+    // XContentQueryVolumeDeviceType (app=0xFE, msg=0x00020021):
+    //   0x00..0x3F: char root_name[64]
+    //   0x40:       uint32_t process_type_flag
+    //   0x44:       uint32_t out_device_type_ptr (XCONTENTDEVICETYPE_HDD=1, MU=2)
+    //   0x48:       uint32_t overlapped_ptr
     const std::string root_name = ReadGuestString(*ks.memory(), buffer_ptr, 64U);
     const auto out_type_ptr = ks.memory()->Read<std::uint32_t>(buffer_ptr + 0x44U);
     if (out_type_ptr != 0U &&
@@ -1114,17 +1734,15 @@ void XMsgStartIORequest_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   }
 
   if (overlapped_ptr != 0U) {
-    if (ks.memory() == nullptr ||
-        !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
-                                        /*require_write=*/true)) {
-      XELLO_LOG_WARN(base::LogCategory::kKernel,
-                     "XMsgStartIORequest: unmapped or read-only overlapped_ptr 0x{:08X}",
-                     overlapped_ptr);
-      ReturnU32(ctx, x_error_invalid_parameter);
-      return;
-    }
-    CompleteOverlapped(ks, overlapped_ptr, x_error_success, 0U, 0U);
+    CompleteOverlapped(ks, overlapped_ptr, result_err,
+                       detail::ToOverlappedExtendedError(result_err), 0U);
     ReturnU32(ctx, x_error_io_pending);
+    return;
+  }
+  if (result_err != x_error_success) {
+    ReturnHResult(ctx, (result_err == x_error_call_not_implemented)
+                           ? x_e_not_impl
+                           : detail::ToOverlappedExtendedError(result_err));
     return;
   }
   ReturnU32(ctx, x_error_success);
@@ -1146,7 +1764,8 @@ void XMsgCancelIORequest_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   ks.memory()->CopyFromGuest(&ov, overlapped_ptr, sizeof(ov));
   const std::uint32_t res = ov.result.Value();
   if (res == x_status_pending || res == x_error_io_pending) {
-    CompleteOverlapped(ks, overlapped_ptr, x_error_cancelled, x_error_cancelled, 0U);
+    CompleteOverlapped(ks, overlapped_ptr, x_error_cancelled,
+                       detail::ToOverlappedExtendedError(x_error_cancelled), 0U);
   }
   ReturnU32(ctx, x_error_success);
 }
@@ -1765,8 +2384,120 @@ void XamState::Shutdown() {
     std::scoped_lock lock(mutex_);
     voice_contexts_.clear();
     avatar_state_ = AvatarRuntimeState{};
+    xmp_state_ = XmpRuntimeState{};
+    xgi_state_ = XgiRuntimeState{};
   }
   content_manager_.Shutdown();
+}
+
+std::uint32_t XamState::XmpGetPlaybackState() const noexcept {
+  std::scoped_lock lock(mutex_);
+  return xmp_state_.playback_state;
+}
+
+void XamState::XmpSetPlaybackState(std::uint32_t state) noexcept {
+  std::scoped_lock lock(mutex_);
+  xmp_state_.playback_state = state;
+}
+
+std::uint32_t XamState::XmpGetPlaybackController() const noexcept {
+  std::scoped_lock lock(mutex_);
+  return xmp_state_.playback_controller;
+}
+
+void XamState::XmpSetPlaybackController(std::uint32_t controller) noexcept {
+  std::scoped_lock lock(mutex_);
+  xmp_state_.playback_controller = controller;
+}
+
+void XamState::XmpSetPlaybackBehavior(std::uint32_t behavior) noexcept {
+  std::scoped_lock lock(mutex_);
+  xmp_state_.playback_behavior = behavior;
+}
+
+float XamState::XmpGetVolume() const noexcept {
+  std::scoped_lock lock(mutex_);
+  return xmp_state_.volume;
+}
+
+void XamState::XmpSetVolume(float volume) noexcept {
+  std::scoped_lock lock(mutex_);
+  if (volume >= 0.0F && volume <= 1.0F) {
+    xmp_state_.volume = volume;
+  } else if (volume < 0.0F) {
+    xmp_state_.volume = 0.0F;
+  } else if (volume > 1.0F) {
+    xmp_state_.volume = 1.0F;
+  }
+}
+
+std::uint32_t XamState::XmpCreatePlaylist() {
+  std::scoped_lock lock(mutex_);
+  std::uint32_t handle = xmp_state_.next_playlist_handle++;
+  if (handle == 0U) {
+    handle = xmp_state_.next_playlist_handle++;
+  }
+  xmp_state_.playlist_handles.insert(handle);
+  return handle;
+}
+
+bool XamState::XmpDeletePlaylist(std::uint32_t playlist_handle) {
+  std::scoped_lock lock(mutex_);
+  return xmp_state_.playlist_handles.erase(playlist_handle) > 0U;
+}
+
+bool XamState::XmpHasPlaylist(std::uint32_t playlist_handle) const {
+  std::scoped_lock lock(mutex_);
+  return xmp_state_.playlist_handles.contains(playlist_handle);
+}
+
+std::uint64_t XamState::XgiAllocateSessionNonce() noexcept {
+  std::scoped_lock lock(mutex_);
+  return xgi_state_.next_session_nonce++;
+}
+
+void XamState::XgiSetUserContext(std::uint32_t user_index, std::uint32_t context_id,
+                                 std::uint32_t value) {
+  if (user_index >= max_user_slots) {
+    return;
+  }
+  std::scoped_lock lock(mutex_);
+  xgi_state_.user_contexts[user_index][context_id] = value;
+}
+
+std::optional<std::uint32_t> XamState::XgiGetUserContext(std::uint32_t user_index,
+                                                         std::uint32_t context_id) const {
+  if (user_index >= max_user_slots) {
+    return std::nullopt;
+  }
+  std::scoped_lock lock(mutex_);
+  const auto& map = xgi_state_.user_contexts[user_index];
+  if (const auto it = map.find(context_id); it != map.end()) {
+    return it->second;
+  }
+  return std::nullopt;
+}
+
+void XamState::XgiSetUserProperty(std::uint32_t user_index, std::uint32_t property_id,
+                                  std::vector<std::uint8_t> data) {
+  if (user_index >= max_user_slots) {
+    return;
+  }
+  std::scoped_lock lock(mutex_);
+  xgi_state_.user_properties[user_index][property_id] = std::move(data);
+}
+
+std::optional<std::vector<std::uint8_t>> XamState::XgiGetUserProperty(
+    std::uint32_t user_index, std::uint32_t property_id) const {
+  if (user_index >= max_user_slots) {
+    return std::nullopt;
+  }
+  std::scoped_lock lock(mutex_);
+  const auto& map = xgi_state_.user_properties[user_index];
+  if (const auto it = map.find(property_id); it != map.end()) {
+    return it->second;
+  }
+  return std::nullopt;
 }
 
 void XamState::InitializeAvatar(std::uint32_t coordinate_system, std::uint32_t flags) noexcept {
@@ -2330,6 +3061,10 @@ std::size_t RegisterXamMiscExports(KernelState& ks) {
                              &XamVoiceHeadsetPresent_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x030EU, "XamVoiceSubmitPacket", &XamVoiceSubmitPacket_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x030FU, "XamVoiceClose", &XamVoiceClose_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0316U, "XamSessionCreateHandle",
+                             &XamSessionCreateHandle_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0317U, "XamSessionRefObjByHandle",
+                             &XamSessionRefObjByHandle_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x03CAU, "XGetAudioFlags", &XGetAudioFlags_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x03CBU, "XGetAVPack", &XGetAVPack_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x03CCU, "XGetGameRegion", &XGetGameRegion_Shim);
@@ -2343,10 +3078,43 @@ std::size_t RegisterXamMiscExports(KernelState& ks) {
                              &XGetOverlappedExtendedError_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x043BU, "XGetOverlappedResult",
                              &XamGetOverlappedResult_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0482U, "XamXlfsInitializeUploadQueue",
+                             &XamXlfsInitializeUploadQueue_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0497U, "XamVoiceIsActiveProcess",
                              &XamVoiceIsActiveProcess_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x04A9U, "XamGetLocale", &XamGetLocale_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x05D7U, "XGetLocale", &XGetLocale_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0686U, "XamXStudioRequest", &XamXStudioRequest_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x07E1U, "XamNuiGetDepthCalibration",
+                             &XamNuiGetDepthCalibration_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0849U, "XamNuiIdentityGetSessionId",
+                             &XamNuiDeviceNotConnected_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x084AU, "XamNuiIdentityIdentifyWithBiometric",
+                             &XamNuiDeviceNotConnected_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0863U, "XamNuiSkeletonGetBestSkeletonIndex",
+                             &XamNuiDeviceNotConnected_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0865U, "XamNuiGetDeviceSerialNumber",
+                             &XamNuiDeviceNotConnected_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0869U, "XamNuiCameraElevationGetAngle",
+                             &XamNuiDeviceNotConnected_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x086AU, "XamNuiCameraElevationSetAngle",
+                             &XamNuiDeviceNotConnected_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x086DU, "XamNuiCameraTiltSetCallback",
+                             &XamNuiCameraTiltSetCallback_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0870U, "XamNuiCameraTiltReportStatus",
+                             &XamNuiDeviceNotConnected_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0873U, "XamNuiEnableChatMic",
+                             &XamNuiDeviceNotConnected_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0880U, "XamNuiIsDeviceReady",
+                             &XamNuiDeviceNotConnected_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0881U, "XamNuiGetLoadedHud",
+                             &XamNuiDeviceNotConnected_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0883U, "XamNuiCameraRememberFloor",
+                             &XamNuiDeviceNotConnected_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0885U, "XamNuiGetDeviceStatus",
+                             &XamNuiGetDeviceStatus_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0895U, "XamNuiCameraTiltGetStatus",
+                             &XamNuiDeviceNotConnected_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x09BBU, "XamMediaVerificationCreate",
                              &XamMediaVerificationCreate_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x09C4U, "XamBackgroundDownloadSetMode",
@@ -2360,7 +3128,7 @@ std::size_t RegisterXamMiscExports(KernelState& ks) {
   detail::RegisterHleOrdinal(ks, lib, 0x0B0BU, "XamPartySetCustomData",
                              &XamPartySetCustomData_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0B10U, "XamPartyGetBandwidth", &XamPartyGetBandwidth_Shim);
-  return 79U;
+  return 98U;
 }
 
 std::size_t RegisterXamExports(KernelState& ks, const XamConfig& config) {

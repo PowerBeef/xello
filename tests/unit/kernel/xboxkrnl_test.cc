@@ -9101,3 +9101,551 @@ TEST_CASE(
     CHECK(tbl.ActiveHandleCount() == 0U);
   }
 }
+
+TEST_CASE(
+    "Sprint 14 P1-KRN-03: ExRegisterThreadNotification, NtQueryTimer RemainingTime, "
+    "and EtxProducer telemetry ordinals",
+    "[kernel][xboxkrnl][sprint14]") {
+  XboxkrnlFixture fx(/*init_backend=*/true);
+
+  // 1. EtxProducerRegister (@820), EtxProducerLogEvent (@818), EtxProducerUnregister (@821).
+  {
+    const auto* exp818 = fx.ks.export_resolver().FindExport("xboxkrnl.exe", 0x0332U);
+    const auto* exp820 = fx.ks.export_resolver().FindExport("xboxkrnl.exe", 0x0334U);
+    const auto* exp821 = fx.ks.export_resolver().FindExport("xboxkrnl.exe", 0x0335U);
+    REQUIRE(exp818 != nullptr);
+    REQUIRE(exp820 != nullptr);
+    REQUIRE(exp821 != nullptr);
+    CHECK(exp818->implemented);
+    CHECK(exp820->implemented);
+    CHECK(exp821->implemented);
+
+    const std::uint32_t out_reg_va = fx.scratch + 0x000U;
+    fx.mem.Write<std::uint32_t>(out_reg_va, 0U);
+    auto ctx = fx.MakeCtx({0x82001000U, 0U, 8U, 0U, 0x40U, out_reg_va});
+    EtxProducerRegister(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    const auto reg_handle = fx.mem.Read<std::uint32_t>(out_reg_va);
+    CHECK(reg_handle != 0U);
+
+    ctx = fx.MakeCtx({reg_handle, 0U, 0U});
+    EtxProducerLogEvent(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+    ctx = fx.MakeCtx({reg_handle});
+    EtxProducerUnregister(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  }
+
+  // 2. NtQueryTimer computes real decreasing RemainingTime (100-ns ticks) while armed, and 0
+  //    when cancelled or fired.
+  {
+    const std::uint32_t h_ptr = fx.scratch + 0x040U;
+    const std::uint32_t due_ptr = fx.scratch + 0x048U;
+    const std::uint32_t info_ptr = fx.scratch + 0x060U;
+    const std::uint32_t prev_ptr = fx.scratch + 0x080U;
+
+    auto ctx = fx.MakeCtx({h_ptr, 0U, 0U});
+    NtCreateTimer(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    const auto h_tmr = fx.mem.Read<std::uint32_t>(h_ptr);
+
+    // Arm for 250 ms (-2,500,000 x 100 ns).
+    fx.mem.Write<std::uint64_t>(due_ptr, static_cast<std::uint64_t>(-2'500'000LL));
+    ctx = fx.MakeCtx({h_tmr, due_ptr, 0U, 0U, 0U, 0U, 0U, prev_ptr});
+    NtSetTimerEx(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+    ctx = fx.MakeCtx({h_tmr, info_ptr});
+    NtQueryTimer(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    const auto rem1 = static_cast<std::int64_t>(fx.mem.Read<std::uint64_t>(info_ptr + 0U));
+    CHECK(rem1 > 0LL);
+    CHECK(rem1 <= 2'500'000LL);
+    CHECK(fx.mem.Read<std::uint8_t>(info_ptr + 8U) == 0U);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    ctx = fx.MakeCtx({h_tmr, info_ptr});
+    NtQueryTimer(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    const auto rem2 = static_cast<std::int64_t>(fx.mem.Read<std::uint64_t>(info_ptr + 0U));
+    CHECK(rem2 > 0LL);
+    CHECK(rem2 < rem1);
+
+    // Cancelling resets RemainingTime to 0.
+    ctx = fx.MakeCtx({h_tmr, prev_ptr});
+    NtCancelTimer(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    ctx = fx.MakeCtx({h_tmr, info_ptr});
+    NtQueryTimer(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    CHECK(fx.mem.Read<std::uint64_t>(info_ptr + 0U) == 0ULL);
+
+    // Short 5 ms timer expires -> RemainingTime == 0, TimerState == 1.
+    fx.mem.Write<std::uint64_t>(due_ptr, static_cast<std::uint64_t>(-50'000LL));
+    ctx = fx.MakeCtx({h_tmr, due_ptr, 0U, 0U, 0U, 0U, 0U, prev_ptr});
+    NtSetTimerEx(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    for (int i = 0; i < 100; ++i) {
+      ctx = fx.MakeCtx({h_tmr, info_ptr});
+      NtQueryTimer(fx.ks, ctx);
+      if (fx.mem.Read<std::uint8_t>(info_ptr + 8U) == 1U) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    CHECK(fx.mem.Read<std::uint8_t>(info_ptr + 8U) == 1U);
+    CHECK(fx.mem.Read<std::uint64_t>(info_ptr + 0U) == 0ULL);
+
+    ctx = fx.MakeCtx({h_tmr});
+    NtClose(fx.ks, ctx);
+  }
+
+  // 3. ExRegisterThreadNotification invokes registered guest callback on XThread creation
+  //    (`create = 1`) and exit (`create = 0`), and stops firing once unregistered.
+  {
+    const std::uint32_t code_va =
+        fx.mem.AllocateVirtual(0x1000U, 0x1000U, xello::memory::PageAccess::kExecuteReadWrite);
+    REQUIRE(code_va != 0U);
+    const std::uint32_t entry_va = code_va;
+    const std::uint32_t notif_cb_va = code_va + 0x100U;
+    const std::uint32_t notif_reg_va = fx.scratch + 0x100U;
+    const std::uint32_t log_va = fx.scratch + 0x140U;
+    fx.mem.ZeroGuest(log_va, 0x40U);
+
+    // Guest thread entry: `li r3, 0x55; blr`
+    fx.mem.Write<std::uint32_t>(entry_va + 0U, 0x38600055U);  // li r3, 0x55
+    fx.mem.Write<std::uint32_t>(entry_va + 4U, 0x4E800020U);  // blr
+
+    // Guest thread notification callback(r3 = reg_ptr, r4 = create):
+    //   Uses `log_va` via lis+ori into r9:
+    //     r10 = *(u32*)(log_va + 0)  (count)
+    //     *(u32*)(log_va + 8 + r10 * 8) = r3  (reg_ptr)
+    //     *(u32*)(log_va + 12 + r10 * 8) = r4 (create)
+    //     *(u32*)(log_va + 0) = r10 + 1
+    //     blr
+    const std::uint16_t log_hi = static_cast<std::uint16_t>((log_va >> 16U) & 0xFFFFU);
+    const std::uint16_t log_lo = static_cast<std::uint16_t>(log_va & 0xFFFFU);
+    const std::array<std::uint32_t, 9> cb_insns = {
+        0x3D200000U | log_hi,  // lis r9, log_hi
+        0x61290000U | log_lo,  // ori r9, r9, log_lo
+        0x81490000U,           // lwz r10, 0(r9)
+        0x554B1838U,           // slwi r11, r10, 3
+        0x7D6B4A14U,           // add r11, r11, r9
+        0x906B0008U,           // stw r3, 8(r11)
+        0x908B000CU,           // stw r4, 12(r11)
+        0x394A0001U,           // addi r10, r10, 1
+        0x91490000U,           // stw r10, 0(r9)
+    };
+    for (std::size_t i = 0U; i < cb_insns.size(); ++i) {
+      fx.mem.Write<std::uint32_t>(notif_cb_va + static_cast<std::uint32_t>(i * 4U), cb_insns[i]);
+    }
+    fx.mem.Write<std::uint32_t>(notif_cb_va + static_cast<std::uint32_t>(cb_insns.size() * 4U),
+                                0x4E800020U);  // blr
+
+    GuestExThreadNotification reg{};
+    reg.routine = notif_cb_va;
+    fx.mem.CopyToGuest(notif_reg_va, &reg, sizeof(reg));
+
+    // Register notification.
+    auto ctx = fx.MakeCtx({notif_reg_va, 1U});
+    ExRegisterThreadNotification(fx.ks, ctx);
+    CHECK(fx.mem.Read<std::uint32_t>(notif_reg_va + 0U) == notif_reg_va);
+
+    // Spawn a guest XThread and join it.
+    XThreadCreateParams tp{};
+    tp.start_address = entry_va;
+    tp.stack_size = 0x10000U;
+    tp.name = "s14-notif-worker-1";
+    auto t1 = MakeObject<XThread>(&fx.ks, tp);
+    REQUIRE(t1->Create(/*register_in_kernel=*/true));
+    t1->Join();
+    CHECK(t1->exit_code() == 0x55U);
+    t1->MarkDetached();
+    t1.Reset();
+
+    CHECK(fx.mem.Read<std::uint32_t>(log_va + 0U) == 2U);
+    CHECK(fx.mem.Read<std::uint32_t>(log_va + 8U) == notif_reg_va);
+    CHECK(fx.mem.Read<std::uint32_t>(log_va + 12U) == 1U);  // create = TRUE
+    CHECK(fx.mem.Read<std::uint32_t>(log_va + 16U) == notif_reg_va);
+    CHECK(fx.mem.Read<std::uint32_t>(log_va + 20U) == 0U);  // create = FALSE (exit)
+
+    // Unregister and spawn a second thread -> callback count stays 2.
+    ctx = fx.MakeCtx({notif_reg_va, 0U});
+    ExRegisterThreadNotification(fx.ks, ctx);
+    CHECK(fx.mem.Read<std::uint32_t>(notif_reg_va + 0U) == 0U);
+
+    tp.name = "s14-notif-worker-2";
+    auto t2 = MakeObject<XThread>(&fx.ks, tp);
+    REQUIRE(t2->Create(/*register_in_kernel=*/true));
+    t2->Join();
+    CHECK(t2->exit_code() == 0x55U);
+    t2->MarkDetached();
+    t2.Reset();
+    CHECK(fx.mem.Read<std::uint32_t>(log_va + 0U) == 2U);
+
+    (void)fx.mem.Deallocate(code_va);
+  }
+
+  CHECK(fx.ks.object_table().ActiveHandleCount() == 0U);
+}
+
+namespace {
+
+// Clean-room MSB-first 16-bit LE-word bitstream writer for synthetic LZX test streams.
+class TestLzxBitWriter {
+ public:
+  void WriteBits(std::uint32_t value, unsigned int count) {
+    for (unsigned int bit = count; bit > 0U; --bit) {
+      const unsigned int shift = bit - 1U;
+      cur_word_ = static_cast<std::uint32_t>((cur_word_ << 1U) | ((value >> shift) & 1U));
+      ++bits_in_word_;
+      if (bits_in_word_ == 16U) {
+        FlushWord();
+      }
+    }
+  }
+
+  void AlignTo16Bits() {
+    if (bits_in_word_ > 0U) {
+      cur_word_ = (cur_word_ << (16U - bits_in_word_)) & 0xFFFFU;
+      FlushWord();
+    }
+  }
+
+  void PushRawBytes(std::span<const std::uint8_t> bytes) {
+    bytes_.insert(bytes_.end(), bytes.begin(), bytes.end());
+  }
+
+  void PushLe32(std::uint32_t v) {
+    bytes_.push_back(static_cast<std::uint8_t>(v & 0xFFU));
+    bytes_.push_back(static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+    bytes_.push_back(static_cast<std::uint8_t>((v >> 16U) & 0xFFU));
+    bytes_.push_back(static_cast<std::uint8_t>((v >> 24U) & 0xFFU));
+  }
+
+  [[nodiscard]] std::vector<std::uint8_t> Take() {
+    AlignTo16Bits();
+    return std::move(bytes_);
+  }
+
+ private:
+  void FlushWord() {
+    bytes_.push_back(static_cast<std::uint8_t>(cur_word_ & 0xFFU));
+    bytes_.push_back(static_cast<std::uint8_t>((cur_word_ >> 8U) & 0xFFU));
+    cur_word_ = 0U;
+    bits_in_word_ = 0U;
+  }
+
+  std::vector<std::uint8_t> bytes_;
+  std::uint32_t cur_word_ = 0U;
+  unsigned int bits_in_word_ = 0U;
+};
+
+// Encodes raw bytes as a valid Microsoft LZX Uncompressed Block (block type 3).
+// When `emit_intel_header` is true, prefixes the 1-bit `intel_filesize = 0` stream header.
+std::vector<std::uint8_t> EncodeLzxUncompressedChunk(std::span<const std::uint8_t> payload,
+                                                     bool emit_intel_header) {
+  TestLzxBitWriter bw;
+  if (emit_intel_header) {
+    bw.WriteBits(0U, 1);  // intel_filesize = 0
+  }
+  bw.WriteBits(3U, 3);  // LZX_BLOCKTYPE_UNCOMPRESSED
+  bw.WriteBits(static_cast<std::uint32_t>(payload.size()), 24);
+  bw.AlignTo16Bits();
+  bw.PushLe32(1U);  // R0
+  bw.PushLe32(1U);  // R1
+  bw.PushLe32(1U);  // R2
+  bw.PushRawBytes(payload);
+  if ((payload.size() & 1U) != 0U) {
+    const std::uint8_t zero = 0U;
+    bw.PushRawBytes(std::span<const std::uint8_t>(&zero, 1U));
+  }
+  return bw.Take();
+}
+
+// Writes an LZX Huffman code-length table of `count` entries using a 4-symbol balanced pretree:
+//   pretree sym 0 (delta 0 / keep)    -> 2-bit code 0b00
+//   pretree sym 1 (delta 1 / len 16)  -> 2-bit code 0b01 (unused)
+//   pretree sym 16 (delta 16 / len 1) -> 2-bit code 0b10  (0 - 16 + 17 = 1!)
+//   pretree sym 18 (zero run >= 20)   -> 2-bit code 0b11
+// Every entry in `lens` must be either 0 or 1, with `prev_lens` all 0.
+void WriteSimpleLzxLengths(TestLzxBitWriter& bw, std::span<const std::uint8_t> lens) {
+  // Emit 20 x 4-bit pretree lengths (syms 0, 1, 16, 18 have length 2 -> complete canonical tree).
+  for (std::uint32_t sym = 0U; sym < 20U; ++sym) {
+    const std::uint32_t plen = (sym == 0U || sym == 1U || sym == 16U || sym == 18U) ? 2U : 0U;
+    bw.WriteBits(plen, 4);
+  }
+  std::size_t i = 0U;
+  while (i < lens.size()) {
+    if (lens[i] == 1U) {
+      // Delta 16 wraps (0 - 16) + 17 = 1.
+      bw.WriteBits(0b10U, 2);
+      ++i;
+      continue;
+    }
+    std::size_t run = 0U;
+    while (i + run < lens.size() && lens[i + run] == 0U && run < 51U) {
+      ++run;
+    }
+    if (run >= 20U) {
+      bw.WriteBits(0b11U, 2);
+      bw.WriteBits(static_cast<std::uint32_t>(run - 20U), 5);
+      i += run;
+    } else {
+      bw.WriteBits(0b00U, 2);
+      ++i;
+    }
+  }
+}
+
+// Encodes a genuine Huffman-coded LZX Verbatim Block (block type 1) with two 1-bit symbols:
+//   code 0 -> literal `literal_byte`
+//   code 1 -> LZ match of length 8 (`len_hdr=6`, no secondary length tree) at `slot=20`
+//             (`position_base[20] - 2 = 1022`, `extra_bits[20] = 9`) -> offset `1024` (extra=2).
+// Produces `1` literal followed by `match_repeats * 8` bytes copied from `offset = 1024` back in
+// the sliding window (requiring cross-chunk dictionary history when emitted as chunk #2!).
+std::vector<std::uint8_t> EncodeLzxVerbatimBackrefChunk(std::uint8_t literal_byte,
+                                                        std::uint32_t match_repeats,
+                                                        std::uint32_t num_offsets,
+                                                        bool emit_intel_header) {
+  TestLzxBitWriter bw;
+  if (emit_intel_header) {
+    bw.WriteBits(0U, 1);
+  }
+  const std::uint32_t block_len = 1U + (match_repeats * 8U);
+  bw.WriteBits(1U, 3);  // LZX_BLOCKTYPE_VERBATIM
+  bw.WriteBits(block_len, 24);
+
+  // MAINTREE[0..255]: only `literal_byte` has code length 1 (code 0).
+  std::vector<std::uint8_t> main_lo(256U, 0U);
+  main_lo[literal_byte] = 1U;
+  WriteSimpleLzxLengths(bw, main_lo);
+
+  // MAINTREE[256..256 + num_offsets - 1]: only `(slot=20 << 3) | (len_hdr=6)` has code length 1
+  // (code 1).
+  std::vector<std::uint8_t> main_hi(num_offsets, 0U);
+  main_hi[(20U << 3U) | 6U] = 1U;
+  WriteSimpleLzxLengths(bw, main_hi);
+
+  // LENGTH[0..248]: empty tree (all 0s; valid since len_hdr=6 < 7).
+  std::vector<std::uint8_t> empty_len(249U, 0U);
+  WriteSimpleLzxLengths(bw, empty_len);
+
+  // Emit 1 literal (code 0), then `match_repeats` matches (code 1 + 9 extra bits = 2 -> offset
+  // 1022 + 2 = 1024).
+  bw.WriteBits(0U, 1);
+  for (std::uint32_t r = 0U; r < match_repeats; ++r) {
+    bw.WriteBits(1U, 1);
+    bw.WriteBits(2U, 9);
+  }
+  bw.AlignTo16Bits();
+  return bw.Take();
+}
+
+std::uint64_t DispatchXboxkrnlOrdinal(XboxkrnlFixture& fx, std::uint16_t ordinal,
+                                      std::initializer_list<std::uint64_t> args) {
+  const ExportEntry* exp = fx.ks.export_resolver().FindExport("xboxkrnl.exe", ordinal);
+  REQUIRE(exp != nullptr);
+  REQUIRE(exp->implemented);
+  REQUIRE(exp->hle_id != 0U);
+  auto ctx = fx.MakeCtx(args);
+  fx.ks.hle_dispatcher().DispatchExternCall(
+      &ctx, HleThunkDispatcher::hle_extern_id_base | static_cast<std::uint64_t>(exp->hle_id));
+  return ctx.r[3];
+}
+
+}  // namespace
+
+TEST_CASE("Sprint 14 Wave 2: xboxkrnl LDI LZX decompression suite & PsCamDeviceRequest",
+          "[kernel][xboxkrnl][ldi][sprint14]") {
+  XboxkrnlFixture fx;
+
+  // 1. Verify authentic Xbox 360 retail NT ordinals and names are registered & implemented.
+  const std::pair<std::uint16_t, std::string_view> expected_ordinals[] = {
+      {0x00B5U, "LDIResetDecompression"}, {0x00B6U, "LDICreateDecompression"},
+      {0x00B7U, "LDIDecompress"},         {0x00B8U, "LDIDestroyDecompression"},
+      {0x030DU, "PsCamDeviceRequest"},
+  };
+  for (const auto& [ord, name] : expected_ordinals) {
+    const ExportEntry* e = fx.ks.export_resolver().FindExport("xboxkrnl.exe", ord);
+    REQUIRE(e != nullptr);
+    CHECK(e->name == name);
+    CHECK(e->implemented);
+  }
+
+  // 2. PsCamDeviceRequest (@781 / 0x030D) returns sign-extended STATUS_DEVICE_NOT_CONNECTED.
+  {
+    const std::uint64_t status = DispatchXboxkrnlOrdinal(fx, 0x030DU, {fx.scratch});
+    CHECK(status == 0xFFFFFFFFC000009DULL);
+  }
+
+  const std::uint32_t work_va =
+      fx.mem.AllocateVirtual(0x60000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+  REQUIRE(work_va != 0U);
+  const std::uint32_t block_max_va = fx.scratch + 0x00U;
+  const std::uint32_t cfg_va = fx.scratch + 0x08U;
+  const std::uint32_t src_min_va = fx.scratch + 0x10U;
+  const std::uint32_t hmd_va = fx.scratch + 0x18U;
+  const std::uint32_t dst_len_va = fx.scratch + 0x20U;
+  const std::uint32_t src_va = work_va;
+  const std::uint32_t dst_va = work_va + 0x30000U;
+
+  // 3. Single-chunk LDI create -> decompress (odd length) -> reset -> decompress -> destroy.
+  {
+    fx.mem.Write<std::uint32_t>(block_max_va, 0x8000U);
+    fx.mem.Write<std::uint32_t>(cfg_va + 0U, 0x20000U);  // 128 KiB window (17 bits)
+    fx.mem.Write<std::uint32_t>(cfg_va + 4U, 0U);        // fCPUtype = 0
+    fx.mem.Write<std::uint32_t>(src_min_va, 0U);
+    fx.mem.Write<std::uint32_t>(hmd_va, 0U);
+
+    CHECK(DispatchXboxkrnlOrdinal(fx, 0x00B6U,
+                                  {block_max_va, cfg_va, 0U, 0U, 0U, src_min_va, hmd_va}) == 0ULL);
+    const auto hmd = fx.mem.Read<std::uint32_t>(hmd_va);
+    CHECK(hmd != 0U);
+    CHECK(fx.mem.Read<std::uint32_t>(src_min_va) >= 0x8000U);
+
+    std::vector<std::uint8_t> payload_a(1235U);
+    for (std::size_t i = 0U; i < payload_a.size(); ++i) {
+      payload_a[i] = static_cast<std::uint8_t>((i * 37U + 11U) & 0xFFU);
+    }
+    const std::vector<std::uint8_t> comp_a =
+        EncodeLzxUncompressedChunk(payload_a, /*emit_intel_header=*/true);
+
+    fx.mem.CopyToGuest(src_va, comp_a.data(), comp_a.size());
+    fx.mem.ZeroGuest(dst_va, payload_a.size());
+    fx.mem.Write<std::uint32_t>(dst_len_va, static_cast<std::uint32_t>(payload_a.size()));
+
+    CHECK(DispatchXboxkrnlOrdinal(fx, 0x00B7U, {hmd, src_va, comp_a.size(), dst_va, dst_len_va}) ==
+          0ULL);
+    CHECK(fx.mem.Read<std::uint32_t>(dst_len_va) == payload_a.size());
+    std::vector<std::uint8_t> out_a(payload_a.size(), 0U);
+    fx.mem.CopyFromGuest(out_a.data(), dst_va, out_a.size());
+    CHECK(out_a == payload_a);
+
+    // Corrupt input must return non-zero LDI error cleanly without crashing.
+    const std::array<std::uint8_t, 8> bad_bytes = {0xFFU, 0xFFU, 0xFFU, 0xFFU,
+                                                   0xFFU, 0xFFU, 0xFFU, 0xFFU};
+    fx.mem.CopyToGuest(src_va, bad_bytes.data(), bad_bytes.size());
+    fx.mem.Write<std::uint32_t>(dst_len_va, 64U);
+    CHECK(DispatchXboxkrnlOrdinal(fx, 0x00B7U,
+                                  {hmd, src_va, bad_bytes.size(), dst_va, dst_len_va}) != 0ULL);
+
+    // LDIResetDecompression restores the handle so a brand-new stream succeeds byte-for-byte.
+    CHECK(DispatchXboxkrnlOrdinal(fx, 0x00B5U, {hmd}) == 0ULL);
+
+    std::vector<std::uint8_t> payload_b(2048U);
+    for (std::size_t i = 0U; i < payload_b.size(); ++i) {
+      payload_b[i] = static_cast<std::uint8_t>((0xA5U ^ (i * 13U)) & 0xFFU);
+    }
+    const std::vector<std::uint8_t> comp_b =
+        EncodeLzxUncompressedChunk(payload_b, /*emit_intel_header=*/true);
+    fx.mem.CopyToGuest(src_va, comp_b.data(), comp_b.size());
+    fx.mem.ZeroGuest(dst_va, payload_b.size());
+    fx.mem.Write<std::uint32_t>(dst_len_va, static_cast<std::uint32_t>(payload_b.size()));
+    CHECK(DispatchXboxkrnlOrdinal(fx, 0x00B7U, {hmd, src_va, comp_b.size(), dst_va, dst_len_va}) ==
+          0ULL);
+    CHECK(fx.mem.Read<std::uint32_t>(dst_len_va) == payload_b.size());
+    std::vector<std::uint8_t> out_b(payload_b.size(), 0U);
+    fx.mem.CopyFromGuest(out_b.data(), dst_va, out_b.size());
+    CHECK(out_b == payload_b);
+
+    // Zero-length decompress is a safe no-op returning 0.
+    fx.mem.Write<std::uint32_t>(dst_len_va, 0U);
+    CHECK(DispatchXboxkrnlOrdinal(fx, 0x00B7U, {hmd, src_va, 0U, dst_va, dst_len_va}) == 0ULL);
+    CHECK(fx.mem.Read<std::uint32_t>(dst_len_va) == 0U);
+
+    // Destroy handle, then verify invalid-handle rejection across all 3 operations.
+    CHECK(DispatchXboxkrnlOrdinal(fx, 0x00B8U, {hmd}) == 0ULL);
+    CHECK(DispatchXboxkrnlOrdinal(fx, 0x00B8U, {hmd}) != 0ULL);
+    CHECK(DispatchXboxkrnlOrdinal(fx, 0x00B5U, {hmd}) != 0ULL);
+    fx.mem.Write<std::uint32_t>(dst_len_va, 16U);
+    CHECK(DispatchXboxkrnlOrdinal(fx, 0x00B7U, {hmd, src_va, 16U, dst_va, dst_len_va}) != 0ULL);
+  }
+
+  // 4. Multi-call stateful LZX stream spanning 2 x 32 KiB frames + 1 Huffman Verbatim final short
+  //    chunk that back-references bytes written in Frame #1 (proves sliding window persistence and
+  //    exact short-tail frame handling matching Forza Motorsport 4's 512 KiB window streams!).
+  {
+    fx.mem.Write<std::uint32_t>(block_max_va, 0x8000U);
+    fx.mem.Write<std::uint32_t>(cfg_va + 0U,
+                                0x80000U);  // 512 KiB window (19 bits; num_offsets=38*8)
+    fx.mem.Write<std::uint32_t>(cfg_va + 4U, 0U);
+    fx.mem.Write<std::uint32_t>(hmd_va, 0U);
+
+    REQUIRE(DispatchXboxkrnlOrdinal(
+                fx, 0x00B6U, {block_max_va, cfg_va, 0U, 0U, 0U, src_min_va, hmd_va}) == 0ULL);
+    const auto hmd = fx.mem.Read<std::uint32_t>(hmd_va);
+    REQUIRE(hmd != 0U);
+
+    // Frame 0 (32 KiB) & Frame 1 (32 KiB): distinct deterministic payloads.
+    std::vector<std::uint8_t> frame0(0x8000U);
+    std::vector<std::uint8_t> frame1(0x8000U);
+    for (std::size_t i = 0U; i < 0x8000U; ++i) {
+      frame0[i] = static_cast<std::uint8_t>((i * 7U + 3U) & 0xFFU);
+      frame1[i] = static_cast<std::uint8_t>((i * 19U + 0x41U) & 0xFFU);
+    }
+
+    const auto c0 = EncodeLzxUncompressedChunk(frame0, /*emit_intel_header=*/true);
+    fx.mem.CopyToGuest(src_va, c0.data(), c0.size());
+    fx.mem.Write<std::uint32_t>(dst_len_va, 0x8000U);
+    REQUIRE(DispatchXboxkrnlOrdinal(fx, 0x00B7U, {hmd, src_va, c0.size(), dst_va, dst_len_va}) ==
+            0ULL);
+    CHECK(fx.mem.Read<std::uint32_t>(dst_len_va) == 0x8000U);
+    std::vector<std::uint8_t> got0(0x8000U, 0U);
+    fx.mem.CopyFromGuest(got0.data(), dst_va, got0.size());
+    CHECK(got0 == frame0);
+
+    const auto c1 = EncodeLzxUncompressedChunk(frame1, /*emit_intel_header=*/false);
+    fx.mem.CopyToGuest(src_va, c1.data(), c1.size());
+    fx.mem.Write<std::uint32_t>(dst_len_va, 0x8000U);
+    REQUIRE(DispatchXboxkrnlOrdinal(fx, 0x00B7U, {hmd, src_va, c1.size(), dst_va, dst_len_va}) ==
+            0ULL);
+    CHECK(fx.mem.Read<std::uint32_t>(dst_len_va) == 0x8000U);
+    std::vector<std::uint8_t> got1(0x8000U, 0U);
+    fx.mem.CopyFromGuest(got1.data(), dst_va, got1.size());
+    CHECK(got1 == frame1);
+
+    // Frame 2 (final short chunk: 1 literal 0x5A + 8 x 8-byte LZ matches = 65 bytes):
+    // Each match copies 8 bytes from offset 1024 back inside `frame1`!
+    // Window bits = 19 -> position_slots[19 - 15] = 38 -> num_offsets = 38 * 8 = 304.
+    const std::uint32_t match_repeats = 8U;
+    const std::uint32_t expected_len = 1U + (match_repeats * 8U);
+    const auto c2 = EncodeLzxVerbatimBackrefChunk(/*literal_byte=*/0x5AU, match_repeats,
+                                                  /*num_offsets=*/38U * 8U,
+                                                  /*emit_intel_header=*/false);
+    fx.mem.CopyToGuest(src_va, c2.data(), c2.size());
+    fx.mem.ZeroGuest(dst_va, expected_len);
+    fx.mem.Write<std::uint32_t>(dst_len_va, expected_len);
+    REQUIRE(DispatchXboxkrnlOrdinal(fx, 0x00B7U, {hmd, src_va, c2.size(), dst_va, dst_len_va}) ==
+            0ULL);
+    CHECK(fx.mem.Read<std::uint32_t>(dst_len_va) == expected_len);
+
+    std::vector<std::uint8_t> expected2(expected_len, 0U);
+    expected2[0] = 0x5AU;
+    for (std::size_t i = 1U; i < expected_len; ++i) {
+      expected2[i] = frame1[0x8000U - 1024U + i];
+    }
+    std::vector<std::uint8_t> got2(expected_len, 0U);
+    fx.mem.CopyFromGuest(got2.data(), dst_va, got2.size());
+    CHECK(got2 == expected2);
+
+    // Intentionally leave a second handle open through fixture teardown to verify leak-free
+    // ShutdownXboxkrnlExports cleanup under ASan.
+    CHECK(DispatchXboxkrnlOrdinal(fx, 0x00B8U, {hmd}) == 0ULL);
+    fx.mem.Write<std::uint32_t>(block_max_va, 0U);
+    CHECK(DispatchXboxkrnlOrdinal(fx, 0x00B6U, {block_max_va, 0U, 0U, 0U, 0U, 0U, hmd_va}) == 0ULL);
+    CHECK(fx.mem.Read<std::uint32_t>(block_max_va) == 0x8000U);
+    CHECK(fx.mem.Read<std::uint32_t>(hmd_va) != 0U);
+  }
+
+  // 5. Invalid parameter checks on LDICreateDecompression & LDIDecompress.
+  {
+    CHECK(DispatchXboxkrnlOrdinal(fx, 0x00B6U, {0U, 0U, 0U, 0U, 0U, 0U, 0U}) != 0ULL);
+    CHECK(DispatchXboxkrnlOrdinal(fx, 0x00B7U, {0U, 0U, 0U, 0U, 0U}) != 0ULL);
+  }
+
+  (void)fx.mem.Deallocate(work_va);
+  CHECK(fx.ks.object_table().ActiveHandleCount() == 0U);
+}

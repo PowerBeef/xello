@@ -31,6 +31,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <set>
 #include <sstream>
 #include <string>
@@ -2674,6 +2675,695 @@ TEST_CASE("Sprint 13: Tier-A k_2_10_10_10 and k_2_10_10_10_AS_16_16_16_16 share 
   CHECK(gpu.Stats().tier_b_passes == 0U);
 
   gpu.Shutdown();
+  restore_mode();
+}
+
+TEST_CASE("Sprint 14 P1-GPU-11: ROV NormalizeRovPolyOffset applies 1/16 PA_SU slope scale",
+          "[gpu][metal4][rov][edram][p1_gpu_11]") {
+  // 1. Disabled -> all flags/scales/offsets are zero.
+  {
+    EdramRovDepthState d{};
+    d.poly_offset_front_scale = 32.0F;
+    d.poly_offset_front_offset = -0.002F;
+    const EdramRovNormalizedPolyOffset po = NormalizeRovPolyOffset(d);
+    CHECK(po.depth_flags == 0U);
+    CHECK(po.scale == 0.0F);
+    CHECK(po.offset == 0.0F);
+    CHECK(po.back_packed_half2 == 0U);
+  }
+
+  // 2. Front-only: raw Xenos PA_SU_POLY_OFFSET_FRONT_SCALE = 32.0 -> 32 / 16 = 2.0 (matching
+  //    Tier-A ComputeTierADepthBias and avoiding 16x over-bias in edram_rov_om.metal).
+  {
+    EdramRovDepthState d{};
+    d.poly_offset_front_enable = true;
+    d.poly_offset_front_scale = 32.0F;
+    d.poly_offset_front_offset = -0.0005F;
+    const EdramRovNormalizedPolyOffset po = NormalizeRovPolyOffset(d);
+    CHECK(po.depth_flags == shaders::k_edram_rov_depth_flag_poly_offset_front_enable);
+    CHECK(po.scale == Catch::Approx(2.0F));
+    CHECK(po.offset == Catch::Approx(-0.0005F));
+    CHECK(po.back_packed_half2 == 0U);
+  }
+
+  // 3. Back-only: uses back scale (divided by 16) and back offset.
+  {
+    EdramRovDepthState d{};
+    d.poly_offset_back_enable = true;
+    d.poly_offset_back_scale = -16.0F;
+    d.poly_offset_back_offset = 0.001F;
+    const EdramRovNormalizedPolyOffset po = NormalizeRovPolyOffset(d);
+    CHECK(po.depth_flags == shaders::k_edram_rov_depth_flag_poly_offset_back_enable);
+    CHECK(po.scale == Catch::Approx(-1.0F));
+    CHECK(po.offset == Catch::Approx(0.001F));
+  }
+
+  // 4. Separate front & back: packs normalized back scale (divided by 16) + offset into half2.
+  {
+    EdramRovDepthState d{};
+    d.poly_offset_front_enable = true;
+    d.poly_offset_back_enable = true;
+    d.poly_offset_separate_back = true;
+    d.poly_offset_front_scale = 16.0F;
+    d.poly_offset_front_offset = 0.002F;
+    d.poly_offset_back_scale = -48.0F;
+    d.poly_offset_back_offset = -0.004F;
+    const EdramRovNormalizedPolyOffset po = NormalizeRovPolyOffset(d);
+    CHECK(po.depth_flags == (shaders::k_edram_rov_depth_flag_poly_offset_front_enable |
+                             shaders::k_edram_rov_depth_flag_poly_offset_back_enable |
+                             shaders::k_edram_rov_depth_flag_poly_offset_separate_back));
+    CHECK(po.scale == Catch::Approx(1.0F));
+    CHECK(po.offset == Catch::Approx(0.002F));
+    const auto back_scale_h =
+        std::bit_cast<_Float16>(static_cast<std::uint16_t>(po.back_packed_half2 & 0xFFFFU));
+    const auto back_offset_h = std::bit_cast<_Float16>(
+        static_cast<std::uint16_t>((po.back_packed_half2 >> 16U) & 0xFFFFU));
+    CHECK(static_cast<float>(back_scale_h) == Catch::Approx(-3.0F));
+    CHECK(static_cast<float>(back_offset_h) == Catch::Approx(-0.004F).margin(1e-4F));
+  }
+
+  // 5. Non-finite NaN/Inf sanitization.
+  {
+    EdramRovDepthState d{};
+    d.poly_offset_front_enable = true;
+    d.poly_offset_front_scale = std::numeric_limits<float>::quiet_NaN();
+    d.poly_offset_front_offset = std::numeric_limits<float>::infinity();
+    const EdramRovNormalizedPolyOffset po = NormalizeRovPolyOffset(d);
+    CHECK(po.scale == 0.0F);
+    CHECK(po.offset == 0.0F);
+  }
+}
+
+TEST_CASE("Sprint 14 Wave 2: Per-reason escalation_reason_counts and tight sync_tile bounds",
+          "[gpu][metal4][rov][edram][sprint14]") {
+  EdramTierPolicy policy;
+
+  // Helper: clean 160x32 (2x2 = 4 tiles) color surface.
+  const auto make_c = [](std::uint32_t base, std::uint32_t w, std::uint32_t h,
+                         ColorRenderTargetFormat fmt, bool cleared,
+                         MsaaSamples msaa = MsaaSamples::k1X) {
+    return EdramSurfaceDesc{
+        .active = true,
+        .is_depth = false,
+        .cleared_before_load = cleared,
+        .edram_base = base,
+        .pitch_pixels = w,
+        .height_pixels = h,
+        .msaa_samples = msaa,
+        .color_format = fmt,
+    };
+  };
+  const auto make_d = [](std::uint32_t base, std::uint32_t w, std::uint32_t h, bool cleared,
+                         MsaaSamples msaa = MsaaSamples::k1X) {
+    return EdramSurfaceDesc{
+        .active = true,
+        .is_depth = true,
+        .cleared_before_load = cleared,
+        .edram_base = base,
+        .pitch_pixels = w,
+        .height_pixels = h,
+        .msaa_samples = msaa,
+        .depth_format = DepthRenderTargetFormat::kD24FS8,
+    };
+  };
+
+  // Seed Tier-A surface at tiles [320, 324).
+  EdramPassDesc seed{};
+  seed.color_targets[0] = make_c(320U, 160U, 32U, ColorRenderTargetFormat::k_8_8_8_8, true);
+  const EdramTierDecision d_seed = policy.BeginRenderPass(seed, EdramModeOverride::kAuto);
+  REQUIRE(d_seed.selected_tier == EdramTier::kTierA_NativeTBDR);
+  for (std::uint32_t b = 0U; b < edram_escalation_reason_bit_count; ++b) {
+    CHECK(policy.Stats().escalation_reason_counts[b] == 0U);
+  }
+
+  // 1. ColorDepthTileOverlap (bit 0) + DepthColumnSwapAlias (bit 4) + tight [320, 324) sync range!
+  EdramPassDesc p_cd{};
+  p_cd.depth_target = make_d(320U, 160U, 32U, false);
+  const EdramTierDecision d_cd = policy.BeginRenderPass(p_cd, EdramModeOverride::kAuto);
+  CHECK(d_cd.selected_tier == EdramTier::kTierB_BitExactROV);
+  CHECK(d_cd.transition == EdramTierTransition::kMaterializeTierAToTierB);
+  CHECK(d_cd.sync_tile_begin == 320U);
+  CHECK(d_cd.sync_tile_end == 324U);
+  CHECK(d_cd.sync_tile_count == 4U);
+
+  // Clean matching depth pass de-escalates back to Tier-A with tight [320, 324) unpack range!
+  const EdramTierDecision d_back = policy.BeginRenderPass(p_cd, EdramModeOverride::kAuto);
+  CHECK(d_back.selected_tier == EdramTier::kTierA_NativeTBDR);
+  CHECK(d_back.transition == EdramTierTransition::kUnpackTierBToTierA);
+  CHECK(d_back.sync_tile_begin == 320U);
+  CHECK(d_back.sync_tile_end == 324U);
+  CHECK(d_back.sync_tile_count == 4U);
+
+  // 2. FormatReinterpretation (bit 1) + PitchMismatch (bit 2).
+  policy.NotifyFullClear();
+  (void)policy.BeginRenderPass(seed, EdramModeOverride::kAuto);
+  EdramPassDesc p_fmt_pitch{};
+  p_fmt_pitch.color_targets[0] =
+      make_c(320U, 320U, 32U, ColorRenderTargetFormat::k_8_8_8_8_GAMMA, false);
+  CHECK(policy.BeginRenderPass(p_fmt_pitch, EdramModeOverride::kAuto).selected_tier ==
+        EdramTier::kTierB_BitExactROV);
+
+  // 3. MidTileAlias (bit 3).
+  policy.NotifyFullClear();
+  EdramPassDesc p_mid{};
+  p_mid.color_targets[0] = make_c(0U, 160U, 32U, ColorRenderTargetFormat::k_8_8_8_8, true);
+  p_mid.color_targets[0].subtile_offset_x = 12U;
+  CHECK(policy.BeginRenderPass(p_mid, EdramModeOverride::kAuto).selected_tier ==
+        EdramTier::kTierB_BitExactROV);
+
+  // 4. ForcedByProfile (bit 5) via mode_override = kTierB.
+  policy.NotifyFullClear();
+  CHECK(policy.BeginRenderPass(seed, EdramModeOverride::kTierB).selected_tier ==
+        EdramTier::kTierB_BitExactROV);
+
+  // 5. OverlappingMrtTiles (bit 6).
+  policy.NotifyFullClear();
+  EdramPassDesc p_mrt{};
+  p_mrt.color_targets[0] = make_c(0U, 160U, 32U, ColorRenderTargetFormat::k_8_8_8_8, true);
+  p_mrt.color_targets[1] = make_c(2U, 160U, 32U, ColorRenderTargetFormat::k_8_8_8_8, true);
+  CHECK(policy.BeginRenderPass(p_mrt, EdramModeOverride::kAuto).selected_tier ==
+        EdramTier::kTierB_BitExactROV);
+
+  // 6. Exact20e4Equality (bit 7), CrossStripPartialClear (bit 8), DualSourceMrtConflict (bit 9).
+  policy.NotifyFullClear();
+  EdramPassDesc p_flags = seed;
+  p_flags.requires_exact_20e4_equality = true;
+  p_flags.has_predicated_cross_strip_partial_clear = true;
+  p_flags.has_dual_source_mrt_conflict = true;
+  CHECK(policy.BeginRenderPass(p_flags, EdramModeOverride::kAuto).selected_tier ==
+        EdramTier::kTierB_BitExactROV);
+
+  // Forced Tier-A override on an escalating pass must NOT increment Tier-B reason counts!
+  const EdramTierPolicyStats before_forced_a = policy.Stats();
+  CHECK(policy.BeginRenderPass(p_flags, EdramModeOverride::kTierA).selected_tier ==
+        EdramTier::kTierA_NativeTBDR);
+  const EdramTierPolicyStats after_forced_a = policy.Stats();
+  CHECK(after_forced_a.escalation_reason_counts == before_forced_a.escalation_reason_counts);
+
+  // Verify every single one of the 10 reason bits recorded exactly 1 hit!
+  for (std::uint32_t bit = 0U; bit < edram_escalation_reason_bit_count; ++bit) {
+    INFO("bit=" << bit << " (" << EdramEscalationReasonBitName(bit) << ")");
+    CHECK(after_forced_a.escalation_reason_counts[bit] == 1U);
+  }
+}
+
+TEST_CASE("Sprint 14 Wave 2: DetectXenosFullSurfaceOverwrite z_func==kAlways, multi-RT, "
+          "RECTLIST/FAN and negative guards",
+          "[gpu][metal4][rov][edram][sprint14]") {
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+
+  const auto write_vb_xy = [&](std::uint32_t vb_phys, std::uint32_t stride_dw,
+                               std::span<const std::array<float, 2U>> pts) {
+    for (std::size_t i = 0U; i < pts.size(); ++i) {
+      const std::uint32_t x_be =
+          GpuEndianSwap32(std::bit_cast<std::uint32_t>(pts[i][0]), Endian::k8in32);
+      const std::uint32_t y_be =
+          GpuEndianSwap32(std::bit_cast<std::uint32_t>(pts[i][1]), Endian::k8in32);
+      std::memcpy(mem.TranslatePhysical(vb_phys + static_cast<std::uint32_t>(i * stride_dw) * 4U),
+                  &x_be, sizeof(x_be));
+      std::memcpy(
+          mem.TranslatePhysical(vb_phys + static_cast<std::uint32_t>(i * stride_dw + 1U) * 4U),
+          &y_be, sizeof(y_be));
+    }
+  };
+  const auto bind_vfc0 = [&](RegisterFile& r, std::uint32_t vb_phys, std::uint32_t size_dw) {
+    VertexFetchConstant vfc{};
+    vfc.words[0] = (vb_phys & ~3U) | 3U;
+    vfc.words[1] = (static_cast<std::uint32_t>(Endian::k8in32) << 0U) | (size_dw << 2U);
+    r.Write(Register::kSqFetchConstBase, vfc.words[0]);
+    r.Write(static_cast<Register>(static_cast<std::uint32_t>(Register::kSqFetchConstBase) + 1U),
+            vfc.words[1]);
+  };
+  const auto init_ndc_regs = [&](RegisterFile& r) {
+    r.Reset();
+    r.Write(Register::kRbModeControl, static_cast<std::uint32_t>(EdramMode::kColorDepth));
+    r.Write(Register::kRbSurfaceInfo, 1280U);
+    r.Write(Register::kRbColorMask, 0x0000000FU);
+    r.Write(Register::kRbColorInfo, 0U);
+    r.Write(Register::kRbDepthInfo, 720U);
+    r.Write(Register::kRbBlendControl0, 0x00010001U);
+    r.Write(Register::kRbDepthControl, 0U);
+    r.Write(Register::kRbColorControl, 0U);
+    r.Write(Register::kPaSuScModeCntl, 0U);
+    r.Write(Register::kPaClVteCntl, 0x0000043FU);
+    r.WriteFloat(Register::kPaClVportXScale, 640.0F);
+    r.WriteFloat(Register::kPaClVportXOffset, 640.0F);
+    r.WriteFloat(Register::kPaClVportYScale, -360.0F);
+    r.WriteFloat(Register::kPaClVportYOffset, 360.0F);
+    r.Write(Register::kPaScScreenScissorTl, 0U);
+    r.Write(Register::kPaScScreenScissorBr, (720U << 16U) | 1280U);
+    r.Write(Register::kPaScWindowScissorTl, 0U);
+    r.Write(Register::kPaScWindowScissorBr, (720U << 16U) | 1280U);
+  };
+
+  constexpr std::uint32_t k_vb_strip = 0x00330000U;
+  const std::array<std::array<float, 2U>, 4U> ndc_strip = {
+      {{-1.0F, 1.0F}, {1.0F, 1.0F}, {-1.0F, -1.0F}, {1.0F, -1.0F}}};
+  write_vb_xy(k_vb_strip, 4U, ndc_strip);
+
+  DrawCallInfo strip_draw{};
+  strip_draw.primitive_type = PrimitiveType::kTriangleStrip;
+  strip_draw.index_source = IndexSource::kAutoIndex;
+  strip_draw.index_count = 4U;
+
+  RegisterFile regs;
+  init_ndc_regs(regs);
+  bind_vfc0(regs, k_vb_strip, 16U);
+
+  // 1. z_enable=1 + z_func=kAlways + z_write_enable=1 (fullscreen color+depth clear) -> allowed!
+  RbDepthControl dc{};
+  dc.set_z_enable(true);
+  dc.set_z_write_enable(true);
+  dc.set_z_func(CompareFunction::kAlways);
+  regs.Write(Register::kRbDepthControl, dc.raw);
+  CHECK(DetectXenosFullSurfaceOverwrite(&strip_draw, regs, 1280U, 720U, MsaaSamples::k1X, 1280U,
+                                        720U, FastClearRemapMode::kNone, false, &mem, 0U, 4U,
+                                        0U) == FullSurfaceOverwriteKind::kOpaqueFullscreenPostFx);
+
+  // 2. z_enable=1 + z_func=kAlways + z_write_enable=0 (opaque post-FX with Z always pass) -> ok!
+  dc.set_z_write_enable(false);
+  regs.Write(Register::kRbDepthControl, dc.raw);
+  CHECK(DetectXenosFullSurfaceOverwrite(&strip_draw, regs, 1280U, 720U, MsaaSamples::k1X, 1280U,
+                                        720U, FastClearRemapMode::kNone, false, &mem, 0U, 4U,
+                                        0U) == FullSurfaceOverwriteKind::kOpaqueFullscreenPostFx);
+
+  // 3. Negative guard: z_func != kAlways (kLess / kLessEqual) MUST return kNone!
+  dc.set_z_func(CompareFunction::kLessEqual);
+  dc.set_z_write_enable(true);
+  regs.Write(Register::kRbDepthControl, dc.raw);
+  CHECK(DetectXenosFullSurfaceOverwrite(&strip_draw, regs, 1280U, 720U, MsaaSamples::k1X, 1280U,
+                                        720U, FastClearRemapMode::kNone, false, &mem, 0U, 4U,
+                                        0U) == FullSurfaceOverwriteKind::kNone);
+
+  // 4. Depth-only fullscreen NDC clear (kDepthOnly, z_func=kAlways, stencil=kAlways+kReplace 0xFF).
+  regs.Write(Register::kRbModeControl, static_cast<std::uint32_t>(EdramMode::kDepthOnly));
+  regs.Write(Register::kRbColorMask, 0U);
+  dc.set_z_func(CompareFunction::kAlways);
+  dc.set_stencil_enable(true);
+  dc.set_stencil_func(CompareFunction::kAlways);
+  dc.set_stencil_zpass(StencilOp::kReplace);
+  regs.Write(Register::kRbDepthControl, dc.raw);
+  RbStencilRefMask srm{};
+  srm.set_stencil_mask(0xFFU);
+  srm.set_stencil_write_mask(0xFFU);
+  regs.Write(Register::kRbStencilRefMask, srm.raw);
+  CHECK(DetectXenosFullSurfaceOverwrite(&strip_draw, regs, 1280U, 720U, MsaaSamples::k1X, 1280U,
+                                        720U, FastClearRemapMode::kNone, false, &mem, 0U, 4U,
+                                        0U) == FullSurfaceOverwriteKind::kOpaqueFullscreenPostFx);
+
+  // Negative guard: stencil_func != kAlways (kEqual) -> kNone!
+  dc.set_stencil_func(CompareFunction::kEqual);
+  regs.Write(Register::kRbDepthControl, dc.raw);
+  CHECK(DetectXenosFullSurfaceOverwrite(&strip_draw, regs, 1280U, 720U, MsaaSamples::k1X, 1280U,
+                                        720U, FastClearRemapMode::kNone, false, &mem, 0U, 4U,
+                                        0U) == FullSurfaceOverwriteKind::kNone);
+
+  // 5. Multi-RT opaque full writes (RT1-only and RT0..RT2) + negative guards on RT1 blend/mask.
+  init_ndc_regs(regs);
+  bind_vfc0(regs, k_vb_strip, 16U);
+  regs.Write(Register::kRbColorMask, 0x000000F0U);  // RT1 only, opaque
+  CHECK(DetectXenosFullSurfaceOverwrite(&strip_draw, regs, 1280U, 720U, MsaaSamples::k1X, 1280U,
+                                        720U, FastClearRemapMode::kNone, false, &mem, 0U, 4U,
+                                        0U) == FullSurfaceOverwriteKind::kOpaqueFullscreenPostFx);
+  regs.Write(Register::kRbColorMask, 0x00000FFFU);  // RT0+RT1+RT2 all opaque
+  CHECK(DetectXenosFullSurfaceOverwrite(&strip_draw, regs, 1280U, 720U, MsaaSamples::k1X, 1280U,
+                                        720U, FastClearRemapMode::kNone, false, &mem, 0U, 4U,
+                                        0U) == FullSurfaceOverwriteKind::kOpaqueFullscreenPostFx);
+  // RT1 blended -> MUST reject!
+  regs.Write(Register::kRbBlendControl1, 0x07060706U);
+  CHECK(DetectXenosFullSurfaceOverwrite(&strip_draw, regs, 1280U, 720U, MsaaSamples::k1X, 1280U,
+                                        720U, FastClearRemapMode::kNone, false, &mem, 0U, 4U,
+                                        0U) == FullSurfaceOverwriteKind::kNone);
+  regs.Write(Register::kRbBlendControl1, 0U);
+  // RT1 partial mask (0x7) -> MUST reject!
+  regs.Write(Register::kRbColorMask, 0x0000007FU);
+  CHECK(DetectXenosFullSurfaceOverwrite(&strip_draw, regs, 1280U, 720U, MsaaSamples::k1X, 1280U,
+                                        720U, FastClearRemapMode::kNone, false, &mem, 0U, 4U,
+                                        0U) == FullSurfaceOverwriteKind::kNone);
+
+  // 6. NDC 3-vertex kRectangleList and 4-vertex kTriangleFan -> kOpaqueFullscreenPostFx;
+  //    partial NDC kRectangleList -> kNone!
+  init_ndc_regs(regs);
+  constexpr std::uint32_t k_vb_rect = 0x00330100U;
+  const std::array<std::array<float, 2U>, 3U> ndc_rect = {
+      {{-1.0F, 1.0F}, {1.0F, 1.0F}, {1.0F, -1.0F}}};
+  write_vb_xy(k_vb_rect, 4U, ndc_rect);
+  bind_vfc0(regs, k_vb_rect, 12U);
+  DrawCallInfo rect_draw{};
+  rect_draw.primitive_type = PrimitiveType::kRectangleList;
+  rect_draw.index_source = IndexSource::kAutoIndex;
+  rect_draw.index_count = 3U;
+  CHECK(DetectXenosFullSurfaceOverwrite(&rect_draw, regs, 1280U, 720U, MsaaSamples::k1X, 1280U,
+                                        720U, FastClearRemapMode::kNone, false, &mem, 0U, 4U,
+                                        0U) == FullSurfaceOverwriteKind::kOpaqueFullscreenPostFx);
+
+  constexpr std::uint32_t k_vb_rect_part = 0x00330180U;
+  const std::array<std::array<float, 2U>, 3U> ndc_rect_part = {
+      {{-1.0F, 1.0F}, {0.5F, 1.0F}, {0.5F, -1.0F}}};
+  write_vb_xy(k_vb_rect_part, 4U, ndc_rect_part);
+  bind_vfc0(regs, k_vb_rect_part, 12U);
+  CHECK(DetectXenosFullSurfaceOverwrite(&rect_draw, regs, 1280U, 720U, MsaaSamples::k1X, 1280U,
+                                        720U, FastClearRemapMode::kNone, false, &mem, 0U, 4U,
+                                        0U) == FullSurfaceOverwriteKind::kNone);
+
+  constexpr std::uint32_t k_vb_fan = 0x00330200U;
+  const std::array<std::array<float, 2U>, 4U> ndc_fan = {
+      {{-1.0F, 1.0F}, {1.0F, 1.0F}, {1.0F, -1.0F}, {-1.0F, -1.0F}}};
+  write_vb_xy(k_vb_fan, 4U, ndc_fan);
+  bind_vfc0(regs, k_vb_fan, 16U);
+  DrawCallInfo fan_draw{};
+  fan_draw.primitive_type = PrimitiveType::kTriangleFan;
+  fan_draw.index_source = IndexSource::kAutoIndex;
+  fan_draw.index_count = 4U;
+  CHECK(DetectXenosFullSurfaceOverwrite(&fan_draw, regs, 1280U, 720U, MsaaSamples::k1X, 1280U, 720U,
+                                        FastClearRemapMode::kNone, false, &mem, 0U, 4U,
+                                        0U) == FullSurfaceOverwriteKind::kOpaqueFullscreenPostFx);
+}
+
+TEST_CASE("Sprint 14 Wave 2: Live MSAA auto de-escalation, fused unpack, disjoint skip & ROV "
+          "pass counters",
+          "[gpu][metal4][rov][edram][sprint14]") {
+  if (!RequireLiveMetal4Device()) {
+    SKIP("Live Metal 4.1 device unavailable in sandboxed ctest.");
+  }
+
+  auto& cvars = xello::base::CVarRegistry::Instance();
+  RegisterEdramModeCVar();
+  const auto saved_mode = cvars.Get<std::string>("gpu.edram_mode").value_or("auto");
+  const auto restore_mode = [&]() {
+    (void)cvars.Set<std::string>("gpu.edram_mode", saved_mode,
+                                 xello::base::CVarSource::kRuntimeOverride);
+  };
+  REQUIRE(
+      cvars.Set<std::string>("gpu.edram_mode", "auto", xello::base::CVarSource::kRuntimeOverride));
+
+  Metal4Context ctx;
+  REQUIRE(ctx.Initialize(nullptr));
+  Metal4BarrierTracker tracker;
+  EdramRovEngine rov;
+  REQUIRE(rov.Initialize(ctx, tracker, EdramRovConfig{.enable_cpu_readback = false}, nullptr));
+  EdramManager mgr;
+  REQUIRE(mgr.Initialize(&ctx, nullptr));
+  mgr.AttachRovEngine(&rov, &tracker);
+
+  // 1. Verify EdramRovEngine tracks imageblock_cached_passes vs direct_rov_passes.
+  REQUIRE(ctx.BeginFrame());
+  tracker.BeginCommandBuffer();
+  {
+    EdramRovDrawRequest ib_req{};
+    ib_req.surface_width = 80U;
+    ib_req.surface_height = 32U;
+    ib_req.msaa_samples = MsaaSamples::k1X;
+    ib_req.execution_mode = EdramRovExecutionMode::kImageblockCached;
+    ib_req.rt[0].active = true;
+    ib_req.rt[0].edram_base = 0U;
+    REQUIRE(rov.BeginRovRenderPass(ib_req));
+    rov.EndRovRenderPass();
+
+    EdramRovDrawRequest dir_req = ib_req;
+    dir_req.execution_mode = EdramRovExecutionMode::kDirectRov;
+    REQUIRE(rov.BeginRovRenderPass(dir_req));
+    rov.EndRovRenderPass();
+
+    const EdramRovStats rstats = rov.Stats();
+    CHECK(rstats.passes_begun == 2U);
+    CHECK(rstats.imageblock_cached_passes == 1U);
+    CHECK(rstats.direct_rov_passes == 1U);
+  }
+
+  // 2. Verify 2x MSAA retention vs cleared auto de-escalation & fused unpack:
+  //    Pass A (Tier-A 2x MSAA, Color@0 + Depth@64)
+  //    Pass B (forced Tier-B 2x MSAA, Color@0 + Depth@64 -> materializes to Tier-B)
+  //    Pass C1 (non-cleared 2x MSAA in auto mode -> stays on Tier-B ROV, preventing ping-pong
+  //             unpack/materialize thrashing and cross-sample-count partial-strip aliasing!)
+  //    Pass C2 (explicit force_tier_a=true 2x MSAA -> executes fused color+depth MSAA unpack!)
+  //    Pass D (forced Tier-B 2x MSAA) -> Pass E (cleared 2x MSAA -> immediate Tier-A, kNone!)
+  mgr.ResetTileTracker();
+  mgr.ResetStats();
+  EdramRenderPassRequest msaa_req{};
+  msaa_req.width = 80U;
+  msaa_req.height = 32U;
+  msaa_req.msaa_samples = MsaaSamples::k2X;
+  msaa_req.transient_color = false;
+  msaa_req.transient_depth = false;
+  msaa_req.enable_depth_stencil = true;
+  msaa_req.clear_color[0] = true;
+  msaa_req.clear_depth = true;
+  msaa_req.clear_stencil = true;
+  msaa_req.pass_desc.color_targets[0] = EdramSurfaceDesc{
+      .active = true,
+      .is_depth = false,
+      .cleared_before_load = true,
+      .edram_base = 0U,
+      .pitch_pixels = 80U,
+      .height_pixels = 32U,
+      .msaa_samples = MsaaSamples::k2X,
+      .color_format = ColorRenderTargetFormat::k_8_8_8_8,
+  };
+  msaa_req.pass_desc.depth_target = EdramSurfaceDesc{
+      .active = true,
+      .is_depth = true,
+      .cleared_before_load = true,
+      .edram_base = 64U,
+      .pitch_pixels = 80U,
+      .height_pixels = 32U,
+      .msaa_samples = MsaaSamples::k2X,
+      .depth_format = DepthRenderTargetFormat::kD24FS8,
+  };
+  EdramActivePassInfo info_a{};
+  REQUIRE(mgr.PrepareRenderPass(msaa_req, &info_a));
+  CHECK(info_a.executed_tier == EdramTier::kTierA_NativeTBDR);
+
+  // Add a disjoint Tier-A 1x surface at tiles 512..515 and verify a Tier-B pass on 0..67 does NOT
+  // needlessly materialize the disjoint surface when raw_edram_cpu_ptr() == nullptr!
+  EdramRenderPassRequest disjoint_req{};
+  disjoint_req.width = 80U;
+  disjoint_req.height = 32U;
+  disjoint_req.msaa_samples = MsaaSamples::k1X;
+  disjoint_req.transient_color = false;
+  disjoint_req.enable_depth_stencil = false;
+  disjoint_req.clear_color[0] = true;
+  disjoint_req.pass_desc.color_targets[0] = EdramSurfaceDesc{
+      .active = true,
+      .is_depth = false,
+      .cleared_before_load = true,
+      .edram_base = 512U,
+      .pitch_pixels = 80U,
+      .height_pixels = 32U,
+      .msaa_samples = MsaaSamples::k1X,
+      .color_format = ColorRenderTargetFormat::k_8_8_8_8,
+  };
+  EdramActivePassInfo info_disjoint{};
+  REQUIRE(mgr.PrepareRenderPass(disjoint_req, &info_disjoint));
+  CHECK(info_disjoint.executed_tier == EdramTier::kTierA_NativeTBDR);
+
+  EdramRenderPassRequest msaa_tier_b = msaa_req;
+  msaa_tier_b.clear_color[0] = false;
+  msaa_tier_b.clear_depth = false;
+  msaa_tier_b.clear_stencil = false;
+  msaa_tier_b.pass_desc.color_targets[0].cleared_before_load = false;
+  msaa_tier_b.pass_desc.depth_target.cleared_before_load = false;
+  msaa_tier_b.force_tier_b = true;
+  EdramActivePassInfo info_b{};
+  REQUIRE(mgr.PrepareRenderPass(msaa_tier_b, &info_b));
+  CHECK(info_b.executed_tier == EdramTier::kTierB_BitExactROV);
+  CHECK(info_b.tier_transition == EdramTierTransition::kMaterializeTierAToTierB);
+  // Disjoint Tier-A surface at base=512 must STILL be resident on Tier-A!
+  CHECK(mgr.LiveTierASurfaceHeight(512U, false, 80U, MsaaSamples::k1X) == 32U);
+
+  // Non-cleared 2x MSAA pass with live Tier-B tiles retains Tier-B ROV in auto mode (0 ping-pong),
+  // while explicit force_tier_a=true cleanly exercises the fused RT0+Depth MSAA unpack!
+  EdramRenderPassRequest msaa_resume = msaa_tier_b;
+  msaa_resume.force_tier_b = false;
+  CHECK(mgr.PredictRenderPassTier(msaa_resume.pass_desc, MsaaSamples::k2X) ==
+        EdramTier::kTierB_BitExactROV);
+  EdramActivePassInfo info_retain{};
+  REQUIRE(mgr.PrepareRenderPass(msaa_resume, &info_retain));
+  CHECK(info_retain.executed_tier == EdramTier::kTierB_BitExactROV);
+
+  msaa_resume.force_tier_a = true;
+  EdramActivePassInfo info_c{};
+  REQUIRE(mgr.PrepareRenderPass(msaa_resume, &info_c));
+  CHECK(info_c.executed_tier == EdramTier::kTierA_NativeTBDR);
+  CHECK(info_c.tier_transition == EdramTierTransition::kUnpackTierBToTierA);
+  CHECK(mgr.Stats().tier_b_to_a_unpacks >= 1U);
+
+  // Escalate once more, then bind a CLEARED 2x MSAA pass -> MUST go straight to Tier-A with kNone!
+  REQUIRE(mgr.PrepareRenderPass(msaa_tier_b, &info_b));
+  CHECK(info_b.executed_tier == EdramTier::kTierB_BitExactROV);
+  const std::uint64_t unpacks_before_clear = mgr.Stats().tier_b_to_a_unpacks;
+  CHECK(mgr.PredictRenderPassTier(msaa_req.pass_desc, MsaaSamples::k2X) ==
+        EdramTier::kTierA_NativeTBDR);
+  EdramActivePassInfo info_cleared{};
+  REQUIRE(mgr.PrepareRenderPass(msaa_req, &info_cleared));
+  CHECK(info_cleared.executed_tier == EdramTier::kTierA_NativeTBDR);
+  CHECK(info_cleared.tier_transition == EdramTierTransition::kNone);
+  CHECK(mgr.Stats().tier_b_to_a_unpacks == unpacks_before_clear);
+
+  tracker.EndCommandBuffer();
+  const std::uint64_t fence = ctx.EndAndCommitFrame();
+  REQUIRE(ctx.WaitForFence(fence, 5000U));
+
+  mgr.Shutdown();
+  rov.Shutdown();
+  ctx.Shutdown();
+
+  // 3. End-to-end live pixel verification of tight sync_tile_begin..sync_tile_end partial row-band
+  //    Tier-B -> Tier-A unpack (both 1x compute+blit y_offset and 2x MSAA MTLLoadActionLoad
+  //    scissor-clipped unpack preserve untouched Tier-A rows while unpacking only dirty rows!).
+  for (const MsaaSamples msaa : {MsaaSamples::k1X, MsaaSamples::k2X}) {
+    xello::memory::Memory mem;
+    REQUIRE(mem.Initialize());
+
+    constexpr std::uint32_t k_w = 80U;
+    const std::uint32_t k_h = (msaa == MsaaSamples::k1X) ? 64U : 32U;
+    const std::uint32_t k_half_h = k_h / 2U;
+
+    Metal4GraphicsConfig cfg{};
+    cfg.default_width = k_w;
+    cfg.default_height = k_h;
+    cfg.enable_vblank_thread = false;
+    cfg.start_command_processor_thread = false;
+    cfg.enable_mmio_hooks = false;
+    cfg.enable_readback_capture = false;
+    cfg.enable_tier_b_rov = true;
+
+    Metal4GraphicsSystem gpu(cfg);
+    REQUIRE(gpu.Initialize(&mem));
+    REQUIRE(cvars.Set<std::string>("gpu.edram_mode", "auto",
+                                   xello::base::CVarSource::kRuntimeOverride));
+
+    // Use Metal4GraphicsSystem + EdramManager directly for pixel-exact partial row-band sync
+    // verification across both 1x (compute+blit y_offset) and 2x MSAA (MTLLoadActionLoad)!
+    auto* gctx = gpu.context();
+    auto* gbt = gpu.barrier_tracker();
+    auto* gmgr = gpu.edram_manager();
+    REQUIRE(gctx != nullptr);
+    REQUIRE(gbt != nullptr);
+    REQUIRE(gmgr != nullptr);
+
+    // Step A: Clear full 80 x k_h (tiles 0..3) to RED on Tier-A so RED is physically stored in
+    // the persistent Tier-A MTLTexture!
+    gpu.NotifyEdramFullClear();
+    gmgr->ResetStats();
+    RbSurfaceInfo si{};
+    si.set_surface_pitch(k_w);
+    si.set_msaa_samples(msaa);
+    RbColorInfo ci_top{};
+    ci_top.set_color_base(0U);
+    ci_top.set_color_format(ColorRenderTargetFormat::k_8_8_8_8);
+
+    ResolveInfo clr_red{};
+    clr_red.copy_control.set_copy_command(CopyCommand::kNull);
+    clr_red.copy_control.set_color_clear_enable(true);
+    clr_red.clear_color = 0xFF0000FFU;  // R=255, G=0, B=0, A=255
+    clr_red.surface_info = si;
+    clr_red.source_color_info = ci_top;
+    clr_red.window_scissor = ScissorRect{.left = 0U, .top = 0U, .right = k_w, .bottom = k_h};
+    gpu.OnResolve(clr_red);
+
+    // Resolve once (triggers Tier-A render pass with MTLLoadActionClear=RED on tiles 0..3!).
+    constexpr std::uint32_t k_res_tmp = 0x00480000U;
+    ResolveInfo res_full{};
+    res_full.copy_control.set_copy_src_select(0U);
+    res_full.copy_control.set_copy_sample_select((msaa == MsaaSamples::k2X)
+                                                     ? CopySampleSelect::kAverage2Samples01
+                                                     : CopySampleSelect::kSample0);
+    res_full.copy_dest_base_phys = k_res_tmp;
+    res_full.copy_dest_pitch.set_copy_dest_pitch(k_w);
+    res_full.copy_dest_pitch.set_copy_dest_height(k_h);
+    res_full.copy_dest_info.set_copy_dest_format(ColorFormat::k_8_8_8_8);
+    res_full.copy_dest_info.set_copy_dest_endian(Endian::kNone);
+    res_full.surface_info = si;
+    res_full.source_color_info = ci_top;
+    res_full.window_scissor = ScissorRect{.left = 0U, .top = 0U, .right = k_w, .bottom = k_h};
+    gpu.OnResolve(res_full);
+    gpu.FlushAndWaitForIdle();
+
+    // Step B: Overwrite ONLY bottom half (tiles 2..3 = rows [k_half_h, k_h)) in Tier-B ROV with
+    // GREEN, leaving tiles 0..1 resident on Tier-A!
+    REQUIRE(gctx->BeginFrame());
+    gbt->BeginCommandBuffer();
+    EdramRenderPassRequest bot_green{};
+    bot_green.width = k_w;
+    bot_green.height = k_half_h;
+    bot_green.msaa_samples = msaa;
+    bot_green.transient_color = false;
+    bot_green.enable_depth_stencil = false;
+    bot_green.force_tier_b = true;
+    bot_green.clear_color[0] = true;
+    bot_green.clear_color_values[0] = {0.0F, 1.0F, 0.0F, 1.0F};
+    bot_green.pass_desc.color_targets[0] = EdramSurfaceDesc{
+        .active = true,
+        .is_depth = false,
+        .cleared_before_load = true,
+        .edram_base = 2U,
+        .pitch_pixels = k_w,
+        .height_pixels = k_half_h,
+        .msaa_samples = msaa,
+        .color_format = ColorRenderTargetFormat::k_8_8_8_8,
+    };
+    EdramActivePassInfo step_b{};
+    REQUIRE(gmgr->PrepareRenderPass(bot_green, &step_b));
+    REQUIRE(step_b.executed_tier == EdramTier::kTierB_BitExactROV);
+
+    // Step C: Resume full 80 x k_h on Tier-A (1x auto, 2x force_tier_a, NOT cleared):
+    //   tiles 0..1 are Tier-A (RED), tiles 2..3 are Tier-B (GREEN) -> sync_tile_count == 2!
+    //   UnpackRovToTierASurfaces unpacks ONLY rows [k_half_h, k_h) via y_offset!
+    EdramRenderPassRequest resume_full{};
+    resume_full.width = k_w;
+    resume_full.height = k_h;
+    resume_full.msaa_samples = msaa;
+    resume_full.transient_color = false;
+    resume_full.enable_depth_stencil = false;
+    resume_full.force_tier_a = (msaa != MsaaSamples::k1X);
+    resume_full.clear_color[0] = false;
+    resume_full.pass_desc.color_targets[0] = EdramSurfaceDesc{
+        .active = true,
+        .is_depth = false,
+        .cleared_before_load = false,
+        .edram_base = 0U,
+        .pitch_pixels = k_w,
+        .height_pixels = k_h,
+        .msaa_samples = msaa,
+        .color_format = ColorRenderTargetFormat::k_8_8_8_8,
+    };
+    EdramActivePassInfo step_c{};
+    REQUIRE(gmgr->PrepareRenderPass(resume_full, &step_c));
+    CHECK(step_c.executed_tier == EdramTier::kTierA_NativeTBDR);
+    CHECK(step_c.tier_transition == EdramTierTransition::kUnpackTierBToTierA);
+    CHECK(step_c.sync_tile_count == 2U);
+    gbt->EndCommandBuffer();
+    const std::uint64_t f_c = gctx->EndAndCommitFrame();
+    REQUIRE(gctx->WaitForFence(f_c, 5000U));
+
+    // Resolve full 80 x k_h from Tier-A to guest RAM and verify top=RED, bottom=GREEN!
+    constexpr std::uint32_t k_res_out = 0x00490000U;
+    std::memset(mem.TranslatePhysical(k_res_out), 0, 0x8000U);
+    res_full.copy_dest_base_phys = k_res_out;
+    gpu.OnResolve(res_full);
+    gpu.FlushAndWaitForIdle();
+
+    const auto* out_u32 = reinterpret_cast<const std::uint32_t*>(mem.TranslatePhysical(k_res_out));
+    const std::uint32_t pitch_aligned = xello::base::AlignUp(k_w, 32U);
+    const std::uint32_t top_px =
+        out_u32[TiledOffset2D(40U, k_half_h / 2U, pitch_aligned, 4U) >> 2U];
+    const std::uint32_t bot_px =
+        out_u32[TiledOffset2D(40U, k_half_h + (k_half_h / 2U), pitch_aligned, 4U) >> 2U];
+    INFO("msaa=" << static_cast<int>(msaa) << " top=0x" << std::hex << top_px << " bot=0x"
+                 << bot_px);
+    // Top half preserved RED (255, 0, 0) untouched on Tier-A!
+    CHECK((top_px & 0xFFU) >= 250U);
+    CHECK(((top_px >> 8U) & 0xFFU) <= 5U);
+    CHECK(((top_px >> 16U) & 0xFFU) <= 5U);
+    // Bottom half unpacked GREEN (0, 255, 0) cleanly from Tier-B via y_offset!
+    CHECK((bot_px & 0xFFU) <= 5U);
+    CHECK(((bot_px >> 8U) & 0xFFU) >= 250U);
+    CHECK(((bot_px >> 16U) & 0xFFU) <= 5U);
+
+    gpu.Shutdown();
+  }
   restore_mode();
 }
 

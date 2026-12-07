@@ -163,9 +163,10 @@ void VdspMixer::AccumulateFrame(const AudioFrame& src, AudioFrame* dst) noexcept
 double VdspMixer::UpdateDriftRatio(std::uint32_t queued_frames,
                                    std::uint32_t max_queued_frames) noexcept {
   const std::uint32_t cap = std::max(1U, max_queued_frames);
-  // Target steady-state queue depth of 1.0 queued frame (5.33 ms) so total output buffer latency
-  // stays <= 10.67 ms (2.67 ms @ 128-frame HW buffer = 8.00 ms; 5.33 ms @ 256-frame = 10.67 ms).
-  constexpr double target_depth = 1.0;
+  // Scale steady-state target depth cleanly from max_queued_frames: 6 frames (32.0 ms) at the
+  // default cap of 12 (absorbing 30-34.7 ms zone-load DPC stalls cleanly under the 45 ms ITU-R
+  // A/V sync threshold), scaling down to 2 frames (10.67 ms) when cap = 4 and 1 frame at cap <= 3.
+  const auto target_depth = static_cast<double>(ComputeTargetQueuedFrames(cap));
   const double error = static_cast<double>(queued_frames) - target_depth;
   const double normalized = error / std::max(1.0, static_cast<double>(cap) * 0.5);
   const double desired =

@@ -26,7 +26,7 @@ namespace xello::gpu::ucode {
 // =============================================================================
 //
 // Buffer bindings in MTL4ArgumentTable (vertex, fragment, mesh & compute stages):
-//   [[buffer(0)]] constant XelloSystemConstants& sys    (384 bytes, 16-byte aligned)
+//   [[buffer(0)]] constant XelloSystemConstants& sys    (400 bytes, 16-byte aligned)
 //   [[buffer(1)]] constant float4* float_consts          (256 x float4 per stage)
 //   [[buffer(2)]] constant XelloFetchConstants& fetch_consts (1344 bytes: vfetch + tfetch +
 //   memexport)
@@ -63,13 +63,13 @@ inline constexpr std::uint32_t vfetch_texture_buffer_base = 32U;
 inline constexpr std::uint32_t sampler_binding_base = 0U;
 inline constexpr std::uint32_t max_sampler_bindings = 16U;
 
-// Bit 15 in XelloSystemConstantsLayout::edram_format_flags enables programmable Tile Memory
+// Bit 15 in XelloSystemConstantsLayout::edram_blend_control[i] enables programmable Tile Memory
 // blending in pixel shaders emitted with a non-kNone EdramBlendMode and
 // enable_programmable_blend_read == true. Bits [4:0]/[7:5]/[12:8] encode color src/op/dst and
 // bits [20:16]/[23:21]/[28:24] encode alpha src/op/dst (matching Xenos RB_BLENDCONTROL).
 inline constexpr std::uint32_t edram_blend_control_enable_bit = 1U << 15U;
 
-// Packs Xenos RB_BLENDCONTROL fields into XelloSystemConstantsLayout::edram_format_flags.
+// Packs Xenos RB_BLENDCONTROL fields into XelloSystemConstantsLayout::edram_blend_control[i].
 [[nodiscard]] constexpr std::uint32_t PackEdramBlendControl(
     bool blend_enabled, std::uint8_t color_src_blend, std::uint8_t color_comb_fcn,
     std::uint8_t color_dest_blend, std::uint8_t alpha_src_blend, std::uint8_t alpha_comb_fcn,
@@ -131,9 +131,9 @@ struct alignas(16) XelloSystemConstantsLayout {
   float alpha_test_ref = 0.0F;
   // Host-defined (legacy) per-draw pixel offset; not consumed by emitted MSL.
   std::array<float, 2U> pixel_pos_offset = {0.0F, 0.0F};
-  std::uint32_t edram_format_flags = 0U;
-  // Reserved alignment padding (previously lossy RGBA8 blend color; replaced by FP32 blend_constant
-  // at offset 368).
+  // Reserved alignment padding (previously single-RT edram_format_flags & lossy RGBA8 blend color;
+  // replaced by per-RT edram_blend_control[4] at offset 384 and FP32 blend_constant at offset 368).
+  std::uint32_t reserved_0 = 0U;
   std::uint32_t padding_0 = 0U;
   // 256 bool constants packed into 8 x uint32_t (bit i => bool constant i).
   std::array<std::uint32_t, 8U> bool_constants = {};
@@ -167,6 +167,9 @@ struct alignas(16) XelloSystemConstantsLayout {
   // Unclamped IEEE FP32 RB_BLEND_{RED,GREEN,BLUE,ALPHA} constant blend color for HDR 7e3 /
   // 16_16_16_16_FLOAT / 16_EXPAND programmable Tile Memory blending (offset 368).
   std::array<float, 4U> blend_constant = {0.0F, 0.0F, 0.0F, 0.0F};
+  // Per-RT packed RB_BLENDCONTROL words (PackEdramBlendControl) for Tier-A Apple Silicon
+  // programmable Tile Memory blending on RT0..RT3 (offset 384; zero cross-RT contamination).
+  std::array<std::uint32_t, max_color_targets> edram_blend_control = {0U, 0U, 0U, 0U};
 };
 
 [[nodiscard]] constexpr std::uint32_t PackRtColorExpBiases(std::int32_t eb0, std::int32_t eb1 = 0,
@@ -178,8 +181,8 @@ struct alignas(16) XelloSystemConstantsLayout {
   return pack1(eb0) | (pack1(eb1) << 8U) | (pack1(eb2) << 16U) | (pack1(eb3) << 24U);
 }
 
-static_assert(sizeof(XelloSystemConstantsLayout) == 384U,
-              "XelloSystemConstantsLayout size must match MSL struct layout (384 bytes).");
+static_assert(sizeof(XelloSystemConstantsLayout) == 400U,
+              "XelloSystemConstantsLayout size must match MSL struct layout (400 bytes).");
 static_assert(offsetof(XelloSystemConstantsLayout, bool_constants) == 64U);
 static_assert(offsetof(XelloSystemConstantsLayout, loop_constants) == 96U);
 static_assert(offsetof(XelloSystemConstantsLayout, d3d9_state_flags) == 224U);
@@ -191,6 +194,7 @@ static_assert(offsetof(XelloSystemConstantsLayout, user_clip_plane_mask) == 352U
 static_assert(offsetof(XelloSystemConstantsLayout, texture_pwl_gamma_mask) == 356U);
 static_assert(offsetof(XelloSystemConstantsLayout, rt_color_exp_bias_packed) == 360U);
 static_assert(offsetof(XelloSystemConstantsLayout, blend_constant) == 368U);
+static_assert(offsetof(XelloSystemConstantsLayout, edram_blend_control) == 384U);
 
 // XelloSystemConstantsLayout::d3d9_state_flags bits.
 inline constexpr std::uint32_t d3d9_flag_alpha_test_enable = 1U << 0U;  // RB_COLORCONTROL b3

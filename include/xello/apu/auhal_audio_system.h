@@ -23,7 +23,7 @@ struct ApuCVars {
   xello::base::CVar<bool> mute;
 };
 
-// Idempotently registers `apu.max_queued_frames` (default 4), `apu.force_stereo` (default false),
+// Idempotently registers `apu.max_queued_frames` (default 12), `apu.force_stereo` (default false),
 // and `apu.mute` (default false) into CVarRegistry::Instance().
 [[nodiscard]] ApuCVars RegisterApuCVars();
 
@@ -35,7 +35,8 @@ struct AuhalAudioConfig {
   std::uint32_t requested_buffer_frames = default_auhal_buffer_frames;  // 128 frames (2.67 ms)
   std::uint32_t frame_interval_us = default_audio_frame_interval_us;    // 5333 us (5.333 ms)
   std::uint32_t xma_worker_cadence_us = 2667U;
-  std::uint32_t max_queued_frames = default_max_queued_frames;  // 4 frames (21.33 ms cap)
+  std::uint32_t max_queued_frames = default_max_queued_frames;  // 12 frames (64.0 ms cap)
+  std::uint32_t startup_preroll_frames = auto_startup_preroll_frames;
   std::uint32_t speaker_config = default_speaker_config;
   bool force_stereo = false;
   bool mute = false;

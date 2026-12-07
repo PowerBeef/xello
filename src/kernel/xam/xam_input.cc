@@ -20,12 +20,7 @@ namespace {
 constexpr std::uint32_t input_flag_gamepad = 0x00000001U;
 constexpr std::uint32_t input_flag_any_user = 0x01000000U;
 
-[[nodiscard]] constexpr std::uint32_t ToOverlappedExtendedError(std::uint32_t err) noexcept {
-  if (err == x_error_success || (err & 0x80000000U) != 0U) {
-    return err;
-  }
-  return 0x80070000U | (err & 0x0000FFFFU);
-}
+using detail::ToOverlappedExtendedError;
 
 [[nodiscard]] GuestXInputGamepad ToGuestGamepad(const hid::XInputGamepad& src) noexcept {
   GuestXInputGamepad dst{};

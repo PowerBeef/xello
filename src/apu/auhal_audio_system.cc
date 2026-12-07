@@ -14,7 +14,7 @@ ApuCVars RegisterApuCVars() {
   ApuCVars vars{};
   vars.max_queued_frames = reg.Register<std::uint64_t>(
       "apu", "max_queued_frames", static_cast<std::uint64_t>(default_max_queued_frames),
-      "Maximum lock-free SPSC queued audio frames (default 4 = 21.33 ms cap)");
+      "Maximum lock-free SPSC queued audio frames (default 12 = 64.0 ms cap, 6-frame cushion)");
   vars.force_stereo = reg.Register<bool>(
       "apu", "force_stereo", false, "Force ITU-R BS.775 5.1 -> stereo downmix via Accelerate vDSP");
   vars.mute = reg.Register<bool>("apu", "mute", false, "Mute all audio output");
@@ -67,6 +67,7 @@ bool AuhalAudioSystem::Initialize(xello::memory::Memory* memory) {
   AuhalDriverConfig drv_cfg{};
   drv_cfg.sample_rate_hz = xaudio_sample_rate_hz;
   drv_cfg.requested_buffer_frames = config_.requested_buffer_frames;
+  drv_cfg.startup_preroll_frames = config_.startup_preroll_frames;
   drv_cfg.force_stereo = effective_force_stereo;
   drv_cfg.mute = effective_mute;
   drv_cfg.headless_only = config_.headless_mode;
@@ -96,6 +97,7 @@ bool AuhalAudioSystem::Initialize(xello::memory::Memory* memory) {
   XAudioBridgeConfig bridge_cfg{};
   bridge_cfg.enable_pump_thread = config_.enable_pump_thread;
   bridge_cfg.frame_interval_us = config_.frame_interval_us;
+  bridge_cfg.startup_preroll_frames = config_.startup_preroll_frames;
   if (!xaudio_bridge_.Initialize(memory_, &ring_buffer_, &driver_, bridge_cfg)) {
     XELLO_LOG_ERROR(xello::base::LogCategory::kApu,
                     "AuhalAudioSystem: failed to initialize XAudioBridge");

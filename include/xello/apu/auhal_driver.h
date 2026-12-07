@@ -23,6 +23,10 @@ inline constexpr std::uint32_t max_auhal_buffer_frames = 256U;  // 5.333 ms @ 48
 struct AuhalDriverConfig {
   std::uint32_t sample_rate_hz = xaudio_sample_rate_hz;
   std::uint32_t requested_buffer_frames = default_auhal_buffer_frames;
+  // Minimum SPSC queued frames held before releasing the RT DAC on cold start or post-idle resume.
+  // 0 disables pre-roll (immediate drain for raw standalone driver callers);
+  // `auto_startup_preroll_frames` scales automatically from `ring_buffer->max_queued_frames()`.
+  std::uint32_t startup_preroll_frames = 0U;
   bool force_stereo = false;
   bool mute = false;
   bool headless_only = false;  // Skip CoreAudio hardware init (deterministic CI/unit tests).
@@ -90,6 +94,16 @@ class AuhalDriver {
     return idle_when_empty_.load(std::memory_order_acquire);
   }
 
+  // Configures the RT-safe startup / post-idle pre-roll threshold in 256-sample frames.
+  // Pass `auto_startup_preroll_frames` to scale dynamically from
+  // `ring_buffer_->max_queued_frames()`, or `0U` to disable pre-roll.
+  void SetStartupPrerollFrames(std::uint32_t frames) noexcept {
+    startup_preroll_frames_.store(frames, std::memory_order_release);
+  }
+  [[nodiscard]] std::uint32_t startup_preroll_frames() const noexcept {
+    return startup_preroll_frames_.load(std::memory_order_acquire);
+  }
+
   // Invokes the EXACT same allocation-free render body used by CoreAudio's static RenderCallback
   // so unit tests can wrap it in a global `operator new` trap proving 0 heap allocations.
   void RenderForTest(float* out_interleaved, std::uint32_t frame_count) noexcept;
@@ -129,7 +143,9 @@ class AuhalDriver {
   }
 
   // Output buffer latency in ms: (hardware_buffer_frames + queued_spsc_samples) / sample_rate.
-  // Target: <= 10.67 ms (2.67-5.33 ms hardware buffer + 1 queued 5.33 ms frame).
+  // Default cap 12 targets 6 queued frames (32.0 ms ring + 2.67 ms HW buffer = 34.67 ms, absorbing
+  // 30-34.7 ms zone-load DPC stalls cleanly under the 45 ms ITU-R A/V sync threshold); explicit
+  // low-latency callers passing cap 4 target 2 queued frames (10.67 ms ring).
   [[nodiscard]] double effective_latency_ms() const noexcept;
   [[nodiscard]] double hardware_buffer_latency_ms() const noexcept;
   [[nodiscard]] double last_resample_ratio() const noexcept {
@@ -159,6 +175,7 @@ class AuhalDriver {
                       std::uint32_t out_channels) noexcept;
   void RenderChunkInternal(float* out_interleaved, std::uint32_t chunk_frames,
                            std::uint32_t out_channels) noexcept;
+  void ResetConsumerStreamState() noexcept;
 
   bool TryStartHardwareLocked(const AuhalDriverConfig& config);
   void TeardownHardwareLocked() noexcept;
@@ -174,10 +191,15 @@ class AuhalDriver {
   SpscAudioRingBuffer* ring_buffer_ = nullptr;
   VdspMixer mixer_;
 
-  // Pre-allocated scratch strictly owned by the single RT render thread (0 heap allocations).
+  // Pre-allocated scratch and playback state strictly owned by the single RT render thread
+  // (0 heap allocations, 0 locks; reset only while the AudioUnit is stopped).
   AudioFrame rt_pop_frame_{};
   alignas(16) std::array<float, mixer_max_block_frames *
                                     max_mixer_output_channels> rt_scratch_interleaved_{};
+  bool stream_primed_ = false;
+  bool idle_fade_pushed_ = false;
+  std::uint32_t idle_tail_remaining_ = 0U;
+  std::uint32_t preroll_wait_samples_ = 0U;
 
   mutable std::mutex hw_lifecycle_mutex_;
   AuhalDriverConfig last_config_{};
@@ -205,6 +227,7 @@ class AuhalDriver {
   std::atomic<bool> muted_{false};
   std::atomic<bool> force_stereo_{false};
   std::atomic<bool> idle_when_empty_{false};
+  std::atomic<std::uint32_t> startup_preroll_frames_{0U};
   std::atomic<float> master_gain_{1.0F};
   std::atomic<double> last_resample_ratio_{1.0};
   std::atomic<std::uint64_t> frames_rendered_{0U};

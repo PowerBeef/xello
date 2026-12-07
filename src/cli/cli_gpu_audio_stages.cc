@@ -2309,13 +2309,12 @@ int RunGamesDirAudioSoak(const fs::path& games_dir, bool full_mode,
             rec.soak_frames_rendered = auhal->driver().frames_rendered() - ren_before;
           } else {
             // Let the live 5.333 ms XAudioBridge pump callback be the sole submitter (matching
-            // real Xbox 360 XAudio2 cadence). Wait 4 pump ticks (~21 ms) so VdspMixer's reservoir
-            // and UpdateDriftRatio (target_depth = 1.0) reach steady state with QueuedFrames()
-            // in {0, 1} (2.67..8.00 ms <= 10.67 ms) and 0 underruns.
+            // real Xbox 360 XAudio2 cadence). Wait 8 pump ticks (~42 ms) so startup pre-roll
+            // releases and VdspMixer's scaled target cushion reaches steady state with 0 underruns.
             const auto warmup_deadline =
-                std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
             while (std::chrono::steady_clock::now() < warmup_deadline &&
-                   pump_hits.load(std::memory_order_acquire) < 4U) {
+                   pump_hits.load(std::memory_order_acquire) < 8U) {
               std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
 
@@ -2385,7 +2384,7 @@ int RunGamesDirAudioSoak(const fs::path& games_dir, bool full_mode,
     const bool xma_ok = (rec.xma_frames_decoded >= expected_xma_frames) &&
                         (rec.xma_muted_contexts == 0U) && (rec.xma_context_errors == 0U);
     const bool audio_ok = rec.auhal_active && (rec.soak_ring_underruns == 0U) &&
-                          (rec.audio_latency_ms <= 10.67) && (rec.soak_frames_rendered > 0U);
+                          (rec.audio_latency_ms <= 45.0) && (rec.soak_frames_rendered > 0U);
     const bool hid_ok =
         rec.hid_active && (rec.input_polls >= 2000U) && (rec.input_poll_max_us < 4000.0);
 

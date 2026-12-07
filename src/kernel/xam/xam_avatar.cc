@@ -30,15 +30,7 @@ constexpr std::uint32_t avatar_max_batch_count = 32U;
 constexpr std::uint32_t avatar_body_type_male = 1U;
 constexpr std::uint32_t avatar_body_type_female = 2U;
 
-[[nodiscard]] constexpr std::uint32_t ToOverlappedExtendedError(std::uint32_t err) noexcept {
-  if (err == x_error_success) {
-    return 0U;
-  }
-  if ((err & 0x80000000U) != 0U) {
-    return err;
-  }
-  return 0x80070000U | (err & 0xFFFFU);
-}
+using detail::ToOverlappedExtendedError;
 
 // Populates a clean-room deterministic 1000-byte XAVATAR_METADATA block seeded by `seed` and
 // `body_type_mask` (1 = male, 2 = female, 3 = either) so titles inspecting metadata headers see

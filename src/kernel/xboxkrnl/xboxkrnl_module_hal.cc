@@ -815,21 +815,143 @@ void ExRegisterTitleTerminateNotification(KernelState& ks, cpu::ppc::PPCContext&
   ReturnU32(ctx, 0U);
 }
 
+void InvokeThreadNotifications(KernelState& ks, XThread& thread, bool create) {
+  memory::Memory* mem = ks.memory();
+  if (mem == nullptr || !mem->IsInitialized() || ks.IsShuttingDown() ||
+      ks.IsTitleTerminationRequested()) {
+    return;
+  }
+
+  std::vector<ThreadNotificationEntry> callbacks;
+  {
+    const auto state = GetXboxkrnlState(ks);
+    std::scoped_lock lock(state->misc_mutex);
+    if (state->thread_notifs.empty()) {
+      return;
+    }
+    callbacks = state->thread_notifs;
+  }
+
+  const std::uint64_t create_arg = create ? 1ULL : 0ULL;
+  if (ks.a64_backend() != nullptr && ks.a64_backend()->IsInitialized()) {
+    for (const auto& entry : callbacks) {
+      if (ks.IsShuttingDown() || ks.IsTitleTerminationRequested()) {
+        break;
+      }
+      if (IsGuestTitleTerminateCallable(ks, *mem, entry.routine)) {
+        (void)thread.ExecuteGuestCallback(entry.routine, entry.registration_ptr, create_arg);
+      }
+    }
+    return;
+  }
+
+  // Lightweight HLE thunk fallback when A64Backend is not initialized in unit tests.
+  for (const auto& entry : callbacks) {
+    if (ks.hle_dispatcher().IsThunkAddress(entry.routine) &&
+        IsGuestRangeReadable(*mem, entry.routine, sizeof(std::uint32_t))) {
+      const auto w0 = mem->Read<std::uint32_t>(entry.routine);
+      if ((w0 & 0xFFFF0000U) == 0x38000000U) {
+        const std::uint32_t hle_id = w0 & 0xFFFFU;
+        cpu::ppc::PPCContext cb_ctx{};
+        cb_ctx.r[3] = entry.registration_ptr;
+        cb_ctx.r[4] = create_arg;
+        cb_ctx.virtual_membase = mem->virtual_membase();
+        cb_ctx.physical_membase = mem->physical_ram_backing_rw();
+        cb_ctx.dirty_table_base = mem->dirty_table_base();
+        cb_ctx.kernel_state = &ks;
+        cpu::ppc::PPCFPSCR::InitHost(cb_ctx.fpscr);
+        ks.hle_dispatcher().DispatchExternCall(
+            &cb_ctx, HleThunkDispatcher::hle_extern_id_base | static_cast<std::uint64_t>(hle_id));
+      }
+    }
+  }
+}
+
 void ExRegisterThreadNotification(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  memory::Memory* mem = ks.memory();
   const std::uint32_t notif_ptr = ArgGuestAddr(ctx, 0U);
   const bool create = ArgU32(ctx, 1U) != 0U;
   if (notif_ptr != 0U) {
+    std::uint32_t routine = 0U;
+    bool direct_callable = false;
+    if (mem != nullptr && mem->IsInitialized()) {
+      direct_callable = IsGuestTitleTerminateCallable(ks, *mem, notif_ptr);
+      if (create) {
+        if (direct_callable) {
+          routine = notif_ptr;
+        } else if (IsGuestRangeReadable(*mem, notif_ptr, sizeof(GuestExThreadNotification))) {
+          GuestExThreadNotification reg{};
+          mem->CopyFromGuest(&reg, notif_ptr, sizeof(reg));
+          routine = reg.routine.Value();
+        }
+      }
+    }
+
     const auto state = GetXboxkrnlState(ks);
     std::scoped_lock lock(state->misc_mutex);
     if (create) {
-      if (std::ranges::find(state->thread_notifs, notif_ptr) == state->thread_notifs.end()) {
-        state->thread_notifs.push_back(notif_ptr);
+      const auto it = std::ranges::find_if(state->thread_notifs,
+                                           [notif_ptr](const ThreadNotificationEntry& e) noexcept {
+                                             return e.registration_ptr == notif_ptr;
+                                           });
+      if (it != state->thread_notifs.end()) {
+        it->routine = routine;
+      } else {
+        state->thread_notifs.push_back(ThreadNotificationEntry{
+            .registration_ptr = notif_ptr,
+            .routine = routine,
+        });
+      }
+      if (mem != nullptr && mem->IsInitialized() && !direct_callable &&
+          IsGuestRangeWritable(*mem, notif_ptr, sizeof(GuestExThreadNotification))) {
+        mem->Write<std::uint32_t>(notif_ptr + offsetof(GuestExThreadNotification, list_flink),
+                                  notif_ptr);
+        mem->Write<std::uint32_t>(notif_ptr + offsetof(GuestExThreadNotification, list_blink),
+                                  notif_ptr);
       }
     } else {
-      std::erase(state->thread_notifs, notif_ptr);
+      std::erase_if(state->thread_notifs, [notif_ptr](const ThreadNotificationEntry& e) noexcept {
+        return e.registration_ptr == notif_ptr;
+      });
+      if (mem != nullptr && mem->IsInitialized() && !direct_callable &&
+          IsGuestRangeWritable(*mem, notif_ptr, sizeof(GuestExThreadNotification))) {
+        mem->Write<std::uint32_t>(notif_ptr + offsetof(GuestExThreadNotification, list_flink), 0U);
+        mem->Write<std::uint32_t>(notif_ptr + offsetof(GuestExThreadNotification, list_blink), 0U);
+      }
     }
   }
   ReturnU32(ctx, 0U);
+}
+
+// ============================================================================
+// Event Tracing (ETX / ETW Telemetry Producers — ordinals 0x0332/0x0334/0x0335)
+// ============================================================================
+
+void EtxProducerLogEvent(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+  ReturnStatus(ctx, x_status_success);
+}
+
+void EtxProducerRegister(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  // EtxProducerRegister(provider_ptr, callback_ptr, ..., out_reg_handle_ptr [r8 / arg 5])
+  const std::uint32_t out_handle_ptr = ArgGuestAddr(ctx, 5U);
+  if (out_handle_ptr != 0U && ks.memory() != nullptr && ks.memory()->IsInitialized() &&
+      IsGuestRangeWritable(*ks.memory(), out_handle_ptr, sizeof(std::uint32_t))) {
+    const auto state = GetXboxkrnlState(ks);
+    std::uint32_t handle = 0U;
+    {
+      std::scoped_lock lock(state->misc_mutex);
+      handle = state->next_etx_reg_handle++;
+      if (handle == 0U) {
+        handle = state->next_etx_reg_handle++;
+      }
+    }
+    ks.memory()->Write<std::uint32_t>(out_handle_ptr, handle);
+  }
+  ReturnStatus(ctx, x_status_success);
+}
+
+void EtxProducerUnregister(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+  ReturnStatus(ctx, x_status_success);
 }
 
 void HalReturnToFirmware(KernelState& ks, cpu::ppc::PPCContext& ctx) {

@@ -1343,10 +1343,20 @@ TEST_CASE("xam.xex notify, UI dialogs, overlapped, alloc, loader, and tasks work
     ext_ctx.r[3] = ov_addr;
     CHECK(h.CallByName("xam.xex", "XGetOverlappedExtendedError", ext_ctx) == x_error_success);
 
-    // Listener received XN_SYS_UI(1) and XN_SYS_UI(0) from XamShowMessageBoxUI.
+    // Listener receives initial XN_SYS_SIGNINCHANGED(signed_in_mask=1) from
+    // XamNotifyCreateListener, followed by XN_SYS_UI(1) and XN_SYS_UI(0) from XamShowMessageBoxUI.
     const std::uint32_t out_id_addr = h.scratch_base + 0x260U;
     const std::uint32_t out_param_addr = h.scratch_base + 0x264U;
     auto nctx = h.MakeContext();
+    nctx.r[3] = listener_handle;
+    nctx.r[4] = 0U;
+    nctx.r[5] = out_id_addr;
+    nctx.r[6] = out_param_addr;
+    CHECK(h.CallByName("xam.xex", "XNotifyGetNext", nctx) == 1ULL);
+    CHECK(h.memory.Read<std::uint32_t>(out_id_addr) == x_notify_sys_signin_changed);
+    CHECK(h.memory.Read<std::uint32_t>(out_param_addr) == 1U);
+
+    nctx = h.MakeContext();
     nctx.r[3] = listener_handle;
     nctx.r[4] = 0U;
     nctx.r[5] = out_id_addr;
@@ -3256,6 +3266,11 @@ TEST_CASE(
     nctx.r[6] = nparam_va;
     return h.CallByName("xam.xex", "XNotifyGetNext", nctx);
   };
+
+  // Initial XN_SYS_SIGNINCHANGED(signed_in_mask=1) from listener creation precedes XN_SYS_UI(1).
+  REQUIRE(dequeue_notify() == 1ULL);
+  CHECK(h.memory.Read<std::uint32_t>(nid_va) == x_notify_sys_signin_changed);
+  CHECK(h.memory.Read<std::uint32_t>(nparam_va) == 1U);
 
   REQUIRE(dequeue_notify() == 1ULL);
   CHECK(h.memory.Read<std::uint32_t>(nid_va) == x_notify_sys_ui);
@@ -6758,4 +6773,324 @@ TEST_CASE(
   REQUIRE(h.ks.object_table().RemoveHandle(ev_handle) == x_status_success);
   ev.Reset();
   CHECK(h.ks.object_table().ActiveHandleCount() == 0U);
+}
+
+TEST_CASE(
+    "Sprint 14 Wave 0: XNotify initial sign-in, negative HRESULT overlapped, "
+    "XMP/XGI/Session, XamContentOpenFile & NUI",
+    "[kernel][xam][sprint14]") {
+  XamTestHarness h;
+  h.Init();
+  xello::kernel::xboxkrnl::RegisterXboxkrnlExports(h.ks);
+
+  const auto call_xam = [&](std::uint16_t ord, std::uint64_t r3 = 0U, std::uint64_t r4 = 0U,
+                            std::uint64_t r5 = 0U, std::uint64_t r6 = 0U, std::uint64_t r7 = 0U,
+                            std::uint64_t r8 = 0U, std::uint64_t r9 = 0U) -> std::uint32_t {
+    auto ctx = h.MakeContext();
+    ctx.r[3] = r3;
+    ctx.r[4] = r4;
+    ctx.r[5] = r5;
+    ctx.r[6] = r6;
+    ctx.r[7] = r7;
+    ctx.r[8] = r8;
+    ctx.r[9] = r9;
+    return static_cast<std::uint32_t>(h.CallByOrdinal("xam.xex", ord, ctx));
+  };
+
+  SECTION("[P1-KRN-03.1] Cold-boot XNotifyCreateListener[Internal] enqueues XN_SYS_SIGNINCHANGED") {
+    const std::uint32_t id_va = h.scratch_base + 0x040U;
+    const std::uint32_t param_va = h.scratch_base + 0x044U;
+
+    const std::uint32_t sys_h = call_xam(0x028AU, x_notify_area_system);
+    REQUIRE(sys_h != 0U);
+    CHECK(call_xam(0x028BU, sys_h, 0U, id_va, param_va) == 1U);
+    CHECK(h.memory.Read<std::uint32_t>(id_va) == x_notify_sys_signin_changed);
+    CHECK(h.memory.Read<std::uint32_t>(param_va) == 1U);
+    CHECK(call_xam(0x028BU, sys_h, 0U, id_va, param_va) == 0U);
+
+    // Second internal listener also gets initial sign-in without duplicating onto peer listener.
+    const std::uint32_t int_h = call_xam(0x0291U, x_notify_area_system, 0U);
+    REQUIRE(int_h != 0U);
+    CHECK(call_xam(0x028BU, int_h, 0U, id_va, param_va) == 1U);
+    CHECK(h.memory.Read<std::uint32_t>(id_va) == x_notify_sys_signin_changed);
+    CHECK(call_xam(0x028BU, sys_h, 0U, id_va, param_va) == 0U);
+
+    // Non-system listener does NOT receive XN_SYS_SIGNINCHANGED.
+    const std::uint32_t live_h = call_xam(0x028AU, x_notify_area_live);
+    REQUIRE(live_h != 0U);
+    CHECK(call_xam(0x028BU, live_h, 0U, id_va, param_va) == 0U);
+
+    REQUIRE(h.ks.object_table().RemoveHandle(sys_h) == x_status_success);
+    REQUIRE(h.ks.object_table().RemoveHandle(int_h) == x_status_success);
+    REQUIRE(h.ks.object_table().RemoveHandle(live_h) == x_status_success);
+    CHECK(h.ks.object_table().ActiveHandleCount() == 0U);
+  }
+
+  SECTION("[P1-KRN-03.2] Overlapped dwExtendedError uses negative HRESULT_FROM_WIN32") {
+    const std::uint32_t ids_va = h.scratch_base + 0x100U;
+    const std::uint32_t sz_va = h.scratch_base + 0x110U;
+    const std::uint32_t buf_va = h.scratch_base + 0x120U;
+    const std::uint32_t ov_va = h.scratch_base + 0x200U;
+    h.memory.Write<std::uint32_t>(ids_va, 0x10040006U);
+    h.memory.Write<std::uint32_t>(sz_va, 0x100U);
+    h.memory.ZeroGuest(ov_va, sizeof(GuestXamOverlapped));
+
+    // Unsigned slot 1 in XamUserReadProfileSettings completes overlapped with 0x80070525.
+    auto ctx = h.MakeContext();
+    ctx.r[3] = 0U;      // title_id
+    ctx.r[4] = 1U;      // unsigned user_index
+    ctx.r[5] = 0U;      // xuid_count
+    ctx.r[6] = 0U;      // xuids_ptr
+    ctx.r[7] = 1U;      // setting_count
+    ctx.r[8] = ids_va;  // setting_ids_ptr
+    ctx.r[9] = sz_va;   // buffer_size_ptr
+    ctx.r[10] = buf_va;
+    h.WriteStackArg32(ctx, 8U, ov_va);
+    CHECK(h.CallByName("xam.xex", "XamUserReadProfileSettings", ctx) == x_error_io_pending);
+    GuestXamOverlapped ov{};
+    h.memory.CopyFromGuest(&ov, ov_va, sizeof(ov));
+    CHECK(ov.result.Value() == x_error_no_such_user);
+    CHECK(ov.extended_error.Value() == 0x80070525U);
+    CHECK(h.ks.object_table().ActiveHandleCount() == 0U);
+  }
+
+  SECTION("[P1-KRN-03.3] XMP & XGI XMsgStartIORequest + XamSession handle lifecycle") {
+    const std::uint32_t sess_h_va = h.scratch_base + 0x300U;
+    const std::uint32_t sess_obj_va = h.scratch_base + 0x304U;
+    const std::uint32_t req_va = h.scratch_base + 0x320U;
+    const std::uint32_t info_va = h.scratch_base + 0x380U;
+    const std::uint32_t nonce_va = h.scratch_base + 0x400U;
+    const std::uint32_t ov_va = h.scratch_base + 0x420U;
+
+    REQUIRE(call_xam(0x0316U, sess_h_va) == x_error_success);
+    const auto sess_h = h.memory.Read<std::uint32_t>(sess_h_va);
+    REQUIRE(sess_h != x_invalid_handle_value);
+    REQUIRE(call_xam(0x0317U, sess_h, sess_obj_va) == x_error_success);
+    const auto sess_obj = h.memory.Read<std::uint32_t>(sess_obj_va);
+    REQUIRE(sess_obj != 0U);
+
+    // XGI XSessionCreate via XMsgStartIORequest (app 0xFB, msg 0x000B0010).
+    h.memory.ZeroGuest(req_va, 32U);
+    h.memory.ZeroGuest(info_va, 60U);
+    h.memory.ZeroGuest(nonce_va, 8U);
+    h.memory.ZeroGuest(ov_va, sizeof(GuestXamOverlapped));
+    h.memory.Write<std::uint32_t>(req_va + 0x00U, sess_obj);
+    h.memory.Write<std::uint32_t>(req_va + 0x04U, 0x00000001U);
+    h.memory.Write<std::uint32_t>(req_va + 0x08U, 8U);
+    h.memory.Write<std::uint32_t>(req_va + 0x0CU, 2U);
+    h.memory.Write<std::uint32_t>(req_va + 0x10U, 0U);
+    h.memory.Write<std::uint32_t>(req_va + 0x14U, info_va);
+    h.memory.Write<std::uint32_t>(req_va + 0x18U, nonce_va);
+    CHECK(call_xam(0x01F7U, 0xFBU, 0x000B0010U, ov_va, req_va, 28U) == x_error_io_pending);
+    GuestXamOverlapped ov{};
+    h.memory.CopyFromGuest(&ov, ov_va, sizeof(ov));
+    CHECK(ov.result.Value() == x_error_success);
+    CHECK(h.memory.Read<std::uint64_t>(nonce_va) != 0ULL);
+
+    // Unsupported XGI sub-opcode returns ERROR_CALL_NOT_IMPLEMENTED -> 0x80070078.
+    CHECK(call_xam(0x01FCU, 0xFBU, 0x000BFFFFU, ov_va, req_va, 28U) == x_error_io_pending);
+    h.memory.CopyFromGuest(&ov, ov_va, sizeof(ov));
+    CHECK(ov.result.Value() == x_error_call_not_implemented);
+    CHECK(ov.extended_error.Value() == 0x80070078U);
+
+    // XMP playlist create/delete via XMsgStartIORequest (app 0xFA).
+    const std::uint32_t pl_out_va = h.scratch_base + 0x460U;
+    h.memory.ZeroGuest(req_va, 36U);
+    h.memory.Write<std::uint32_t>(req_va + 0x08U, pl_out_va);
+    CHECK(call_xam(0x01F7U, 0xFAU, 0x0007000DU, ov_va, req_va, 12U) == x_error_io_pending);
+    const auto pl_handle = h.memory.Read<std::uint32_t>(pl_out_va);
+    CHECK(pl_handle != 0U);
+    CHECK(GetXamState(h.ks).XmpHasPlaylist(pl_handle));
+    h.memory.Write<std::uint32_t>(req_va + 0x04U, pl_handle);
+    CHECK(call_xam(0x01F7U, 0xFAU, 0x00070013U, ov_va, req_va, 8U) == x_error_io_pending);
+    CHECK_FALSE(GetXamState(h.ks).XmpHasPlaylist(pl_handle));
+
+    // Dereference private session object via ObDereferenceObject and close handle via NtClose.
+    auto deref_ctx = h.MakeContext();
+    deref_ctx.r[3] = sess_obj;
+    (void)h.CallByName("xboxkrnl.exe", "ObDereferenceObject", deref_ctx);
+    auto close_ctx = h.MakeContext();
+    close_ctx.r[3] = sess_h;
+    REQUIRE(static_cast<std::uint32_t>(h.CallByName("xboxkrnl.exe", "NtClose", close_ctx)) ==
+            x_status_success);
+    CHECK(h.ks.object_table().ActiveHandleCount() == 0U);
+  }
+
+  SECTION("[P1-KRN-03.4] XamContentOpenFile & 17559 NUI disconnected ordinals") {
+    const std::uint32_t root_va = h.scratch_base + 0x500U;
+    const std::uint32_t path_va = h.scratch_base + 0x540U;
+    const std::uint32_t ov_va = h.scratch_base + 0x5C0U;
+    const std::string_view root_str = "dlc_missing";
+    const std::string_view path_str = R"(game:\Content\missing.xmplr)";
+    h.memory.CopyToGuest(root_va, root_str.data(), root_str.size() + 1U);
+    h.memory.CopyToGuest(path_va, path_str.data(), path_str.size() + 1U);
+    h.memory.ZeroGuest(ov_va, sizeof(GuestXamOverlapped));
+
+    CHECK(call_xam(0x0269U, 0U, root_va, path_va, content_flag_open_existing, 0U, 0U, ov_va) ==
+          x_error_io_pending);
+    GuestXamOverlapped open_ov{};
+    h.memory.CopyFromGuest(&open_ov, ov_va, sizeof(open_ov));
+    CHECK(open_ov.result.Value() == x_error_file_not_found);
+    CHECK(open_ov.extended_error.Value() == 0x80070002U);
+
+    const std::uint32_t nui_status_va = h.scratch_base + 0x600U;
+    h.memory.ZeroGuest(nui_status_va, 24U);
+    CHECK(call_xam(0x0885U, nui_status_va) == x_e_nui_device_not_connected);
+    CHECK(h.memory.Read<std::uint32_t>(nui_status_va + 0x0CU) == x_e_nui_device_not_connected);
+    CHECK(call_xam(0x0686U, 0U, nui_status_va) == x_e_nui_device_not_connected);
+    CHECK(call_xam(0x07E1U, nui_status_va) == x_e_nui_device_not_connected);
+    CHECK(call_xam(0x086DU, 0U) == x_e_nui_device_not_connected);
+    for (const std::uint16_t nui_ord : {0x0849U, 0x084AU, 0x0863U, 0x0865U, 0x0869U, 0x086AU,
+                                        0x0870U, 0x0873U, 0x0880U, 0x0881U, 0x0883U, 0x0895U}) {
+      CHECK(call_xam(nui_ord) == x_e_nui_device_not_connected);
+    }
+    CHECK(h.ks.object_table().ActiveHandleCount() == 0U);
+  }
+}
+
+TEST_CASE(
+    "Sprint 14 Wave 2: XamProfileCreateEnumerator, XamProfileEnumerate & "
+    "XamXlfsInitializeUploadQueue",
+    "[kernel][xam][profile][sprint14]") {
+  XamTestHarness h;
+  h.Init();
+  xello::kernel::xboxkrnl::RegisterXboxkrnlExports(h.ks);
+
+  constexpr std::uint16_t ord_profile_create_enum = 0x0231U;
+  constexpr std::uint16_t ord_profile_enumerate = 0x0232U;
+  constexpr std::uint16_t ord_xlfs_init_upload = 0x0482U;
+  constexpr std::uint16_t ord_nt_close = 0x00CFU;
+  constexpr std::uint32_t profile_info_size = 0x188U;
+
+  const auto* create_entry = h.ks.export_resolver().FindExport("xam.xex", ord_profile_create_enum);
+  const auto* enum_entry = h.ks.export_resolver().FindExport("xam.xex", ord_profile_enumerate);
+  const auto* xlfs_entry = h.ks.export_resolver().FindExport("xam.xex", ord_xlfs_init_upload);
+  REQUIRE(create_entry != nullptr);
+  REQUIRE(create_entry->implemented);
+  REQUIRE(enum_entry != nullptr);
+  REQUIRE(enum_entry->implemented);
+  REQUIRE(xlfs_entry != nullptr);
+  REQUIRE(xlfs_entry->implemented);
+
+  const auto call_xam = [&](std::uint16_t ord, std::uint64_t r3 = 0U, std::uint64_t r4 = 0U,
+                            std::uint64_t r5 = 0U, std::uint64_t r6 = 0U) -> std::uint32_t {
+    auto ctx = h.MakeContext();
+    ctx.r[3] = r3;
+    ctx.r[4] = r4;
+    ctx.r[5] = r5;
+    ctx.r[6] = r6;
+    return static_cast<std::uint32_t>(h.CallByOrdinal("xam.xex", ord, ctx));
+  };
+
+  SECTION("Synchronous profile enumeration returns offline profile then terminates cleanly") {
+    const std::uint32_t handle_out_va = h.scratch_base + 0x100U;
+    const std::uint32_t buf_va = h.scratch_base + 0x200U;
+    h.memory.ZeroGuest(handle_out_va, 4U);
+    h.memory.ZeroGuest(buf_va, profile_info_size);
+
+    // Invalid output pointer rejected cleanly.
+    CHECK(call_xam(ord_profile_create_enum, 0U, 0U) == x_error_invalid_parameter);
+
+    // Enumerate all devices (device_id = 0) returns the signed-in offline profile.
+    REQUIRE(call_xam(ord_profile_create_enum, 0U, handle_out_va) == x_error_success);
+    const auto enum_handle = h.memory.Read<std::uint32_t>(handle_out_va);
+    REQUIRE(enum_handle != x_invalid_handle_value);
+    REQUIRE(enum_handle != 0U);
+
+    // First XamProfileEnumerate returns slot 0 profile with non-zero XUID, UTF-16BE gamertag,
+    // and HDD device ID at +0x184.
+    REQUIRE(call_xam(ord_profile_enumerate, enum_handle, 0U, buf_va, 0U) == x_error_success);
+    const auto xuid = h.memory.Read<std::uint64_t>(buf_va + 0x00U);
+    CHECK(xuid != 0ULL);
+    CHECK(h.memory.Read<std::uint32_t>(buf_va + 0x184U) == storage_device_id_hdd);
+
+    std::string gamertag;
+    for (std::uint32_t i = 0U; i < 16U; ++i) {
+      const auto ch = h.memory.Read<std::uint16_t>(buf_va + 0x10U + (i * 2U));
+      if (ch == 0U) {
+        break;
+      }
+      gamertag.push_back(static_cast<char>(ch & 0x7FU));
+    }
+    CHECK_FALSE(gamertag.empty());
+
+    // Subsequent calls MUST return ERROR_NO_MORE_FILES (0x12) so callers exit their loop cleanly.
+    CHECK(call_xam(ord_profile_enumerate, enum_handle, 0U, buf_va, 0U) == x_error_no_more_files);
+    CHECK(call_xam(ord_profile_enumerate, enum_handle, 0U, buf_va, 0U) == x_error_no_more_files);
+
+    // Close enumerator handle via NtClose and confirm zero leaked handles.
+    auto close_ctx = h.MakeContext();
+    close_ctx.r[3] = enum_handle;
+    REQUIRE(static_cast<std::uint32_t>(h.CallByOrdinal("xboxkrnl.exe", ord_nt_close, close_ctx)) ==
+            x_status_success);
+    CHECK(h.ks.object_table().ActiveHandleCount() == 0U);
+  }
+
+  SECTION("Overlapped profile enumeration completes with ERROR_NO_MORE_FILES extended error") {
+    const std::uint32_t handle_out_va = h.scratch_base + 0x100U;
+    const std::uint32_t buf_va = h.scratch_base + 0x200U;
+    const std::uint32_t ov_va = h.scratch_base + 0x500U;
+    h.memory.ZeroGuest(handle_out_va, 4U);
+    h.memory.ZeroGuest(buf_va, profile_info_size);
+    h.memory.ZeroGuest(ov_va, sizeof(GuestXamOverlapped));
+
+    // Overlapped enumeration on default device returns 1 profile, then ERROR_NO_MORE_FILES.
+    REQUIRE(call_xam(ord_profile_create_enum, storage_device_id_hdd, handle_out_va) ==
+            x_error_success);
+    const auto hdd_handle = h.memory.Read<std::uint32_t>(handle_out_va);
+    REQUIRE(hdd_handle != x_invalid_handle_value);
+
+    REQUIRE(call_xam(ord_profile_enumerate, hdd_handle, 0U, buf_va, ov_va) == x_error_io_pending);
+    GuestXamOverlapped ov{};
+    h.memory.CopyFromGuest(&ov, ov_va, sizeof(ov));
+    CHECK(ov.result.Value() == x_error_success);
+    CHECK(ov.length.Value() == 1U);
+    CHECK(ov.extended_error.Value() == x_error_success);
+    CHECK(h.memory.Read<std::uint64_t>(buf_va) != 0ULL);
+
+    REQUIRE(call_xam(ord_profile_enumerate, hdd_handle, 0U, buf_va, ov_va) == x_error_io_pending);
+    h.memory.CopyFromGuest(&ov, ov_va, sizeof(ov));
+    CHECK(ov.result.Value() == x_error_no_more_files);
+    CHECK(ov.length.Value() == 0U);
+    CHECK(ov.extended_error.Value() == 0x80070012U);
+
+    auto close_ctx = h.MakeContext();
+    close_ctx.r[3] = hdd_handle;
+    REQUIRE(static_cast<std::uint32_t>(h.CallByOrdinal("xboxkrnl.exe", ord_nt_close, close_ctx)) ==
+            x_status_success);
+
+    // Non-HDD storage device has zero profiles -> immediate ERROR_NO_MORE_FILES via overlapped.
+    REQUIRE(call_xam(ord_profile_create_enum, 0x00000099U, handle_out_va) == x_error_success);
+    const auto empty_handle = h.memory.Read<std::uint32_t>(handle_out_va);
+    REQUIRE(empty_handle != x_invalid_handle_value);
+
+    REQUIRE(call_xam(ord_profile_enumerate, empty_handle, 0U, buf_va, ov_va) == x_error_io_pending);
+    h.memory.CopyFromGuest(&ov, ov_va, sizeof(ov));
+    CHECK(ov.result.Value() == x_error_no_more_files);
+    CHECK(ov.length.Value() == 0U);
+    CHECK(ov.extended_error.Value() == 0x80070012U);
+
+    // Invalid handle returns ERROR_INVALID_HANDLE synchronously.
+    CHECK(call_xam(ord_profile_enumerate, 0xDEADBEEFU, 0U, buf_va, 0U) == x_error_invalid_handle);
+
+    close_ctx = h.MakeContext();
+    close_ctx.r[3] = empty_handle;
+    REQUIRE(static_cast<std::uint32_t>(h.CallByOrdinal("xboxkrnl.exe", ord_nt_close, close_ctx)) ==
+            x_status_success);
+    CHECK(h.ks.object_table().ActiveHandleCount() == 0U);
+  }
+
+  SECTION("XamXlfsInitializeUploadQueue returns S_OK and safely zeroes optional output handle") {
+    const std::uint32_t params_va = h.scratch_base + 0x600U;
+    const std::uint32_t out_handle_va = h.scratch_base + 0x620U;
+    h.memory.Write<std::uint32_t>(params_va, 8U);
+    h.memory.Write<std::uint32_t>(out_handle_va, 0xFFFFFFFFU);
+
+    CHECK(call_xam(ord_xlfs_init_upload, params_va, out_handle_va) == x_error_success);
+    CHECK(h.memory.Read<std::uint32_t>(out_handle_va) == 0U);
+
+    // Null output pointer is also accepted cleanly.
+    CHECK(call_xam(ord_xlfs_init_upload, params_va, 0U) == x_error_success);
+    CHECK(h.ks.object_table().ActiveHandleCount() == 0U);
+  }
 }

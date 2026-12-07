@@ -16,7 +16,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -283,7 +285,12 @@ void ForEachSurfaceTile(const EdramSurfaceDesc& surface, Callback&& callback) no
     if (req.depth.ps_export_z) {
       dflags |= shaders::k_edram_rov_depth_flag_ps_export_z;
     }
+    const EdramRovNormalizedPolyOffset po = NormalizeRovPolyOffset(req.depth);
+    dflags |= po.depth_flags;
     params.depth.flags = dflags;
+    params.depth.poly_offset_back_packed = po.back_packed_half2;
+    params.poly_offset_scale = po.scale;
+    params.poly_offset_offset = po.offset;
   }
 
   return params;
@@ -305,6 +312,54 @@ struct ImageblockSpecKeyHash {
 };
 
 }  // namespace
+
+EdramRovNormalizedPolyOffset NormalizeRovPolyOffset(const EdramRovDepthState& depth) noexcept {
+  // Xenos R500 PA_SU measures depth slope on its 1/16-pixel subpixel grid; divide by 16 so
+  // shaders/edram/edram_rov_om.metal `max(abs(dfdx(z)), abs(dfdy(z))) * scale + offset` matches
+  // Tier-A ComputeTierADepthBias and authentic Xenos hardware (fixes 16x ROV slope over-bias).
+  constexpr float k_xenos_poly_offset_slope_scale = 1.0F / 16.0F;
+
+  EdramRovNormalizedPolyOffset out{};
+  if (!depth.poly_offset_front_enable && !depth.poly_offset_back_enable) {
+    return out;
+  }
+
+  if (depth.poly_offset_front_enable) {
+    out.depth_flags |= shaders::k_edram_rov_depth_flag_poly_offset_front_enable;
+  }
+  if (depth.poly_offset_back_enable) {
+    out.depth_flags |= shaders::k_edram_rov_depth_flag_poly_offset_back_enable;
+  }
+
+  const float front_scale = std::isfinite(depth.poly_offset_front_scale)
+                                ? (depth.poly_offset_front_scale * k_xenos_poly_offset_slope_scale)
+                                : 0.0F;
+  const float front_offset =
+      std::isfinite(depth.poly_offset_front_offset) ? depth.poly_offset_front_offset : 0.0F;
+  const float back_scale = std::isfinite(depth.poly_offset_back_scale)
+                               ? (depth.poly_offset_back_scale * k_xenos_poly_offset_slope_scale)
+                               : 0.0F;
+  const float back_offset =
+      std::isfinite(depth.poly_offset_back_offset) ? depth.poly_offset_back_offset : 0.0F;
+
+  if (depth.poly_offset_front_enable && depth.poly_offset_back_enable &&
+      depth.poly_offset_separate_back) {
+    out.depth_flags |= shaders::k_edram_rov_depth_flag_poly_offset_separate_back;
+    out.scale = front_scale;
+    out.offset = front_offset;
+    const auto lo_h = std::bit_cast<std::uint16_t>(static_cast<_Float16>(back_scale));
+    const auto hi_h = std::bit_cast<std::uint16_t>(static_cast<_Float16>(back_offset));
+    out.back_packed_half2 =
+        static_cast<std::uint32_t>(lo_h) | (static_cast<std::uint32_t>(hi_h) << 16U);
+  } else if (!depth.poly_offset_front_enable && depth.poly_offset_back_enable) {
+    out.scale = back_scale;
+    out.offset = back_offset;
+  } else {
+    out.scale = front_scale;
+    out.offset = front_offset;
+  }
+  return out;
+}
 
 EdramRovImageblockSpecKey BuildImageblockSpecKey(const EdramRovDrawRequest& request) noexcept {
   EdramRovImageblockSpecKey key{};
@@ -579,6 +634,13 @@ EdramTierDecision EdramTierPolicy::BeginRenderPass(const EdramPassDesc& pass,
   }
 
   const auto reason_bits = static_cast<std::uint32_t>(decision.escalation_reason);
+  if (decision.selected_tier == EdramTier::kTierB_BitExactROV && reason_bits != 0U) {
+    for (std::uint32_t bit = 0U; bit < edram_escalation_reason_bit_count; ++bit) {
+      if ((reason_bits & (1U << bit)) != 0U) {
+        ++stats_.escalation_reason_counts[bit];
+      }
+    }
+  }
   stats_.seen_escalation_reasons_mask |= reason_bits;
   stats_.last_escalation_reason_mask = reason_bits;
   stats_.tracker = tracker_.stats();
@@ -693,6 +755,7 @@ struct EdramRovEngine::Impl {
   MTL4RenderPassDescriptor* render_pass_desc = nil;
   id<MTL4RenderCommandEncoder> active_render_enc = nil;
   id<MTLRenderPipelineState> active_bound_pso = nil;
+  id<MTLRenderPipelineState> active_pass_tile_store_pso = nil;
   bool active_pass_open = false;
   bool active_pass_use_imageblock = false;
   std::uint32_t active_pass_width = 0U;
@@ -1056,9 +1119,36 @@ bool EdramRovEngine::Initialize(Metal4Context& context, Metal4BarrierTracker& ba
       return false;
     }
 
-    for (auto& rp_slot : impl_->render_pass_descs) {
-      rp_slot = [[MTL4RenderPassDescriptor alloc] init];
+    for (std::size_t si = 0U; si < impl_->render_pass_descs.size(); ++si) {
+      MTL4RenderPassDescriptor* rp_slot = [[MTL4RenderPassDescriptor alloc] init];
       rp_slot.supportColorAttachmentMapping = NO;
+      for (std::uint32_t i = 0U; i < 4U; ++i) {
+        MTLRenderPassColorAttachmentDescriptor* att = rp_slot.colorAttachments[i];
+        att.texture = nil;
+        att.resolveTexture = nil;
+        att.loadAction = MTLLoadActionDontCare;
+        att.storeAction = MTLStoreActionDontCare;
+      }
+      rp_slot.depthAttachment.texture = nil;
+      rp_slot.depthAttachment.loadAction = MTLLoadActionDontCare;
+      rp_slot.depthAttachment.storeAction = MTLStoreActionDontCare;
+      rp_slot.stencilAttachment.texture = nil;
+      rp_slot.stencilAttachment.loadAction = MTLLoadActionDontCare;
+      rp_slot.stencilAttachment.storeAction = MTLStoreActionDontCare;
+      const std::uint8_t sc = (si == 2U) ? 4U : ((si == 1U) ? 2U : 1U);
+      rp_slot.defaultRasterSampleCount = sc;
+      if (sc >= 2U && device.areProgrammableSamplePositionsSupported) {
+        const MsaaSamples ms = (sc == 4U) ? MsaaSamples::k4X : MsaaSamples::k2X;
+        const auto positions = GetXenosMsaaSamplePositions(ms);
+        if (positions.size() == sc && positions.size() <= 4U) {
+          std::array<MTLSamplePosition, 4U> mtl_positions{};
+          for (std::size_t pi = 0U; pi < positions.size(); ++pi) {
+            mtl_positions[pi] = MTLSamplePositionMake(positions[pi].x, positions[pi].y);
+          }
+          [rp_slot setSamplePositions:mtl_positions.data() count:positions.size()];
+        }
+      }
+      impl_->render_pass_descs[si] = rp_slot;
     }
     impl_->render_pass_desc = impl_->render_pass_descs[0];
     impl_->initialized = true;
@@ -1094,6 +1184,7 @@ void EdramRovEngine::Shutdown() {
     impl_->render_pass_descs.fill(nil);
     impl_->active_render_enc = nil;
     impl_->active_bound_pso = nil;
+    impl_->active_pass_tile_store_pso = nil;
     impl_->rov_library = nil;
     impl_->compiler = nil;
     impl_->edram_buffer = nil;
@@ -1194,35 +1285,62 @@ bool EdramRovEngine::CanUseImageblockCache(const EdramRovDrawRequest& request) n
   const std::uint32_t w = std::clamp(request.surface_width, k_min_rov_dim, k_max_rov_dim);
   const std::uint32_t h = std::clamp(request.surface_height, k_min_rov_dim, k_max_rov_dim);
 
-  std::array<std::uint64_t, edram_tile_count / 64U> occupied{};
-  const auto claim_tiles = [&](std::uint32_t base, std::uint32_t explicit_pitch,
-                               bool is_64bpp) noexcept -> bool {
+  struct TileInterval {
+    std::uint32_t base = 0U;
+    std::uint32_t total = 0U;
+  };
+  std::array<TileInterval, 3U> intervals{};
+  std::uint32_t interval_count = 0U;
+  bool any_wrap = false;
+  const auto collect_interval = [&](std::uint32_t base, std::uint32_t explicit_pitch,
+                                    bool is_64bpp) noexcept {
     const std::uint32_t pt = EffectivePitchTiles(explicit_pitch, w, request.msaa_samples, is_64bpp);
     const std::uint32_t ht =
         std::max<std::uint32_t>(1U, EdramSurfaceHeightTiles(h, request.msaa_samples, is_64bpp));
     const std::uint32_t total = std::min(pt * ht, edram_tile_count);
-    for (std::uint32_t i = 0U; i < total; ++i) {
-      const std::uint32_t idx = (base + i) & (edram_tile_count - 1U);
+    const std::uint32_t masked_base = base & (edram_tile_count - 1U);
+    if ((masked_base + total) > edram_tile_count) {
+      any_wrap = true;
+    }
+    intervals[interval_count++] = TileInterval{.base = masked_base, .total = total};
+  };
+
+  if (request.depth.active) {
+    collect_interval(request.depth.edram_base, request.depth.pitch_tiles, false);
+  }
+  for (std::uint32_t i = 0U; i < 2U; ++i) {
+    if (request.rt[i].active) {
+      collect_interval(request.rt[i].edram_base, request.rt[i].pitch_tiles,
+                       IsColorRenderTargetFormat64Bpp(request.rt[i].color_format));
+    }
+  }
+  if (interval_count <= 1U) {
+    return true;
+  }
+  if (!any_wrap) {
+    for (std::uint32_t i = 0U; i < interval_count; ++i) {
+      const std::uint32_t a0 = intervals[i].base;
+      const std::uint32_t a1 = a0 + intervals[i].total;
+      for (std::uint32_t j = i + 1U; j < interval_count; ++j) {
+        const std::uint32_t b0 = intervals[j].base;
+        const std::uint32_t b1 = b0 + intervals[j].total;
+        if (a0 < b1 && b0 < a1) {
+          return false;  // Intra-pass tile overlap detected!
+        }
+      }
+    }
+    return true;
+  }
+
+  std::array<std::uint64_t, edram_tile_count / 64U> occupied{};
+  for (std::uint32_t k = 0U; k < interval_count; ++k) {
+    for (std::uint32_t i = 0U; i < intervals[k].total; ++i) {
+      const std::uint32_t idx = (intervals[k].base + i) & (edram_tile_count - 1U);
       const std::uint64_t bit = 1ULL << (idx & 63U);
       if ((occupied[idx >> 6U] & bit) != 0ULL) {
         return false;  // Intra-pass tile overlap detected!
       }
       occupied[idx >> 6U] |= bit;
-    }
-    return true;
-  };
-
-  if (request.depth.active) {
-    if (!claim_tiles(request.depth.edram_base, request.depth.pitch_tiles, false)) {
-      return false;
-    }
-  }
-  for (std::uint32_t i = 0U; i < 2U; ++i) {
-    if (request.rt[i].active) {
-      const bool is_64bpp = IsColorRenderTargetFormat64Bpp(request.rt[i].color_format);
-      if (!claim_tiles(request.rt[i].edram_base, request.rt[i].pitch_tiles, is_64bpp)) {
-        return false;
-      }
     }
   }
   return true;
@@ -1276,7 +1394,6 @@ bool EdramRovEngine::BeginRovRenderPass(const EdramRovDrawRequest& pass_setup) {
   rp.renderTargetWidth = w;
   rp.renderTargetHeight = h;
   rp.defaultRasterSampleCount = sc;
-  rp.supportColorAttachmentMapping = NO;
   if (use_imageblock) {
     // 1x MSAA uses Apple Silicon native 32x32 TBDR tiles (32*32*1*16 = 16 KiB <= 32 KiB SRAM)
     // whenever tile load/store support 1024 threads/threadgroup; 2x/4x MSAA uses 16x16 tiles.
@@ -1294,33 +1411,6 @@ bool EdramRovEngine::BeginRovRenderPass(const EdramRovDrawRequest& pass_setup) {
     rp.tileWidth = 0U;
     rp.tileHeight = 0U;
     rp.imageblockSampleLength = 0U;
-  }
-
-  for (std::uint32_t i = 0U; i < 4U; ++i) {
-    MTLRenderPassColorAttachmentDescriptor* att = rp.colorAttachments[i];
-    att.texture = nil;
-    att.resolveTexture = nil;
-    att.loadAction = MTLLoadActionDontCare;
-    att.storeAction = MTLStoreActionDontCare;
-  }
-  rp.depthAttachment.texture = nil;
-  rp.depthAttachment.loadAction = MTLLoadActionDontCare;
-  rp.depthAttachment.storeAction = MTLStoreActionDontCare;
-  rp.stencilAttachment.texture = nil;
-  rp.stencilAttachment.loadAction = MTLLoadActionDontCare;
-  rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
-
-  // Apply exact Xenos 2x / 4x MSAA sample positions (slot 0 for 1x never programs custom
-  // positions).
-  if (sc >= 2U && impl_->context->impl()->device.areProgrammableSamplePositionsSupported) {
-    const auto positions = GetXenosMsaaSamplePositions(pass_setup.msaa_samples);
-    if (positions.size() == sc && positions.size() <= 4U) {
-      std::array<MTLSamplePosition, 4U> mtl_positions{};
-      for (std::size_t i = 0U; i < positions.size(); ++i) {
-        mtl_positions[i] = MTLSamplePositionMake(positions[i].x, positions[i].y);
-      }
-      [rp setSamplePositions:mtl_positions.data() count:positions.size()];
-    }
   }
 
   // Allocate pass-level params before opening encoder when using Imageblock Tile Load/Store.
@@ -1341,7 +1431,9 @@ bool EdramRovEngine::BeginRovRenderPass(const EdramRovDrawRequest& pass_setup) {
   if (enc == nil) {
     return false;
   }
-  enc.label = use_imageblock ? @"Xello-TierB-ROV-ImageblockPass" : @"Xello-TierB-ROV-DirectPass";
+  if (impl_->context->IsCaptureActive()) {
+    enc.label = use_imageblock ? @"Xello-TierB-ROV-ImageblockPass" : @"Xello-TierB-ROV-DirectPass";
+  }
 
   if (impl_->barrier_tracker != nullptr) {
     impl_->barrier_tracker->BeginEncoder(EncoderDomain::kRender);
@@ -1364,6 +1456,7 @@ bool EdramRovEngine::BeginRovRenderPass(const EdramRovDrawRequest& pass_setup) {
 
   impl_->active_render_enc = enc;
   impl_->active_bound_pso = nil;
+  impl_->active_pass_tile_store_pso = use_imageblock ? tile_store_pso : nil;
   impl_->active_pass_open = true;
   impl_->active_pass_use_imageblock = use_imageblock;
   impl_->active_pass_width = w;
@@ -1371,6 +1464,11 @@ bool EdramRovEngine::BeginRovRenderPass(const EdramRovDrawRequest& pass_setup) {
   impl_->active_pass_msaa = pass_setup.msaa_samples;
   impl_->active_pass_params_gpu_addr = pass_params_gpu_addr;
   ++impl_->stats.passes_begun;
+  if (use_imageblock) {
+    ++impl_->stats.imageblock_cached_passes;
+  } else {
+    ++impl_->stats.direct_rov_passes;
+  }
   return true;
 }
 
@@ -1378,13 +1476,16 @@ void EdramRovEngine::EndRovRenderPass() {
   if (!impl_->active_pass_open || impl_->active_render_enc == nil) {
     impl_->active_pass_open = false;
     impl_->active_render_enc = nil;
+    impl_->active_pass_tile_store_pso = nil;
     return;
   }
 
   id<MTL4RenderCommandEncoder> enc = impl_->active_render_enc;
   if (impl_->active_pass_use_imageblock) {
     id<MTLRenderPipelineState> store_pso =
-        impl_->GetOrCreateTilePso(impl_->active_pass_msaa, /*is_store=*/true);
+        (impl_->active_pass_tile_store_pso != nil)
+            ? impl_->active_pass_tile_store_pso
+            : impl_->GetOrCreateTilePso(impl_->active_pass_msaa, /*is_store=*/true);
     if (store_pso != nil && impl_->active_pass_params_gpu_addr != 0U) {
       id<MTL4ArgumentTable> tile_tbl = impl_->context->impl()->tile_argument_table;
       [tile_tbl setAddress:impl_->active_pass_params_gpu_addr atIndex:0];
@@ -1412,6 +1513,7 @@ void EdramRovEngine::EndRovRenderPass() {
 
   impl_->active_render_enc = nil;
   impl_->active_bound_pso = nil;
+  impl_->active_pass_tile_store_pso = nil;
   impl_->active_pass_open = false;
   impl_->active_pass_use_imageblock = false;
   impl_->active_pass_width = 0U;
@@ -1625,7 +1727,9 @@ bool EdramRovEngine::EncodeRovClear(const EdramRovClearRequest& request) {
   if (comp_enc == nil) {
     return false;
   }
-  comp_enc.label = @"Xello-TierB-ROV-Clear";
+  if (impl_->context->IsCaptureActive()) {
+    comp_enc.label = @"Xello-TierB-ROV-Clear";
+  }
 
   if (impl_->barrier_tracker != nullptr) {
     impl_->barrier_tracker->BeginEncoder(EncoderDomain::kCompute);
@@ -1714,7 +1818,9 @@ bool EdramRovEngine::EncodeRovResolveColorToGuest(const EdramRovColorResolveRequ
   if (comp_enc == nil) {
     return false;
   }
-  comp_enc.label = @"Xello-TierB-ROV-ResolveColor";
+  if (impl_->context->IsCaptureActive()) {
+    comp_enc.label = @"Xello-TierB-ROV-ResolveColor";
+  }
 
   if (impl_->barrier_tracker != nullptr) {
     impl_->barrier_tracker->BeginEncoder(EncoderDomain::kCompute);
@@ -1820,7 +1926,9 @@ bool EdramRovEngine::EncodeRovResolveDepthToGuest(const EdramRovDepthTransferReq
   if (comp_enc == nil) {
     return false;
   }
-  comp_enc.label = @"Xello-TierB-ROV-ResolveDepth";
+  if (impl_->context->IsCaptureActive()) {
+    comp_enc.label = @"Xello-TierB-ROV-ResolveDepth";
+  }
 
   if (impl_->barrier_tracker != nullptr) {
     impl_->barrier_tracker->BeginEncoder(EncoderDomain::kCompute);
@@ -1927,7 +2035,9 @@ bool EdramRovEngine::EncodeRovUploadColorFromGuest(const EdramRovColorUploadRequ
   if (comp_enc == nil) {
     return false;
   }
-  comp_enc.label = @"Xello-TierB-ROV-UploadColor";
+  if (impl_->context->IsCaptureActive()) {
+    comp_enc.label = @"Xello-TierB-ROV-UploadColor";
+  }
 
   if (impl_->barrier_tracker != nullptr) {
     impl_->barrier_tracker->BeginEncoder(EncoderDomain::kCompute);
@@ -2006,7 +2116,9 @@ bool EdramRovEngine::EncodeRovUploadDepthFromGuest(const EdramRovDepthTransferRe
   if (comp_enc == nil) {
     return false;
   }
-  comp_enc.label = @"Xello-TierB-ROV-UploadDepth";
+  if (impl_->context->IsCaptureActive()) {
+    comp_enc.label = @"Xello-TierB-ROV-UploadDepth";
+  }
 
   if (impl_->barrier_tracker != nullptr) {
     impl_->barrier_tracker->BeginEncoder(EncoderDomain::kCompute);

@@ -222,7 +222,6 @@ bool SetError(std::string* out, std::string_view msg) {
     return SetError(error_out, "CommitAndWaitWithGpuTiming requires an initialized Metal4Context");
   }
   @autoreleasepool {
-    context->impl()->FlushResidencySetIfDirty();
     id<MTL4CommandQueue> queue = context->impl()->command_queue;
 
     dispatch_semaphore_t feedback_sem = dispatch_semaphore_create(0);
@@ -246,10 +245,21 @@ bool SetError(std::string* out, std::string_view msg) {
     const auto wall_start = std::chrono::steady_clock::now();
     std::uint64_t fence_val = 0U;
     {
-      std::scoped_lock qlock(context->impl()->queue_submit_mutex);
+      auto* ctx_impl = context->impl();
+      std::scoped_lock qlock(ctx_impl->queue_submit_mutex);
+      if (ctx_impl->residency_dirty.load(std::memory_order_acquire)) {
+        std::scoped_lock rlock(ctx_impl->residency_mutex);
+        if (ctx_impl->residency_set != nil &&
+            ctx_impl->residency_dirty.exchange(false, std::memory_order_acq_rel)) {
+          [ctx_impl->residency_set commit];
+          ctx_impl->stat_resident_allocations.store(
+              static_cast<std::uint64_t>(ctx_impl->residency_set.allocationCount),
+              std::memory_order_release);
+        }
+      }
       id<MTL4CommandBuffer> cbs[1] = {cmd_buf};
       [queue commit:cbs count:1 options:opts];
-      fence_val = context->impl()->SignalFenceLocked();
+      fence_val = ctx_impl->SignalFenceLocked();
     }
 
     const dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC);
@@ -562,6 +572,13 @@ struct MetalFxPresenter::Impl {
   MetalFxCapabilities capabilities{};
 
   static constexpr std::size_t k_present_params_ring_slots = 16U;
+  static constexpr std::size_t k_spatial_scaler_cache_capacity = 8U;
+
+  struct CachedSpatialScaler {
+    SpatialScalerDesc desc{};
+    id<MTL4FXSpatialScaler> scaler = nil;
+    std::uint64_t last_used_seq = 0U;
+  };
 
   struct CmdBufFenceState {
     id<MTLFence> fence = nil;
@@ -575,6 +592,11 @@ struct MetalFxPresenter::Impl {
   std::unordered_map<const void*, CmdBufFenceState> cmdbuf_fences;
 
   // Active MetalFX 4.1 scalers & cached descriptors.
+  // [P1-GPU-09] Cache MTL4FXSpatialScaler instances per SpatialScalerDesc (pixel format,
+  // dimensions, color mode) to stop ping-pong recreation thrash between RGBA8Unorm readback and
+  // RGBA16Float EDR presentation passes.
+  std::vector<CachedSpatialScaler> spatial_scaler_cache;
+  std::uint64_t spatial_cache_use_seq = 0U;
   id<MTL4FXSpatialScaler> spatial_scaler = nil;
   SpatialScalerDesc spatial_desc{};
   bool has_spatial_desc = false;
@@ -598,6 +620,9 @@ struct MetalFxPresenter::Impl {
   std::size_t present_params_stride = 0U;
   std::size_t present_params_slot = 0U;
   bool present_params_resident = false;
+  // [P2-GPU-14] Pre-allocated reusable render pass descriptor for EncodePresentBlit (0 warm
+  // allocs).
+  MTL4RenderPassDescriptor* present_rpd = nil;
 
   // Dedicated allocator/command buffer for self-contained live verification & benchmarks.
   id<MTL4CommandAllocator> bench_allocator = nil;
@@ -862,6 +887,10 @@ bool MetalFxPresenter::Initialize(Metal4Context* context, const MetalFxPresenter
           context->impl()->AddResidentAllocation(impl_->present_params_buf);
     }
 
+    impl_->present_rpd = [[MTL4RenderPassDescriptor alloc] init];
+    impl_->present_rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    impl_->present_rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+
     impl_->bench_allocator = [impl_->device newCommandAllocator];
     impl_->bench_cmd_buf = [impl_->device newCommandBuffer];
     if (impl_->bench_cmd_buf != nil) {
@@ -894,10 +923,13 @@ void MetalFxPresenter::Shutdown() {
     if (impl_->temporal_scaler != nil) {
       ctx_impl->RetireObject(impl_->temporal_scaler);
     }
-    if (impl_->spatial_scaler != nil) {
-      ctx_impl->RetireObject(impl_->spatial_scaler);
+    for (auto& entry : impl_->spatial_scaler_cache) {
+      if (entry.scaler != nil) {
+        ctx_impl->RetireObject(entry.scaler);
+      }
     }
   }
+  impl_->present_rpd = nil;
   impl_->present_params_resident = false;
   impl_->present_params_buf = nil;
   impl_->present_params_stride = 0U;
@@ -913,6 +945,8 @@ void MetalFxPresenter::Shutdown() {
   impl_->has_interpolator_desc = false;
   impl_->temporal_scaler = nil;
   impl_->has_temporal_desc = false;
+  impl_->spatial_scaler_cache.clear();
+  impl_->spatial_cache_use_seq = 0U;
   impl_->spatial_scaler = nil;
   impl_->has_spatial_desc = false;
   impl_->cmdbuf_fences.clear();
@@ -1008,8 +1042,15 @@ bool MetalFxPresenter::EnsureSpatialScaler(const SpatialScalerDesc& desc, std::s
   if (!impl_->capabilities.supports_spatial_mtl4fx) {
     return SetError(error_out, "Device does not support MTL4FXSpatialScaler");
   }
-  if (impl_->spatial_scaler != nil && impl_->has_spatial_desc && impl_->spatial_desc == desc) {
-    return true;
+  // Fast path: hit per-descriptor (pixel format / dimensions / color mode) cache.
+  for (auto& entry : impl_->spatial_scaler_cache) {
+    if (entry.scaler != nil && entry.desc == desc) {
+      entry.last_used_seq = ++impl_->spatial_cache_use_seq;
+      impl_->spatial_scaler = entry.scaler;
+      impl_->spatial_desc = entry.desc;
+      impl_->has_spatial_desc = true;
+      return true;
+    }
   }
 
   @autoreleasepool {
@@ -1028,16 +1069,36 @@ bool MetalFxPresenter::EnsureSpatialScaler(const SpatialScalerDesc& desc, std::s
       return SetError(error_out,
                       "MTLFXSpatialScalerDescriptor newSpatialScalerWithDevice:compiler: failed");
     }
-    if (impl_->spatial_scaler != nil && impl_->context != nullptr &&
-        impl_->context->impl() != nullptr) {
-      impl_->context->impl()->RetireObject(impl_->spatial_scaler);
+    if (impl_->spatial_scaler_cache.size() >= Impl::k_spatial_scaler_cache_capacity) {
+      auto lru_it = std::min_element(
+          impl_->spatial_scaler_cache.begin(), impl_->spatial_scaler_cache.end(),
+          [](const Impl::CachedSpatialScaler& a, const Impl::CachedSpatialScaler& b) noexcept {
+            return a.last_used_seq < b.last_used_seq;
+          });
+      if (lru_it != impl_->spatial_scaler_cache.end()) {
+        if (lru_it->scaler != nil && impl_->context != nullptr &&
+            impl_->context->impl() != nullptr) {
+          impl_->context->impl()->RetireObject(lru_it->scaler);
+        }
+        impl_->spatial_scaler_cache.erase(lru_it);
+      }
     }
+    impl_->spatial_scaler_cache.push_back(Impl::CachedSpatialScaler{
+        .desc = desc,
+        .scaler = scaler,
+        .last_used_seq = ++impl_->spatial_cache_use_seq,
+    });
     impl_->spatial_scaler = scaler;
     impl_->spatial_desc = desc;
     impl_->has_spatial_desc = true;
     ++impl_->stats.scaler_recreations;
   }
   return true;
+}
+
+std::size_t MetalFxPresenter::SpatialScalerCacheSize() const noexcept {
+  std::scoped_lock lock(impl_->mutex);
+  return impl_->spatial_scaler_cache.size();
 }
 
 bool MetalFxPresenter::EnsureTemporalScaler(const TemporalScalerDesc& desc,
@@ -1183,20 +1244,46 @@ bool MetalFxPresenter::EncodeSpatialUpscale(void* mtl4_command_buffer, void* src
     auto src_tex = (__bridge id<MTLTexture>)src_color_texture;
     auto dst_tex = (__bridge id<MTLTexture>)dst_output_texture;
 
+    // Select the cached spatial scaler matching src_tex/dst_tex pixel formats & dimensions in case
+    // another thread (e.g., CP readback vs VRR present) ensured a different format concurrently.
+    id<MTL4FXSpatialScaler> active_scaler = impl_->spatial_scaler;
+    SpatialScalerDesc active_desc = impl_->spatial_desc;
+    const auto matches_textures = [&](const SpatialScalerDesc& d) noexcept {
+      return ToMtlPixelFormat(d.color_format) == src_tex.pixelFormat &&
+             ToMtlPixelFormat(d.output_format) == dst_tex.pixelFormat &&
+             d.output_width == static_cast<std::uint32_t>(dst_tex.width) &&
+             d.output_height == static_cast<std::uint32_t>(dst_tex.height) &&
+             d.input_width == static_cast<std::uint32_t>(src_tex.width) &&
+             d.input_height == static_cast<std::uint32_t>(src_tex.height);
+    };
+    if (!impl_->has_spatial_desc || !matches_textures(active_desc)) {
+      for (auto& entry : impl_->spatial_scaler_cache) {
+        if (entry.scaler != nil && matches_textures(entry.desc)) {
+          entry.last_used_seq = ++impl_->spatial_cache_use_seq;
+          active_scaler = entry.scaler;
+          active_desc = entry.desc;
+          impl_->spatial_scaler = entry.scaler;
+          impl_->spatial_desc = entry.desc;
+          impl_->has_spatial_desc = true;
+          break;
+        }
+      }
+    }
+
     const std::uint32_t eff_w =
-        (input_content_width != 0U) ? input_content_width : impl_->spatial_desc.input_width;
+        (input_content_width != 0U) ? input_content_width : active_desc.input_width;
     const std::uint32_t eff_h =
-        (input_content_height != 0U) ? input_content_height : impl_->spatial_desc.input_height;
+        (input_content_height != 0U) ? input_content_height : active_desc.input_height;
 
     id<MTLFence> cb_fence = impl_->PrimeFenceForMetalFx(cmd_buf, barrier_tracker);
 
-    impl_->spatial_scaler.colorTexture = src_tex;
-    impl_->spatial_scaler.outputTexture = dst_tex;
-    impl_->spatial_scaler.inputContentWidth = eff_w;
-    impl_->spatial_scaler.inputContentHeight = eff_h;
-    impl_->spatial_scaler.fence = cb_fence;
+    active_scaler.colorTexture = src_tex;
+    active_scaler.outputTexture = dst_tex;
+    active_scaler.inputContentWidth = eff_w;
+    active_scaler.inputContentHeight = eff_h;
+    active_scaler.fence = cb_fence;
 
-    [impl_->spatial_scaler encodeToCommandBuffer:cmd_buf];
+    [active_scaler encodeToCommandBuffer:cmd_buf];
     if (auto* state = impl_->GetOrCreateCmdBufFenceLocked(cmd_buf); state != nullptr) {
       state->primed_by_metalfx = (cb_fence != nil);
     }
@@ -1451,16 +1538,26 @@ bool MetalFxPresenter::EncodePresentBlit(void* mtl4_command_buffer, void* src_co
       params_gpu_addr = impl_->present_params_buf.gpuAddress + slot_offset;
     }
 
-    MTL4RenderPassDescriptor* rpd = [[MTL4RenderPassDescriptor alloc] init];
+    // [P2-GPU-14] Reuse pre-allocated MTL4RenderPassDescriptor (0 warm Obj-C allocations/frame)
+    // and clear colorAttachments[0].texture immediately after creating the encoder so drawables
+    // are never retained across frames.
+    MTL4RenderPassDescriptor* rpd = impl_->present_rpd;
+    if (rpd == nil) {
+      rpd = [[MTL4RenderPassDescriptor alloc] init];
+      rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+      rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+      impl_->present_rpd = rpd;
+    }
     rpd.colorAttachments[0].texture = dst_tex;
-    rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
 
     id<MTL4RenderCommandEncoder> enc = [cmd_buf renderCommandEncoderWithDescriptor:rpd];
+    rpd.colorAttachments[0].texture = nil;
     if (enc == nil) {
       return SetError(error_out, "renderCommandEncoderWithDescriptor returned nil");
     }
-    enc.label = @"Xello-PresentEDR-Blit";
+    if (impl_->context != nullptr && impl_->context->IsCaptureActive()) {
+      enc.label = @"Xello-PresentEDR-Blit";
+    }
 
     if (id<MTLFence> primed_fence = impl_->ConsumePrimedFenceLocked(cmd_buf); primed_fence != nil) {
       [enc waitForFence:primed_fence beforeEncoderStages:MTLStageFragment];

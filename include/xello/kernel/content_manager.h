@@ -77,6 +77,7 @@ inline constexpr std::uint32_t x_error_sharing_violation = 0x00000020U;
 inline constexpr std::uint32_t x_error_not_supported = 0x00000032U;
 inline constexpr std::uint32_t x_error_file_exists = 0x00000050U;
 inline constexpr std::uint32_t x_error_invalid_parameter = 0x00000057U;
+inline constexpr std::uint32_t x_error_call_not_implemented = 0x00000078U;
 inline constexpr std::uint32_t x_error_insufficient_buffer = 0x0000007AU;
 inline constexpr std::uint32_t x_error_already_exists = 0x000000B7U;
 inline constexpr std::uint32_t x_error_io_incomplete = 0x000003E4U;
@@ -207,6 +208,12 @@ class ContentManager {
                                           const ContentPackageInfo& info,
                                           std::uint32_t flags = content_flag_open_existing,
                                           std::uint32_t* out_disposition = nullptr);
+
+  // Mounts an existing read-only STFS content package directly from a VFS path (XamContentOpenFile
+  // @0x0269), returning x_error_file_not_found when the target path does not exist or is invalid.
+  [[nodiscard]] std::uint32_t OpenContentFile(std::uint32_t user_index, std::string_view root_name,
+                                              std::string_view vfs_file_path, std::uint32_t flags,
+                                              std::uint32_t* out_disposition = nullptr);
 
   [[nodiscard]] std::uint32_t CloseContent(std::string_view root_name);
   [[nodiscard]] std::uint32_t FlushContent(std::string_view root_name);

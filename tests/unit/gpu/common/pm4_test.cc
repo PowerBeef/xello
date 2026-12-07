@@ -3716,4 +3716,87 @@ TEST_CASE(
   CHECK(stats.predicated_packets_skipped == 6U);
 }
 
+TEST_CASE("Sprint 14 P1-GPU-10: PM4_EVENT_WRITE_EXT 2-word gates 8B write strictly on event 0x1A",
+          "[gpu][pm4][p1_gpu_10]") {
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+
+  RecordingCommandBackend backend;
+  CommandProcessor cp(&mem, &backend);
+
+  // Configure a deterministic 1280x720 viewport [100..740) x [40..400).
+  cp.register_file().WriteFloat(Register::kPaClVportXScale, 320.0F);
+  cp.register_file().WriteFloat(Register::kPaClVportXOffset, 420.0F);
+  cp.register_file().WriteFloat(Register::kPaClVportYScale, -180.0F);
+  cp.register_file().WriteFloat(Register::kPaClVportYOffset, 220.0F);
+
+  constexpr std::uint32_t k_ib_addr = 0xA0640000U;
+  constexpr std::uint32_t k_extent_phys = 0x00650000U;
+  constexpr std::uint32_t k_other_phys = 0x00650020U;
+  constexpr std::uint32_t k_sentinel0 = 0xDEADBEEFU;
+  constexpr std::uint32_t k_sentinel1 = 0xCAFEBABEU;
+
+  // Pre-fill both 8-byte slots with recognizable sentinel bytes.
+  auto write_be_u32 = [&](std::uint32_t phys, std::uint32_t val) {
+    const std::uint32_t be = std::byteswap(val);
+    std::memcpy(mem.TranslatePhysical(phys), &be, sizeof(be));
+  };
+  auto read_raw_u32 = [&](std::uint32_t phys) -> std::uint32_t {
+    std::uint32_t raw = 0U;
+    std::memcpy(&raw, mem.TranslatePhysical(phys), sizeof(raw));
+    return raw;
+  };
+  write_be_u32(k_extent_phys + 0U, k_sentinel0);
+  write_be_u32(k_extent_phys + 4U, k_sentinel1);
+  write_be_u32(k_other_phys + 0U, k_sentinel0);
+  write_be_u32(k_other_phys + 4U, k_sentinel1);
+
+  std::vector<std::uint32_t> cmds;
+  // 1. Non-0x1A 2-word PM4_EVENT_WRITE_EXT (e.g., 0x04 CACHE_FLUSH_TS & 0x15 VS_DEALLOC):
+  //    MUST update VGT_EVENT_INITIATOR + notify OnEventWrite, and MUST NOT touch guest RAM!
+  cmds.push_back(Pm4MakeType3Header(Pm4Opcode::kEventWriteExt, 2U));
+  cmds.push_back(0x04U);
+  cmds.push_back(k_other_phys | static_cast<std::uint32_t>(Endian::k8in16));
+
+  cmds.push_back(Pm4MakeType3Header(Pm4Opcode::kEventWriteExt, 2U));
+  cmds.push_back(0x15U);
+  cmds.push_back(k_other_phys | static_cast<std::uint32_t>(Endian::k8in32));
+
+  // 2. Authentic 0x1A (SCREEN_EXTENT_REPORT) 2-word PM4_EVENT_WRITE_EXT:
+  //    MUST write [max_x<<16|min_x, max_y<<16|min_y] with requested endianness.
+  cmds.push_back(Pm4MakeType3Header(Pm4Opcode::kEventWriteExt, 2U));
+  cmds.push_back(0x1AU);
+  cmds.push_back(k_extent_phys | static_cast<std::uint32_t>(Endian::k8in16));
+
+  WriteBufferWords(mem, k_ib_addr, cmds);
+  REQUIRE(cp.ExecuteIndirectBuffer(k_ib_addr, static_cast<std::uint32_t>(cmds.size())));
+
+  // Non-0x1A target memory MUST remain completely untouched.
+  CHECK(std::byteswap(read_raw_u32(k_other_phys + 0U)) == k_sentinel0);
+  CHECK(std::byteswap(read_raw_u32(k_other_phys + 4U)) == k_sentinel1);
+
+  // 0x1A target memory MUST contain viewport extents [min_x=100, max_x=740, min_y=40, max_y=400].
+  const std::uint32_t word0 = GpuEndianSwap32(read_raw_u32(k_extent_phys + 0U), Endian::k8in16);
+  const std::uint32_t word1 = GpuEndianSwap32(read_raw_u32(k_extent_phys + 4U), Endian::k8in16);
+  CHECK((word0 & 0xFFFFU) == 100U);
+  CHECK(((word0 >> 16U) & 0xFFFFU) == 740U);
+  CHECK((word1 & 0xFFFFU) == 40U);
+  CHECK(((word1 >> 16U) & 0xFFFFU) == 400U);
+
+  // Backend received all 3 event notifications in order and register reflects the last event.
+  const auto events = backend.Events();
+  REQUIRE(events.size() == 3U);
+  CHECK(events[0] == 0x04U);
+  CHECK(events[1] == 0x15U);
+  CHECK(events[2] == 0x1AU);
+  CHECK(cp.register_file().Read(Register::kVgtEventInitiator) == 0x1AU);
+
+  // Verify lock-free atomic stats reflect execution and ResetStats() zeroes cleanly.
+  const CommandProcessorStats s = cp.Stats();
+  CHECK(s.indirect_buffers_executed == 1U);
+  CHECK(s.packets_processed == 3U);
+  cp.ResetStats();
+  CHECK(cp.Stats() == CommandProcessorStats{});
+}
+
 }  // namespace xello::gpu

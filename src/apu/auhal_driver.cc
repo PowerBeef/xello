@@ -335,12 +335,13 @@ bool AuhalDriver::Start(const AuhalDriverConfig& config) {
       std::memory_order_release);
   muted_.store(config.mute, std::memory_order_release);
   force_stereo_.store(config.force_stereo, std::memory_order_release);
+  startup_preroll_frames_.store(config.startup_preroll_frames, std::memory_order_release);
   master_gain_.store(config.master_gain, std::memory_order_release);
   frames_rendered_.store(0U, std::memory_order_relaxed);
   render_callbacks_.store(0U, std::memory_order_relaxed);
   last_resample_ratio_.store(1.0, std::memory_order_relaxed);
   device_epoch_.fetch_add(1U, std::memory_order_acq_rel);
-  mixer_.Reset();
+  ResetConsumerStreamState();
 
   if (config.headless_only) {
     return StartHeadless(config);
@@ -392,12 +393,13 @@ bool AuhalDriver::StartHeadless(const AuhalDriverConfig& config) {
 
   muted_.store(config.mute, std::memory_order_release);
   force_stereo_.store(config.force_stereo, std::memory_order_release);
+  startup_preroll_frames_.store(config.startup_preroll_frames, std::memory_order_release);
   master_gain_.store(config.master_gain, std::memory_order_release);
   frames_rendered_.store(0U, std::memory_order_relaxed);
   render_callbacks_.store(0U, std::memory_order_relaxed);
   last_resample_ratio_.store(1.0, std::memory_order_relaxed);
   device_epoch_.fetch_add(1U, std::memory_order_acq_rel);
-  mixer_.Reset();
+  ResetConsumerStreamState();
 
   headless_.store(true, std::memory_order_release);
   running_.store(true, std::memory_order_release);
@@ -557,12 +559,13 @@ void AuhalDriver::HandleDefaultDeviceChanged(bool force_reconfig) noexcept {
     }
 
     TeardownHardwareLocked();
-    mixer_.Reset();
+    ResetConsumerStreamState();
     device_epoch_.fetch_add(1U, std::memory_order_acq_rel);
 
     AuhalDriverConfig reconfig = last_config_;
     reconfig.mute = muted_.load(std::memory_order_acquire);
     reconfig.force_stereo = force_stereo_.load(std::memory_order_acquire);
+    reconfig.startup_preroll_frames = startup_preroll_frames_.load(std::memory_order_acquire);
     reconfig.master_gain = master_gain_.load(std::memory_order_acquire);
     reconfig.headless_only = false;
 
@@ -843,34 +846,97 @@ void AuhalDriver::TeardownHardwareLocked() noexcept {
   }
 }
 
+void AuhalDriver::ResetConsumerStreamState() noexcept {
+  mixer_.Reset();
+  stream_primed_ = false;
+  idle_fade_pushed_ = false;
+  idle_tail_remaining_ = 0U;
+  preroll_wait_samples_ = 0U;
+}
+
 void AuhalDriver::RenderChunkInternal(float* out_interleaved, std::uint32_t chunk_frames,
                                       std::uint32_t out_channels) noexcept {
   if (out_interleaved == nullptr || chunk_frames == 0U || out_channels == 0U) {
     return;
   }
 
-  if (ring_buffer_ == nullptr) {
+  const auto emit_silence = [&]() noexcept {
     std::memset(out_interleaved, 0,
                 static_cast<std::size_t>(chunk_frames) * out_channels * sizeof(float));
     frames_rendered_.fetch_add(chunk_frames, std::memory_order_relaxed);
+  };
+
+  if (ring_buffer_ == nullptr) {
+    emit_silence();
     return;
   }
 
   // Idle DAC path (RT-safe, 0 allocs, 0 locks): before any audio stream has pushed its first
-  // frame (cold boot / pre-XAudio2 init), or when the XAudioBridge has 0 active clients and both
-  // the ring and reservoir are empty, output pure silence without recording a false underrun.
+  // frame (cold boot / pre-XAudio2 init), or once an intentional client disconnect finishes
+  // draining its smooth fade-out tail, output pure silence and re-arm pre-roll with 0 underruns.
   const bool stream_unstarted = (ring_buffer_->pushed_frames() == 0U);
   const bool idle_when_empty = idle_when_empty_.load(std::memory_order_acquire);
-  if ((stream_unstarted || (idle_when_empty && ring_buffer_->Empty())) &&
-      mixer_.ReservoirAvailableFrames() == 0U) {
-    std::memset(out_interleaved, 0,
-                static_cast<std::size_t>(chunk_frames) * out_channels * sizeof(float));
-    frames_rendered_.fetch_add(chunk_frames, std::memory_order_relaxed);
+  const std::uint32_t queued = ring_buffer_->QueuedFrames();
+  const std::uint32_t max_q = ring_buffer_->max_queued_frames();
+
+  if (stream_unstarted && mixer_.ReservoirAvailableFrames() == 0U) {
+    stream_primed_ = false;
+    idle_fade_pushed_ = false;
+    idle_tail_remaining_ = 0U;
+    preroll_wait_samples_ = 0U;
+    emit_silence();
     return;
   }
 
-  const std::uint32_t queued = ring_buffer_->QueuedFrames();
-  const std::uint32_t max_q = ring_buffer_->max_queued_frames();
+  if (queued > 0U) {
+    idle_fade_pushed_ = false;
+    idle_tail_remaining_ = 0U;
+  }
+
+  if (idle_when_empty && queued == 0U &&
+      (mixer_.ReservoirAvailableFrames() == 0U ||
+       (idle_fade_pushed_ && idle_tail_remaining_ == 0U))) {
+    if (mixer_.ReservoirAvailableFrames() > 0U) {
+      mixer_.Reset();
+    }
+    stream_primed_ = false;
+    idle_fade_pushed_ = false;
+    idle_tail_remaining_ = 0U;
+    preroll_wait_samples_ = 0U;
+    emit_silence();
+    return;
+  }
+
+  // Startup / post-idle stream pre-roll gate (RT-safe, 0 allocs, 0 locks):
+  // Hold clean silence (0 underruns) until `ring_buffer_` reaches `effective_preroll` frames so
+  // the first CoreAudio callback (256-512 samples) never drains frame #1 into an underrun.
+  // Immediately bypass pre-roll when `idle_when_empty` is true (client unregistered after a short
+  // burst -> drain cleanly without hanging) or after a bounded grace timeout if a registered
+  // client stops submitting a short cue mid-preroll.
+  if (!stream_primed_) {
+    const std::uint32_t configured_preroll =
+        startup_preroll_frames_.load(std::memory_order_acquire);
+    const std::uint32_t effective_preroll = (configured_preroll == auto_startup_preroll_frames)
+                                                ? ComputeStartupPrerollFrames(max_q)
+                                                : std::min(configured_preroll, max_q);
+
+    if (effective_preroll > 1U && !idle_when_empty && queued < effective_preroll) {
+      if (queued == 0U) {
+        emit_silence();
+        return;
+      }
+      const std::uint32_t max_preroll_wait_samples =
+          std::max<std::uint32_t>(effective_preroll * 2U, 4U) * xaudio_frame_samples;
+      if (preroll_wait_samples_ < max_preroll_wait_samples) {
+        preroll_wait_samples_ += chunk_frames;
+        emit_silence();
+        return;
+      }
+    }
+    stream_primed_ = true;
+    preroll_wait_samples_ = 0U;
+  }
+
   const double ratio = mixer_.UpdateDriftRatio(queued, max_q);
   last_resample_ratio_.store(ratio, std::memory_order_relaxed);
 
@@ -882,11 +948,17 @@ void AuhalDriver::RenderChunkInternal(float* out_interleaved, std::uint32_t chun
   for (std::uint32_t iter = 0U;
        iter < max_refill_iters && mixer_.ReservoirAvailableFrames() < needed; ++iter) {
     if (idle_when_empty && ring_buffer_->Empty()) {
+      const std::uint32_t pre_fade_res = mixer_.ReservoirAvailableFrames();
       ring_buffer_->FadeOutToSilence(&rt_pop_frame_);
+      mixer_.PushReservoirFrame(rt_pop_frame_);
+      if (!idle_fade_pushed_) {
+        idle_fade_pushed_ = true;
+        idle_tail_remaining_ = pre_fade_res + underrun_fade_samples;
+      }
     } else {
       (void)ring_buffer_->PopOrFadeOut(&rt_pop_frame_);
+      mixer_.PushReservoirFrame(rt_pop_frame_);
     }
-    mixer_.PushReservoirFrame(rt_pop_frame_);
   }
 
   MixerConfig cfg{};
@@ -895,7 +967,17 @@ void AuhalDriver::RenderChunkInternal(float* out_interleaved, std::uint32_t chun
   cfg.master_gain = master_gain_.load(std::memory_order_relaxed);
   cfg.output_channels = out_channels;
 
+  const std::uint32_t res_before_render = mixer_.ReservoirAvailableFrames();
   mixer_.RenderFromReservoir(out_interleaved, chunk_frames, cfg, ratio);
+  if (idle_fade_pushed_) {
+    const std::uint32_t res_after_render = mixer_.ReservoirAvailableFrames();
+    const std::uint32_t consumed_from_res = (res_before_render >= res_after_render)
+                                                ? (res_before_render - res_after_render)
+                                                : chunk_frames;
+    idle_tail_remaining_ = (consumed_from_res >= idle_tail_remaining_)
+                               ? 0U
+                               : (idle_tail_remaining_ - consumed_from_res);
+  }
   frames_rendered_.fetch_add(chunk_frames, std::memory_order_relaxed);
 }
 

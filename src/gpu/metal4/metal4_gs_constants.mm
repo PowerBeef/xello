@@ -1,0 +1,1405 @@
+// Copyright (c) 2026 Xello Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "metal4_gs_internal.h"
+
+#include "xello/base/bit_ops.h"
+#include "xello/base/logging.h"
+#include "xello/gpu/common/edram_math.h"
+#include "xello/memory/memory.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace xello::gpu::metal4 {
+
+namespace {
+
+[[nodiscard]] MTLCullMode MapCullMode(CullMode mode) noexcept {
+  switch (mode) {
+    case CullMode::kNone:
+      return MTLCullModeNone;
+    case CullMode::kFront:
+      return MTLCullModeFront;
+    case CullMode::kBack:
+    case CullMode::kFrontAndBack:
+      return MTLCullModeBack;
+  }
+  return MTLCullModeNone;
+}
+
+[[nodiscard]] MTLPixelFormat MapRgbVFetchPixelFormat(const ucode::RgbVFetchBinding& binding,
+                                                     std::uint32_t* out_elem_bytes) noexcept {
+  // Only true packed 3-component Xenos vertex formats are eligible for Metal 4.1 read-only RGB*
+  // texture_buffer views; 1-, 2-, and 4-component formats must never alias 3-component strides.
+  switch (binding.format) {
+    case ucode::VertexFormat::k32_32_32Float:
+      *out_elem_bytes = 12U;
+      return MTLPixelFormatRGB32Float;
+    default:
+      *out_elem_bytes = 0U;
+      return MTLPixelFormatInvalid;
+  }
+}
+
+[[nodiscard]] constexpr bool IsNativeBcPwlFormat(TextureFormat fmt) noexcept {
+  switch (fmt) {
+    case TextureFormat::k_DXT1:
+    case TextureFormat::k_DXT1_AS_16_16_16_16:
+    case TextureFormat::k_DXT2_3:
+    case TextureFormat::k_DXT2_3_AS_16_16_16_16:
+    case TextureFormat::k_DXT4_5:
+    case TextureFormat::k_DXT4_5_AS_16_16_16_16:
+    case TextureFormat::k_DXT5A:
+    case TextureFormat::k_DXN:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Computes the 4-bit post-swizzle channel mask for native BC textures (DXT1..5, DXT5A/BC4,
+// DXN/BC5) that carry SQ_TEX_0 TextureSign::kUnsignedBiased (remapping [0, 1] -> [-1, 1] after
+// hardware BC unorm sampling & MTLTextureSwizzleChannels).
+[[nodiscard]] constexpr std::uint32_t ComputeNativeBcPostSampleBiasMask(
+    const TextureFetchConstant& tfc, const TextureFormatInfo& fmt_info) noexcept {
+  if (tfc.type() != 2U || fmt_info.decode_mode != DecodeMode::kNativeBC) {
+    return 0U;
+  }
+  const std::array<TextureSign, 4U> signs = {tfc.sign_x(), tfc.sign_y(), tfc.sign_z(),
+                                             tfc.sign_w()};
+  if (signs[0] != TextureSign::kUnsignedBiased && signs[1] != TextureSign::kUnsignedBiased &&
+      signs[2] != TextureSign::kUnsignedBiased && signs[3] != TextureSign::kUnsignedBiased) {
+    return 0U;
+  }
+  const std::array<SwizzleChannel, 4U> fetch_swiz = DecodeTextureSwizzle(tfc.swizzle());
+  std::uint32_t mask = 0U;
+  for (std::uint32_t out_c = 0U; out_c < 4U; ++out_c) {
+    const auto lane = static_cast<std::uint32_t>(fetch_swiz[out_c]);
+    if (lane >= 4U) {
+      continue;
+    }
+    const auto src_idx = static_cast<std::uint32_t>(fmt_info.default_swizzle[lane]);
+    if (src_idx < 4U && signs[src_idx] == TextureSign::kUnsignedBiased) {
+      mask |= (1U << out_c);
+    }
+  }
+  return mask;
+}
+
+struct ComputedViewportState {
+  MTLViewport mtl_viewport{};
+  std::array<float, 2U> ndc_xy_scale = {1.0F, 1.0F};
+  std::array<float, 2U> ndc_xy_offset = {0.0F, 0.0F};
+  float ndc_z_scale = 1.0F;
+  float ndc_z_offset = 0.0F;
+  std::array<float, 2U> applied_window_offset = {0.0F, 0.0F};
+  bool invert_winding = false;
+};
+
+// D3D9-GAP-03 & D3D9-GAP-06: Computes the positive-extent Metal MTLViewport and exact clip-space
+// XY/Z scale+offset folded into XelloSystemConstantsLayout so signed PA_CL_VPORT_{X,Y,Z} flips,
+// PA_CL_VTE_CNTL screen-space bypass, PA_SC_WINDOW_OFFSET, PA_SU_VTX_CNTL::pix_center half-pixel
+// alignment, and PA_CL_CLIP_CNTL::dx_clip_space_def compose with zero double-application.
+[[nodiscard]] ComputedViewportState ComputeViewportAndClipTransform(
+    const RegisterFile& regs, std::uint32_t rt_width, std::uint32_t rt_height,
+    bool half_pixel_offset_enable,
+    FastClearRemapMode fast_clear_remap = FastClearRemapMode::kNone) noexcept {
+  ComputedViewportState out{};
+  const ViewportState vp = regs.GetViewport();
+  const PaClVteCntl vte = regs.pa_cl_vte_cntl();
+  const PaClClipCntl clip = regs.pa_cl_clip_cntl();
+  const PaSuScModeCntl su_mode = regs.pa_su_sc_mode_cntl();
+  const PaSuVtxCntl vtx_cntl = regs.pa_su_vtx_cntl();
+  const PaScWindowOffset win_off = regs.pa_sc_window_offset();
+
+  const double rt_w = static_cast<double>(std::max<std::uint32_t>(rt_width, 1U));
+  const double rt_h = static_cast<double>(std::max<std::uint32_t>(rt_height, 1U));
+  const bool apply_win_off = su_mode.vtx_window_offset_enable();
+  const double wx = apply_win_off ? static_cast<double>(win_off.window_x_offset()) : 0.0;
+  const double wy = apply_win_off ? static_cast<double>(win_off.window_y_offset()) : 0.0;
+  out.applied_window_offset = {static_cast<float>(wx), static_cast<float>(wy)};
+
+  // D3D9 PIX_CENTER == 0 places pixel (0,0) center at (0.0, 0.0); Metal places it at (0.5, 0.5).
+  // Shift geometry by (+0.5, +0.5) window pixels when D3D pixel center & gpu.half_pixel_offset.
+  const double half_px = (vtx_cntl.is_d3d_pixel_center() && half_pixel_offset_enable) ? 0.5 : 0.0;
+
+  const bool has_vp = (vp.x_scale != 0.0F || vp.y_scale != 0.0F);
+  const bool xy_scaled = vte.vport_x_scale_ena() && vte.vport_y_scale_ena();
+  const bool use_default_vp = (!has_vp && xy_scaled && !vte.vtx_xy_fmt());
+
+  double xs = 1.0;
+  double xo = 0.0;
+  double ys = 1.0;
+  double yo = 0.0;
+  double zs = 1.0;
+  double zo = 0.0;
+
+  if (use_default_vp) {
+    xs = rt_w * 0.5;
+    xo = rt_w * 0.5;
+    ys = -rt_h * 0.5;
+    yo = rt_h * 0.5;
+    zs = 1.0;
+    zo = 0.0;
+  } else {
+    xs = vte.vport_x_scale_ena() ? static_cast<double>(vp.x_scale) : 1.0;
+    xo = vte.vport_x_offset_ena() ? static_cast<double>(vp.x_offset) : 0.0;
+    ys = vte.vport_y_scale_ena() ? static_cast<double>(vp.y_scale) : 1.0;
+    yo = vte.vport_y_offset_ena() ? static_cast<double>(vp.y_offset) : 0.0;
+    if (vte.vport_z_scale_ena() && vp.z_scale == 0.0F && vp.z_offset == 0.0F) {
+      zs = 1.0;
+      zo = 0.0;
+    } else {
+      zs = vte.vport_z_scale_ena() ? static_cast<double>(vp.z_scale) : 1.0;
+      zo = vte.vport_z_offset_ena() ? static_cast<double>(vp.z_offset) : 0.0;
+    }
+  }
+
+  // XY mapping: Metal computes X_mtl = originX + (width/2) * (1 + x_ndc),
+  //                            Y_mtl = originY + (height/2) * (1 - y_ndc).
+  if (xy_scaled && !vte.vtx_xy_fmt()) {
+    const double abs_xs = std::max(0.5, std::abs(xs));
+    const double abs_ys = std::max(0.5, std::abs(ys));
+    out.mtl_viewport.originX = (xo + wx) - abs_xs;
+    out.mtl_viewport.originY = (yo + wy) - abs_ys;
+    out.mtl_viewport.width = abs_xs * 2.0;
+    out.mtl_viewport.height = abs_ys * 2.0;
+    out.ndc_xy_scale[0] = static_cast<float>(xs / abs_xs);
+    out.ndc_xy_scale[1] = static_cast<float>(-ys / abs_ys);
+    out.ndc_xy_offset[0] = static_cast<float>(half_px / abs_xs);
+    out.ndc_xy_offset[1] = static_cast<float>(-half_px / abs_ys);
+    // Standard D3D9 handedness is xs > 0, ys < 0 (xs * ys < 0). When sign(xs) * sign(ys) > 0
+    // (Y-flipped or X-flipped viewport), invert MTLWinding so front/back culling stays intact.
+    out.invert_winding = (xs * ys) > 0.0;
+  } else {
+    // Pre-transformed screen-space vertices (D3DRS_VIEWPORTENABLE=FALSE / VTX_XY_FMT=1) or
+    // partially disabled VTE scale: bind full RT viewport and map directly to Metal NDC.
+    // When remapping an Xbox 360 4x-MSAA half-pitch D3DDevice::Clear rect onto a 1x (2x X, 2x Y)
+    // or 2x (2x X, 1x Y) target, scale screen coordinates around pixel (0,0) accordingly.
+    const double half_w = rt_w * 0.5;
+    const double half_h = rt_h * 0.5;
+    const double s_mult_x = (fast_clear_remap != FastClearRemapMode::kNone) ? 2.0 : 1.0;
+    const double s_mult_y = (fast_clear_remap == FastClearRemapMode::kTo1x) ? 2.0 : 1.0;
+    out.mtl_viewport.originX = 0.0;
+    out.mtl_viewport.originY = 0.0;
+    out.mtl_viewport.width = rt_w;
+    out.mtl_viewport.height = rt_h;
+    out.ndc_xy_scale[0] = static_cast<float>((xs * s_mult_x) / half_w);
+    out.ndc_xy_scale[1] = static_cast<float>((-ys * s_mult_y) / half_h);
+    out.ndc_xy_offset[0] = static_cast<float>((((xo + wx + half_px) * s_mult_x) / half_w) - 1.0);
+    out.ndc_xy_offset[1] = static_cast<float>(1.0 - (((yo + wy + half_px) * s_mult_y) / half_h));
+    out.invert_winding = false;
+  }
+
+  // Z mapping: fold dx_clip_space_def ([-w,+w] vs [0,+w]) and reversed-Z (zs < 0) into
+  // (ndc_z_scale, ndc_z_offset) while keeping Metal viewport znear <= zfar in [0, 1].
+  if (!vte.vport_z_scale_ena() || vte.vtx_z_fmt()) {
+    out.mtl_viewport.znear = 0.0;
+    out.mtl_viewport.zfar = 1.0;
+    out.ndc_z_scale = static_cast<float>(zs);
+    out.ndc_z_offset = static_cast<float>(zo);
+  } else {
+    const bool dx_clip = clip.dx_clip_space_def();
+    const double c_scale = dx_clip ? 1.0 : 0.5;
+    const double c_offset = dx_clip ? 0.0 : 0.5;
+    double z0 = zo;
+    double z1 = zo + zs;
+    if (!dx_clip) {
+      if (use_default_vp || (std::abs(zs - 1.0) <= 1e-6 && std::abs(zo) <= 1e-6)) {
+        z0 = 0.0;
+        z1 = 1.0;
+      } else {
+        z0 = zo - zs;
+        z1 = zo + zs;
+      }
+    }
+    const double z0_c = std::clamp(z0, 0.0, 1.0);
+    const double z1_c = std::clamp(z1, 0.0, 1.0);
+    if (std::abs(z1 - z0) <= 1e-6) {
+      out.mtl_viewport.znear = 0.0;
+      out.mtl_viewport.zfar = 1.0;
+      out.ndc_z_scale = 0.0F;
+      out.ndc_z_offset = static_cast<float>(z0_c);
+    } else if (z1 < z0) {
+      // Reversed-Z viewport (e.g., MinZ=1.0, MaxZ=0.0): flip clip Z inside [0, 1] so Metal
+      // preserves frustum clipping on [0, 1] and outputs exact reversed window depth.
+      out.mtl_viewport.znear = z1_c;
+      out.mtl_viewport.zfar = z0_c;
+      out.ndc_z_scale = static_cast<float>(-c_scale);
+      out.ndc_z_offset = static_cast<float>(1.0 - c_offset);
+    } else {
+      out.mtl_viewport.znear = z0_c;
+      out.mtl_viewport.zfar = z1_c;
+      out.ndc_z_scale = static_cast<float>(c_scale);
+      out.ndc_z_offset = static_cast<float>(c_offset);
+    }
+  }
+  return out;
+}
+
+[[nodiscard]] std::int8_t SignExtend6(std::uint32_t raw6) noexcept {
+  const std::uint32_t masked = raw6 & 0x3FU;
+  return static_cast<std::int8_t>(((masked & 0x20U) != 0U) ? (masked | 0xC0U) : masked);
+}
+
+[[nodiscard]] ucode::XelloRovOmParamsLayout BuildRovOmParams(
+    const RegisterFile& regs, std::uint32_t rt_width, std::uint8_t color_mask,
+    float depth_bounds_min, float depth_bounds_max, MsaaSamples eff_msaa,
+    std::uint32_t eff_pitch_px) noexcept {
+  ucode::XelloRovOmParamsLayout rov{};
+  const std::uint32_t pitch_px = (eff_pitch_px != 0U) ? eff_pitch_px : rt_width;
+  const bool depth_only = (regs.rb_mode_control().edram_mode() == EdramMode::kDepthOnly);
+  const std::uint32_t pitch_32 =
+      std::max<std::uint32_t>(1U, EdramSurfacePitchTiles(pitch_px, eff_msaa, false));
+  const std::uint32_t pitch_64 =
+      std::max<std::uint32_t>(1U, EdramSurfacePitchTiles(pitch_px, eff_msaa, true));
+  rov.SetEdramPitchTiles(pitch_32, pitch_64);
+  rov.msaa_samples = static_cast<std::uint32_t>(eff_msaa);
+  rov.color_rt_mask = depth_only ? 0U : ((color_mask != 0U) ? color_mask : 0x1U);
+
+  RbDepthControl dc = regs.rb_depth_control();
+  if (!dc.z_enable()) {
+    dc.set_z_write_enable(false);
+  }
+  const RbDepthInfo di = regs.rb_depth_info();
+  const bool is_d24fs8 = (di.depth_format() == DepthRenderTargetFormat::kD24FS8);
+  rov.depth_control = dc.raw;
+  rov.depth_edram_base = di.depth_base();
+  rov.flags = ucode::rov_om_flag_depth_column_swap | ucode::rov_om_flag_raw_depth_control;
+  if (is_d24fs8) {
+    rov.flags |= ucode::rov_om_flag_depth_format_20e4;
+  }
+
+  rov.SetStencilRefMask(regs.rb_stencil_ref_mask().raw, regs.rb_stencil_ref_mask_bf().raw);
+
+  if (depth_bounds_min > 0.0F || depth_bounds_max < 1.0F) {
+    rov.flags |= ucode::rov_om_flag_depth_bounds_enable;
+    const float lo = std::clamp(depth_bounds_min, 0.0F, 1.0F);
+    const float hi = std::clamp(depth_bounds_max, lo, 1.0F);
+    const std::uint32_t lo_d24 =
+        is_d24fs8 ? Float32To20e4(lo) : static_cast<std::uint32_t>(std::lround(lo * 16777215.0F));
+    const std::uint32_t hi_d24 =
+        is_d24fs8 ? Float32To20e4(hi) : static_cast<std::uint32_t>(std::lround(hi * 16777215.0F));
+    rov.SetDepthBoundsD24(lo_d24, hi_d24);
+  }
+
+  const RbColorControl cc = regs.rb_color_control();
+  rov.SetAlphaTest(cc.alpha_test_enable(), static_cast<std::uint8_t>(cc.alpha_func()));
+
+  const PaSuScModeCntl mode = regs.pa_su_sc_mode_cntl();
+  const bool po_front = mode.poly_offset_front_enable();
+  const bool po_back = mode.poly_offset_back_enable();
+  if (po_front || po_back) {
+    const bool use_back = (!po_front) || (mode.cull_mode() == CullMode::kFront && po_back);
+    const float raw_scale =
+        use_back ? regs.pa_su_poly_offset_back_scale() : regs.pa_su_poly_offset_front_scale();
+    const float raw_offset =
+        use_back ? regs.pa_su_poly_offset_back_offset() : regs.pa_su_poly_offset_front_offset();
+    const float safe_scale = std::isfinite(raw_scale) ? (raw_scale * (1.0F / 16.0F)) : 0.0F;
+    const float safe_offset = std::isfinite(raw_offset) ? raw_offset : 0.0F;
+    rov.SetPolygonOffset(po_front, po_back, safe_scale, safe_offset);
+  }
+
+  const RbColorMask cmask = regs.rb_color_mask();
+  for (std::uint32_t i = 0U; i < 4U; ++i) {
+    const RbColorInfo ci = regs.rb_color_info(i);
+    const RbBlendControl bc = regs.rb_blend_control(i);
+    const std::uint8_t wm = depth_only ? 0U : cmask.write_mask(i);
+    rov.color_edram_base[i] = ci.color_base();
+    rov.color_formats[i] = static_cast<std::uint32_t>(ci.color_format());
+    // D3D9-GAP-05: Preserve explicit RB_COLOR_MASK == 0 (Z-prepass/stencil mask).
+    rov.color_write_masks[i] = wm;
+    if (!depth_only && bc.raw != 0U && bc.IsBlendEnabled()) {
+      rov.blend_controls[i] =
+          ucode::PackEdramBlendControl(true, static_cast<std::uint8_t>(bc.color_src_blend()),
+                                       static_cast<std::uint8_t>(bc.color_comb_fcn()),
+                                       static_cast<std::uint8_t>(bc.color_dest_blend()),
+                                       static_cast<std::uint8_t>(bc.alpha_src_blend()),
+                                       static_cast<std::uint8_t>(bc.alpha_comb_fcn()),
+                                       static_cast<std::uint8_t>(bc.alpha_dest_blend()));
+    } else {
+      rov.blend_controls[i] = 0U;
+    }
+  }
+  const BlendColor bc_col = regs.GetBlendColor();
+  rov.blend_constant = {bc_col.red, bc_col.green, bc_col.blue, bc_col.alpha};
+  return rov;
+}
+
+}  // namespace
+
+DualSourceBlendAnalysis AnalyzeDualSourceState(const RegisterFile& regs) noexcept {
+  if (regs.rb_mode_control().edram_mode() == EdramMode::kDepthOnly) {
+    return {};
+  }
+  const RbBlendControl bc0 = regs.rb_blend_control(0U);
+  const bool rt0_dual = (bc0.raw != 0U) && bc0.UsesDualSourceBlend();
+  const RbColorMask cmask = regs.rb_color_mask();
+  bool other_dual = false;
+  bool other_rt_writes = false;
+  for (std::uint32_t i = 1U; i < 4U; ++i) {
+    const RbBlendControl bci = regs.rb_blend_control(i);
+    if (bci.raw != 0U && bci.UsesDualSourceBlend()) {
+      other_dual = true;
+    }
+    if (cmask.write_mask(i) != 0U) {
+      other_rt_writes = true;
+    }
+  }
+  const bool mrt_conflict = other_dual || (rt0_dual && other_rt_writes);
+  return DualSourceBlendAnalysis{
+      .dual_source_rt0 = rt0_dual && !mrt_conflict,
+      .mrt_conflict = mrt_conflict,
+  };
+}
+
+void PackFetchConstants(const RegisterFile& regs,
+                        ucode::XelloFetchConstantsLayout* out_layout) noexcept {
+  for (std::uint32_t i = 0U; i < ucode::max_vertex_fetch_slots; ++i) {
+    const VertexFetchConstant vfc = regs.GetVertexFetchConstant(i);
+    std::uint32_t phys = 0U;
+    if (!CommandProcessor::NormalizePhysicalAddress(vfc.address(), &phys)) {
+      phys = vfc.address() & xello::memory::physical_address_mask;
+    }
+    out_layout->vertex_fetch[i][0] = phys;
+    out_layout->vertex_fetch[i][1] =
+        (vfc.size_dwords() & 0x3FFFFFFFU) | (static_cast<std::uint32_t>(vfc.endian()) << 30U);
+  }
+  for (std::uint32_t i = 0U; i < ucode::max_texture_fetch_slots; ++i) {
+    const TextureFetchConstant tfc = regs.GetTextureFetchConstant(i);
+    std::uint32_t tex_w = tfc.width_2d();
+    std::uint32_t tex_h = tfc.height_2d();
+    std::uint32_t tex_d = tfc.stacked() ? tfc.depth_stack() : 1U;
+    switch (tfc.dimension()) {
+      case TextureDimension::k1D:
+        tex_w = std::min<std::uint32_t>(tfc.width_1d(), 0xFFFFU);
+        tex_h = 1U;
+        tex_d = 1U;
+        break;
+      case TextureDimension::k3D:
+        tex_w = tfc.width_3d();
+        tex_h = tfc.height_3d();
+        tex_d = tfc.depth_3d();
+        break;
+      case TextureDimension::k2D:
+      case TextureDimension::kCube:
+        break;
+    }
+    out_layout->texture_fetch[i][0] = (tex_w & 0xFFFFU) | ((tex_h & 0xFFFFU) << 16U);
+    out_layout->texture_fetch[i][1] = (tex_d & 0xFFFFU) | ((tfc.mip_max_level() & 0xFFFFU) << 16U);
+    const bool vol_point_z = (tfc.type() == 2U) && (tfc.dimension() == TextureDimension::k3D) &&
+                             (tfc.mag_filter() != 0U || tfc.min_filter() != 0U) &&
+                             (tfc.vol_mag_filter() == 0U && tfc.vol_min_filter() == 0U);
+    const TextureFormatInfo& fmt_info = GetTextureFormatInfo(tfc.format());
+    const bool preapplied_int_ea = TextureUsesPreappliedIntegerExpAdjust(
+        fmt_info.is_block_compressed, tfc.dimension(), tfc.num_format());
+    const std::int32_t shader_exp_adjust =
+        (tfc.type() == 2U && !preapplied_int_ea) ? tfc.exp_adjust() : 0;
+    const std::uint32_t bc_bias_mask = ComputeNativeBcPostSampleBiasMask(tfc, fmt_info);
+    out_layout->texture_fetch[i][2] = static_cast<std::uint32_t>(tfc.format()) |
+                                      (static_cast<std::uint32_t>(tfc.endian()) << 8U) |
+                                      ucode::PackTextureFetchZBiasMask(bc_bias_mask) |
+                                      (vol_point_z ? ucode::texture_fetch_z_vol_point_bit : 0U) |
+                                      ucode::PackTextureFetchZExpAdjust(shader_exp_adjust);
+    const bool bc_pwl_gamma =
+        (tfc.type() == 2U) && IsNativeBcPwlFormat(tfc.format()) && tfc.has_gamma_sign();
+    out_layout->texture_fetch[i][3] =
+        ucode::PackTextureFetchMetaWord(tfc.swizzle(), tfc.lod_bias_raw(), tfc.clamp_x(),
+                                        tfc.clamp_y(), tfc.clamp_z(), bc_pwl_gamma);
+  }
+}
+
+// D3D9-GAP-06: Computes the intersected PA_SC_SCREEN_SCISSOR & PA_SC_WINDOW_SCISSOR (shifted by
+// PA_SC_WINDOW_OFFSET unless window_offset_disable is set), strictly clamped to [0, rt_w]x[0,
+// rt_h].
+MTLScissorRect ComputeScissorRect(const RegisterFile& regs, std::uint32_t rt_width,
+                                  std::uint32_t rt_height, bool* out_empty) noexcept {
+  std::int64_t left = 0;
+  std::int64_t top = 0;
+  auto right = static_cast<std::int64_t>(rt_width);
+  auto bottom = static_cast<std::int64_t>(rt_height);
+
+  const PaScWindowOffset win_off = regs.pa_sc_window_offset();
+  const ScissorRect win_sc = regs.GetWindowScissor();
+  if (win_sc.right > win_sc.left && win_sc.bottom > win_sc.top) {
+    const std::int64_t ox = win_sc.window_offset_disable ? 0 : win_off.window_x_offset();
+    const std::int64_t oy = win_sc.window_offset_disable ? 0 : win_off.window_y_offset();
+    left = std::max(left, static_cast<std::int64_t>(win_sc.left) + ox);
+    top = std::max(top, static_cast<std::int64_t>(win_sc.top) + oy);
+    right = std::min(right, static_cast<std::int64_t>(win_sc.right) + ox);
+    bottom = std::min(bottom, static_cast<std::int64_t>(win_sc.bottom) + oy);
+  }
+
+  const ScissorRect scr_sc = regs.GetScreenScissor();
+  if (scr_sc.right > scr_sc.left && scr_sc.bottom > scr_sc.top) {
+    left = std::max(left, static_cast<std::int64_t>(scr_sc.left));
+    top = std::max(top, static_cast<std::int64_t>(scr_sc.top));
+    right = std::min(right, static_cast<std::int64_t>(scr_sc.right));
+    bottom = std::min(bottom, static_cast<std::int64_t>(scr_sc.bottom));
+  }
+
+  if (right <= left || bottom <= top) {
+    if (out_empty != nullptr) {
+      *out_empty = true;
+    }
+    return MTLScissorRect{
+        .x = 0U,
+        .y = 0U,
+        .width = 0U,
+        .height = 0U,
+    };
+  }
+  if (out_empty != nullptr) {
+    *out_empty = false;
+  }
+  return MTLScissorRect{
+      .x = static_cast<NSUInteger>(left),
+      .y = static_cast<NSUInteger>(top),
+      .width = static_cast<NSUInteger>(right - left),
+      .height = static_cast<NSUInteger>(bottom - top),
+  };
+}
+
+void PopulateSystemConstants(const RegisterFile& regs, std::int32_t base_vertex,
+                             std::uint32_t rt_width, std::uint32_t rt_height,
+                             bool half_pixel_offset_enable, ucode::XelloSystemConstantsLayout* out,
+                             FastClearRemapMode fast_clear_remap) noexcept {
+  const ViewportState vp = regs.GetViewport();
+  const bool has_vp = (vp.x_scale != 0.0F || vp.y_scale != 0.0F);
+  out->viewport_scale =
+      has_vp ? std::array<float, 4U>{vp.x_scale, vp.y_scale, vp.z_scale, 1.0F}
+             : std::array<float, 4U>{static_cast<float>(rt_width) * 0.5F,
+                                     -static_cast<float>(rt_height) * 0.5F, 1.0F, 1.0F};
+  out->viewport_offset =
+      has_vp ? std::array<float, 4U>{vp.x_offset, vp.y_offset, vp.z_offset, 0.0F}
+             : std::array<float, 4U>{static_cast<float>(rt_width) * 0.5F,
+                                     static_cast<float>(rt_height) * 0.5F, 0.0F, 0.0F};
+
+  const ComputedViewportState cvp = ComputeViewportAndClipTransform(
+      regs, rt_width, rt_height, half_pixel_offset_enable, fast_clear_remap);
+  out->ndc_z_scale = cvp.ndc_z_scale;
+  out->ndc_z_offset = cvp.ndc_z_offset;
+  out->vfetch_base_vertex = base_vertex;
+  out->alpha_test_ref = regs.rb_alpha_ref();
+  const PaScWindowOffset win_off = regs.pa_sc_window_offset();
+  out->pixel_pos_offset = {static_cast<float>(win_off.window_x_offset()),
+                           static_cast<float>(win_off.window_y_offset())};
+  out->reserved_0 = 0U;
+  out->padding_0 = 0U;
+  const bool depth_only = (regs.rb_mode_control().edram_mode() == EdramMode::kDepthOnly);
+  for (std::uint32_t i = 0U; i < ucode::max_color_targets; ++i) {
+    const ColorRenderTargetFormat rt_fmt = regs.rb_color_info(i).color_format();
+    if (!depth_only &&
+        MapXenosColorFormatToEdramBlendMode(rt_fmt) != ucode::EdramBlendMode::kNone) {
+      const RbBlendControl bc = regs.rb_blend_control(i);
+      const bool has_explicit = (bc.raw != 0U);
+      const bool blend_en = has_explicit && bc.IsBlendEnabled();
+      out->edram_blend_control[i] = ucode::PackEdramBlendControl(
+          blend_en,
+          static_cast<std::uint8_t>(has_explicit ? bc.color_src_blend() : BlendFactor::kOne),
+          static_cast<std::uint8_t>(has_explicit ? bc.color_comb_fcn() : BlendOp::kAdd),
+          static_cast<std::uint8_t>(has_explicit ? bc.color_dest_blend() : BlendFactor::kZero),
+          static_cast<std::uint8_t>(has_explicit ? bc.alpha_src_blend() : BlendFactor::kOne),
+          static_cast<std::uint8_t>(has_explicit ? bc.alpha_comb_fcn() : BlendOp::kAdd),
+          static_cast<std::uint8_t>(has_explicit ? bc.alpha_dest_blend() : BlendFactor::kZero));
+    } else {
+      out->edram_blend_control[i] = 0U;
+    }
+  }
+  const BlendColor bc_col = regs.GetBlendColor();
+  out->blend_constant = {bc_col.red, bc_col.green, bc_col.blue, bc_col.alpha};
+
+  const auto bools = regs.BoolWordsRaw();
+  std::memcpy(out->bool_constants.data(), bools.data(), sizeof(out->bool_constants));
+  const auto loops = regs.LoopConstantsRaw();
+  std::memcpy(out->loop_constants.data(), loops.data(), sizeof(out->loop_constants));
+
+  // D3D9-GAP-03 / GAP-05 / GAP-06 extended fixed-function state (offset 224..255).
+  out->d3d9_state_flags = ucode::PackD3D9StateFlags(regs, half_pixel_offset_enable);
+  out->padding_1 = 0U;
+  out->ndc_xy_scale = cvp.ndc_xy_scale;
+  out->ndc_xy_offset = cvp.ndc_xy_offset;
+  out->window_offset = cvp.applied_window_offset;
+
+  // D3D9-GAP-10 User Clip Planes & D3D9-GAP-08 BC1-3 post-sample PWL gamma mask (offset 256..367).
+  ucode::PopulateUserClipPlanes(regs, out);
+  std::uint32_t pwl_mask = 0U;
+  for (std::uint32_t slot = 0U; slot < ucode::max_texture_fetch_slots; ++slot) {
+    const TextureFetchConstant tfc = regs.GetTextureFetchConstant(slot);
+    if (tfc.type() == 2U && IsNativeBcPwlFormat(tfc.format()) && tfc.has_gamma_sign()) {
+      pwl_mask |= (1U << slot);
+    }
+  }
+  out->texture_pwl_gamma_mask = pwl_mask;
+  out->rt_color_exp_bias_packed = ucode::PackRtColorExpBiases(
+      regs.rb_color_info(0U).color_exp_bias(), regs.rb_color_info(1U).color_exp_bias(),
+      regs.rb_color_info(2U).color_exp_bias(), regs.rb_color_info(3U).color_exp_bias());
+  out->padding_2 = 0U;
+}
+
+RgbVFetchFormatInfo InspectRgbVFetchFormat(const ucode::RgbVFetchBinding& binding) noexcept {
+  std::uint32_t elem_bytes = 12U;
+  const MTLPixelFormat fmt = MapRgbVFetchPixelFormat(binding, &elem_bytes);
+  return RgbVFetchFormatInfo{
+      .mtl_pixel_format = static_cast<std::uint32_t>(fmt),
+      .element_bytes = elem_bytes,
+  };
+}
+
+std::array<std::uint32_t, 4U> PackXenosGpuMemExportConstant(
+    const ucode::MemExportStreamDesc& desc, std::uint32_t base_elem_index) noexcept {
+  const std::uint32_t w0 = 0x4B000000U | (base_elem_index & 0x007FFFFFU);
+  const std::uint32_t w1 = (1U << 30U) | ((desc.base_address_bytes >> 2U) & 0x07FFFFFFU);
+  const std::uint32_t w2 =
+      (static_cast<std::uint32_t>(desc.endian) & 0x3U) |
+      ((static_cast<std::uint32_t>(desc.format) & 0x3FU) << 2U) |
+      (desc.is_signed ? (1U << 8U) : 0U) | (desc.is_normalized ? (1U << 9U) : 0U) |
+      ((static_cast<std::uint32_t>(desc.exp_adjust) & 0x3FU) << 10U) |
+      (desc.swap_rb ? (1U << 16U) : 0U) |
+      ((static_cast<std::uint32_t>(desc.element_stride_dwords) & 0x7FU) << 17U);
+  const std::uint32_t w3 = desc.max_elements & 0x007FFFFFU;
+  return {w0, w1, w2, w3};
+}
+
+std::array<std::uint32_t, 4U> DecodeXenosMemExportStreamConstant(
+    const std::array<std::uint32_t, 4U>& raw_const) noexcept {
+  if ((raw_const[0] & 0xFF800000U) == 0x4B000000U && (raw_const[1] >> 30U) == 1U) {
+    ucode::MemExportStreamDesc desc{};
+    desc.base_address_bytes = (raw_const[1] & 0x07FFFFFFU) << 2U;
+    desc.max_elements = (raw_const[3] >= 0x4B000000U) ? (raw_const[3] & 0x007FFFFFU) : raw_const[3];
+    desc.endian = static_cast<ucode::Endian>(raw_const[2] & 0x3U);
+    desc.format = static_cast<ucode::MemExportFormat>((raw_const[2] >> 2U) & 0x3FU);
+    desc.is_signed = ((raw_const[2] >> 8U) & 1U) != 0U;
+    desc.is_normalized = ((raw_const[2] >> 9U) & 1U) != 0U;
+    desc.exp_adjust = SignExtend6((raw_const[2] >> 10U) & 0x3FU);
+    desc.swap_rb = ((raw_const[2] >> 16U) & 1U) != 0U;
+    desc.element_stride_dwords = static_cast<std::uint8_t>((raw_const[2] >> 17U) & 0x7FU);
+    return ucode::PackMemExportStreamConstant(desc);
+  }
+  // Authentic retail Xbox 360 GPU_MEMEXPORT_STREAM_CONSTANT (`xe_gpu_memexport_stream_t`):
+  //   dword 0 = base_address_dwords[29:0] | (1u << 30)
+  //   dword 1 = 0x4B000000u | base_index[22:0]
+  //   dword 2 = endian128[2:0] | (format[5:0] << 8) | (num_format << 16) | (signed << 17) |
+  //             (red_blue_swap << 19) | (0x4B0u << 20)
+  //   dword 3 = 0x4B000000u | index_count[22:0]
+  if ((raw_const[0] >> 30U) == 1U && (raw_const[1] & 0xFF800000U) == 0x4B000000U &&
+      (raw_const[2] >> 20U) == 0x4B0U) {
+    ucode::MemExportStreamDesc desc{};
+    desc.base_address_bytes = (raw_const[0] & 0x07FFFFFFU) << 2U;
+    desc.max_elements =
+        ((raw_const[3] & 0xFF800000U) == 0x4B000000U) ? (raw_const[3] & 0x007FFFFFU) : raw_const[3];
+    const std::uint32_t raw_endian = raw_const[2] & 0x7U;
+    desc.endian = static_cast<ucode::Endian>((raw_endian <= 3U) ? raw_endian : 2U);
+    desc.format = static_cast<ucode::MemExportFormat>((raw_const[2] >> 8U) & 0x3FU);
+    const std::uint32_t num_format = (raw_const[2] >> 16U) & 0x1U;
+    desc.is_signed = ((raw_const[2] >> 17U) & 0x1U) != 0U;
+    desc.is_normalized = (num_format == 0U);
+    desc.swap_rb = ((raw_const[2] >> 19U) & 0x1U) != 0U;
+    return ucode::PackMemExportStreamConstant(desc);
+  }
+  if (raw_const[1] != 0U && raw_const[0] < 0x08000000U) {
+    return raw_const;
+  }
+  return {0U, 0U, 0U, 0U};
+}
+
+std::uint8_t Metal4GraphicsSystem::Impl::EffectivePassColorMaskLocked(
+    const RegisterFile& regs) const noexcept {
+  if (regs.rb_mode_control().edram_mode() == EdramMode::kDepthOnly) {
+    return 0U;
+  }
+  if (AnalyzeDualSourceState(regs).dual_source_rt0) {
+    return 0x1U;
+  }
+  return (active_ps_color_mask != 0U) ? active_ps_color_mask : 0x1U;
+}
+
+void Metal4GraphicsSystem::Impl::PopulateMemExportStreamsLocked(
+    const RegisterFile& regs, ucode::XelloFetchConstantsLayout* out_layout) noexcept {
+  out_layout->memexport_streams = {};
+  const auto vs_raw = regs.VsConstantsRaw();
+  const auto ps_raw = regs.PsConstantsRaw();
+
+  for (std::uint32_t s = 0U; s < ucode::max_memexport_streams; ++s) {
+    if (memexport_overrides[s].has_value()) {
+      out_layout->memexport_streams[s] =
+          ucode::PackMemExportStreamConstant(*memexport_overrides[s]);
+      continue;
+    }
+    if (active_vs_memexport_info.active &&
+        ((active_vs_memexport_info.stream_mask & (1U << s)) != 0U)) {
+      const std::int16_t ci = active_vs_memexport_info.stream_const_indices[s];
+      if (ci >= 0 && ci < static_cast<std::int16_t>(vs_float4_const_count)) {
+        std::array<std::uint32_t, 4U> raw{};
+        std::memcpy(raw.data(), vs_raw.data() + (static_cast<std::size_t>(ci) * 4U), sizeof(raw));
+        out_layout->memexport_streams[s] = DecodeXenosMemExportStreamConstant(raw);
+        continue;
+      }
+    }
+    if (active_ps_memexport_info.active &&
+        ((active_ps_memexport_info.stream_mask & (1U << s)) != 0U)) {
+      const std::int16_t ci = active_ps_memexport_info.stream_const_indices[s];
+      if (ci >= 0 && ci < static_cast<std::int16_t>(ps_float4_const_count)) {
+        std::array<std::uint32_t, 4U> raw{};
+        std::memcpy(raw.data(), ps_raw.data() + (static_cast<std::size_t>(ci) * 4U), sizeof(raw));
+        out_layout->memexport_streams[s] = DecodeXenosMemExportStreamConstant(raw);
+      }
+    }
+  }
+}
+
+bool Metal4GraphicsSystem::Impl::UploadRovOmParamsLocked(const RegisterFile& regs) {
+  if (!active_pass_is_rov || !edram_rov_engine.IsInitialized()) {
+    return true;
+  }
+  const std::uint8_t mask = EffectivePassColorMaskLocked(regs);
+  ucode::XelloRovOmParamsLayout rov =
+      BuildRovOmParams(regs, edram_rt_width, mask, depth_bounds_min, depth_bounds_max,
+                       active_pass_msaa, active_pass_pitch_px);
+  const bool want_viz = viz_query_active;
+  const bool want_zpd =
+      !want_viz && (zpd_counting_active || (regs.Read(Register::kRbSampleCountCtl) != 0U));
+  const bool want_occ = (want_viz || want_zpd) && (visibility_result_buffer != nil);
+  const std::uint32_t occ_slot = want_viz ? active_viz_query_slot : k_zpd_visibility_slot;
+  if (want_occ) {
+    rov.flags |= ucode::rov_om_flag_occlusion_query_enable;
+  }
+  const ConstantRingSlice slice =
+      context.AllocateConstants(sizeof(ucode::XelloRovOmParamsLayout), 16U);
+  if (!slice.valid()) {
+    return false;
+  }
+  std::memcpy(slice.cpu_ptr, &rov, sizeof(rov));
+  id<MTL4ArgumentTable> fs_tbl = context.impl()->fragment_argument_table;
+  [fs_tbl setAddress:slice.gpu_address atIndex:ucode::rov_om_params_buffer_index];
+  [fs_tbl setAddress:edram_rov_engine.raw_edram_buffer_gpu_address()
+             atIndex:ucode::rov_edram_buffer_index];
+  const std::uint64_t occ_addr =
+      (visibility_result_buffer != nil)
+          ? (visibility_result_buffer.gpuAddress + (static_cast<std::uint64_t>(occ_slot) * 8ULL))
+          : slice.gpu_address;
+  [fs_tbl setAddress:occ_addr atIndex:ucode::rov_occlusion_buffer_index];
+  return true;
+}
+
+void Metal4GraphicsSystem::Impl::BindTexturesBeforeRenderPassLocked(const RegisterFile& regs,
+                                                                    bool also_bind_compute) {
+  const std::uint32_t combined_mask = active_vs_texture_mask | active_ps_texture_mask;
+  if (combined_mask == 0U || !texture_cache.IsInitialized()) {
+    return;
+  }
+
+  // CRIT-04: Guarantee frame slot is active BEFORE allocating any transient view slots so
+  // BeginFrame() can never reset transient_view_slot_offset after Draw 1 binds textures!
+  if (!EnsureFrameActiveLocked()) {
+    return;
+  }
+  if (context.impl()->TransientViewSlotsRemaining() < 64U) {
+    (void)FlushFrameLocked(/*perform_readback=*/false, /*wait_for_gpu=*/false);
+    if (!EnsureFrameActiveLocked()) {
+      return;
+    }
+  }
+
+  // Fast path probe: check whether any bound texture slot requires compute untiling.
+  bool any_needs_compute = false;
+  std::array<BoundTextureHandle, ucode::max_texture_bindings> bound{};
+  std::array<bool, ucode::max_texture_bindings> slot_needs_compute{};
+  const std::uint64_t next_fence = context.LastSubmittedFenceValue() + 1U;
+
+  for (std::uint32_t slot = 0U; slot < ucode::max_texture_bindings; ++slot) {
+    if ((combined_mask & (1U << slot)) == 0U) {
+      continue;
+    }
+    const TextureFetchConstant tfc = regs.GetTextureFetchConstant(slot);
+    if (tfc.type() != 2U) {
+      continue;
+    }
+    if (!last_resolved_surfaces.empty()) {
+      std::uint32_t tex_phys = 0U;
+      if (!CommandProcessor::NormalizePhysicalAddress(tfc.base_address(), &tex_phys)) {
+        tex_phys = tfc.base_address() & xello::memory::physical_address_mask;
+      }
+      const std::uint32_t aligned_tex_phys = tex_phys & 0xFFFFF000U;
+      if (last_resolved_surfaces.contains(tex_phys)) {
+        gpu_sampled_resolve_targets.insert(tex_phys);
+      } else if (aligned_tex_phys != tex_phys &&
+                 last_resolved_surfaces.contains(aligned_tex_phys)) {
+        gpu_sampled_resolve_targets.insert(aligned_tex_phys);
+      }
+    }
+    bool needs_comp = false;
+    bound[slot] = ResolveTextureBindingInternal(texture_cache, tfc, nil, &barrier_tracker,
+                                                next_fence, &needs_comp);
+    if (needs_comp) {
+      slot_needs_compute[slot] = true;
+      any_needs_compute = true;
+    }
+  }
+
+  // Batched compute untile path: only breaks the active render pass on cache miss / mutation!
+  if (any_needs_compute) {
+    EndRenderEncoderLocked();
+    if (!EnsureFrameActiveLocked()) {
+      return;
+    }
+    id<MTL4CommandBuffer> cmd_buf = context.impl()->ActiveCommandBuffer();
+    id<MTL4ComputeCommandEncoder> comp_enc = [cmd_buf computeCommandEncoder];
+    if (comp_enc != nil) {
+      barrier_tracker.BeginEncoder(EncoderDomain::kCompute);
+      std::array<BarrierRecord, 2U> ram_barriers{};
+      const std::size_t ram_count = barrier_tracker.PlanReadBarriers(
+          ResourceDomain::kGuestRam, GpuStage::kDispatch, /*aliased_read=*/false, ram_barriers);
+      for (std::size_t bi = 0U; bi < ram_count; ++bi) {
+        EmitBarrierOnEncoder(comp_enc, ram_barriers[bi]);
+      }
+
+      for (std::uint32_t slot = 0U; slot < ucode::max_texture_bindings; ++slot) {
+        if (!slot_needs_compute[slot]) {
+          continue;
+        }
+        const TextureFetchConstant tfc = regs.GetTextureFetchConstant(slot);
+        bound[slot] = ResolveTextureBindingInternal(texture_cache, tfc, comp_enc, &barrier_tracker,
+                                                    next_fence, nullptr);
+      }
+
+      [comp_enc endEncoding];
+      barrier_tracker.EndEncoder();
+    }
+  }
+
+  id<MTL4ArgumentTable> vs_tbl = context.impl()->vertex_argument_table;
+  id<MTL4ArgumentTable> fs_tbl = context.impl()->fragment_argument_table;
+  id<MTL4ArgumentTable> comp_tbl = also_bind_compute ? context.impl()->compute_argument_table : nil;
+  for (std::uint32_t slot = 0U; slot < ucode::max_texture_bindings; ++slot) {
+    if (!bound[slot].valid) {
+      continue;
+    }
+    const NSUInteger smp_slot = slot & (ucode::max_sampler_bindings - 1U);
+    if ((active_vs_texture_mask & (1U << slot)) != 0U) {
+      [vs_tbl setTexture:bound[slot].texture_id atIndex:slot];
+      [vs_tbl setSamplerState:bound[slot].sampler_id atIndex:smp_slot];
+      if (comp_tbl != nil) {
+        [comp_tbl setTexture:bound[slot].texture_id atIndex:slot];
+        [comp_tbl setSamplerState:bound[slot].sampler_id atIndex:smp_slot];
+      }
+    }
+    if ((active_ps_texture_mask & (1U << slot)) != 0U) {
+      [fs_tbl setTexture:bound[slot].texture_id atIndex:slot];
+      [fs_tbl setSamplerState:bound[slot].sampler_id atIndex:smp_slot];
+    }
+  }
+}
+
+bool Metal4GraphicsSystem::Impl::NeedsDynamicRgbVFetchRebindLocked(
+    const RegisterFile& regs) const noexcept {
+  const std::span<const ucode::RgbVFetchBinding> bindings(active_vs_rgb_vfetch_bindings.data(),
+                                                          active_vs_rgb_vfetch_count);
+  for (const auto& binding : bindings) {
+    const VertexFetchConstant vfc = regs.GetVertexFetchConstant(binding.fetch_slot);
+    if (vfc.endian() != Endian::kNone) {
+      return true;
+    }
+    std::uint32_t phys = 0U;
+    if (!CommandProcessor::NormalizePhysicalAddress(vfc.address(), &phys)) {
+      phys = vfc.address() & xello::memory::physical_address_mask;
+    }
+    if ((phys % std::max<NSUInteger>(rgb32f_buf_align, 16U)) != 0U) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void Metal4GraphicsSystem::Impl::BindRgbVFetchTextureBuffersLocked(const RegisterFile& regs,
+                                                                   const DrawCallInfo* draw_info,
+                                                                   bool also_bind_compute) {
+  if (active_vs_rgb_vfetch_count == 0U || rgb_vfetch_desc == nil) {
+    return;
+  }
+
+  id<MTLDevice> device = context.impl()->device;
+  id<MTLTextureViewPool> pool = context.impl()->texture_view_pool;
+  id<MTL4ArgumentTable> vs_tbl = context.impl()->vertex_argument_table;
+  id<MTL4ArgumentTable> comp_tbl = also_bind_compute ? context.impl()->compute_argument_table : nil;
+  constexpr std::size_t k_max_const_ring_vfetch_bytes = 128U * 1024U;
+
+  const std::span<const ucode::RgbVFetchBinding> bindings(active_vs_rgb_vfetch_bindings.data(),
+                                                          active_vs_rgb_vfetch_count);
+  for (const auto& binding : bindings) {
+    const VertexFetchConstant vfc = regs.GetVertexFetchConstant(binding.fetch_slot);
+    std::uint32_t phys = 0U;
+    if (!CommandProcessor::NormalizePhysicalAddress(vfc.address(), &phys)) {
+      phys = vfc.address() & xello::memory::physical_address_mask;
+    }
+
+    std::uint32_t elem_bytes = 0U;
+    const MTLPixelFormat fmt = MapRgbVFetchPixelFormat(binding, &elem_bytes);
+    if (fmt == MTLPixelFormatInvalid || elem_bytes == 0U) {
+      continue;
+    }
+    const NSUInteger fmt_align = (fmt == MTLPixelFormatRGB32Float)
+                                     ? rgb32f_buf_align
+                                     : [device minimumTextureBufferAlignmentForPixelFormat:fmt];
+    const NSUInteger align = std::max<NSUInteger>(fmt_align, 16U);
+
+    const std::uint32_t full_size_bytes =
+        std::max<std::uint32_t>(vfc.size_dwords() * 4U, elem_bytes);
+
+    const std::uint32_t view_slot = context.impl()->AllocateTransientViewSlot();
+    if (view_slot == 0U) {
+      continue;
+    }
+
+    rgb_vfetch_desc.textureType = MTLTextureTypeTextureBuffer;
+    rgb_vfetch_desc.pixelFormat = fmt;
+    rgb_vfetch_desc.height = 1U;
+    rgb_vfetch_desc.depth = 1U;
+    rgb_vfetch_desc.mipmapLevelCount = 1U;
+    rgb_vfetch_desc.storageMode = MTLStorageModeShared;
+    rgb_vfetch_desc.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+    // Strictly read-only: macOS 27 Metal 4.1 forbids MTLTextureUsageShaderWrite on RGB* formats.
+    rgb_vfetch_desc.usage = MTLTextureUsageShaderRead;
+
+    MTLResourceID view_id{};
+    const std::uint32_t full_elem_count = std::max<std::uint32_t>(full_size_bytes / elem_bytes, 1U);
+    const std::size_t full_raw_bytes = static_cast<std::size_t>(full_elem_count) * elem_bytes;
+    const std::size_t full_aligned_bytes = xello::base::AlignUp(full_raw_bytes, align);
+
+    if (vfc.endian() == Endian::kNone && (phys % align) == 0U && context.HasGuestRamBuffer() &&
+        static_cast<std::uint64_t>(phys) + full_aligned_bytes <= context.GuestRamSizeBytes()) {
+      // Zero-copy read-only RGB* texture buffer view straight over 512 MiB guestRAMBuffer!
+      rgb_vfetch_desc.width = full_elem_count;
+      view_id = [pool setTextureViewFromBuffer:context.impl()->guest_ram_buffer
+                                    descriptor:rgb_vfetch_desc
+                                        offset:phys
+                                   bytesPerRow:full_aligned_bytes
+                                       atIndex:view_slot];
+    } else if (memory != nullptr && memory->IsInitialized()) {
+      // Endian-swapped or unaligned vertex stream: bound the staged range to the active draw
+      // window when non-indexed so 2+ MiB dynamic vertex rings never starve the constant ring.
+      std::size_t copy_start_byte = 0U;
+      std::size_t needed_bytes = full_size_bytes;
+      // Only slice non-indexed staging to [base_vertex .. base_vertex + count - 1] when the
+      // shader indexes vfetch directly from unmodified r0.x; SetStreamSourceFreq instancing and
+      // ALU-computed indices may read arbitrary elements < base_vertex or > max_vtx.
+      if (draw_info != nullptr && !draw_info->is_indexed() && !binding.uses_computed_index &&
+          binding.stride_dwords > 0U) {
+        const std::uint64_t stride_bytes = static_cast<std::uint64_t>(binding.stride_dwords) * 4U;
+        const std::uint64_t offset_bytes =
+            static_cast<std::uint64_t>(std::max<std::int32_t>(0, binding.offset_dwords)) * 4U;
+        const std::int64_t min_vtx = std::max<std::int64_t>(0, draw_info->base_vertex);
+        const std::int64_t last_draw_vtx =
+            (draw_info->index_count > 0U) ? (static_cast<std::int64_t>(draw_info->base_vertex) +
+                                             static_cast<std::int64_t>(draw_info->index_count) - 1)
+                                          : min_vtx;
+        const std::int64_t max_vtx = std::max<std::int64_t>(min_vtx, last_draw_vtx);
+        const std::uint64_t req_end = std::min<std::uint64_t>(
+            full_size_bytes,
+            (static_cast<std::uint64_t>(max_vtx) * stride_bytes) + offset_bytes + elem_bytes);
+        needed_bytes = static_cast<std::size_t>(std::max<std::uint64_t>(req_end, elem_bytes));
+        copy_start_byte = static_cast<std::size_t>(
+            std::min<std::uint64_t>(req_end, static_cast<std::uint64_t>(min_vtx) * stride_bytes));
+        copy_start_byte &= ~static_cast<std::size_t>(3U);
+      }
+
+      const std::uint32_t elem_count = std::max<std::uint32_t>(
+          static_cast<std::uint32_t>((needed_bytes + elem_bytes - 1U) / elem_bytes), 1U);
+      const std::size_t raw_bytes = static_cast<std::size_t>(elem_count) * elem_bytes;
+      const std::size_t aligned_bytes = xello::base::AlignUp(raw_bytes, align);
+      rgb_vfetch_desc.width = elem_count;
+
+      id<MTLBuffer> staging_buf = nil;
+      NSUInteger staging_offset = 0U;
+      void* dst_base_ptr = nullptr;
+
+      if (aligned_bytes <= k_max_const_ring_vfetch_bytes) {
+        const ConstantRingSlice slice = context.AllocateConstants(aligned_bytes, align);
+        if (slice.valid()) {
+          staging_buf = context.impl()->constant_ring_buffer;
+          staging_offset = slice.buffer_offset;
+          dst_base_ptr = slice.cpu_ptr;
+        }
+      }
+      if (staging_buf == nil) {
+        const std::uint32_t slot = context.CurrentFrameSlot();
+        const std::size_t aligned_off = xello::base::AlignUp(rgb_vfetch_overflow_offset, align);
+        const std::size_t required_cap = aligned_off + aligned_bytes;
+        __strong id<MTLBuffer>& overflow = rgb_vfetch_overflow_buffers[slot];
+        if (overflow == nil || overflow.length < required_cap) {
+          @autoreleasepool {
+            if (overflow != nil) {
+              context.impl()->RetireAllocation(overflow, context.NextCommitFenceValue());
+              overflow = nil;
+            }
+            const std::size_t alloc_len = xello::base::AlignUp(
+                std::max<std::size_t>(required_cap, 256U * 1024U), static_cast<std::size_t>(4096U));
+            overflow = [device newBufferWithLength:alloc_len
+                                           options:(MTLResourceStorageModeShared |
+                                                    MTLResourceHazardTrackingModeUntracked)];
+            if (overflow != nil) {
+              overflow.label = @"Xello-RgbVFetchOverflow";
+              (void)context.impl()->AddResidentAllocation(overflow);
+            }
+          }
+        }
+        if (overflow == nil || overflow.contents == nullptr) {
+          continue;
+        }
+        staging_buf = overflow;
+        staging_offset = aligned_off;
+        dst_base_ptr = static_cast<std::uint8_t*>(overflow.contents) + aligned_off;
+        rgb_vfetch_overflow_offset = aligned_off + aligned_bytes;
+      }
+
+      const std::size_t avail_bytes =
+          (phys < xello::memory::physical_ram_size)
+              ? static_cast<std::size_t>(xello::memory::physical_ram_size - phys)
+              : 0U;
+      const std::size_t copy_end = std::min(raw_bytes, avail_bytes);
+      const std::size_t copy_begin = std::min(copy_start_byte, copy_end);
+      const std::size_t copy_len = copy_end - copy_begin;
+      auto* dst8 = static_cast<std::uint8_t*>(dst_base_ptr);
+      if (copy_begin > 0U) {
+        std::memset(dst8, 0, copy_begin);
+      }
+      if (aligned_bytes > copy_end) {
+        std::memset(dst8 + copy_end, 0, aligned_bytes - copy_end);
+      }
+      const std::uint8_t* src = memory->TranslatePhysical(phys) + copy_begin;
+      if (vfc.endian() == Endian::kNone) {
+        if (copy_len > 0U) {
+          std::memcpy(dst8 + copy_begin, src, copy_len);
+        }
+      } else if (copy_len > 0U) {
+        const std::size_t full_dwords = copy_len / 4U;
+        auto* dst32 = reinterpret_cast<std::uint32_t*>(dst8 + copy_begin);
+        for (std::size_t w = 0U; w < full_dwords; ++w) {
+          std::uint32_t raw = 0U;
+          std::memcpy(&raw, src + (w * 4U), sizeof(raw));
+          dst32[w] = GpuEndianSwap32(raw, vfc.endian());
+        }
+        const std::size_t rem_offset = full_dwords * 4U;
+        if (rem_offset < copy_len) {
+          std::uint32_t tail = 0U;
+          std::memcpy(&tail, src + rem_offset, copy_len - rem_offset);
+          const std::uint32_t swapped = GpuEndianSwap32(tail, vfc.endian());
+          std::memcpy(dst8 + copy_begin + rem_offset, &swapped, copy_len - rem_offset);
+        }
+      }
+      view_id = [pool setTextureViewFromBuffer:staging_buf
+                                    descriptor:rgb_vfetch_desc
+                                        offset:staging_offset
+                                   bytesPerRow:aligned_bytes
+                                       atIndex:view_slot];
+    } else {
+      continue;
+    }
+
+    [vs_tbl setTexture:view_id atIndex:binding.texture_index];
+    if (comp_tbl != nil) {
+      [comp_tbl setTexture:view_id atIndex:binding.texture_index];
+    }
+    rgb_vfetch_views_stamped.fetch_add(1U, std::memory_order_relaxed);
+  }
+}
+
+void Metal4GraphicsSystem::Impl::ApplyDynamicRenderStateLocked(
+    const RegisterFile& regs, std::uint32_t dirty_flags, FastClearRemapMode fast_clear_remap) {
+  const bool half_px_en = GetConfiguredHalfPixelOffset();
+  const bool vp_or_rast_dirty =
+      state_force_rebind || (fast_clear_remap != cached_vp_fast_clear_remap) ||
+      (dirty_flags & (static_cast<std::uint32_t>(RegisterDirtyFlag::kViewport) |
+                      static_cast<std::uint32_t>(RegisterDirtyFlag::kScissor) |
+                      static_cast<std::uint32_t>(RegisterDirtyFlag::kRasterizer))) != 0U;
+
+  ComputedViewportState cvp{};
+  if (vp_or_rast_dirty) {
+    cvp = ComputeViewportAndClipTransform(regs, active_pass_canvas_width, active_pass_canvas_height,
+                                          half_px_en, fast_clear_remap);
+    last_mtl_viewport = cvp.mtl_viewport;
+    cached_vp_fast_clear_remap = fast_clear_remap;
+    [active_render_encoder setViewport:cvp.mtl_viewport];
+  }
+
+  if (state_force_rebind ||
+      (dirty_flags & static_cast<std::uint32_t>(RegisterDirtyFlag::kScissor)) != 0U) {
+    const MTLScissorRect mtl_sc =
+        ComputeScissorRect(regs, active_pass_canvas_width, active_pass_canvas_height);
+    [active_render_encoder setScissorRect:mtl_sc];
+  }
+
+  if (vp_or_rast_dirty) {
+    const PaSuScModeCntl mode = regs.pa_su_sc_mode_cntl();
+    const PaClClipCntl clip = regs.pa_cl_clip_cntl();
+    [active_render_encoder setCullMode:MapCullMode(mode.cull_mode())];
+    const bool eff_cw = cvp.invert_winding ? !mode.face_cw() : mode.face_cw();
+    [active_render_encoder
+        setFrontFacingWinding:eff_cw ? MTLWindingClockwise : MTLWindingCounterClockwise];
+    [active_render_encoder setTriangleFillMode:(mode.polymode_front_ptype() == FillMode::kLine)
+                                                   ? MTLTriangleFillModeLines
+                                                   : MTLTriangleFillModeFill];
+    [active_render_encoder
+        setDepthClipMode:clip.depth_clip_enable() ? MTLDepthClipModeClip : MTLDepthClipModeClamp];
+  }
+
+  // P0-7: Tier-A hardware depth bias parity for PA_SU_POLY_OFFSET_{FRONT,BACK}_{SCALE,OFFSET}.
+  if (!active_pass_is_rov &&
+      (state_force_rebind ||
+       (dirty_flags & (static_cast<std::uint32_t>(RegisterDirtyFlag::kRasterizer) |
+                       static_cast<std::uint32_t>(RegisterDirtyFlag::kRenderTargets) |
+                       static_cast<std::uint32_t>(RegisterDirtyFlag::kGeneral))) != 0U)) {
+    const TierADepthBiasParams bias = ComputeTierADepthBias(regs);
+    if (state_force_rebind || bias != last_depth_bias) {
+      ApplyEdramDepthBias(edram_manager, active_render_encoder, bias);
+      last_depth_bias = bias;
+    }
+  }
+
+  // D3D9-GAP-04: Full Tier-A single-sided + two-sided stencil state and reference values.
+  if (!active_pass_is_rov &&
+      (state_force_rebind ||
+       (dirty_flags & static_cast<std::uint32_t>(RegisterDirtyFlag::kDepthStencil)) != 0U)) {
+    const RbDepthControl dc = regs.rb_depth_control();
+    const RbStencilRefMask front_rm = regs.rb_stencil_ref_mask();
+    const RbStencilRefMask back_rm = regs.rb_stencil_ref_mask_bf();
+    const std::uint64_t dss_key = BuildDepthStencilKey(dc, front_rm, back_rm);
+    id<MTLDepthStencilState> dss = GetOrCreateDepthStencilStateLocked(dc, front_rm, back_rm);
+    if (dss != nil && (dss != last_bound_dss || dss_key != last_dss_key)) {
+      [active_render_encoder setDepthStencilState:dss];
+      last_bound_dss = dss;
+      last_dss_key = dss_key;
+    }
+    const std::uint32_t front_ref = front_rm.stencil_ref();
+    const std::uint32_t back_ref = dc.backface_enable() ? back_rm.stencil_ref() : front_ref;
+    const std::uint32_t packed_refs = front_ref | (back_ref << 8U);
+    if (state_force_rebind || packed_refs != last_stencil_refs) {
+      [active_render_encoder setStencilFrontReferenceValue:front_ref backReferenceValue:back_ref];
+      last_stencil_refs = packed_refs;
+    }
+  }
+
+  if (state_force_rebind ||
+      (dirty_flags & static_cast<std::uint32_t>(RegisterDirtyFlag::kBlend)) != 0U) {
+    const BlendColor bc = regs.GetBlendColor();
+    [active_render_encoder setBlendColorRed:bc.red green:bc.green blue:bc.blue alpha:bc.alpha];
+  }
+
+  if (!active_pass_is_rov && depth_bounds_dirty) {
+    ApplyEdramDepthBounds(edram_manager, active_render_encoder, depth_bounds_min, depth_bounds_max);
+    depth_bounds_dirty = false;
+  }
+}
+
+bool Metal4GraphicsSystem::Impl::UploadDirtyConstantsLocked(const RegisterFile& regs,
+                                                            std::uint32_t dirty_flags,
+                                                            std::int32_t base_vertex,
+                                                            FastClearRemapMode fast_clear_remap) {
+  id<MTL4ArgumentTable> vs_tbl = context.impl()->vertex_argument_table;
+  id<MTL4ArgumentTable> fs_tbl = context.impl()->fragment_argument_table;
+
+  const bool half_px_en = GetConfiguredHalfPixelOffset();
+  const bool sys_dirty =
+      state_force_rebind || cached_sys_gpu_addr == 0U || base_vertex != cached_base_vertex ||
+      half_px_en != cached_half_pixel_offset || fast_clear_remap != cached_fast_clear_remap ||
+      (dirty_flags & (static_cast<std::uint32_t>(RegisterDirtyFlag::kViewport) |
+                      static_cast<std::uint32_t>(RegisterDirtyFlag::kScissor) |
+                      static_cast<std::uint32_t>(RegisterDirtyFlag::kRasterizer) |
+                      static_cast<std::uint32_t>(RegisterDirtyFlag::kShaderConfig) |
+                      static_cast<std::uint32_t>(RegisterDirtyFlag::kBoolConstants) |
+                      static_cast<std::uint32_t>(RegisterDirtyFlag::kLoopConstants) |
+                      static_cast<std::uint32_t>(RegisterDirtyFlag::kFetchConstants) |
+                      static_cast<std::uint32_t>(RegisterDirtyFlag::kBlend) |
+                      static_cast<std::uint32_t>(RegisterDirtyFlag::kRenderTargets))) != 0U;
+
+  if (sys_dirty) {
+    PopulateSystemConstants(regs, base_vertex, active_pass_canvas_width, active_pass_canvas_height,
+                            half_px_en, &cached_sys_layout, fast_clear_remap);
+    const ConstantRingSlice slice =
+        context.AllocateConstants(sizeof(ucode::XelloSystemConstantsLayout), 256U);
+    if (!slice.valid()) {
+      return false;
+    }
+    std::memcpy(slice.cpu_ptr, &cached_sys_layout, sizeof(ucode::XelloSystemConstantsLayout));
+    cached_sys_gpu_addr = slice.gpu_address;
+    cached_base_vertex = base_vertex;
+    cached_half_pixel_offset = half_px_en;
+    cached_fast_clear_remap = fast_clear_remap;
+    [vs_tbl setAddress:cached_sys_gpu_addr atIndex:ucode::system_constants_buffer_index];
+    [fs_tbl setAddress:cached_sys_gpu_addr atIndex:ucode::system_constants_buffer_index];
+  }
+
+  const bool alu_dirty =
+      state_force_rebind || cached_vs_const_gpu_addr == 0U || cached_ps_const_gpu_addr == 0U ||
+      (dirty_flags & static_cast<std::uint32_t>(RegisterDirtyFlag::kAluConstants)) != 0U;
+  if (alu_dirty) {
+    const auto vs_raw = regs.VsConstantsRaw();
+    const std::size_t vs_bytes = vs_raw.size_bytes();
+    const ConstantRingSlice vs_slice = context.AllocateConstants(vs_bytes, 256U);
+    if (!vs_slice.valid()) {
+      return false;
+    }
+    std::memcpy(vs_slice.cpu_ptr, vs_raw.data(), vs_bytes);
+    cached_vs_const_gpu_addr = vs_slice.gpu_address;
+    [vs_tbl setAddress:cached_vs_const_gpu_addr atIndex:ucode::float_constants_buffer_index];
+
+    const auto ps_raw = regs.PsConstantsRaw();
+    const std::size_t ps_bytes = ps_raw.size_bytes();
+    const ConstantRingSlice ps_slice = context.AllocateConstants(ps_bytes, 256U);
+    if (!ps_slice.valid()) {
+      return false;
+    }
+    std::memcpy(ps_slice.cpu_ptr, ps_raw.data(), ps_bytes);
+    cached_ps_const_gpu_addr = ps_slice.gpu_address;
+    [fs_tbl setAddress:cached_ps_const_gpu_addr atIndex:ucode::float_constants_buffer_index];
+  }
+
+  const bool memexport_active = active_vs_memexport_info.active || active_ps_memexport_info.active;
+  const bool fetch_dirty =
+      state_force_rebind || cached_fetch_gpu_addr == 0U ||
+      (dirty_flags & static_cast<std::uint32_t>(RegisterDirtyFlag::kFetchConstants)) != 0U ||
+      (memexport_active &&
+       (alu_dirty ||
+        (dirty_flags & static_cast<std::uint32_t>(RegisterDirtyFlag::kAluConstants)) != 0U));
+  if (fetch_dirty) {
+    PackFetchConstants(regs, &cached_fetch_layout);
+    if (memexport_active) {
+      PopulateMemExportStreamsLocked(regs, &cached_fetch_layout);
+    } else {
+      cached_fetch_layout.memexport_streams = {};
+    }
+    const ConstantRingSlice fetch_slice =
+        context.AllocateConstants(sizeof(ucode::XelloFetchConstantsLayout), 256U);
+    if (!fetch_slice.valid()) {
+      return false;
+    }
+    std::memcpy(fetch_slice.cpu_ptr, &cached_fetch_layout,
+                sizeof(ucode::XelloFetchConstantsLayout));
+    cached_fetch_gpu_addr = fetch_slice.gpu_address;
+    [vs_tbl setAddress:cached_fetch_gpu_addr atIndex:ucode::fetch_constants_buffer_index];
+    [fs_tbl setAddress:cached_fetch_gpu_addr atIndex:ucode::fetch_constants_buffer_index];
+  }
+
+  if (active_pass_is_rov) {
+    if (!UploadRovOmParamsLocked(regs)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// Helper shared by OnDraw and TryDispatchMeshOrTessDrawLocked so vertex and mesh draws build
+// identical RenderPipelineKey state (alpha-to-coverage, param_gen, verbatim RB_COLOR_MASK).
+RenderPipelineKey Metal4GraphicsSystem::Impl::BuildRenderPipelineKeyLocked(
+    const RegisterFile& regs, bool raster_enabled, bool rov_mode,
+    bool ps_point_sprite_coord_input) const noexcept {
+  RenderPipelineKey key{};
+  const bool depth_only = (regs.rb_mode_control().edram_mode() == EdramMode::kDepthOnly);
+  const DualSourceBlendAnalysis ds = AnalyzeDualSourceState(regs);
+  key.vs_hash = active_vs_hash;
+  key.ps_hash = raster_enabled ? active_ps_hash : 0U;
+  key.dual_source_rt0 = raster_enabled && !rov_mode && !depth_only && ds.dual_source_rt0;
+  key.color_target_mask =
+      (raster_enabled && !depth_only)
+          ? (key.dual_source_rt0 ? static_cast<std::uint8_t>(0x1U) : active_ps_color_mask)
+          : static_cast<std::uint8_t>(0U);
+  key.sample_count = active_pass_is_attachmentless_memexport ? static_cast<std::uint8_t>(1U)
+                                                             : active_edram_pass.sample_count;
+  key.rasterization_enabled = raster_enabled;
+  key.rov_edram_mode = raster_enabled && rov_mode;
+  key.depth_only_pass = raster_enabled && depth_only;
+
+  const RbColorControl cc = regs.rb_color_control();
+  key.alpha_test_enable = raster_enabled && cc.alpha_test_enable();
+  key.alpha_to_coverage = raster_enabled && !rov_mode && !depth_only && cc.alpha_to_mask_enable();
+  const SqProgramCntl prog = regs.sq_program_cntl();
+  key.param_gen_enable = raster_enabled && prog.param_gen();
+  key.param_gen_pos = key.param_gen_enable
+                          ? static_cast<std::uint8_t>(regs.sq_context_misc().param_gen_pos())
+                          : static_cast<std::uint8_t>(0U);
+  key.ps_point_sprite_coord_input = raster_enabled && ps_point_sprite_coord_input;
+  const PaClClipCntl clip = regs.pa_cl_clip_cntl();
+  key.emit_user_clip_planes = raster_enabled && !clip.clip_disable() && (clip.ucp_ena() != 0U);
+  const ucode::InterpolatorQualifierMasks interp_q = ucode::ComputeInterpolatorQualifierMasks(regs);
+  key.interpolator_flat_mask = raster_enabled ? interp_q.flat_mask : 0U;
+  key.interpolator_centroid_mask = raster_enabled ? interp_q.centroid_mask : 0U;
+
+  const RbColorMask cmask = regs.rb_color_mask();
+  for (std::uint32_t i = 0U; i < 4U; ++i) {
+    const RbColorInfo ci = regs.rb_color_info(i);
+    const RbBlendControl bc = regs.rb_blend_control(i);
+    const std::uint8_t wm = cmask.write_mask(i);
+    // Xenos reset default for RB_BLENDCONTROL is blend-disabled (src=One, dst=Zero, op=Add).
+    const bool has_explicit_blend = (bc.raw != 0U);
+    const bool rt_active = ((key.color_target_mask & (1U << i)) != 0U);
+    key.attachments[i] = ColorAttachmentBlendKey{
+        .format = ci.color_format(),
+        .edram_blend_mode = rt_active ? MapXenosColorFormatToEdramBlendMode(ci.color_format())
+                                      : ucode::EdramBlendMode::kNone,
+        .blend_enabled = has_explicit_blend ? bc.IsBlendEnabled() : false,
+        .src_rgb = has_explicit_blend ? bc.color_src_blend() : BlendFactor::kOne,
+        .dst_rgb = has_explicit_blend ? bc.color_dest_blend() : BlendFactor::kZero,
+        .rgb_op = has_explicit_blend ? bc.color_comb_fcn() : BlendOp::kAdd,
+        .src_alpha = has_explicit_blend ? bc.alpha_src_blend() : BlendFactor::kOne,
+        .dst_alpha = has_explicit_blend ? bc.alpha_dest_blend() : BlendFactor::kZero,
+        .alpha_op = has_explicit_blend ? bc.alpha_comb_fcn() : BlendOp::kAdd,
+        // D3D9-GAP-05: Pass cmask.write_mask(i) verbatim (allowing MTLColorWriteMaskNone!).
+        .write_mask = wm,
+    };
+  }
+  return key;
+}
+
+void Metal4GraphicsSystem::SetMemExportStreamOverride(
+    std::uint32_t stream_index, const ucode::MemExportStreamDesc& desc) noexcept {
+  if (stream_index >= ucode::max_memexport_streams) {
+    return;
+  }
+  std::scoped_lock lock(impl_->render_mutex);
+  impl_->memexport_overrides[stream_index] = desc;
+  impl_->state_force_rebind = true;
+}
+
+void Metal4GraphicsSystem::ClearMemExportStreamOverrides() noexcept {
+  std::scoped_lock lock(impl_->render_mutex);
+  for (auto& ov : impl_->memexport_overrides) {
+    ov.reset();
+  }
+  impl_->state_force_rebind = true;
+}
+
+bool Metal4GraphicsSystem::DispatchComputeMemExport(std::uint64_t vs_hash,
+                                                    std::uint32_t thread_count,
+                                                    bool wait_for_cpu_read) {
+  if (!impl_->initialized.load(std::memory_order_acquire) || thread_count == 0U ||
+      impl_->command_processor == nullptr || !impl_->context.HasGuestRamBuffer()) {
+    return false;
+  }
+
+  const ComputePipelineLookupResult pso_res =
+      impl_->pipeline_cache.GetOrCreateComputeMemExportPipeline(vs_hash);
+  if (!pso_res.ok) {
+    return false;
+  }
+  id<MTLComputePipelineState> comp_pso =
+      LookupComputePipelineStateObject(impl_->pipeline_cache, pso_res.pipeline_handle);
+  if (comp_pso == nil) {
+    return false;
+  }
+
+  std::scoped_lock lock(impl_->render_mutex);
+  impl_->EndRenderEncoderLocked();
+  if (!impl_->EnsureFrameActiveLocked()) {
+    return false;
+  }
+
+  RegisterFile& regs = impl_->command_processor->register_file();
+  impl_->active_vs_memexport_info = pso_res.memexport_info;
+  impl_->active_vs_uses_memexport = pso_res.memexport_info.active;
+
+  // Upload system constants, VS float constants, and 1344-byte fetch+memexport constants.
+  PopulateSystemConstants(regs, /*base_vertex=*/0, impl_->edram_rt_width, impl_->edram_rt_height,
+                          GetConfiguredHalfPixelOffset(), &impl_->cached_sys_layout);
+  const auto vs_raw = regs.VsConstantsRaw();
+  PackFetchConstants(regs, &impl_->cached_fetch_layout);
+  impl_->PopulateMemExportStreamsLocked(regs, &impl_->cached_fetch_layout);
+  ConstantRingSlice sys_slice{};
+  ConstantRingSlice vs_slice{};
+  ConstantRingSlice fetch_slice{};
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    sys_slice = impl_->context.AllocateConstants(sizeof(ucode::XelloSystemConstantsLayout), 256U);
+    vs_slice = impl_->context.AllocateConstants(vs_raw.size_bytes(), 256U);
+    fetch_slice = impl_->context.AllocateConstants(sizeof(ucode::XelloFetchConstantsLayout), 256U);
+    if (sys_slice.valid() && vs_slice.valid() && fetch_slice.valid()) {
+      std::memcpy(sys_slice.cpu_ptr, &impl_->cached_sys_layout, sizeof(impl_->cached_sys_layout));
+      std::memcpy(vs_slice.cpu_ptr, vs_raw.data(), vs_raw.size_bytes());
+      std::memcpy(fetch_slice.cpu_ptr, &impl_->cached_fetch_layout,
+                  sizeof(impl_->cached_fetch_layout));
+      break;
+    }
+    if (attempt == 0) {
+      impl_->constant_ring_flushes.fetch_add(1U, std::memory_order_relaxed);
+      (void)impl_->FlushFrameLocked(/*perform_readback=*/false, /*wait_for_gpu=*/false);
+      if (impl_->EnsureFrameActiveLocked()) {
+        continue;
+      }
+    }
+    impl_->constant_ring_drops.fetch_add(1U, std::memory_order_relaxed);
+    XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                   "DispatchComputeMemExport: constant ring exhausted after flush");
+    return false;
+  }
+
+  id<MTL4CommandBuffer> cmd_buf = impl_->context.impl()->ActiveCommandBuffer();
+  id<MTL4ComputeCommandEncoder> comp_enc = [cmd_buf computeCommandEncoder];
+  if (comp_enc == nil) {
+    return false;
+  }
+  comp_enc.label = @"Xello-ComputeMemExport";
+
+  impl_->barrier_tracker.BeginEncoder(EncoderDomain::kCompute);
+  (void)EmitReadBarriersOnEncoder(comp_enc, &impl_->barrier_tracker, ResourceDomain::kGuestRam,
+                                  GpuStage::kDispatch, /*aliased_read=*/true);
+
+  id<MTL4ArgumentTable> comp_tbl = impl_->context.impl()->compute_argument_table;
+  [comp_tbl setAddress:sys_slice.gpu_address atIndex:ucode::system_constants_buffer_index];
+  [comp_tbl setAddress:vs_slice.gpu_address atIndex:ucode::float_constants_buffer_index];
+  [comp_tbl setAddress:fetch_slice.gpu_address atIndex:ucode::fetch_constants_buffer_index];
+  [comp_tbl setAddress:impl_->context.GuestRamGpuAddress() atIndex:ucode::guest_ram_buffer_index];
+
+  [comp_enc setArgumentTable:comp_tbl];
+  [comp_enc setComputePipelineState:comp_pso];
+  const NSUInteger tg_w = std::min<NSUInteger>(64U, comp_pso.maxTotalThreadsPerThreadgroup);
+  [comp_enc dispatchThreads:MTLSizeMake(thread_count, 1, 1)
+      threadsPerThreadgroup:MTLSizeMake(std::max<NSUInteger>(1U, tg_w), 1, 1)];
+
+  impl_->barrier_tracker.RecordWrite(ResourceDomain::kGuestRam, GpuStage::kDispatch,
+                                     /*resource_aliased=*/true);
+  const BarrierRecord prod_bar = impl_->barrier_tracker.PlanProducerBarrier(
+      ResourceDomain::kGuestRam, GpuStage::kDispatch,
+      GpuStage::kVertex | GpuStage::kFragment | GpuStage::kDispatch | GpuStage::kBlit,
+      BarrierVisibility::kDeviceAndAlias);
+  EmitBarrierOnEncoder(comp_enc, prod_bar);
+  if (!prod_bar.IsNoOp()) {
+    impl_->memexport_barriers.fetch_add(1U, std::memory_order_relaxed);
+  }
+  [comp_enc endEncoding];
+  impl_->barrier_tracker.EndEncoder();
+
+  impl_->MarkMemExportDirtyPagesLocked();
+  impl_->memexport_draws.fetch_add(1U, std::memory_order_relaxed);
+  impl_->frame_has_memexport = true;
+  impl_->frame_has_gpu_memory_writes = true;
+  impl_->frame_has_draws = true;
+
+  if (wait_for_cpu_read) {
+    const std::uint64_t fence =
+        impl_->FlushFrameLocked(/*perform_readback=*/false, /*wait_for_gpu=*/true);
+    return fence > 0U;
+  }
+  return true;
+}
+
+std::uint64_t Metal4GraphicsSystem::FlushMemExportForCpuRead(bool wait_for_gpu) {
+  std::scoped_lock lock(impl_->render_mutex);
+  if (!impl_->context.IsInitialized()) {
+    return 0U;
+  }
+  if (impl_->context.IsFrameActive() || impl_->frame_has_draws || impl_->frame_has_memexport ||
+      !impl_->pending_deferred_mem_writes.empty()) {
+    return impl_->FlushFrameLocked(/*perform_readback=*/false, wait_for_gpu);
+  }
+  const std::uint64_t fence = impl_->context.SignalFence();
+  if (fence > 0U) {
+    impl_->memexport_shared_events.fetch_add(1U, std::memory_order_relaxed);
+    if (wait_for_gpu) {
+      (void)impl_->context.WaitForFence(fence, 5000U);
+    }
+  }
+  return fence;
+}
+
+}  // namespace xello::gpu::metal4

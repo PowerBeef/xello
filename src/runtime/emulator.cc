@@ -1515,6 +1515,9 @@ BootReport Emulator::ContinueTitleRelaunchLoop(BootReport report,
         }
         (void)vfs_->RegisterSymbolicLink("game:", dev_mount);
         (void)vfs_->RegisterSymbolicLink("d:", dev_mount);
+        if (vfs_->FindDevice(vfs::kCdromDevicePath) != nullptr) {
+          (void)vfs_->RegisterSymbolicLink("disc:", vfs::kCdromDevicePath);
+        }
 
         std::string candidate = launch_req.target_path;
         if (!candidate.empty()) {

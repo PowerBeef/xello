@@ -284,14 +284,13 @@ bool CommandProcessor::InitializeRingBuffer(std::uint32_t rb_base, std::uint32_t
     rb_base_phys_ = phys_base;
     rb_log2_size_ = rb_log2_size;
     rb_size_dwords_ = size_dwords;
-    rb_initialized_ = true;
-    ++rb_generation_;
+    rb_initialized_.store(true, std::memory_order_release);
+    rb_generation_.fetch_add(1U, std::memory_order_acq_rel);
     read_pointer_.store(0U, std::memory_order_release);
     write_pointer_.store(0U, std::memory_order_release);
-    bin_mask_ = 0xFFFFFFFFFFFFFFFFULL;
-    bin_select_ = 0xFFFFFFFFFFFFFFFFULL;
-    predication_active_ = false;
-    predication_skip_ = false;
+    bin_mask_.store(0xFFFFFFFFFFFFFFFFULL, std::memory_order_release);
+    bin_select_.store(0xFFFFFFFFFFFFFFFFULL, std::memory_order_release);
+    predication_state_.store(0U, std::memory_order_release);
     active_viz_query_id_ = 0U;
     viz_query_active_ = false;
     event_write_shd_counter_ = 0U;
@@ -410,13 +409,41 @@ std::uint32_t CommandProcessor::read_pointer_writeback_ptr() const noexcept {
 }
 
 CommandProcessorStats CommandProcessor::Stats() const noexcept {
-  std::scoped_lock lock(stats_mutex_);
-  return stats_;
+  CommandProcessorStats snapshot{};
+  snapshot.packets_processed = stats_.packets_processed.load(std::memory_order_relaxed);
+  snapshot.indirect_buffers_executed =
+      stats_.indirect_buffers_executed.load(std::memory_order_relaxed);
+  snapshot.draws_dispatched = stats_.draws_dispatched.load(std::memory_order_relaxed);
+  snapshot.resolves_dispatched = stats_.resolves_dispatched.load(std::memory_order_relaxed);
+  snapshot.shaders_loaded = stats_.shaders_loaded.load(std::memory_order_relaxed);
+  snapshot.swaps_executed = stats_.swaps_executed.load(std::memory_order_relaxed);
+  snapshot.unknown_packets = stats_.unknown_packets.load(std::memory_order_relaxed);
+  snapshot.predicated_packets_skipped =
+      stats_.predicated_packets_skipped.load(std::memory_order_relaxed);
+  snapshot.cond_exec_skipped = stats_.cond_exec_skipped.load(std::memory_order_relaxed);
+  snapshot.bin_predicated_draws_skipped =
+      stats_.bin_predicated_draws_skipped.load(std::memory_order_relaxed);
+  snapshot.viz_queries_executed = stats_.viz_queries_executed.load(std::memory_order_relaxed);
+  snapshot.zpd_events_written = stats_.zpd_events_written.load(std::memory_order_relaxed);
+  snapshot.indirect_buffer_scratch_reallocs =
+      stats_.indirect_buffer_scratch_reallocs.load(std::memory_order_relaxed);
+  return snapshot;
 }
 
 void CommandProcessor::ResetStats() noexcept {
-  std::scoped_lock lock(stats_mutex_);
-  stats_ = CommandProcessorStats{};
+  stats_.packets_processed.store(0U, std::memory_order_relaxed);
+  stats_.indirect_buffers_executed.store(0U, std::memory_order_relaxed);
+  stats_.draws_dispatched.store(0U, std::memory_order_relaxed);
+  stats_.resolves_dispatched.store(0U, std::memory_order_relaxed);
+  stats_.shaders_loaded.store(0U, std::memory_order_relaxed);
+  stats_.swaps_executed.store(0U, std::memory_order_relaxed);
+  stats_.unknown_packets.store(0U, std::memory_order_relaxed);
+  stats_.predicated_packets_skipped.store(0U, std::memory_order_relaxed);
+  stats_.cond_exec_skipped.store(0U, std::memory_order_relaxed);
+  stats_.bin_predicated_draws_skipped.store(0U, std::memory_order_relaxed);
+  stats_.viz_queries_executed.store(0U, std::memory_order_relaxed);
+  stats_.zpd_events_written.store(0U, std::memory_order_relaxed);
+  stats_.indirect_buffer_scratch_reallocs.store(0U, std::memory_order_relaxed);
 }
 
 std::size_t CommandProcessor::IndirectBufferScratchCapacity(std::uint32_t depth) const noexcept {
@@ -435,28 +462,24 @@ const std::uint32_t* CommandProcessor::IndirectBufferScratchData(
 }
 
 std::uint64_t CommandProcessor::bin_mask() const noexcept {
-  std::scoped_lock lock(ring_mutex_);
-  return bin_mask_;
+  return bin_mask_.load(std::memory_order_acquire);
 }
 
 std::uint64_t CommandProcessor::bin_select() const noexcept {
-  std::scoped_lock lock(ring_mutex_);
-  return bin_select_;
+  return bin_select_.load(std::memory_order_acquire);
 }
 
 bool CommandProcessor::predication_active() const noexcept {
-  std::scoped_lock lock(ring_mutex_);
-  return predication_active_;
+  return (predication_state_.load(std::memory_order_acquire) & k_predication_active_bit) != 0U;
 }
 
 bool CommandProcessor::predication_skip() const noexcept {
-  std::scoped_lock lock(ring_mutex_);
-  return predication_skip_;
+  return (predication_state_.load(std::memory_order_acquire) & k_predication_skip_bit) != 0U;
 }
 
 bool CommandProcessor::IsPredicatePassing() const noexcept {
-  std::scoped_lock lock(ring_mutex_);
-  return (bin_mask_ & bin_select_) != 0U;
+  return (bin_mask_.load(std::memory_order_relaxed) &
+          bin_select_.load(std::memory_order_relaxed)) != 0U;
 }
 
 void CommandProcessor::Reset() noexcept {
@@ -466,16 +489,15 @@ void CommandProcessor::Reset() noexcept {
     rb_base_phys_ = 0U;
     rb_log2_size_ = 0U;
     rb_size_dwords_ = 0U;
-    rb_initialized_ = false;
-    ++rb_generation_;
+    rb_initialized_.store(false, std::memory_order_release);
+    rb_generation_.fetch_add(1U, std::memory_order_acq_rel);
     rptr_writeback_ptr_ = 0U;
     rptr_writeback_block_log2_ = 0U;
     read_pointer_.store(0U, std::memory_order_release);
     write_pointer_.store(0U, std::memory_order_release);
-    bin_mask_ = 0xFFFFFFFFFFFFFFFFULL;
-    bin_select_ = 0xFFFFFFFFFFFFFFFFULL;
-    predication_active_ = false;
-    predication_skip_ = false;
+    bin_mask_.store(0xFFFFFFFFFFFFFFFFULL, std::memory_order_release);
+    bin_select_.store(0xFFFFFFFFFFFFFFFFULL, std::memory_order_release);
+    predication_state_.store(0U, std::memory_order_release);
     active_viz_query_id_ = 0U;
     viz_query_active_ = false;
     event_write_shd_counter_ = 0U;
@@ -497,8 +519,9 @@ void CommandProcessor::WorkerThreadMain() {
         if (stop_requested_.load(std::memory_order_acquire)) {
           return true;
         }
-        return rb_initialized_ && (read_pointer_.load(std::memory_order_acquire) !=
-                                   write_pointer_.load(std::memory_order_acquire));
+        return rb_initialized_.load(std::memory_order_acquire) &&
+               (read_pointer_.load(std::memory_order_acquire) !=
+                write_pointer_.load(std::memory_order_acquire));
       });
       if (stop_requested_.load(std::memory_order_acquire)) {
         worker_busy_ = false;
@@ -639,8 +662,8 @@ std::size_t CommandProcessor::ProcessRingBufferOnce() {
     std::scoped_lock lock(ring_mutex_);
     rb_base_phys = rb_base_phys_;
     rb_size_dwords = rb_size_dwords_;
-    rb_ready = rb_initialized_;
-    observed_gen = rb_generation_;
+    rb_ready = rb_initialized_.load(std::memory_order_acquire);
+    observed_gen = rb_generation_.load(std::memory_order_acquire);
   }
 
   if (!rb_ready || rb_size_dwords == 0U || memory_ == nullptr || !memory_->IsInitialized()) {
@@ -649,7 +672,8 @@ std::size_t CommandProcessor::ProcessRingBufferOnce() {
 
   auto try_advance_read_pointer = [this, observed_gen](std::uint32_t next_rptr) -> bool {
     std::scoped_lock lock(ring_mutex_);
-    if (!rb_initialized_ || rb_generation_ != observed_gen) {
+    if (!rb_initialized_.load(std::memory_order_acquire) ||
+        rb_generation_.load(std::memory_order_acquire) != observed_gen) {
       return false;
     }
     register_file_.Write(Register::kCpRbRptr, next_rptr);
@@ -662,11 +686,9 @@ std::size_t CommandProcessor::ProcessRingBufferOnce() {
   std::size_t packets_in_batch = 0U;
 
   while (!stop_requested_.load(std::memory_order_acquire)) {
-    {
-      std::scoped_lock lock(ring_mutex_);
-      if (!rb_initialized_ || rb_generation_ != observed_gen) {
-        break;
-      }
+    if (!rb_initialized_.load(std::memory_order_acquire) ||
+        rb_generation_.load(std::memory_order_acquire) != observed_gen) {
+      break;
     }
     const std::uint32_t rptr = read_pointer_.load(std::memory_order_acquire) & mask;
     const std::uint32_t wptr = write_pointer_.load(std::memory_order_acquire) & mask;
@@ -692,10 +714,7 @@ std::size_t CommandProcessor::ProcessRingBufferOnce() {
       XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
                      "CommandProcessor: unexpected PM4 Type-1 word 0x{:08X} at rptr {}", header,
                      rptr);
-      {
-        std::scoped_lock lock(stats_mutex_);
-        ++stats_.unknown_packets;
-      }
+      stats_.unknown_packets.fetch_add(1U, std::memory_order_relaxed);
       const std::uint32_t next_rptr = (rptr + 1U) & mask;
       if (!try_advance_read_pointer(next_rptr)) {
         break;
@@ -708,10 +727,7 @@ std::size_t CommandProcessor::ProcessRingBufferOnce() {
       XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
                      "CommandProcessor: packet header 0x{:08X} length {} exceeds ring size {}",
                      header, total_words, rb_size_dwords);
-      {
-        std::scoped_lock lock(stats_mutex_);
-        ++stats_.unknown_packets;
-      }
+      stats_.unknown_packets.fetch_add(1U, std::memory_order_relaxed);
       const std::uint32_t next_rptr = (rptr + 1U) & mask;
       if (!try_advance_read_pointer(next_rptr)) {
         break;
@@ -795,16 +811,12 @@ bool CommandProcessor::ExecuteIndirectBufferInternal(std::uint32_t ib_addr,
     return false;
   }
 
-  {
-    std::scoped_lock lock(stats_mutex_);
-    ++stats_.indirect_buffers_executed;
-  }
+  stats_.indirect_buffers_executed.fetch_add(1U, std::memory_order_relaxed);
 
   std::vector<std::uint32_t>& words = ib_scratch_[depth];
   if (ib_size_words > words.capacity()) {
     words.reserve(std::bit_ceil(static_cast<std::size_t>(ib_size_words)));
-    std::scoped_lock lock(stats_mutex_);
-    ++stats_.indirect_buffer_scratch_reallocs;
+    stats_.indirect_buffer_scratch_reallocs.fetch_add(1U, std::memory_order_relaxed);
   }
   words.resize(ib_size_words);
   const auto* src_words =
@@ -826,10 +838,7 @@ bool CommandProcessor::ExecuteIndirectBufferInternal(std::uint32_t ib_addr,
     } else if (packet_type == Pm4PacketType::kType3) {
       payload_words = Pm4GetType3Count(header);
     } else {
-      {
-        std::scoped_lock lock(stats_mutex_);
-        ++stats_.unknown_packets;
-      }
+      stats_.unknown_packets.fetch_add(1U, std::memory_order_relaxed);
       ++cursor;
       continue;
     }
@@ -840,10 +849,7 @@ bool CommandProcessor::ExecuteIndirectBufferInternal(std::uint32_t ib_addr,
                      "CommandProcessor: truncated packet 0x{:08X} in IB 0x{:08X} (need {}, left "
                      "{})",
                      header, ib_addr, total_words, ib_size_words - cursor);
-      {
-        std::scoped_lock lock(stats_mutex_);
-        ++stats_.unknown_packets;
-      }
+      stats_.unknown_packets.fetch_add(1U, std::memory_order_relaxed);
       break;
     }
 
@@ -866,10 +872,7 @@ bool CommandProcessor::ExecuteIndirectBufferInternal(std::uint32_t ib_addr,
 std::uint32_t CommandProcessor::ExecutePacket(std::uint32_t header,
                                               std::span<const std::uint32_t> payload,
                                               std::uint32_t depth) {
-  {
-    std::scoped_lock lock(stats_mutex_);
-    ++stats_.packets_processed;
-  }
+  stats_.packets_processed.fetch_add(1U, std::memory_order_relaxed);
 
   switch (Pm4GetPacketType(header)) {
     case Pm4PacketType::kType0:
@@ -909,15 +912,12 @@ std::uint32_t CommandProcessor::ExecutePacketType3(std::uint32_t header,
   const Pm4Opcode opcode = Pm4GetType3Opcode(header);
   const bool predicate = Pm4GetType3Predicate(header);
   if (predicate && !IsPredicatePassing()) {
-    {
-      std::scoped_lock lock(stats_mutex_);
-      ++stats_.predicated_packets_skipped;
-      if (opcode == Pm4Opcode::kDrawIndx || opcode == Pm4Opcode::kDrawIndx2 ||
-          opcode == Pm4Opcode::kDrawIndxBin || opcode == Pm4Opcode::kDrawIndx2Bin) {
-        ++stats_.bin_predicated_draws_skipped;
-      } else if (opcode == Pm4Opcode::kCondExec) {
-        ++stats_.cond_exec_skipped;
-      }
+    stats_.predicated_packets_skipped.fetch_add(1U, std::memory_order_relaxed);
+    if (opcode == Pm4Opcode::kDrawIndx || opcode == Pm4Opcode::kDrawIndx2 ||
+        opcode == Pm4Opcode::kDrawIndxBin || opcode == Pm4Opcode::kDrawIndx2Bin) {
+      stats_.bin_predicated_draws_skipped.fetch_add(1U, std::memory_order_relaxed);
+    } else if (opcode == Pm4Opcode::kCondExec) {
+      stats_.cond_exec_skipped.fetch_add(1U, std::memory_order_relaxed);
     }
     if (opcode == Pm4Opcode::kCondExec) {
       return ExtractCondExecSkipCount(payload);
@@ -1057,51 +1057,54 @@ std::uint32_t CommandProcessor::ExecutePacketType3(std::uint32_t header,
 
     case Pm4Opcode::kSetBinMask:
       if (payload.size() >= 2U) {
-        std::scoped_lock lock(ring_mutex_);
         // Xenos PM4_SET_BIN_MASK (0x50): word 0 = LO, word 1 = HI (matches DRAW_INDX_BIN &
         // SET_BIN_MASK_LO/HI).
-        bin_mask_ = static_cast<std::uint64_t>(payload[0]) |
-                    (static_cast<std::uint64_t>(payload[1]) << 32U);
+        const std::uint64_t val = static_cast<std::uint64_t>(payload[0]) |
+                                  (static_cast<std::uint64_t>(payload[1]) << 32U);
+        bin_mask_.store(val, std::memory_order_release);
       }
       break;
 
     case Pm4Opcode::kSetBinSelect:
       if (payload.size() >= 2U) {
-        std::scoped_lock lock(ring_mutex_);
         // Xenos PM4_SET_BIN_SELECT (0x51): word 0 = LO, word 1 = HI.
-        bin_select_ = static_cast<std::uint64_t>(payload[0]) |
-                      (static_cast<std::uint64_t>(payload[1]) << 32U);
+        const std::uint64_t val = static_cast<std::uint64_t>(payload[0]) |
+                                  (static_cast<std::uint64_t>(payload[1]) << 32U);
+        bin_select_.store(val, std::memory_order_release);
       }
       break;
 
     case Pm4Opcode::kSetBinMaskLo:
       if (!payload.empty()) {
-        std::scoped_lock lock(ring_mutex_);
-        bin_mask_ = (bin_mask_ & 0xFFFFFFFF00000000ULL) | static_cast<std::uint64_t>(payload[0]);
+        const std::uint64_t cur = bin_mask_.load(std::memory_order_relaxed);
+        bin_mask_.store((cur & 0xFFFFFFFF00000000ULL) | static_cast<std::uint64_t>(payload[0]),
+                        std::memory_order_release);
       }
       break;
 
     case Pm4Opcode::kSetBinMaskHi:
       if (!payload.empty()) {
-        std::scoped_lock lock(ring_mutex_);
-        bin_mask_ =
-            (bin_mask_ & 0x00000000FFFFFFFFULL) | (static_cast<std::uint64_t>(payload[0]) << 32U);
+        const std::uint64_t cur = bin_mask_.load(std::memory_order_relaxed);
+        bin_mask_.store(
+            (cur & 0x00000000FFFFFFFFULL) | (static_cast<std::uint64_t>(payload[0]) << 32U),
+            std::memory_order_release);
       }
       break;
 
     case Pm4Opcode::kSetBinSelectLo:
       if (!payload.empty()) {
-        std::scoped_lock lock(ring_mutex_);
-        bin_select_ =
-            (bin_select_ & 0xFFFFFFFF00000000ULL) | static_cast<std::uint64_t>(payload[0]);
+        const std::uint64_t cur = bin_select_.load(std::memory_order_relaxed);
+        bin_select_.store((cur & 0xFFFFFFFF00000000ULL) | static_cast<std::uint64_t>(payload[0]),
+                          std::memory_order_release);
       }
       break;
 
     case Pm4Opcode::kSetBinSelectHi:
       if (!payload.empty()) {
-        std::scoped_lock lock(ring_mutex_);
-        bin_select_ =
-            (bin_select_ & 0x00000000FFFFFFFFULL) | (static_cast<std::uint64_t>(payload[0]) << 32U);
+        const std::uint64_t cur = bin_select_.load(std::memory_order_relaxed);
+        bin_select_.store(
+            (cur & 0x00000000FFFFFFFFULL) | (static_cast<std::uint64_t>(payload[0]) << 32U),
+            std::memory_order_release);
       }
       break;
 
@@ -1113,10 +1116,7 @@ std::uint32_t CommandProcessor::ExecutePacketType3(std::uint32_t header,
       XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
                      "CommandProcessor: unhandled PM4 Type-3 opcode 0x{:02X} (count={})",
                      static_cast<std::uint32_t>(opcode), payload.size());
-      {
-        std::scoped_lock lock(stats_mutex_);
-        ++stats_.unknown_packets;
-      }
+      stats_.unknown_packets.fetch_add(1U, std::memory_order_relaxed);
       break;
   }
   return 0U;
@@ -1127,9 +1127,7 @@ void CommandProcessor::ExecuteSetPredication(std::span<const std::uint32_t> payl
     return;
   }
   auto clear_predication = [this]() noexcept {
-    std::scoped_lock lock(ring_mutex_);
-    predication_active_ = false;
-    predication_skip_ = false;
+    predication_state_.store(0U, std::memory_order_release);
   };
   if (payload.size() == 1U) {
     if (payload[0] == 0U) {
@@ -1188,13 +1186,13 @@ void CommandProcessor::ExecuteSetPredication(std::span<const std::uint32_t> payl
   const bool draw_visible = Pm4GetPredicationDrawVisible(control);
   const bool skip = draw_visible ? !visible : visible;
 
-  std::scoped_lock lock(ring_mutex_);
-  if (continue_pred && predication_active_) {
-    predication_skip_ = predication_skip_ && skip;
-  } else {
-    predication_active_ = true;
-    predication_skip_ = skip;
-  }
+  const std::uint8_t prev = predication_state_.load(std::memory_order_relaxed);
+  const bool prev_active = (prev & k_predication_active_bit) != 0U;
+  const bool prev_skip = (prev & k_predication_skip_bit) != 0U;
+  const bool next_skip = (continue_pred && prev_active) ? (prev_skip && skip) : skip;
+  const auto next_state = static_cast<std::uint8_t>(k_predication_active_bit |
+                                                    (next_skip ? k_predication_skip_bit : 0U));
+  predication_state_.store(next_state, std::memory_order_release);
 }
 
 void CommandProcessor::ExecuteVizQuery(std::span<const std::uint32_t> payload) {
@@ -1222,10 +1220,7 @@ void CommandProcessor::ExecuteVizQuery(std::span<const std::uint32_t> payload) {
     active_viz_query_id_ = query_id;
     viz_query_active_ = !is_end;
   }
-  {
-    std::scoped_lock lock(stats_mutex_);
-    ++stats_.viz_queries_executed;
-  }
+  stats_.viz_queries_executed.fetch_add(1U, std::memory_order_relaxed);
 
   const VizQueryInfo info{
       .query_id = query_id,
@@ -1293,10 +1288,7 @@ std::uint32_t CommandProcessor::ExecuteCondExec(std::span<const std::uint32_t> p
     return 0U;
   }
 
-  {
-    std::scoped_lock lock(stats_mutex_);
-    ++stats_.cond_exec_skipped;
-  }
+  stats_.cond_exec_skipped.fetch_add(1U, std::memory_order_relaxed);
   return skip_count;
 }
 
@@ -1781,15 +1773,20 @@ void CommandProcessor::ExecuteEventWriteShd(std::span<const std::uint32_t> paylo
 void CommandProcessor::ExecuteEventWriteExt(std::span<const std::uint32_t> payload) {
   if (payload.size() == 2U) {
     // Authentic Xenos 2-word PM4_EVENT_WRITE_EXT (0x5A): [VGT_EVENT_INITIATOR, phys_addr | endian].
-    // Event 0x1A (SCREEN_EXTENT_REPORT) writes the unclipped screen-space bounding box
+    // ONLY event 0x1A (SCREEN_EXTENT_REPORT) writes the unclipped screen-space bounding box
     // [min_x, min_y, max_x, max_y] (4 x uint16_t, typically endian = k8in16) back to guest RAM
-    // for D3D9 Predicated Tiling automatic bin-mask patching.
+    // for D3D9 Predicated Tiling automatic bin-mask patching. Non-0x1A events MUST NOT clobber
+    // guest memory at payload[1].
+    constexpr std::uint32_t k_event_screen_extent_report = 0x1AU;
     const std::uint32_t event_type = payload[0] & 0x3FU;
     register_file_.Write(Register::kVgtEventInitiator, event_type);
     const auto endian = static_cast<Endian>(payload[1] & 0x3U);
     ICommandBackend* backend = backend_.load(std::memory_order_acquire);
     if (backend != nullptr) {
       backend->OnEventWrite(event_type);
+    }
+    if (event_type != k_event_screen_extent_report) {
+      return;
     }
 
     std::uint32_t phys_addr = 0U;
@@ -1928,10 +1925,7 @@ void CommandProcessor::ExecuteEventWriteZpd(std::span<const std::uint32_t> paylo
     }
   }
 
-  {
-    std::scoped_lock lock(stats_mutex_);
-    ++stats_.zpd_events_written;
-  }
+  stats_.zpd_events_written.fetch_add(1U, std::memory_order_relaxed);
 }
 
 void CommandProcessor::CommitInstructionMemoryLoad(ShaderType shader_type, std::uint32_t guest_addr,
@@ -1976,10 +1970,7 @@ void CommandProcessor::CommitInstructionMemoryLoad(ShaderType shader_type, std::
     }
   }
 
-  {
-    std::scoped_lock lock(stats_mutex_);
-    ++stats_.shaders_loaded;
-  }
+  stats_.shaders_loaded.fetch_add(1U, std::memory_order_relaxed);
   if (ICommandBackend* backend = backend_.load(std::memory_order_acquire); backend != nullptr) {
     backend->OnShaderLoad(shader_type, guest_addr, delivery_span);
   }
@@ -2216,15 +2207,10 @@ void CommandProcessor::ExecuteDrawIndxBin(std::span<const std::uint32_t> payload
   }
   const std::uint64_t pkt_bin_mask =
       static_cast<std::uint64_t>(payload[2]) | (static_cast<std::uint64_t>(payload[3]) << 32U);
-  std::uint64_t current_bin_select = 0xFFFFFFFFFFFFFFFFULL;
-  {
-    std::scoped_lock lock(ring_mutex_);
-    current_bin_select = bin_select_;
-  }
+  const std::uint64_t current_bin_select = bin_select_.load(std::memory_order_relaxed);
   if ((pkt_bin_mask & current_bin_select) == 0U) {
-    std::scoped_lock lock(stats_mutex_);
-    ++stats_.predicated_packets_skipped;
-    ++stats_.bin_predicated_draws_skipped;
+    stats_.predicated_packets_skipped.fetch_add(1U, std::memory_order_relaxed);
+    stats_.bin_predicated_draws_skipped.fetch_add(1U, std::memory_order_relaxed);
     return;
   }
 
@@ -2250,15 +2236,10 @@ void CommandProcessor::ExecuteDrawIndx2Bin(std::span<const std::uint32_t> payloa
   }
   const std::uint64_t pkt_bin_mask =
       static_cast<std::uint64_t>(payload[1]) | (static_cast<std::uint64_t>(payload[2]) << 32U);
-  std::uint64_t current_bin_select = 0xFFFFFFFFFFFFFFFFULL;
-  {
-    std::scoped_lock lock(ring_mutex_);
-    current_bin_select = bin_select_;
-  }
+  const std::uint64_t current_bin_select = bin_select_.load(std::memory_order_relaxed);
   if ((pkt_bin_mask & current_bin_select) == 0U) {
-    std::scoped_lock lock(stats_mutex_);
-    ++stats_.predicated_packets_skipped;
-    ++stats_.bin_predicated_draws_skipped;
+    stats_.predicated_packets_skipped.fetch_add(1U, std::memory_order_relaxed);
+    stats_.bin_predicated_draws_skipped.fetch_add(1U, std::memory_order_relaxed);
     return;
   }
 
@@ -2295,10 +2276,7 @@ void CommandProcessor::ExecuteXeSwap(std::span<const std::uint32_t> payload) {
     surface.frontbuffer_ptr = payload[0];
   }
 
-  {
-    std::scoped_lock lock(stats_mutex_);
-    ++stats_.swaps_executed;
-  }
+  stats_.swaps_executed.fetch_add(1U, std::memory_order_relaxed);
   if (ICommandBackend* backend = backend_.load(std::memory_order_acquire); backend != nullptr) {
     backend->OnSwapSurface(surface);
   }
@@ -2309,10 +2287,7 @@ void CommandProcessor::DispatchDrawOrResolve(const DrawCallInfo& draw_info, bool
   ICommandBackend* backend = backend_.load(std::memory_order_acquire);
 
   if (mode == EdramMode::kCopy) {
-    {
-      std::scoped_lock lock(stats_mutex_);
-      ++stats_.resolves_dispatched;
-    }
+    stats_.resolves_dispatched.fetch_add(1U, std::memory_order_relaxed);
     if (backend != nullptr) {
       const ResolveInfo resolve = BuildResolveInfo();
       backend->OnResolve(resolve);
@@ -2320,22 +2295,19 @@ void CommandProcessor::DispatchDrawOrResolve(const DrawCallInfo& draw_info, bool
     return;
   }
 
-  bool skip_predicated = false;
   if (predicated) {
-    std::scoped_lock lock(ring_mutex_);
-    skip_predicated = predication_active_ && predication_skip_;
-  }
-  if (skip_predicated) {
-    std::scoped_lock lock(stats_mutex_);
-    ++stats_.predicated_packets_skipped;
-    ++stats_.bin_predicated_draws_skipped;
-    return;
+    const std::uint32_t pstate = predication_state_.load(std::memory_order_relaxed);
+    constexpr std::uint32_t k_active_and_skip =
+        static_cast<std::uint32_t>(k_predication_active_bit) |
+        static_cast<std::uint32_t>(k_predication_skip_bit);
+    if ((pstate & k_active_and_skip) == k_active_and_skip) {
+      stats_.predicated_packets_skipped.fetch_add(1U, std::memory_order_relaxed);
+      stats_.bin_predicated_draws_skipped.fetch_add(1U, std::memory_order_relaxed);
+      return;
+    }
   }
 
-  {
-    std::scoped_lock lock(stats_mutex_);
-    ++stats_.draws_dispatched;
-  }
+  stats_.draws_dispatched.fetch_add(1U, std::memory_order_relaxed);
   if (backend != nullptr) {
     backend->OnDraw(draw_info);
   }

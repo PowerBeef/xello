@@ -1653,7 +1653,8 @@ void NtQueryTimer(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t handle = ArgU32(ctx, 0U);
   const std::uint32_t info_ptr = ArgGuestAddr(ctx, 1U);
 
-  if (mem == nullptr || !mem->IsInitialized() || info_ptr == 0U) {
+  if (mem == nullptr || !mem->IsInitialized() || info_ptr == 0U ||
+      !IsGuestRangeWritable(*mem, info_ptr, 9U)) {
     ReturnStatus(ctx, x_status_invalid_parameter);
     return;
   }
@@ -1662,8 +1663,12 @@ void NtQueryTimer(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     ReturnStatus(ctx, x_status_invalid_handle);
     return;
   }
-  mem->Write<std::uint64_t>(info_ptr + 0U, 0ULL);
+  const std::int64_t remaining_100ns = timer->QueryRemainingTime100ns();
+  mem->Write<std::uint64_t>(info_ptr + 0U, static_cast<std::uint64_t>(remaining_100ns));
   mem->Write<std::uint8_t>(info_ptr + 8U, timer->IsSignaled() ? 1U : 0U);
+  if (IsGuestRangeWritable(*mem, info_ptr, 16U)) {
+    mem->ZeroGuest(info_ptr + 9U, 7U);
+  }
   ReturnStatus(ctx, x_status_success);
 }
 

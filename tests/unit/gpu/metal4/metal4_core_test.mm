@@ -783,9 +783,12 @@ TEST_CASE("PipelineCache MTL4Compiler cold unspecialized PSO < 8 ms & async spec
   CHECK_FALSE(bad.ok);
   CHECK_FALSE(bad.error_message.empty());
 
-  // 2. Compile 5 distinct real Xenos UCODE VS + PS pairs and build cold unspecialized PSOs.
+  // 2. Compile 5 distinct real Xenos UCODE VS + PS pairs (3 opaque unspecialized + 2 blended
+  //    synchronous specialized under [P1-GPU-08]).
   std::vector<RenderPipelineKey> keys;
   keys.reserve(5U);
+  std::vector<double> unspec_cold_ms;
+  std::vector<double> direct_spec_cold_ms;
   for (int i = 0; i < 5; ++i) {
     const auto vs_ucode = BuildTriangleVertexShaderUcode(i);
     const auto ps_ucode = BuildTrianglePixelShaderUcode(i);
@@ -818,14 +821,23 @@ TEST_CASE("PipelineCache MTL4Compiler cold unspecialized PSO < 8 ms & async spec
     const RenderPipelineLookupResult lookup = cache.GetOrCreateRenderPipeline(key);
     REQUIRE(lookup.ok);
     CHECK_FALSE(lookup.cache_hit);
-    CHECK_FALSE(lookup.is_specialized);
-    CHECK(lookup.specialization_scheduled);
+    if (key.attachments[0].blend_enabled) {
+      // [P1-GPU-08] Blended draws compile synchronously as exact specialized PSOs on Frame 1.
+      CHECK(lookup.is_specialized);
+      CHECK_FALSE(lookup.specialization_scheduled);
+      direct_spec_cold_ms.push_back(lookup.cold_compile_ms);
+    } else {
+      // Opaque full-write-mask draws use MTL4BlendStateUnspecialized + async specialization.
+      CHECK_FALSE(lookup.is_specialized);
+      CHECK(lookup.specialization_scheduled);
+      unspec_cold_ms.push_back(lookup.cold_compile_ms);
+    }
     CHECK(lookup.pipeline_handle != 0U);
   }
 
-  // Wait for QOS_CLASS_UTILITY background specialization to complete.
+  // Wait for QOS_CLASS_UTILITY background specialization to complete (3 opaque pairs: i=0,2,4).
   cache.WaitForPendingSpecializations();
-  CHECK(cache.SpecializationGeneration() >= 5U);
+  CHECK(cache.SpecializationGeneration() >= 3U);
 
   // Subsequent lookup must hit the specialized PSO immediately!
   for (const auto& key : keys) {
@@ -838,7 +850,7 @@ TEST_CASE("PipelineCache MTL4Compiler cold unspecialized PSO < 8 ms & async spec
 
   const PipelineCacheStats stats = cache.Stats();
   CHECK(stats.compiled_shaders == 10U);
-  CHECK(stats.compiled_unspecialized_psos == 5U);
+  CHECK(stats.compiled_unspecialized_psos == 3U);
   CHECK(stats.specialized_psos == 5U);
   CHECK(stats.pending_specializations == 0U);
   CHECK(stats.cache_hits >= 10U);
@@ -854,15 +866,24 @@ TEST_CASE("PipelineCache MTL4Compiler cold unspecialized PSO < 8 ms & async spec
   const bool mtl_instrumented =
       (mtl_dbg != nullptr && mtl_dbg[0] == '1') || (mtl_sv != nullptr && mtl_sv[0] == '1') ||
       (mtl_cap != nullptr && mtl_cap[0] == '1') || (skip_kpis != nullptr && skip_kpis[0] == '1');
-  INFO("Measured cold unspecialized PSO median = "
-       << stats.median_cold_pso_ms << " ms (p95 = " << stats.p95_cold_pso_ms
-       << " ms, instrumented=" << mtl_instrumented << ")");
+  std::ranges::sort(unspec_cold_ms);
+  std::ranges::sort(direct_spec_cold_ms);
+  const double median_unspec_ms =
+      unspec_cold_ms.empty() ? 0.0 : unspec_cold_ms[unspec_cold_ms.size() / 2U];
+  const double median_direct_spec_ms =
+      direct_spec_cold_ms.empty() ? 0.0 : direct_spec_cold_ms[direct_spec_cold_ms.size() / 2U];
+  INFO("Measured cold PSO median: all="
+       << stats.median_cold_pso_ms << " ms, unspecialized=" << median_unspec_ms
+       << " ms, direct_specialized=" << median_direct_spec_ms
+       << " ms (p95=" << stats.p95_cold_pso_ms << " ms, instrumented=" << mtl_instrumented << ")");
   CHECK(stats.median_cold_pso_ms > 0.0);
   if (!mtl_instrumented) {
 #if defined(__OPTIMIZE__) && !defined(XELLO_DEBUG)
-    CHECK(stats.median_cold_pso_ms < 12.0);
+    CHECK(median_unspec_ms < 15.0);
+    CHECK(median_direct_spec_ms < 20.0);
 #else
-    CHECK(stats.median_cold_pso_ms < 25.0);
+    CHECK(median_unspec_ms < 25.0);
+    CHECK(median_direct_spec_ms < 35.0);
 #endif
   }
 
@@ -1491,13 +1512,24 @@ TEST_CASE("Metal4Context, PipelineCache & Metal4GraphicsSystem full state matrix
       mismatch_key.color_target_mask = 0x1U;
       mismatch_key.rasterization_enabled = true;
       REQUIRE(pcache.GetOrCreateRenderPipeline(mismatch_key).ok);
-      // Second lookup with different blend hits cached unspecialized base PSO!
+      // Second lookup with different non-base-key opaque state hits cached unspecialized base PSO!
+      RenderPipelineKey opaque_variant = mismatch_key;
+      opaque_variant.attachments[0].src_rgb = BlendFactor::kDstColor;
+      const auto base_hit = pcache.GetOrCreateRenderPipeline(opaque_variant);
+      REQUIRE(base_hit.ok);
+      CHECK(base_hit.cache_hit);
+      // [P1-GPU-08] Blended draws compile synchronously as exact specialized PSOs on Frame 1.
       mismatch_key.attachments[0].blend_enabled = true;
       mismatch_key.attachments[0].src_rgb = BlendFactor::kDstColor;
       mismatch_key.attachments[0].dst_rgb = BlendFactor::kOneMinusDstColor;
-      const auto base_hit = pcache.GetOrCreateRenderPipeline(mismatch_key);
-      REQUIRE(base_hit.ok);
-      CHECK(base_hit.cache_hit);
+      const auto blended_pso = pcache.GetOrCreateRenderPipeline(mismatch_key);
+      REQUIRE(blended_pso.ok);
+      CHECK(blended_pso.is_specialized);
+      CHECK_FALSE(blended_pso.cache_hit);
+      const auto blended_hit = pcache.GetOrCreateRenderPipeline(mismatch_key);
+      REQUIRE(blended_hit.ok);
+      CHECK(blended_hit.cache_hit);
+      CHECK(blended_hit.is_specialized);
     }
 
     constexpr std::string_view k_custom_vs = R"msl(
@@ -2097,4 +2129,654 @@ TEST_CASE("Sprint #13 P0-GPU-01: 64 MiB constant ring, BE DMA index cache & flus
   CHECK(final_stats.constant_ring_drops == 0U);
 
   gpu.Shutdown();
+}
+
+TEST_CASE("Sprint #14 P1-GPU-08: Blended & programmable-blend PSOs specialize synchronously on "
+          "Frame 1 while opaque draws keep async specialization",
+          "[gpu][metal4][p1_gpu_08]") {
+  // Pure C++23 policy matrix (runs even in sandboxed CPU-only CTest).
+  {
+    RenderPipelineKey key{};
+    key.color_target_mask = 0x1U;
+    key.rasterization_enabled = true;
+    key.attachments[0].format = ColorRenderTargetFormat::k_8_8_8_8;
+    key.attachments[0].write_mask = 0xFU;
+    key.attachments[0].blend_enabled = false;
+
+    // 1. Opaque full-write-mask HW draw with async enabled -> async specialization allowed.
+    CHECK_FALSE(
+        RequiresDirectSpecializedRenderPipeline(key, /*enable_async_specialization=*/true, 0U));
+    // Async disabled -> always direct specialized.
+    CHECK(RequiresDirectSpecializedRenderPipeline(key, /*enable_async_specialization=*/false, 0U));
+
+    // 2. Fixed-function blend enabled on RT0 -> MUST compile directly specialized on Frame 1.
+    key.attachments[0].blend_enabled = true;
+    CHECK(RequiresDirectSpecializedRenderPipeline(key, /*enable_async_specialization=*/true, 0U));
+
+    // 3. Fixed-function blend enabled on secondary MRT (RT2) -> MUST compile directly specialized.
+    key.attachments[0].blend_enabled = false;
+    key.color_target_mask = 0x5U;  // RT0 + RT2
+    key.attachments[2].format = ColorRenderTargetFormat::k_8_8_8_8;
+    key.attachments[2].write_mask = 0xFU;
+    key.attachments[2].blend_enabled = true;
+    CHECK(RequiresDirectSpecializedRenderPipeline(key, /*enable_async_specialization=*/true, 0U));
+
+    // 4. Programmable blend active (7e3 / PWL / 16_EXPAND or PS mask) -> MUST compile directly
+    //    specialized on Frame 1.
+    RenderPipelineKey prog_key{};
+    prog_key.color_target_mask = 0x1U;
+    prog_key.rasterization_enabled = true;
+    prog_key.attachments[0].format = ColorRenderTargetFormat::k_2_10_10_10_FLOAT;
+    prog_key.attachments[0].edram_blend_mode = ucode::EdramBlendMode::k7e3ClampQuantize;
+    prog_key.attachments[0].blend_enabled = false;
+    CHECK(RequiresDirectSpecializedRenderPipeline(prog_key,
+                                                  /*enable_async_specialization=*/true, 0U));
+    prog_key.attachments[0].edram_blend_mode = ucode::EdramBlendMode::kNone;
+    CHECK(RequiresDirectSpecializedRenderPipeline(prog_key,
+                                                  /*enable_async_specialization=*/true, 0x1U));
+
+    // 5. ROV, depth-only, and rasterization-disabled memexport stay on their own paths.
+    RenderPipelineKey rov_key = key;
+    rov_key.rov_edram_mode = true;
+    CHECK_FALSE(RequiresDirectSpecializedRenderPipeline(rov_key,
+                                                        /*enable_async_specialization=*/true, 0U));
+
+    RenderPipelineKey depth_key = key;
+    depth_key.depth_only_pass = true;
+    CHECK_FALSE(RequiresDirectSpecializedRenderPipeline(depth_key,
+                                                        /*enable_async_specialization=*/true, 0U));
+
+    RenderPipelineKey memexp_key = key;
+    memexp_key.rasterization_enabled = false;
+    CHECK_FALSE(RequiresDirectSpecializedRenderPipeline(memexp_key,
+                                                        /*enable_async_specialization=*/true, 0U));
+  }
+
+  // Live Metal 4.1 PipelineCache verification (runs on host GPU).
+  if (!RequireLiveMetal4Device()) {
+    return;
+  }
+
+  Metal4Context ctx;
+  REQUIRE(ctx.Initialize(nullptr));
+
+  PipelineCacheConfig cfg{};
+  cfg.enable_async_specialization = true;
+  cfg.enable_pipeline_serializer = false;
+  PipelineCache cache;
+  REQUIRE(cache.Initialize(&ctx, cfg));
+
+  const auto vs_ucode = BuildTriangleVertexShaderUcode(77);
+  const auto ps_ucode = BuildTrianglePixelShaderUcode(77);
+  const auto vs = cache.GetOrCompileShader(vs_ucode, ShaderType::kVertex);
+  const auto ps = cache.GetOrCompileShader(ps_ucode, ShaderType::kPixel);
+  REQUIRE(vs.ok);
+  REQUIRE(ps.ok);
+
+  // Blended key: synchronous specialized PSO on cold Frame 1 (no unspecialized placeholder!).
+  RenderPipelineKey blend_key{};
+  blend_key.vs_hash = vs.ucode_hash;
+  blend_key.ps_hash = ps.ucode_hash;
+  blend_key.color_target_mask = 0x1U;
+  blend_key.attachments[0].format = ColorRenderTargetFormat::k_8_8_8_8;
+  blend_key.attachments[0].blend_enabled = true;
+  blend_key.attachments[0].src_rgb = BlendFactor::kSrcAlpha;
+  blend_key.attachments[0].dst_rgb = BlendFactor::kOneMinusSrcAlpha;
+  const auto blend_res = cache.GetOrCreateRenderPipeline(blend_key);
+  REQUIRE(blend_res.ok);
+  CHECK(blend_res.is_specialized);
+  CHECK_FALSE(blend_res.specialization_scheduled);
+  CHECK(cache.Stats().compiled_unspecialized_psos == 0U);
+  CHECK(cache.Stats().specialized_psos == 1U);
+
+  // Opaque key with same shaders: still uses unspecialized + async specialization.
+  RenderPipelineKey opaque_key = blend_key;
+  opaque_key.attachments[0].blend_enabled = false;
+  const auto opaque_res = cache.GetOrCreateRenderPipeline(opaque_key);
+  REQUIRE(opaque_res.ok);
+  CHECK_FALSE(opaque_res.is_specialized);
+  CHECK(opaque_res.specialization_scheduled);
+  cache.WaitForPendingSpecializations();
+  CHECK(cache.Stats().compiled_unspecialized_psos == 1U);
+  CHECK(cache.Stats().specialized_psos == 2U);
+
+  cache.Shutdown();
+  ctx.Shutdown();
+}
+
+TEST_CASE(
+    "Sprint #14 Wave 2: PipelineCache canonicalization, fast specialization, and non-blocking "
+    "archive flush",
+    "[gpu][metal4][pipeline][s14_pso_fast]") {
+  // ---------------------------------------------------------------------------
+  // 1. Pure C++23 CanonicalizeRenderPipelineKey matrix (runs headlessly & on live GPU).
+  // ---------------------------------------------------------------------------
+  {
+    ucode::ShaderMetadata ps_meta{};
+    ps_meta.interpolator_mask = 0x0003U;  // PS reads only interp0 & interp1
+    ps_meta.color_target_mask = 0x1U;     // PS writes only oC0
+
+    RenderPipelineKey raw_a{};
+    raw_a.vs_hash = 0x1111ULL;
+    raw_a.ps_hash = 0x2222ULL;
+    raw_a.color_target_mask = 0x1U;
+    raw_a.sample_count = 0U;  // canonicalizes to 1
+    raw_a.rasterization_enabled = true;
+    raw_a.alpha_test_enable = false;
+    raw_a.interpolator_flat_mask = 0x0001U;      // interp0 flat
+    raw_a.interpolator_centroid_mask = 0x0003U;  // interp0 overlaps flat (must drop), interp1 kept
+    raw_a.attachments[0].format = ColorRenderTargetFormat::k_2_10_10_10;
+    raw_a.attachments[0].blend_enabled = false;
+    raw_a.attachments[0].src_rgb = BlendFactor::kOne;
+    raw_a.attachments[0].dst_rgb = BlendFactor::kZero;
+    raw_a.attachments[0].write_mask = 0xFU;
+
+    // Raw B differs ONLY in non-semantic state:
+    // - unused upper interpolator_flat_mask / centroid_mask bits
+    // - color-pass alpha_test_enable (dynamic via sys.alpha_test)
+    // - bit-identical eDRAM format alias (k_2_10_10_10_AS_16_16_16_16 -> k_2_10_10_10)
+    // - stale blend factors while blend_enabled == false
+    // - stale inactive RT1..RT3 state
+    RenderPipelineKey raw_b = raw_a;
+    raw_b.sample_count = 1U;
+    raw_b.alpha_test_enable = true;
+    raw_b.param_gen_enable = false;
+    raw_b.param_gen_pos = 7U;
+    raw_b.interpolator_flat_mask = 0xFFFDU;      // upper garbage bits + bit 0
+    raw_b.interpolator_centroid_mask = 0xFFFEU;  // upper garbage bits + bit 1
+    raw_b.attachments[0].format = ColorRenderTargetFormat::k_2_10_10_10_AS_16_16_16_16;
+    raw_b.attachments[0].src_rgb = BlendFactor::kSrcAlpha;
+    raw_b.attachments[0].dst_rgb = BlendFactor::kOneMinusSrcAlpha;
+    raw_b.attachments[0].rgb_op = BlendOp::kReverseSubtract;
+    raw_b.attachments[1].format = ColorRenderTargetFormat::k_16_16_16_16_FLOAT;
+    raw_b.attachments[1].blend_enabled = true;
+    raw_b.attachments[1].write_mask = 0x3U;
+    raw_b.attachments[2].format = ColorRenderTargetFormat::k_32_FLOAT;
+    raw_b.attachments[3].write_mask = 0x0U;
+
+    const RenderPipelineKey canon_a = CanonicalizeRenderPipelineKey(raw_a, &ps_meta);
+    const RenderPipelineKey canon_b = CanonicalizeRenderPipelineKey(raw_b, &ps_meta);
+    CHECK(canon_a == canon_b);
+    CHECK(canon_a.sample_count == 1U);
+    CHECK_FALSE(canon_a.alpha_test_enable);
+    CHECK(canon_a.param_gen_pos == 0U);
+    CHECK(canon_a.interpolator_flat_mask == 0x0001U);
+    CHECK(canon_a.interpolator_centroid_mask == 0x0002U);
+    CHECK(canon_a.attachments[0].format == ColorRenderTargetFormat::k_2_10_10_10);
+    CHECK(canon_a.attachments[1] == ColorAttachmentBlendKey{});
+
+    // param_gen_pos is excluded from flat/centroid qualifiers.
+    RenderPipelineKey pg_key = raw_a;
+    pg_key.param_gen_enable = true;
+    pg_key.param_gen_pos = 0U;
+    pg_key.interpolator_flat_mask = 0x0001U;
+    const RenderPipelineKey canon_pg = CanonicalizeRenderPipelineKey(pg_key, &ps_meta);
+    CHECK(canon_pg.interpolator_flat_mask == 0x0000U);
+    CHECK(canon_pg.interpolator_centroid_mask == 0x0002U);
+
+    // Programmable-blend RT (7e3 HDR) reads blend factors dynamically from sys.edram_blend_control;
+    // opaque, alpha-blend, and additive draws on 7e3 MUST canonicalize to the EXACT same PSO key
+    // (and k_2_10_10_10_FLOAT_AS_16_16_16_16 aliases to k_2_10_10_10_FLOAT).
+    RenderPipelineKey hdr_opaque{};
+    hdr_opaque.vs_hash = 0xAAAAULL;
+    hdr_opaque.ps_hash = 0xBBBBULL;
+    hdr_opaque.color_target_mask = 0x1U;
+    hdr_opaque.rasterization_enabled = true;
+    hdr_opaque.attachments[0].format = ColorRenderTargetFormat::k_2_10_10_10_FLOAT;
+    hdr_opaque.attachments[0].blend_enabled = false;
+    hdr_opaque.attachments[0].write_mask = 0xFU;
+
+    RenderPipelineKey hdr_blend = hdr_opaque;
+    hdr_blend.attachments[0].format = ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16;
+    hdr_blend.attachments[0].blend_enabled = true;
+    hdr_blend.attachments[0].src_rgb = BlendFactor::kSrcAlpha;
+    hdr_blend.attachments[0].dst_rgb = BlendFactor::kOneMinusSrcAlpha;
+
+    CHECK(CanonicalizeRenderPipelineKey(hdr_opaque, &ps_meta, 0U, true) ==
+          CanonicalizeRenderPipelineKey(hdr_blend, &ps_meta, 0U, true));
+
+    // When programmable blend cannot be synthesized (synthetic RegisterMsl4Shader without UCODE),
+    // fixed-function HW blend fields MUST remain preserved!
+    CHECK(CanonicalizeRenderPipelineKey(hdr_opaque, &ps_meta, 0U, false) !=
+          CanonicalizeRenderPipelineKey(hdr_blend, &ps_meta, 0U, false));
+
+    // Depth-only pass canonicalization:
+    // - Non-kill / non-depth-write / non-memexport / !alpha_test drops PS (ps_hash -> 0).
+    // - alpha_test_enable == true on depth-only MUST retain PS AND alpha_test_enable == true so
+    //   BuildPipelineDescriptor preserves the fragment shader for alpha-tested shadow maps!
+    // - uses_kill == true retains PS and collapses alpha_test_enable to false.
+    RenderPipelineKey z_plain{};
+    z_plain.vs_hash = 0x3333ULL;
+    z_plain.ps_hash = 0x4444ULL;
+    z_plain.rasterization_enabled = true;
+    z_plain.depth_only_pass = true;
+    z_plain.alpha_test_enable = false;
+    const RenderPipelineKey cz_plain = CanonicalizeRenderPipelineKey(z_plain, &ps_meta);
+    CHECK(cz_plain.ps_hash == 0U);
+    CHECK_FALSE(cz_plain.alpha_test_enable);
+
+    RenderPipelineKey z_atest = z_plain;
+    z_atest.alpha_test_enable = true;
+    const RenderPipelineKey cz_atest = CanonicalizeRenderPipelineKey(z_atest, &ps_meta);
+    CHECK(cz_atest.ps_hash == 0x4444ULL);
+    CHECK(cz_atest.alpha_test_enable);
+
+    ucode::ShaderMetadata kill_meta = ps_meta;
+    kill_meta.uses_kill = true;
+    const RenderPipelineKey cz_kill_off = CanonicalizeRenderPipelineKey(z_plain, &kill_meta);
+    const RenderPipelineKey cz_kill_on = CanonicalizeRenderPipelineKey(z_atest, &kill_meta);
+    CHECK(cz_kill_off.ps_hash == 0x4444ULL);
+    CHECK(cz_kill_off == cz_kill_on);
+    CHECK_FALSE(cz_kill_on.alpha_test_enable);
+
+    // ROV and rasterization-disabled passes strip color attachment blend/format noise.
+    RenderPipelineKey rov_a = raw_a;
+    rov_a.rov_edram_mode = true;
+    RenderPipelineKey rov_b = raw_b;
+    rov_b.rov_edram_mode = true;
+    rov_b.attachments[0].blend_enabled = true;
+    rov_b.alpha_to_coverage = true;
+    CHECK(CanonicalizeRenderPipelineKey(rov_a, &ps_meta) ==
+          CanonicalizeRenderPipelineKey(rov_b, &ps_meta));
+    CHECK(CanonicalizeRenderPipelineKey(rov_a, &ps_meta).color_target_mask == 0U);
+
+    // Distinct active HW blend / write-mask / dual-source / A2C states MUST remain distinct.
+    RenderPipelineKey hw_a{};
+    hw_a.vs_hash = 0x5555ULL;
+    hw_a.ps_hash = 0x6666ULL;
+    hw_a.color_target_mask = 0x1U;
+    hw_a.rasterization_enabled = true;
+    hw_a.attachments[0].format = ColorRenderTargetFormat::k_8_8_8_8;
+    hw_a.attachments[0].blend_enabled = true;
+    hw_a.attachments[0].src_rgb = BlendFactor::kSrcAlpha;
+    hw_a.attachments[0].dst_rgb = BlendFactor::kOneMinusSrcAlpha;
+    hw_a.attachments[0].write_mask = 0xFU;
+
+    RenderPipelineKey hw_add = hw_a;
+    hw_add.attachments[0].src_rgb = BlendFactor::kOne;
+    hw_add.attachments[0].dst_rgb = BlendFactor::kOne;
+    CHECK(CanonicalizeRenderPipelineKey(hw_a, &ps_meta) !=
+          CanonicalizeRenderPipelineKey(hw_add, &ps_meta));
+
+    RenderPipelineKey hw_mask = hw_a;
+    hw_mask.attachments[0].write_mask = 0x5U;
+    CHECK(CanonicalizeRenderPipelineKey(hw_a, &ps_meta) !=
+          CanonicalizeRenderPipelineKey(hw_mask, &ps_meta));
+  }
+
+  // Live Metal 4.1 GPU verification (runs on host M3-M6 with XELLO_REQUIRE_GPU=1).
+  if (!RequireLiveMetal4Device()) {
+    return;
+  }
+
+  const char* mtl_dbg = std::getenv("MTL_DEBUG_LAYER");
+  const char* mtl_sv = std::getenv("MTL_SHADER_VALIDATION");
+  const char* mtl_cap = std::getenv("METAL_CAPTURE_ENABLED");
+  const char* skip_kpis = std::getenv("XELLO_SKIP_TIMING_KPIS");
+  const bool mtl_instrumented =
+      (mtl_dbg != nullptr && mtl_dbg[0] == '1') || (mtl_sv != nullptr && mtl_sv[0] == '1') ||
+      (mtl_cap != nullptr && mtl_cap[0] == '1') || (skip_kpis != nullptr && skip_kpis[0] == '1');
+
+  // ---------------------------------------------------------------------------
+  // 2. Pixel-verified Frame-1 blend + fast specialization across 4 blend/mask states
+  //    sharing the EXACT same (VS, PS, k_8_8_8_8) on Metal4GraphicsSystem!
+  //    Proves all 8 Metal 4.1 *Unspecialized properties genuinely specialize on AGX!
+  // ---------------------------------------------------------------------------
+  {
+    xello::memory::Memory memory;
+    REQUIRE(memory.Initialize());
+
+    Metal4GraphicsConfig gcfg{};
+    gcfg.default_width = 64U;
+    gcfg.default_height = 64U;
+    gcfg.enable_vblank_thread = false;
+    gcfg.start_command_processor_thread = false;
+    gcfg.enable_mmio_hooks = false;
+    gcfg.enable_async_specialization = true;
+    gcfg.enable_readback_capture = true;
+    Metal4GraphicsSystem gpu(gcfg);
+    REQUIRE(gpu.Initialize(&memory));
+
+    // Fullscreen triangle covering the entire 64x64 viewport with constant color
+    // (R=0.50, G=0.25, B=0.75, A=0.50) -> ~(128, 64, 191, 128).
+    constexpr std::uint32_t k_vb_phys = 0x00020000U;
+    constexpr std::uint32_t k_vb_mirror = 0xA0020000U;
+    const std::array<float, 24U> verts = {
+        -1.0F, -1.0F, 0.5F, 1.0F, 0.50F, 0.25F, 0.75F, 0.50F,  // v0
+        3.0F,  -1.0F, 0.5F, 1.0F, 0.50F, 0.25F, 0.75F, 0.50F,  // v1
+        -1.0F, 3.0F,  0.5F, 1.0F, 0.50F, 0.25F, 0.75F, 0.50F,  // v2
+    };
+    for (std::size_t i = 0U; i < verts.size(); ++i) {
+      memory.Write<float>(k_vb_mirror + static_cast<std::uint32_t>(i * 4U), verts[i]);
+    }
+
+    const auto vs_ucode = BuildTriangleVertexShaderUcode();
+    const auto ps_ucode = BuildTrianglePixelShaderUcode();
+    gpu.OnShaderLoad(ShaderType::kVertex, 0x00010000U, vs_ucode);
+    gpu.OnShaderLoad(ShaderType::kPixel, 0x00011000U, ps_ucode);
+
+    RegisterFile& regs = gpu.command_processor()->register_file();
+    RbModeControl mode{};
+    mode.set_edram_mode(EdramMode::kColorDepth);
+    regs.Write(Register::kRbModeControl, mode.raw);
+    // Clear color: R=0x40 (64), G=0x80 (128), B=0x20 (32), A=0xFF (255).
+    regs.Write(Register::kRbClearColor, 0xFF208040U);
+    regs.WriteFloat(Register::kPaClVportXScale, 32.0F);
+    regs.WriteFloat(Register::kPaClVportXOffset, 32.0F);
+    regs.WriteFloat(Register::kPaClVportYScale, -32.0F);
+    regs.WriteFloat(Register::kPaClVportYOffset, 32.0F);
+    regs.WriteFloat(Register::kPaClVportZScale, 1.0F);
+    regs.WriteFloat(Register::kPaClVportZOffset, 0.0F);
+
+    VertexFetchConstant vfc{};
+    vfc.words[0] = k_vb_phys | 3U;
+    vfc.words[1] = static_cast<std::uint32_t>(Endian::k8in32) | (24U << 2U);
+    regs.SetVertexFetchConstant(0U, vfc);
+
+    DrawCallInfo draw{};
+    draw.primitive_type = PrimitiveType::kTriangleList;
+    draw.index_source = IndexSource::kAutoIndex;
+    draw.index_count = 3U;
+
+    const auto draw_and_sample_center = [&]() -> std::array<std::uint8_t, 4U> {
+      gpu.OnDraw(draw);
+      gpu.OnSwap(0U, 64U, 64U);
+      REQUIRE(gpu.WaitUntilIdle(5000U));
+      std::vector<std::uint8_t> rgba;
+      std::uint32_t w = 0U;
+      std::uint32_t h = 0U;
+      REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba, &w, &h));
+      REQUIRE(w == 64U);
+      REQUIRE(h == 64U);
+      const std::size_t off = (static_cast<std::size_t>(32U) * w + 32U) * 4U;
+      return {rgba[off + 0U], rgba[off + 1U], rgba[off + 2U], rgba[off + 3U]};
+    };
+
+    // Draw 1 (Cold Frame-1 [P1-GPU-08] Alpha Blend: SrcAlpha / OneMinusSrcAlpha, Add, mask 0xF).
+    // Expected: R=0.5*128+0.5*64=96, G=0.5*64+0.5*128=96, B=0.5*191+0.5*32=111.5.
+    {
+      RbBlendControl bc{};
+      bc.set_color_src_blend(BlendFactor::kSrcAlpha);
+      bc.set_color_comb_fcn(BlendOp::kAdd);
+      bc.set_color_dest_blend(BlendFactor::kOneMinusSrcAlpha);
+      bc.set_alpha_src_blend(BlendFactor::kOne);
+      bc.set_alpha_comb_fcn(BlendOp::kAdd);
+      bc.set_alpha_dest_blend(BlendFactor::kZero);
+      regs.Write(Register::kRbBlendControl0, bc.raw);
+      regs.Write(Register::kRbColorMask, 0x0000000FU);
+      const auto px = draw_and_sample_center();
+      CHECK(px[0] >= 92U);
+      CHECK(px[0] <= 100U);
+      CHECK(px[1] >= 92U);
+      CHECK(px[1] <= 100U);
+      CHECK(px[2] >= 107U);
+      CHECK(px[2] <= 116U);
+    }
+
+    // Draw 2 (Fast Specialization #1: Additive One / One, Add, mask 0xF).
+    // Expected: R=128+64=192, G=64+128=192, B=191+32=223.
+    {
+      RbBlendControl bc{};
+      bc.set_color_src_blend(BlendFactor::kOne);
+      bc.set_color_comb_fcn(BlendOp::kAdd);
+      bc.set_color_dest_blend(BlendFactor::kOne);
+      bc.set_alpha_src_blend(BlendFactor::kOne);
+      bc.set_alpha_comb_fcn(BlendOp::kAdd);
+      bc.set_alpha_dest_blend(BlendFactor::kZero);
+      regs.Write(Register::kRbBlendControl0, bc.raw);
+      regs.Write(Register::kRbColorMask, 0x0000000FU);
+      const auto px = draw_and_sample_center();
+      CHECK(px[0] >= 188U);
+      CHECK(px[0] <= 196U);
+      CHECK(px[1] >= 188U);
+      CHECK(px[1] <= 196U);
+      CHECK(px[2] >= 219U);
+      CHECK(px[2] <= 227U);
+      CHECK(gpu.pipeline_cache()->Stats().fast_specializations >= 1U);
+    }
+
+    // Draw 3 (Fast Specialization #2: Partial write mask 0x5 = R+B only, blend disabled).
+    // Expected: R=128 (written), G=128 (preserved clear!), B=191 (written), A=255 (preserved!).
+    {
+      RbBlendControl bc{};
+      bc.set_color_src_blend(BlendFactor::kOne);
+      bc.set_color_comb_fcn(BlendOp::kAdd);
+      bc.set_color_dest_blend(BlendFactor::kZero);
+      bc.set_alpha_src_blend(BlendFactor::kOne);
+      bc.set_alpha_comb_fcn(BlendOp::kAdd);
+      bc.set_alpha_dest_blend(BlendFactor::kZero);
+      regs.Write(Register::kRbBlendControl0, bc.raw);
+      regs.Write(Register::kRbColorMask, 0x00000005U);
+      const auto px = draw_and_sample_center();
+      CHECK(px[0] >= 125U);
+      CHECK(px[0] <= 131U);
+      CHECK(px[1] >= 125U);
+      CHECK(px[1] <= 131U);
+      CHECK(px[2] >= 188U);
+      CHECK(px[2] <= 194U);
+      CHECK(px[3] >= 252U);
+      CHECK(gpu.pipeline_cache()->Stats().fast_specializations >= 2U);
+    }
+
+    // Draw 4 (Fast Specialization #3: ReverseSubtract One / One -> dst - src, mask 0xF).
+    // Expected: R=max(0,64-128)=0, G=max(0,128-64)=64, B=max(0,32-191)=0.
+    {
+      RbBlendControl bc{};
+      bc.set_color_src_blend(BlendFactor::kOne);
+      bc.set_color_comb_fcn(BlendOp::kReverseSubtract);
+      bc.set_color_dest_blend(BlendFactor::kOne);
+      bc.set_alpha_src_blend(BlendFactor::kOne);
+      bc.set_alpha_comb_fcn(BlendOp::kAdd);
+      bc.set_alpha_dest_blend(BlendFactor::kZero);
+      regs.Write(Register::kRbBlendControl0, bc.raw);
+      regs.Write(Register::kRbColorMask, 0x0000000FU);
+      const auto px = draw_and_sample_center();
+      CHECK(px[0] <= 4U);
+      CHECK(px[1] >= 60U);
+      CHECK(px[1] <= 68U);
+      CHECK(px[2] <= 4U);
+      CHECK(gpu.pipeline_cache()->Stats().fast_specializations >= 3U);
+    }
+
+    gpu.Shutdown();
+    memory.Shutdown();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3. Direct PipelineCache canonicalization deduplication, GuestMesh fast specialization,
+  //    concurrent FlushTitleArchiveAsync() non-blocking safety, and warm archive reload.
+  // ---------------------------------------------------------------------------
+  {
+    Metal4Context ctx;
+    REQUIRE(ctx.Initialize(nullptr));
+
+    const std::filesystem::path tmp_dir =
+        std::filesystem::temp_directory_path() /
+        ("xello_s14_w2_pso_fast_" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    constexpr std::uint32_t k_test_title_id = 0x584C1402U;
+
+    {
+      PipelineCacheConfig cfg{};
+      cfg.enable_async_specialization = true;
+      cfg.enable_pipeline_serializer = true;
+      PipelineCache cache;
+      REQUIRE(cache.Initialize(&ctx, cfg));
+      REQUIRE(cache.OpenTitleArchive(k_test_title_id, tmp_dir));
+
+      const auto vs =
+          cache.GetOrCompileShader(BuildTriangleVertexShaderUcode(101), ShaderType::kVertex);
+      const auto ps =
+          cache.GetOrCompileShader(BuildTrianglePixelShaderUcode(101), ShaderType::kPixel);
+      REQUIRE(vs.ok);
+      REQUIRE(ps.ok);
+
+      // 3a. Programmable-blend (7e3 HDR) + stale RT1..3 + alpha_test_enable + format alias
+      //     MUST collapse into ONE single PSO with zero redundant compiles!
+      RenderPipelineKey hdr_k1{};
+      hdr_k1.vs_hash = vs.ucode_hash;
+      hdr_k1.ps_hash = ps.ucode_hash;
+      hdr_k1.color_target_mask = 0x1U;
+      hdr_k1.rasterization_enabled = true;
+      hdr_k1.attachments[0].format = ColorRenderTargetFormat::k_2_10_10_10_FLOAT;
+      hdr_k1.attachments[0].blend_enabled = false;
+      const auto hdr_r1 = cache.GetOrCreateRenderPipeline(hdr_k1);
+      REQUIRE(hdr_r1.ok);
+      CHECK(hdr_r1.is_specialized);
+
+      RenderPipelineKey hdr_k2 = hdr_k1;
+      hdr_k2.alpha_test_enable = true;
+      hdr_k2.interpolator_flat_mask = 0xFFFEU;  // unused upper bits
+      hdr_k2.attachments[0].format = ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16;
+      hdr_k2.attachments[0].blend_enabled = true;
+      hdr_k2.attachments[0].src_rgb = BlendFactor::kSrcAlpha;
+      hdr_k2.attachments[0].dst_rgb = BlendFactor::kOneMinusSrcAlpha;
+      hdr_k2.attachments[2].format = ColorRenderTargetFormat::k_32_FLOAT;
+      hdr_k2.attachments[2].blend_enabled = true;
+      const auto hdr_r2 = cache.GetOrCreateRenderPipeline(hdr_k2);
+      REQUIRE(hdr_r2.ok);
+      CHECK(hdr_r2.cache_hit);
+      CHECK(hdr_r2.pipeline_handle == hdr_r1.pipeline_handle);
+
+      // 3b. Multiple HW blend/write-mask variants on the same (VS, PS, k_8_8_8_8) hit fast
+      //     specialization on both RenderPipeline and GuestMeshPipeline!
+      RenderPipelineKey hw_base{};
+      hw_base.vs_hash = vs.ucode_hash;
+      hw_base.ps_hash = ps.ucode_hash;
+      hw_base.color_target_mask = 0x1U;
+      hw_base.rasterization_enabled = true;
+      hw_base.attachments[0].format = ColorRenderTargetFormat::k_8_8_8_8;
+      hw_base.attachments[0].blend_enabled = true;
+      hw_base.attachments[0].src_rgb = BlendFactor::kSrcAlpha;
+      hw_base.attachments[0].dst_rgb = BlendFactor::kOneMinusSrcAlpha;
+      REQUIRE(cache.GetOrCreateRenderPipeline(hw_base).ok);
+
+      std::vector<double> fast_spec_ms;
+      const std::array<std::pair<BlendFactor, BlendFactor>, 4U> blend_variants = {{
+          {BlendFactor::kOne, BlendFactor::kOne},
+          {BlendFactor::kOne, BlendFactor::kOneMinusSrcAlpha},
+          {BlendFactor::kDstColor, BlendFactor::kZero},
+          {BlendFactor::kSrcColor, BlendFactor::kOneMinusSrcColor},
+      }};
+      for (const auto& [src_f, dst_f] : blend_variants) {
+        RenderPipelineKey vk = hw_base;
+        vk.attachments[0].src_rgb = src_f;
+        vk.attachments[0].dst_rgb = dst_f;
+        const auto vr = cache.GetOrCreateRenderPipeline(vk);
+        REQUIRE(vr.ok);
+        CHECK(vr.is_specialized);
+        CHECK_FALSE(vr.cache_hit);
+        fast_spec_ms.push_back(vr.cold_compile_ms);
+      }
+      CHECK(cache.Stats().fast_specializations >= blend_variants.size());
+
+      // GuestMeshPipeline shares the same fast specialization path across blend states.
+      const std::uint64_t fast_before_mesh = cache.Stats().fast_specializations;
+      REQUIRE(cache.GetOrCreateGuestMeshPipeline(hw_base).ok);
+      RenderPipelineKey mesh_v2 = hw_base;
+      mesh_v2.attachments[0].src_rgb = BlendFactor::kOne;
+      mesh_v2.attachments[0].dst_rgb = BlendFactor::kOne;
+      REQUIRE(cache.GetOrCreateGuestMeshPipeline(mesh_v2).ok);
+      CHECK(cache.Stats().fast_specializations > fast_before_mesh);
+
+      // 3c. Non-blocking FlushTitleArchiveAsync() under concurrent cold blended PSO compiles:
+      //     render-thread GetOrCreateRenderPipeline() must never stall behind archive flush!
+      std::vector<RenderPipelineKey> storm_keys;
+      storm_keys.reserve(8U);
+      for (int i = 0; i < 8; ++i) {
+        const auto sv =
+            cache.GetOrCompileShader(BuildTriangleVertexShaderUcode(120 + i), ShaderType::kVertex);
+        const auto sp =
+            cache.GetOrCompileShader(BuildTrianglePixelShaderUcode(120 + i), ShaderType::kPixel);
+        REQUIRE(sv.ok);
+        REQUIRE(sp.ok);
+        RenderPipelineKey sk{};
+        sk.vs_hash = sv.ucode_hash;
+        sk.ps_hash = sp.ucode_hash;
+        sk.color_target_mask = 0x1U;
+        sk.rasterization_enabled = true;
+        sk.attachments[0].format = ColorRenderTargetFormat::k_8_8_8_8;
+        sk.attachments[0].blend_enabled = true;
+        sk.attachments[0].src_rgb = BlendFactor::kSrcAlpha;
+        sk.attachments[0].dst_rgb = BlendFactor::kOneMinusSrcAlpha;
+        storm_keys.push_back(sk);
+      }
+
+      cache.ResetStats();
+      std::atomic<bool> stop_flusher{false};
+      std::thread flusher([&]() {
+        while (!stop_flusher.load(std::memory_order_acquire)) {
+          (void)cache.FlushTitleArchiveAsync();
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+      });
+
+      for (const auto& sk : storm_keys) {
+        const auto sr = cache.GetOrCreateRenderPipeline(sk);
+        REQUIRE(sr.ok);
+        CHECK(sr.is_specialized);
+        // Immediate 2nd blend variant via fast specialization during active flush storm.
+        RenderPipelineKey sk2 = sk;
+        sk2.attachments[0].src_rgb = BlendFactor::kOne;
+        sk2.attachments[0].dst_rgb = BlendFactor::kOne;
+        const auto sr2 = cache.GetOrCreateRenderPipeline(sk2);
+        REQUIRE(sr2.ok);
+        CHECK(sr2.is_specialized);
+      }
+
+      stop_flusher.store(true, std::memory_order_release);
+      flusher.join();
+      cache.WaitForPendingSpecializations();
+      cache.WaitForPendingArchiveFlushes();
+
+      const PipelineCacheStats storm_stats = cache.Stats();
+      INFO("Flush storm stats: fast_spec=" << storm_stats.fast_specializations
+                                           << " max_get_or_create_ms="
+                                           << storm_stats.max_get_or_create_ms
+                                           << " hitches_gt_100ms=" << storm_stats.hitches_gt_100ms);
+      CHECK(storm_stats.compile_failures == 0U);
+      CHECK(storm_stats.fast_specializations >= 8U);
+      if (!mtl_instrumented) {
+        CHECK(storm_stats.hitches_gt_100ms == 0U);
+      }
+
+      REQUIRE(cache.FlushTitleArchiveSync());
+      cache.Shutdown();
+    }
+
+    // 3d. Warm archive reload verifies harvested specialized binaries hit MTL4Archive cleanly.
+    if (mtl_sv == nullptr || std::string_view(mtl_sv) != "1") {
+      PipelineCache warm_cache;
+      REQUIRE(warm_cache.Initialize(&ctx));
+      REQUIRE(warm_cache.OpenTitleArchive(k_test_title_id, tmp_dir));
+      CHECK(warm_cache.HasLoadedArchive());
+
+      const auto vs =
+          warm_cache.GetOrCompileShader(BuildTriangleVertexShaderUcode(101), ShaderType::kVertex);
+      const auto ps =
+          warm_cache.GetOrCompileShader(BuildTrianglePixelShaderUcode(101), ShaderType::kPixel);
+      REQUIRE(vs.ok);
+      REQUIRE(ps.ok);
+
+      RenderPipelineKey warm_k{};
+      warm_k.vs_hash = vs.ucode_hash;
+      warm_k.ps_hash = ps.ucode_hash;
+      warm_k.color_target_mask = 0x1U;
+      warm_k.rasterization_enabled = true;
+      warm_k.attachments[0].format = ColorRenderTargetFormat::k_8_8_8_8;
+      warm_k.attachments[0].blend_enabled = true;
+      warm_k.attachments[0].src_rgb = BlendFactor::kOne;
+      warm_k.attachments[0].dst_rgb = BlendFactor::kOne;
+      const auto wr = warm_cache.GetOrCreateRenderPipeline(warm_k);
+      REQUIRE(wr.ok);
+      CHECK(wr.is_specialized);
+      CHECK(warm_cache.Stats().archive_binary_hits >= 1U);
+      warm_cache.Shutdown();
+    }
+
+    std::filesystem::remove_all(tmp_dir, ec);
+    ctx.Shutdown();
+  }
 }

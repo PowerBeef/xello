@@ -11,6 +11,7 @@ xello_add_library(xello-kernel
     loader/xex_loader.cc
     module_info.cc
     object_table.cc
+    xboxkrnl/xboxkrnl_ldi.cc
     xevent.cc
     xfile.cc
     xmutant.cc

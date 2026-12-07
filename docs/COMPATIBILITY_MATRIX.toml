@@ -24,11 +24,14 @@ target_playable_count = 40
 total_titles = 50
 target_playable_ratio = 0.80
 v1_release_gate_active = true
-# Sprint #13 Wave 1–2 reconciled all 10 local anchor titles (2 in_game: Diablo III, Fable II;
-# 7 menus: Halo 4, Forza 4, Gears 2, MCLA, RE5, RE:Rev2 [alias 5841144C], Viva Pinata: TiP;
-# 1 booting: Fez; 40 untested), added baseline profiles for 4D5307F1/4D53085F/584109C0, and
-# enforced strict reference_specs ⊆ COMPATIBILITY_MATRIX.toml parity alongside <= 12-game SSD rotation.
-last_updated_sprint = 13
+# Sprint #14 Wave 0–2 split the GPU monoliths, crushed cold PSO hitches via 8-property BySpecialization
+# + additive .s001..s064.mtl4archive shards (Pitfall #44), fixed kAuhal startup/zone-load buffering (0 underruns
+# across all 10 local anchors), landed real libmspack LDI* + XamProfileEnumerate + disc-embedded 00000002/ DLC
+# auto-mount, and promoted Resident Evil 5 & Resident Evil: Revelations 2 to in_game:
+# 4 in_game (Diablo III, Fable II, RE5, RE:Rev2 [alias 5841144C]);
+# 5 menus (Halo 4, Forza 4, Gears 2, MCLA, Viva Pinata: TiP); 1 booting (Fez); 40 untested.
+# Zero titles are promoted to `playable` without staged real-Xbox-360 reference PNGs & 15-min soak certificates.
+last_updated_sprint = 14
 
 # ----------------------------------------------------------------------------
 # Family 1: Blam! Engine (Bungie / 343 Industries — 4 titles)
@@ -213,7 +216,7 @@ name = "Resident Evil 5"
 engine = "MT Framework 1.4"
 genre = "action_adventure"
 local_anchor = true
-status = "menus"
+status = "in_game"
 stressors = ["7e3_hdr_bloom", "3d_lut_kijuju", "readback_mode_ch4", "dynamic_msaa", "memexport"]
 
 [[titles]]
@@ -223,7 +226,7 @@ name = "Resident Evil: Revelations 2"
 engine = "MT Framework 2.x"
 genre = "action_adventure"
 local_anchor = true
-status = "menus"
+status = "in_game"
 stressors = ["pirs_stfs_relaunch", "deferred_mrt", "20e4_reversed_z", "volumetric_rectlist", "seh_unwind"]
 
 [[titles]]

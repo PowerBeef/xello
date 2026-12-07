@@ -290,8 +290,8 @@ class CommandProcessor {
   std::uint32_t rb_base_phys_ = 0U;
   std::uint32_t rb_log2_size_ = 0U;
   std::uint32_t rb_size_dwords_ = 0U;
-  bool rb_initialized_ = false;
-  std::uint64_t rb_generation_ = 0U;
+  std::atomic<bool> rb_initialized_{false};
+  std::atomic<std::uint64_t> rb_generation_{0U};
   std::uint32_t rptr_writeback_ptr_ = 0U;
   std::uint32_t rptr_writeback_block_log2_ = 0U;
 
@@ -307,11 +307,13 @@ class CommandProcessor {
   std::thread worker_thread_;
 
   // Predicated tiling masks (default all-ones so predicated packets execute unless masked) and
-  // conditional rendering / visibility query tracking state.
-  std::uint64_t bin_mask_ = 0xFFFFFFFFFFFFFFFFULL;
-  std::uint64_t bin_select_ = 0xFFFFFFFFFFFFFFFFULL;
-  bool predication_active_ = false;
-  bool predication_skip_ = false;
+  // conditional rendering / visibility query tracking state. Stored atomically so hot per-packet
+  // and per-draw checks avoid mutex contention.
+  static constexpr std::uint8_t k_predication_active_bit = 1U << 0U;
+  static constexpr std::uint8_t k_predication_skip_bit = 1U << 1U;
+  std::atomic<std::uint64_t> bin_mask_{0xFFFFFFFFFFFFFFFFULL};
+  std::atomic<std::uint64_t> bin_select_{0xFFFFFFFFFFFFFFFFULL};
+  std::atomic<std::uint8_t> predication_state_{0U};
   std::uint32_t active_viz_query_id_ = 0U;
   bool viz_query_active_ = false;
   std::uint32_t event_write_shd_counter_ = 0U;
@@ -329,8 +331,24 @@ class CommandProcessor {
   std::array<std::uint32_t, 2U> im_loaded_end_{};
   std::array<bool, 2U> im_has_base_chunk_{};
 
-  mutable std::mutex stats_mutex_;
-  CommandProcessorStats stats_{};
+  // Lock-free relaxed counters for hot per-packet / per-draw stats (eliminates 20,000+ mutex
+  // lock/unlock pairs per frame while keeping CommandProcessorStats snapshot reads TSan-clean).
+  struct AtomicStats {
+    std::atomic<std::uint64_t> packets_processed{0U};
+    std::atomic<std::uint64_t> indirect_buffers_executed{0U};
+    std::atomic<std::uint64_t> draws_dispatched{0U};
+    std::atomic<std::uint64_t> resolves_dispatched{0U};
+    std::atomic<std::uint64_t> shaders_loaded{0U};
+    std::atomic<std::uint64_t> swaps_executed{0U};
+    std::atomic<std::uint64_t> unknown_packets{0U};
+    std::atomic<std::uint64_t> predicated_packets_skipped{0U};
+    std::atomic<std::uint64_t> cond_exec_skipped{0U};
+    std::atomic<std::uint64_t> bin_predicated_draws_skipped{0U};
+    std::atomic<std::uint64_t> viz_queries_executed{0U};
+    std::atomic<std::uint64_t> zpd_events_written{0U};
+    std::atomic<std::uint64_t> indirect_buffer_scratch_reallocs{0U};
+  };
+  AtomicStats stats_{};
 };
 
 }  // namespace xello::gpu

@@ -4,6 +4,10 @@
 xello_add_library(xello-gpu-ucode
   SOURCES
     module_info.cc
+    msl4_emit_alu_cf.cc
+    msl4_emit_fetch_memexport.cc
+    msl4_emit_mesh_tess.cc
+    msl4_emit_preamble.cc
     msl4_emitter.cc
     ucode_analyzer.cc
     ucode_decoder.cc

@@ -99,7 +99,9 @@ TEST_CASE("AuhalAudioSystem full lifecycle, guest frame submit, CVars, and laten
         0x82001234U, &client_idx));
     CHECK(client_idx == 0U);
 
-    // Pump 1 frame (steady-state 1 queued frame + 128-frame HW buffer = 8.00 ms <= 10.67 ms!).
+    // Pump 1 frame (1 queued frame + 128-frame HW buffer = 8.00 ms <= 10.67 ms!).
+    // With max_queued_frames = 4, auto startup pre-roll is 2 frames, so 1 frame holds silence
+    // cleanly with 0 underruns until the 2nd quantum arrives.
     apu.PumpOnce();
     CHECK(cb_hits.load() == 1U);
     CHECK(apu.frames_submitted() == 1U);
@@ -117,7 +119,10 @@ TEST_CASE("AuhalAudioSystem full lifecycle, guest frame submit, CVars, and laten
     CHECK(telem.headless_fallback);
     CHECK(telem.xma_muted_contexts == 0U);
 
-    // Drain via RenderForTest and verify non-zero audio signal came out of guest RAM!
+    // Pump 2nd frame to satisfy cap=4 pre-roll (2 frames), then drain via RenderForTest and verify
+    // non-zero audio signal came out of guest RAM with 0 underruns!
+    apu.PumpOnce();
+    CHECK(apu.ring_buffer().QueuedFrames() == 2U);
     REQUIRE(apu.driver().output_channels() == 2U);
     std::array<float, 256U * 2U> rendered{};
     apu.driver().RenderForTest(rendered.data(), 256U);
@@ -126,6 +131,7 @@ TEST_CASE("AuhalAudioSystem full lifecycle, guest frame submit, CVars, and laten
       peak = std::max(peak, std::abs(s));
     }
     CHECK(peak > 0.1F);
+    CHECK(apu.ring_buffer().underruns() == 0U);
 
     // Runtime mute & stereo toggles (SetForceStereo syncs Xbox 360 speaker_config_).
     apu.SetMuted(true);
@@ -313,14 +319,16 @@ TEST_CASE(
   }
   CHECK(apu.ring_buffer().underruns() == 0U);
 
-  // 2. Register client, submit 2 frames, render active audio, then disconnect all clients and
-  //    drain cleanly -> smooth fade-out to silence with 0 false underruns.
+  // 2. Register client, submit 4 frames (reaching default pre-roll = 4), render active audio,
+  //    then disconnect all clients and drain cleanly -> smooth fade-out to silence with 0 false
+  //    underruns.
   std::uint32_t client_idx = 0xFFU;
   REQUIRE(apu.RegisterClient({}, 0U, &client_idx));
   xello::apu::AudioFrame tone{};
   tone.samples.fill(0.25F);
-  REQUIRE(apu.xaudio_bridge().SubmitHostFrame(tone));
-  REQUIRE(apu.xaudio_bridge().SubmitHostFrame(tone));
+  for (int i = 0; i < 4; ++i) {
+    REQUIRE(apu.xaudio_bridge().SubmitHostFrame(tone));
+  }
 
   apu.driver().RenderForTest(out.data(), 128U);
   float active_peak = 0.0F;
@@ -332,7 +340,7 @@ TEST_CASE(
 
   REQUIRE(apu.UnregisterClient(client_idx));
   CHECK(apu.driver().IsIdleWhenEmpty());
-  for (int i = 0; i < 12; ++i) {
+  for (int i = 0; i < 16; ++i) {
     apu.driver().RenderForTest(out.data(), 128U);
   }
   CHECK(apu.ring_buffer().underruns() == 0U);
@@ -340,16 +348,397 @@ TEST_CASE(
     CHECK(s == 0.0F);
   }
 
-  // 3. Real active-stream starvation (client registered + frame submitted, then ring starved)
+  // 3. Real active-stream starvation (client registered + stream primed, then ring starved)
   //    MUST still record a genuine underrun!
   REQUIRE(apu.RegisterClient({}, 0U, &client_idx));
-  REQUIRE(apu.xaudio_bridge().SubmitHostFrame(tone));
+  for (int i = 0; i < 4; ++i) {
+    REQUIRE(apu.xaudio_bridge().SubmitHostFrame(tone));
+  }
   CHECK_FALSE(apu.driver().IsIdleWhenEmpty());
-  for (int i = 0; i < 6; ++i) {
+  for (int i = 0; i < 14; ++i) {
     apu.driver().RenderForTest(out.data(), 128U);
   }
   CHECK(apu.ring_buffer().underruns() > 0U);
 
   REQUIRE(apu.UnregisterClient(client_idx));
+  apu.Shutdown();
+}
+
+TEST_CASE(
+    "Sprint14: Startup pre-roll holds clean silence until cushion is reached and re-arms after "
+    "idle gap with 0 underruns",
+    "[apu][auhal][sprint14]") {
+  Memory mem;
+  REQUIRE(mem.Initialize(MemoryConfig{.protect_zero = true}));
+
+  AuhalAudioConfig cfg{};
+  cfg.headless_mode = true;
+  cfg.enable_pump_thread = false;
+  cfg.enable_xma_worker = false;
+  cfg.requested_buffer_frames = 128U;
+  cfg.force_stereo = true;
+  cfg.respect_cvars = false;
+
+  AuhalAudioSystem apu(cfg);
+  REQUIRE(apu.Initialize(&mem));
+  REQUIRE(apu.ring_buffer().max_queued_frames() == xello::apu::default_max_queued_frames);
+
+  std::uint32_t client_idx = 0xFFU;
+  REQUIRE(apu.RegisterClient({}, 0U, &client_idx));
+
+  xello::apu::AudioFrame tone{};
+  tone.samples.fill(0.35F);
+
+  // 1. Push frames 1..3 (< 4-frame default pre-roll): even 256-sample RT callbacks MUST output
+  //    pure silence, preserve queued frames in the ring, and record 0 underruns!
+  std::array<float, 256U * 2U> out256{};
+  for (std::uint32_t f = 1U; f < xello::apu::default_startup_preroll_frames; ++f) {
+    REQUIRE(apu.xaudio_bridge().SubmitHostFrame(tone));
+    CHECK(apu.ring_buffer().QueuedFrames() == f);
+    out256.fill(1.0F);
+    apu.driver().RenderForTest(out256.data(), 256U);
+    for (const float s : out256) {
+      CHECK(s == 0.0F);
+    }
+    CHECK(apu.ring_buffer().QueuedFrames() == f);
+    CHECK(apu.ring_buffer().underruns() == 0U);
+  }
+
+  // 2. Push frame 4 (reaches 4-frame pre-roll): next callback immediately releases DAC into
+  //    uninterrupted playback with 0 underruns!
+  REQUIRE(apu.xaudio_bridge().SubmitHostFrame(tone));
+  CHECK(apu.ring_buffer().QueuedFrames() == xello::apu::default_startup_preroll_frames);
+  apu.driver().RenderForTest(out256.data(), 256U);
+  float peak = 0.0F;
+  for (const float s : out256) {
+    peak = std::max(peak, std::abs(s));
+  }
+  CHECK(peak > 0.1F);
+  CHECK(apu.ring_buffer().underruns() == 0U);
+
+  // 3. Unregister client and drain to complete idle -> verify pre-roll re-arms cleanly on the
+  //    next stream after an idle gap!
+  REQUIRE(apu.UnregisterClient(client_idx));
+  for (int i = 0; i < 10; ++i) {
+    apu.driver().RenderForTest(out256.data(), 256U);
+  }
+  CHECK(apu.ring_buffer().underruns() == 0U);
+  for (const float s : out256) {
+    CHECK(s == 0.0F);
+  }
+
+  REQUIRE(apu.RegisterClient({}, 0U, &client_idx));
+  REQUIRE(apu.xaudio_bridge().SubmitHostFrame(tone));
+  out256.fill(1.0F);
+  apu.driver().RenderForTest(out256.data(), 256U);
+  for (const float s : out256) {
+    CHECK(s == 0.0F);
+  }
+  CHECK(apu.ring_buffer().QueuedFrames() == 1U);
+  CHECK(apu.ring_buffer().underruns() == 0U);
+
+  for (std::uint32_t f = 1U; f < xello::apu::default_startup_preroll_frames; ++f) {
+    REQUIRE(apu.xaudio_bridge().SubmitHostFrame(tone));
+  }
+  apu.driver().RenderForTest(out256.data(), 256U);
+  float resume_peak = 0.0F;
+  for (const float s : out256) {
+    resume_peak = std::max(resume_peak, std::abs(s));
+  }
+  CHECK(resume_peak > 0.1F);
+  CHECK(apu.ring_buffer().underruns() == 0U);
+
+  REQUIRE(apu.UnregisterClient(client_idx));
+  apu.Shutdown();
+}
+
+TEST_CASE(
+    "Sprint14: Simulated 30 ms guest audio DPC stall mid-stream is absorbed cleanly with 0 "
+    "underruns and smooth cushion recovery",
+    "[apu][auhal][sprint14]") {
+  Memory mem;
+  REQUIRE(mem.Initialize(MemoryConfig{.protect_zero = true}));
+
+  const std::uint32_t samples_guest = mem.AllocatePhysical(0x10000U, 4096U, PageAccess::kReadWrite);
+  REQUIRE(samples_guest != 0U);
+
+  std::array<std::uint8_t, xello::apu::xaudio_frame_bytes> guest_frame_be{};
+  for (std::uint32_t ch = 0U; ch < xello::apu::xaudio_channels; ++ch) {
+    for (std::uint32_t i = 0U; i < xello::apu::xaudio_frame_samples; ++i) {
+      const float s = (ch < 2U) ? 0.35F : 0.0F;
+      const std::size_t idx = (static_cast<std::size_t>(ch) * xello::apu::xaudio_frame_samples) + i;
+      xello::base::StoreBigEndian<float>(guest_frame_be.data() + (idx * sizeof(float)), s);
+    }
+  }
+  mem.CopyToGuest(samples_guest, guest_frame_be.data(), guest_frame_be.size());
+
+  // 1. Deterministic RT-callback verification across both 128-sample (2.67 ms) and 256-sample
+  //    (5.33 ms) CoreAudio buffer sizes and both 128-sample reservoir phases:
+  //    A full 30+ ms stall (1,536 samples = 32.0 ms rendered with ZERO pushes) at the default
+  //    6-frame steady-state cushion MUST produce 0 underruns, continuous audio, and 0 overruns
+  //    when the guest bursts its 6 caught-up frames on recovery!
+  for (const std::uint32_t hw_chunk : {128U, 256U}) {
+    for (const int extra_phase_cb : {0, 1}) {
+      AuhalAudioConfig cfg{};
+      cfg.headless_mode = true;
+      cfg.enable_pump_thread = false;
+      cfg.enable_xma_worker = false;
+      cfg.requested_buffer_frames = hw_chunk;
+      cfg.force_stereo = true;
+      cfg.respect_cvars = false;
+
+      AuhalAudioSystem apu(cfg);
+      REQUIRE(apu.Initialize(&mem));
+
+      std::uint32_t client_idx = 0xFFU;
+      REQUIRE(apu.RegisterClient({}, 0U, &client_idx));
+
+      // Prime to steady state: push initial frames and step in lockstep so ring holds exactly
+      // ComputeTargetQueuedFrames(12) == 6 frames while the mixer reservoir is warmed.
+      for (std::uint32_t i = 0U; i < xello::apu::default_target_queued_frames + 2U; ++i) {
+        REQUIRE(apu.SubmitFrame(client_idx, samples_guest));
+      }
+      std::array<float, 256U * 2U> out{};
+      const std::uint32_t warmup_cbs =
+          (hw_chunk == 128U) ? (4U + static_cast<std::uint32_t>(extra_phase_cb)) : 2U;
+      for (std::uint32_t c = 0U; c < warmup_cbs; ++c) {
+        apu.driver().RenderForTest(out.data(), hw_chunk);
+      }
+      while (apu.ring_buffer().QueuedFrames() < xello::apu::default_target_queued_frames) {
+        REQUIRE(apu.SubmitFrame(client_idx, samples_guest));
+      }
+      REQUIRE(apu.ring_buffer().QueuedFrames() == xello::apu::default_target_queued_frames);
+      REQUIRE(apu.ring_buffer().underruns() == 0U);
+
+      // Simulate a 32.0 ms (> 30 ms) guest audio DPC stall: 1,536 samples rendered with ZERO
+      // guest submissions!
+      const std::uint32_t stall_cbs = 1536U / hw_chunk;  // 12 x 128 or 6 x 256 = 32.0 ms
+      for (std::uint32_t c = 0U; c < stall_cbs; ++c) {
+        apu.driver().RenderForTest(out.data(), hw_chunk);
+        float block_peak = 0.0F;
+        for (std::uint32_t i = 0U; i < hw_chunk * 2U; ++i) {
+          block_peak = std::max(block_peak, std::abs(out[i]));
+        }
+        CHECK(block_peak > 0.1F);  // Uninterrupted audio across the entire 32 ms stall!
+      }
+      CHECK(apu.ring_buffer().underruns() == 0U);
+      CHECK(apu.ring_buffer().overruns() == 0U);
+
+      // Guest DPC wakes up and bursts its 6 caught-up frames -> cap 12 absorbs with 0 overruns!
+      for (int b = 0; b < 6; ++b) {
+        CHECK(apu.SubmitFrame(client_idx, samples_guest));
+      }
+      CHECK(apu.ring_buffer().overruns() == 0U);
+
+      // Resume normal 1:1 streaming and verify smooth continuous playback.
+      for (int q = 0; q < 8; ++q) {
+        const std::uint32_t cbs_per_q = xello::apu::xaudio_frame_samples / hw_chunk;
+        for (std::uint32_t c = 0U; c < cbs_per_q; ++c) {
+          apu.driver().RenderForTest(out.data(), hw_chunk);
+        }
+        CHECK(apu.SubmitFrame(client_idx, samples_guest));
+      }
+      CHECK(apu.ring_buffer().underruns() == 0U);
+      CHECK(apu.ring_buffer().overruns() == 0U);
+
+      REQUIRE(apu.UnregisterClient(client_idx));
+      apu.Shutdown();
+    }
+  }
+
+  // 2. Live multi-threaded XAudioBridge::PumpThreadMain + simulated 48 kHz RT DAC + real 30 ms
+  //    guest audio DPC stall mid-stream -> 0 underruns, 0 overruns, and automatic cushion recovery!
+  {
+    AuhalAudioConfig cfg{};
+    cfg.headless_mode = true;
+    cfg.enable_pump_thread = false;
+    cfg.enable_xma_worker = false;
+    cfg.requested_buffer_frames = 128U;
+    cfg.force_stereo = true;
+    cfg.respect_cvars = false;
+
+    AuhalAudioSystem apu(cfg);
+    REQUIRE(apu.Initialize(&mem));
+
+    // Switch driver into simulated live-HW mode so XAudioBridge::PumpThreadMain exercises the exact
+    // crystal-locked 48 kHz + feedback-paced cushion top-up path deterministically.
+    apu.driver().ConfigureSimulatedHardwareForTest(/*live_hw_mode=*/true, /*initial_frames=*/128U);
+    apu.xaudio_bridge().StartPumpThread();
+
+    std::atomic<bool> stall_guest{false};
+    std::atomic<bool> stop_dac{false};
+    std::atomic<bool> stall_armed{false};
+    std::atomic<bool> stall_completed{false};
+    std::atomic<std::uint32_t> stall_callbacks_rendered{0U};
+    std::atomic<std::uint32_t> deferred_dpcs{0U};
+    std::uint32_t client_idx = 0xFFU;
+
+    REQUIRE(apu.RegisterClient(
+        [&](std::uint32_t) {
+          if (stall_guest.load(std::memory_order_acquire)) {
+            deferred_dpcs.fetch_add(1U, std::memory_order_acq_rel);
+            return;
+          }
+          (void)apu.SubmitFrame(client_idx, samples_guest);
+        },
+        0U, &client_idx));
+
+    // Simulate a 48 kHz CoreAudio RT render thread firing every 2.667 ms (128 frames).
+    // Once armed at full steady-state cushion (6 frames), stall the guest for an exact 12-callback
+    // (1,536 samples = 32.0 ms > 30 ms) window so the test is immune to OS sleep oversleep under
+    // TSan while still exercising genuine real-time multi-threaded pacing.
+    std::thread dac_thread([&]() {
+      std::array<float, 128U * 2U> rt_out{};
+      auto next_cb = std::chrono::steady_clock::now();
+      while (!stop_dac.load(std::memory_order_acquire)) {
+        const auto now = std::chrono::steady_clock::now();
+        next_cb += std::chrono::microseconds(2667);
+        if (next_cb < now) {
+          next_cb = now + std::chrono::microseconds(2667);
+        }
+        std::this_thread::sleep_until(next_cb);
+
+        if (stall_armed.load(std::memory_order_acquire) &&
+            !stall_guest.load(std::memory_order_acquire) &&
+            !stall_completed.load(std::memory_order_acquire) &&
+            apu.ring_buffer().QueuedFrames() >= xello::apu::default_target_queued_frames) {
+          stall_guest.store(true, std::memory_order_release);
+        }
+
+        apu.driver().RenderForTest(rt_out.data(), 128U);
+
+        if (stall_guest.load(std::memory_order_acquire)) {
+          const std::uint32_t cbs =
+              stall_callbacks_rendered.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+          if (cbs >= 12U) {
+            stall_guest.store(false, std::memory_order_release);
+            stall_completed.store(true, std::memory_order_release);
+            // Guest DPC thread wakes up and submits its first resumed frame before the next RT
+            // callback, letting PumpThreadMain's feedback top-up refill the cushion smoothly.
+            if (deferred_dpcs.exchange(0U, std::memory_order_acq_rel) > 0U) {
+              (void)apu.SubmitFrame(client_idx, samples_guest);
+            }
+          }
+        }
+      }
+    });
+
+    // Wait for startup pre-roll + smooth feedback top-up to reach the 6-frame steady cushion.
+    REQUIRE(WaitUntil(
+        [&]() {
+          return apu.ring_buffer().QueuedFrames() >= xello::apu::default_target_queued_frames &&
+                 apu.driver().frames_rendered() >= 1024U;
+        },
+        std::chrono::milliseconds(1000)));
+    CHECK(apu.ring_buffer().underruns() == 0U);
+    CHECK(apu.ring_buffer().overruns() == 0U);
+
+    // Arm and execute the full 12-callback (32.0 ms > 30 ms) mid-stream guest audio DPC stall!
+    stall_armed.store(true, std::memory_order_release);
+    REQUIRE(WaitUntil([&]() { return stall_completed.load(std::memory_order_acquire); },
+                      std::chrono::milliseconds(1500)));
+    CHECK(stall_callbacks_rendered.load(std::memory_order_acquire) == 12U);
+
+    // Verify cushion smoothly recovers back toward steady-state target with 0 underruns!
+    REQUIRE(WaitUntil(
+        [&]() {
+          return apu.ring_buffer().QueuedFrames() >=
+                 (xello::apu::default_target_queued_frames - 1U);
+        },
+        std::chrono::milliseconds(1000)));
+    CHECK(apu.ring_buffer().underruns() == 0U);
+    CHECK(apu.ring_buffer().overruns() == 0U);
+    const double ratio = apu.driver().last_resample_ratio();
+    CHECK(ratio >= xello::apu::min_drift_resample_ratio);
+    CHECK(ratio <= xello::apu::max_drift_resample_ratio);
+
+    stop_dac.store(true, std::memory_order_release);
+    dac_thread.join();
+    REQUIRE(apu.UnregisterClient(client_idx));
+    apu.Shutdown();
+  }
+
+  REQUIRE(mem.Deallocate(samples_guest));
+}
+
+TEST_CASE(
+    "Sprint14: Short burst with client unregister or stopped submission drains smoothly without "
+    "hanging",
+    "[apu][auhal][sprint14]") {
+  Memory mem;
+  REQUIRE(mem.Initialize(MemoryConfig{.protect_zero = true}));
+
+  AuhalAudioConfig cfg{};
+  cfg.headless_mode = true;
+  cfg.enable_pump_thread = false;
+  cfg.enable_xma_worker = false;
+  cfg.requested_buffer_frames = 128U;
+  cfg.force_stereo = true;
+  cfg.respect_cvars = false;
+
+  AuhalAudioSystem apu(cfg);
+  REQUIRE(apu.Initialize(&mem));
+
+  xello::apu::AudioFrame cue{};
+  cue.samples.fill(0.4F);
+  std::array<float, 128U * 2U> out{};
+
+  // 1. Short 1-frame and 2-frame bursts followed immediately by UnregisterClient (< 4-frame
+  //    pre-roll): MUST bypass pre-roll wait, output the queued signal, fade smoothly to silence,
+  //    and record 0 underruns!
+  for (const int burst_frames : {1, 2}) {
+    std::uint32_t client_idx = 0xFFU;
+    REQUIRE(apu.RegisterClient({}, 0U, &client_idx));
+    for (int f = 0; f < burst_frames; ++f) {
+      REQUIRE(apu.xaudio_bridge().SubmitHostFrame(cue));
+    }
+    REQUIRE(apu.UnregisterClient(client_idx));
+    CHECK(apu.driver().IsIdleWhenEmpty());
+
+    float max_peak = 0.0F;
+    for (int cb = 0; cb < 12; ++cb) {
+      apu.driver().RenderForTest(out.data(), 128U);
+      for (const float s : out) {
+        max_peak = std::max(max_peak, std::abs(s));
+      }
+    }
+    CHECK(max_peak > 0.1F);
+    CHECK(apu.ring_buffer().Empty());
+    CHECK(apu.ring_buffer().underruns() == 0U);
+    for (const float s : out) {
+      CHECK(s == 0.0F);
+    }
+  }
+
+  // 2. Short 2-frame cue where the client stays registered but stops submitting: pre-roll MUST
+  //    release after the bounded grace window so short cues never hang indefinitely!
+  std::uint32_t cue_client = 0xFFU;
+  REQUIRE(apu.RegisterClient({}, 0U, &cue_client));
+  REQUIRE(apu.xaudio_bridge().SubmitHostFrame(cue));
+  REQUIRE(apu.xaudio_bridge().SubmitHostFrame(cue));
+
+  // Initial callbacks inside the pre-roll grace window stay silent with 0 underruns.
+  for (int cb = 0; cb < 4; ++cb) {
+    out.fill(1.0F);
+    apu.driver().RenderForTest(out.data(), 128U);
+    for (const float s : out) {
+      CHECK(s == 0.0F);
+    }
+  }
+  CHECK(apu.ring_buffer().QueuedFrames() == 2U);
+  CHECK(apu.ring_buffer().underruns() == 0U);
+
+  // Continuing past the bounded grace window (<= 45 ms) releases and plays the queued frames!
+  float cue_peak = 0.0F;
+  for (int cb = 0; cb < 20; ++cb) {
+    apu.driver().RenderForTest(out.data(), 128U);
+    for (const float s : out) {
+      cue_peak = std::max(cue_peak, std::abs(s));
+    }
+  }
+  CHECK(cue_peak > 0.1F);
+  CHECK(apu.ring_buffer().Empty());
+
+  REQUIRE(apu.UnregisterClient(cue_client));
   apu.Shutdown();
 }

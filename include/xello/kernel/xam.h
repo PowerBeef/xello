@@ -20,6 +20,8 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace xello::kernel {
@@ -34,6 +36,7 @@ namespace xello::kernel::xam {
 
 inline constexpr std::uint32_t x_notify_sys_disc_changed = 0x00000016U;
 inline constexpr std::uint32_t x_notify_live_achievement_unlocked = 0x02000006U;
+inline constexpr std::uint32_t x_e_nui_device_not_connected = 0x83010001U;
 
 // ============================================================================
 // Guest-Visible Big-Endian Xbox 360 XAM ABI Structures
@@ -481,6 +484,45 @@ class XamState {
   std::uint32_t IncrementAvatarCustomAssetCount() noexcept;
   [[nodiscard]] std::uint32_t NextAvatarRandomSequence() noexcept;
 
+  // Clean-room per-KernelState XMP (app 0xFA) background music & XGI (app 0xFB) offline
+  // presence/session state (reset cleanly on XamState::Shutdown()).
+  struct XmpRuntimeState {
+    std::uint32_t playback_state = 0U;       // 0 = idle/stopped, 1 = playing, 2 = paused
+    std::uint32_t playback_controller = 0U;  // 0 = title owns music, 1 = guide/system
+    std::uint32_t playback_behavior = 0U;
+    float volume = 1.0F;
+    std::uint32_t next_playlist_handle = 0x584D5001U;
+    std::unordered_set<std::uint32_t> playlist_handles;
+  };
+
+  struct XgiRuntimeState {
+    std::uint64_t next_session_nonce = 0x58454C4C00000001ULL;
+    // Per-user (user_index 0..3) context ID -> uint32_t value & property ID -> raw payload bytes.
+    std::array<std::unordered_map<std::uint32_t, std::uint32_t>, max_user_slots> user_contexts;
+    std::array<std::unordered_map<std::uint32_t, std::vector<std::uint8_t>>, max_user_slots>
+        user_properties;
+  };
+
+  [[nodiscard]] std::uint32_t XmpGetPlaybackState() const noexcept;
+  void XmpSetPlaybackState(std::uint32_t state) noexcept;
+  [[nodiscard]] std::uint32_t XmpGetPlaybackController() const noexcept;
+  void XmpSetPlaybackController(std::uint32_t controller) noexcept;
+  void XmpSetPlaybackBehavior(std::uint32_t behavior) noexcept;
+  [[nodiscard]] float XmpGetVolume() const noexcept;
+  void XmpSetVolume(float volume) noexcept;
+  [[nodiscard]] std::uint32_t XmpCreatePlaylist();
+  bool XmpDeletePlaylist(std::uint32_t playlist_handle);
+  [[nodiscard]] bool XmpHasPlaylist(std::uint32_t playlist_handle) const;
+
+  [[nodiscard]] std::uint64_t XgiAllocateSessionNonce() noexcept;
+  void XgiSetUserContext(std::uint32_t user_index, std::uint32_t context_id, std::uint32_t value);
+  [[nodiscard]] std::optional<std::uint32_t> XgiGetUserContext(std::uint32_t user_index,
+                                                               std::uint32_t context_id) const;
+  void XgiSetUserProperty(std::uint32_t user_index, std::uint32_t property_id,
+                          std::vector<std::uint8_t> data);
+  [[nodiscard]] std::optional<std::vector<std::uint8_t>> XgiGetUserProperty(
+      std::uint32_t user_index, std::uint32_t property_id) const;
+
   // Deferred XN_SYS_UI / XOVERLAPPED pacing controls & announcement deduplication (P2-4).
   [[nodiscard]] bool force_async_ui_completion() const noexcept {
     return force_async_ui_completion_.load(std::memory_order_acquire);
@@ -513,6 +555,8 @@ class XamState {
   OptionalSystemAssetsResult optional_system_assets_{};
   std::vector<std::uint32_t> voice_contexts_;
   AvatarRuntimeState avatar_state_{};
+  XmpRuntimeState xmp_state_{};
+  XgiRuntimeState xgi_state_{};
   std::shared_ptr<AsyncUiHub> async_ui_hub_;
   bool has_announced_signin_mask_ = false;
   std::uint32_t announced_signin_mask_ = 0U;

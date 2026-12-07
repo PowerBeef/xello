@@ -673,7 +673,13 @@ void XThread::ThreadMain() {
        (kernel_state_->IsTitleTerminationRequested() || kernel_state_->IsShuttingDown()));
   if (!termination_requested_.load(std::memory_order_acquire) && !title_stopping) {
     running_.store(true, std::memory_order_release);
+    if (kernel_state_ != nullptr && params_.start_address != 0U) {
+      xboxkrnl::InvokeThreadNotifications(*kernel_state_, *this, /*create=*/true);
+    }
     result_code = Execute();
+    if (kernel_state_ != nullptr && params_.start_address != 0U) {
+      xboxkrnl::InvokeThreadNotifications(*kernel_state_, *this, /*create=*/false);
+    }
     running_.store(false, std::memory_order_release);
   }
 

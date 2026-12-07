@@ -160,6 +160,13 @@ constexpr FunctionOrdinalEntry k_function_table[] = {
     {.ordinal = 0x00B2U, .name = "KfRaiseIrql", .handler = KfRaiseIrql},
     {.ordinal = 0x00B3U, .name = "KfLowerIrql", .handler = KfLowerIrql},
     {.ordinal = 0x00B4U, .name = "KfReleaseSpinLock", .handler = KfReleaseSpinLock},
+
+    // LDI (LZX Decompression Interface)
+    {.ordinal = 0x00B5U, .name = "LDIResetDecompression", .handler = LDIResetDecompression},
+    {.ordinal = 0x00B6U, .name = "LDICreateDecompression", .handler = LDICreateDecompression},
+    {.ordinal = 0x00B7U, .name = "LDIDecompress", .handler = LDIDecompress},
+    {.ordinal = 0x00B8U, .name = "LDIDestroyDecompression", .handler = LDIDestroyDecompression},
+
     {.ordinal = 0x0152U, .name = "KeTlsAlloc", .handler = KeTlsAlloc},
     {.ordinal = 0x0153U, .name = "KeTlsFree", .handler = KeTlsFree},
     {.ordinal = 0x0154U, .name = "KeTlsGetValue", .handler = KeTlsGetValue},
@@ -470,6 +477,12 @@ constexpr FunctionOrdinalEntry k_function_table[] = {
     {.ordinal = 0x0221U, .name = "XUsbcamGetView", .handler = XUsbcamGetView},
     {.ordinal = 0x0222U, .name = "XUsbcamCreate", .handler = XUsbcamCreate},
     {.ordinal = 0x0223U, .name = "XUsbcamDestroy", .handler = XUsbcamDestroy},
+    {.ordinal = 0x030DU, .name = "PsCamDeviceRequest", .handler = PsCamDeviceRequest},
+
+    // Event Tracing (ETX / ETW Telemetry Producers)
+    {.ordinal = 0x0332U, .name = "EtxProducerLogEvent", .handler = EtxProducerLogEvent},
+    {.ordinal = 0x0334U, .name = "EtxProducerRegister", .handler = EtxProducerRegister},
+    {.ordinal = 0x0335U, .name = "EtxProducerUnregister", .handler = EtxProducerUnregister},
     {.ordinal = 0x0224U, .name = "XMACreateContext", .handler = XMACreateContext},
     {.ordinal = 0x0225U, .name = "XMAInitializeContext", .handler = XMAInitializeContext},
     {.ordinal = 0x0226U, .name = "XMAReleaseContext", .handler = XMAReleaseContext},
@@ -787,6 +800,7 @@ std::optional<ObjectType> GuestTypePtrToObjectType(const XboxkrnlState& state,
 }
 
 void RegisterXboxkrnlExports(KernelState& ks) {
+  ResetXboxkrnlLdiState(ks);
   const std::shared_ptr<XboxkrnlState> state = ResetXboxkrnlState(ks);
   AllocateAndRegisterKernelVariables(ks, *state);
   if (ks.executable_module() != nullptr) {
@@ -940,6 +954,7 @@ void RefreshKeTimeStampBundle(KernelState& ks) noexcept {
 
 void ShutdownXboxkrnlExports(KernelState& ks) {
   ks.ShutdownAsyncIoWorker();
+  ShutdownXboxkrnlLdiState(ks);
   std::shared_ptr<XboxkrnlState> prev;
   {
     StateRegistry& reg = GlobalStateRegistry();

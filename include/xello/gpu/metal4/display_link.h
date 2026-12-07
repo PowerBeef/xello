@@ -7,8 +7,10 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace xello::gpu::metal4 {
 
@@ -254,6 +256,23 @@ class Metal4DisplayLink {
   [[nodiscard]] bool HasAttachedLayer() const noexcept;
   [[nodiscard]] bool IsRunning() const noexcept;
   [[nodiscard]] DisplayLinkStats Stats() const noexcept;
+
+  // [P1-GPU-09] Thread-safe VRR presentation / frame-interpolation state synchronization helpers
+  // for coordinating CP-thread swaps with CAMetalDisplayLink ticks (distinct from DisplayLink's
+  // internal state/stats mutexes so callers may safely invoke DisplayLink methods while locked).
+  [[nodiscard]] std::mutex& VrrPresentMutex() const noexcept;
+  [[nodiscard]] std::unique_lock<std::mutex> LockVrrPresentState() const;
+
+  template <typename Fn>
+  decltype(auto) WithVrrPresentLock(Fn&& fn) const {
+    std::scoped_lock lock(VrrPresentMutex());
+    return std::forward<Fn>(fn)();
+  }
+
+  // Thread-safe accessors for VRR & EDR coordination.
+  [[nodiscard]] float EffectiveEdrHeadroom() const noexcept;
+  [[nodiscard]] std::uint32_t ConfiguredTargetFps() const noexcept;
+  [[nodiscard]] bool HasActiveDisplayLinkRunLoop() const noexcept;
 
   // Convenience wrapper forwarding to PresentDrawable and updating presentation stats.
   [[nodiscard]] PresentResult PresentFrame(void* mtl4_command_buffer, void* ca_metal_drawable,

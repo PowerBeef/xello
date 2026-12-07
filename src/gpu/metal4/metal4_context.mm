@@ -330,18 +330,33 @@ bool Metal4Context::Impl::AddResidentAllocation(id<MTLAllocation> allocation) {
   if (residency_set == nil || allocation == nil) {
     return false;
   }
-  std::scoped_lock lock(residency_mutex);
-  if (![residency_set containsAllocation:allocation]) {
-    [residency_set addAllocation:allocation];
-    if (!frame_active.load(std::memory_order_acquire)) {
+  // Global lock order: queue_submit_mutex -> residency_mutex.
+  // While a frame is active we only stage the allocation and mark residency_dirty; the actual
+  // [residency_set commit] runs atomically inside queue_submit_mutex before [command_queue
+  // commit:]. When idle (!frame_active), acquire queue_submit_mutex first so [residency_set commit]
+  // never races a concurrent VRR or utility command-queue commit.
+  if (!frame_active.load(std::memory_order_acquire)) {
+    std::scoped_lock lock(queue_submit_mutex, residency_mutex);
+    if (residency_set == nil) {
+      return false;
+    }
+    if (![residency_set containsAllocation:allocation]) {
+      [residency_set addAllocation:allocation];
       [residency_set commit];
       residency_dirty.store(false, std::memory_order_release);
       stat_resident_allocations.store(static_cast<std::uint64_t>(residency_set.allocationCount),
                                       std::memory_order_release);
-    } else {
-      residency_dirty.store(true, std::memory_order_release);
-      stat_resident_allocations.fetch_add(1U, std::memory_order_relaxed);
     }
+    return true;
+  }
+  std::scoped_lock rlock(residency_mutex);
+  if (residency_set == nil) {
+    return false;
+  }
+  if (![residency_set containsAllocation:allocation]) {
+    [residency_set addAllocation:allocation];
+    residency_dirty.store(true, std::memory_order_release);
+    stat_resident_allocations.fetch_add(1U, std::memory_order_relaxed);
   }
   return true;
 }
@@ -359,8 +374,8 @@ void Metal4Context::Impl::RetireAllocation(id<MTLAllocation> allocation,
   const std::uint64_t retire_fence = EffectiveRetirementFence(last_used_fence);
   if (!initialized ||
       (!active && (retire_fence == 0U || retire_fence <= CompletedFenceValueFast()))) {
-    std::scoped_lock lock(residency_mutex);
-    if ([residency_set containsAllocation:allocation]) {
+    std::scoped_lock lock(queue_submit_mutex, residency_mutex);
+    if (residency_set != nil && [residency_set containsAllocation:allocation]) {
       [residency_set removeAllocation:allocation];
       [residency_set commit];
       residency_dirty.store(false, std::memory_order_release);
@@ -409,8 +424,10 @@ void Metal4Context::Impl::FlushResidencySetIfDirty() {
   if (residency_set == nil || !residency_dirty.load(std::memory_order_acquire)) {
     return;
   }
-  std::scoped_lock lock(residency_mutex);
-  if (!residency_dirty.exchange(false, std::memory_order_acq_rel)) {
+  // [P1-GPU-09] Serialize [residency_set commit] under queue_submit_mutex -> residency_mutex so
+  // residency updates never race concurrent MTL4CommandQueue submissions on other threads.
+  std::scoped_lock lock(queue_submit_mutex, residency_mutex);
+  if (residency_set == nil || !residency_dirty.exchange(false, std::memory_order_acq_rel)) {
     return;
   }
   [residency_set commit];
@@ -443,9 +460,16 @@ std::size_t Metal4Context::Impl::DrainDeferredRetirements(std::uint64_t complete
     return 0U;
   }
 
-  bool removed_any_allocation = false;
-  {
-    std::scoped_lock lock(residency_mutex);
+  bool has_any_allocation = false;
+  for (const auto& entry : ready) {
+    if (entry.allocation != nil) {
+      has_any_allocation = true;
+      break;
+    }
+  }
+  if (has_any_allocation) {
+    bool removed_any_allocation = false;
+    std::scoped_lock lock(queue_submit_mutex, residency_mutex);
     if (residency_set != nil) {
       for (const auto& entry : ready) {
         if (entry.allocation != nil && [residency_set containsAllocation:entry.allocation]) {
@@ -890,14 +914,17 @@ void Metal4Context::Shutdown() {
 
     (void)impl_->DrainDeferredRetirements(UINT64_MAX, /*force_all=*/true);
 
-    if (impl_->command_queue != nil && impl_->residency_set != nil) {
-      [impl_->command_queue removeResidencySet:impl_->residency_set];
-    }
-    if (impl_->residency_set != nil) {
-      [impl_->residency_set endResidency];
-      [impl_->residency_set removeAllAllocations];
-      [impl_->residency_set commit];
-      impl_->residency_set = nil;
+    {
+      std::scoped_lock lock(impl_->queue_submit_mutex, impl_->residency_mutex);
+      if (impl_->command_queue != nil && impl_->residency_set != nil) {
+        [impl_->command_queue removeResidencySet:impl_->residency_set];
+      }
+      if (impl_->residency_set != nil) {
+        [impl_->residency_set endResidency];
+        [impl_->residency_set removeAllAllocations];
+        [impl_->residency_set commit];
+        impl_->residency_set = nil;
+      }
     }
 
     impl_->capture_scope = nil;
@@ -1010,16 +1037,25 @@ std::uint64_t Metal4Context::EndAndCommitFrame() {
     return 0U;
   }
 
-  // Commit any newly added resident allocations once per frame before submitting GPU work.
-  impl_->FlushResidencySetIfDirty();
-
   const std::uint32_t slot = impl_->current_frame_slot.load(std::memory_order_acquire);
   id<MTL4CommandBuffer> cmd_buf = impl_->command_buffers[slot];
   [cmd_buf endCommandBuffer];
 
   std::uint64_t fence = 0U;
   {
+    // [P1-GPU-09] Flush pending residency mutations atomically inside queue_submit_mutex right
+    // before [command_queue commit:] so residency commits and queue submits never race.
     std::scoped_lock qlock(impl_->queue_submit_mutex);
+    if (impl_->residency_dirty.load(std::memory_order_acquire)) {
+      std::scoped_lock rlock(impl_->residency_mutex);
+      if (impl_->residency_set != nil &&
+          impl_->residency_dirty.exchange(false, std::memory_order_acq_rel)) {
+        [impl_->residency_set commit];
+        impl_->stat_resident_allocations.store(
+            static_cast<std::uint64_t>(impl_->residency_set.allocationCount),
+            std::memory_order_release);
+      }
+    }
     id<MTL4CommandBuffer> batch[1] = {cmd_buf};
     [impl_->command_queue commit:batch count:1];
     impl_->stat_command_buffers_committed.fetch_add(1U, std::memory_order_relaxed);

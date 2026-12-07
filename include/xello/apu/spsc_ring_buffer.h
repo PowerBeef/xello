@@ -17,8 +17,33 @@ namespace xello::apu {
 inline constexpr std::size_t audio_cache_line_bytes = 128U;
 inline constexpr std::uint32_t spsc_ring_max_capacity = 32U;  // Must be power of two.
 inline constexpr std::uint32_t spsc_ring_slot_mask = spsc_ring_max_capacity - 1U;
-inline constexpr std::uint32_t default_max_queued_frames = 4U;  // 4 * 5.333 ms = 21.33 ms cap.
-inline constexpr std::uint32_t underrun_fade_samples = 64U;     // 1.33 ms linear fade-out.
+inline constexpr std::uint32_t default_max_queued_frames = 12U;  // 12 * 5.333 ms = 64.0 ms cap.
+inline constexpr std::uint32_t default_target_queued_frames =
+    6U;  // 6 * 5.333 ms = 32.0 ms cushion.
+inline constexpr std::uint32_t default_startup_preroll_frames =
+    4U;  // 4 * 5.333 ms = 21.33 ms pre-roll.
+inline constexpr std::uint32_t auto_startup_preroll_frames = 0xFFFFFFFFU;
+inline constexpr std::uint32_t underrun_fade_samples = 64U;  // 1.33 ms linear fade-out.
+
+// Computes the steady-state SPSC target queue depth (in 256-sample frames) scaled cleanly from
+// `max_queued_frames`: 6 frames (32.0 ms) at the default cap of 12 (absorbing 30-34.7 ms zone-load
+// DPC stalls cleanly while staying under the 45 ms ITU-R A/V sync threshold), scaling down to
+// 2 frames (10.67 ms) when callers explicitly configure low-latency `max_queued_frames = 4`.
+[[nodiscard]] constexpr std::uint32_t ComputeTargetQueuedFrames(
+    std::uint32_t max_queued_frames) noexcept {
+  const std::uint32_t cap = std::clamp(max_queued_frames, 1U, spsc_ring_max_capacity);
+  return std::min(cap, std::clamp(cap / 2U, 1U, default_target_queued_frames));
+}
+
+// Computes the startup/post-idle pre-roll threshold (in 256-sample frames) scaled cleanly from
+// `max_queued_frames`: 4 frames (21.33 ms) at default cap 12, 3 at cap 8, 2 at cap 4, always
+// bounded by ComputeTargetQueuedFrames(cap) so small rings never deadlock.
+[[nodiscard]] constexpr std::uint32_t ComputeStartupPrerollFrames(
+    std::uint32_t max_queued_frames) noexcept {
+  const std::uint32_t cap = std::clamp(max_queued_frames, 1U, spsc_ring_max_capacity);
+  const std::uint32_t target = ComputeTargetQueuedFrames(cap);
+  return std::min(target, std::clamp((cap + 1U) / 3U, 2U, default_startup_preroll_frames));
+}
 
 static_assert((spsc_ring_max_capacity & (spsc_ring_max_capacity - 1U)) == 0U,
               "spsc_ring_max_capacity must be a power of two.");

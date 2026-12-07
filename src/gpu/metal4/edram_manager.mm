@@ -16,7 +16,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <exception>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -35,10 +37,19 @@ constexpr std::uint64_t k_edram_staging_idle_frames = 120ULL;
 // Xenos R500 PA_SU Setup Unit measures depth slope on its 1/16-pixel subpixel grid.
 constexpr float k_xenos_poly_offset_slope_scale = 1.0F / 16.0F;
 // Constant offset scale mapping Xenos normalized offset units onto Metal Depth32Float_Stencil8:
-//   D24S8  (24-bit fixed UNORM) -> 2^24 (16,777,216)
-//   D24FS8 (20e4 float depth)   -> 2^23 ( 8,388,608 = 2^20 * 2^(23 - 20) FP32 mantissa ratio)
+//   D24S8  (24-bit fixed UNORM)              -> 2^24 (16,777,216)
+//   D24FS8 (20e4 float depth, forward-Z)     -> 2^23 ( 8,388,608)
+//   D24FS8 (20e4 float depth, reversed-Z): Metal scales Depth32Float depthBias by 2^(exp(z)-23),
+//     shrinking far reversed-Z (z ~ 0.001..0.05) offsets by 32x..1024x relative to Xenos's linear
+//     offset. For pure constant offsets (slope_scale == 0), pre-scaling by 2^10 (1024x -> 2^33)
+//     and clamping to `finite_offset` yields exact constant bias across [2^-10, 1.0] with zero
+//     near-Z over-bias. When slope_scale != 0, clamp stays 0 so grazing-angle slope bias is never
+//     clipped, using a bounded 2^6 (64x -> 2^29) compensation factor.
 constexpr float k_d24s8_depth_bias_scale = 16777216.0F;
 constexpr float k_d24fs8_depth_bias_scale = 8388608.0F;
+constexpr float k_d24fs8_reversed_z_const_comp = 1024.0F;
+constexpr float k_d24fs8_reversed_z_sloped_comp = 64.0F;
+constexpr float k_max_safe_depth_bias = 1.0e30F;
 
 struct alignas(16) EdramTierSyncParams {
   std::uint32_t edram_base = 0U;
@@ -50,8 +61,20 @@ struct alignas(16) EdramTierSyncParams {
   std::uint32_t format = 0U;        // ColorRenderTargetFormat or DepthRenderTargetFormat
   std::uint32_t mtl_pixel_format_kind = 0U;
   std::uint32_t buffer_pitch_pixels = 0U;
+
+  std::uint32_t y_offset = 0U;  // Starting surface pixel row for partial tile-band sync
+  std::uint32_t pad0 = 0U;
+  std::uint32_t pad1 = 0U;
+  std::uint32_t pad2 = 0U;
 };
-static_assert(sizeof(EdramTierSyncParams) == 32U, "EdramTierSyncParams MSL layout mismatch");
+static_assert(sizeof(EdramTierSyncParams) == 48U, "EdramTierSyncParams MSL layout mismatch");
+
+struct alignas(16) EdramTierSyncCombinedMsaaParams {
+  EdramTierSyncParams color{};
+  EdramTierSyncParams depth{};
+};
+static_assert(sizeof(EdramTierSyncCombinedMsaaParams) == 96U,
+              "EdramTierSyncCombinedMsaaParams MSL layout mismatch");
 
 struct alignas(16) EdramDepthRectClearParams {
   float clear_depth = 1.0F;
@@ -96,6 +119,16 @@ struct alignas(16) EdramTierSyncParams {
   uint format;
   uint mtl_pixel_format_kind;
   uint buffer_pitch_pixels;
+
+  uint y_offset;
+  uint pad0;
+  uint pad1;
+  uint pad2;
+};
+
+struct alignas(16) EdramTierSyncCombinedMsaaParams {
+  EdramTierSyncParams color;
+  EdramTierSyncParams depth;
 };
 
 inline bool sync_is_64bpp_rt(uint rt_format) {
@@ -292,11 +325,12 @@ kernel void edram_sync_tier_a_color_1x_to_rov(constant EdramTierSyncParams& para
   if (gid.x >= params.width || gid.y >= params.height) {
     return;
   }
+  const uint py = params.y_offset + gid.y;
   const bool is_64bpp = sync_is_64bpp_rt(params.format);
-  const float4 c = src_tex.read(gid);
+  const float4 c = src_tex.read(uint2(gid.x, py));
   const uint2 words = sync_pack_color_words(c, params.format);
   const uint idx = sync_sample_word_index(params.edram_base, params.edram_pitch_tiles, gid.x,
-                                          gid.y, 0u, params.msaa_samples, is_64bpp, false);
+                                          py, 0u, params.msaa_samples, is_64bpp, false);
   raw_edram[idx] = words.x;
   if (is_64bpp) {
     raw_edram[idx + 1u] = words.y;
@@ -310,13 +344,14 @@ kernel void edram_sync_tier_a_color_msaa_to_rov(
   if (gid.x >= params.width || gid.y >= params.height) {
     return;
   }
+  const uint py = params.y_offset + gid.y;
   const bool is_64bpp = sync_is_64bpp_rt(params.format);
   const uint sc = sync_msaa_count(params.msaa_samples);
   for (uint s = 0u; s < sc; ++s) {
-    const float4 c = src_tex.read(gid, s);
+    const float4 c = src_tex.read(uint2(gid.x, py), s);
     const uint2 words = sync_pack_color_words(c, params.format);
     const uint idx = sync_sample_word_index(params.edram_base, params.edram_pitch_tiles, gid.x,
-                                            gid.y, s, params.msaa_samples, is_64bpp, false);
+                                            py, s, params.msaa_samples, is_64bpp, false);
     raw_edram[idx] = words.x;
     if (is_64bpp) {
       raw_edram[idx + 1u] = words.y;
@@ -332,12 +367,13 @@ kernel void edram_sync_tier_a_depth_buf_to_rov(constant EdramTierSyncParams& par
   if (gid.x >= params.width || gid.y >= params.height) {
     return;
   }
+  const uint py = params.y_offset + gid.y;
   const uint buf_idx = gid.y * params.buffer_pitch_pixels + gid.x;
   const float z = depth_buf[buf_idx];
   const uint st = uint(stencil_buf[buf_idx]);
   const uint d24 = (params.format == 1u) ? sync_float32_to_20e4(z) : sync_pack_unorm24(z);
   const uint idx = sync_sample_word_index(params.edram_base, params.edram_pitch_tiles, gid.x,
-                                          gid.y, 0u, 0u, false, true);
+                                          py, 0u, 0u, false, true);
   raw_edram[idx] = (d24 << 8u) | (st & 0xFFu);
 }
 
@@ -349,13 +385,14 @@ kernel void edram_sync_tier_a_depth_msaa_to_rov(
   if (gid.x >= params.width || gid.y >= params.height) {
     return;
   }
+  const uint py = params.y_offset + gid.y;
   const uint sc = sync_msaa_count(params.msaa_samples);
   for (uint s = 0u; s < sc; ++s) {
-    const float z = depth_tex.read(gid, s).x;
-    const uint st = stencil_tex.read(gid, s).x & 0xFFu;
+    const float z = depth_tex.read(uint2(gid.x, py), s).x;
+    const uint st = stencil_tex.read(uint2(gid.x, py), s).x & 0xFFu;
     const uint d24 = (params.format == 1u) ? sync_float32_to_20e4(z) : sync_pack_unorm24(z);
     const uint idx = sync_sample_word_index(params.edram_base, params.edram_pitch_tiles, gid.x,
-                                            gid.y, s, params.msaa_samples, false, true);
+                                            py, s, params.msaa_samples, false, true);
     raw_edram[idx] = (d24 << 8u) | st;
   }
 }
@@ -367,9 +404,10 @@ kernel void edram_sync_rov_to_tier_a_color_buf(constant EdramTierSyncParams& par
   if (gid.x >= params.width || gid.y >= params.height) {
     return;
   }
+  const uint py = params.y_offset + gid.y;
   const bool is_64bpp = sync_is_64bpp_rt(params.format);
   const uint idx = sync_sample_word_index(params.edram_base, params.edram_pitch_tiles, gid.x,
-                                          gid.y, 0u, params.msaa_samples, is_64bpp, false);
+                                          py, 0u, params.msaa_samples, is_64bpp, false);
   const uint2 raw_words = uint2(raw_edram[idx], is_64bpp ? raw_edram[idx + 1u] : 0u);
   const float4 c = sync_unpack_color_words(raw_words, params.format);
 
@@ -406,8 +444,9 @@ kernel void edram_sync_rov_to_tier_a_depth_buf(constant EdramTierSyncParams& par
   if (gid.x >= params.width || gid.y >= params.height) {
     return;
   }
+  const uint py = params.y_offset + gid.y;
   const uint idx = sync_sample_word_index(params.edram_base, params.edram_pitch_tiles, gid.x,
-                                          gid.y, 0u, params.msaa_samples, false, true);
+                                          py, 0u, params.msaa_samples, false, true);
   const uint word = raw_edram[idx];
   const float z =
       (params.format == 1u) ? sync_20e4_to_float32(word >> 8u) : (float(word >> 8u) / 16777215.0f);
@@ -432,7 +471,8 @@ fragment float4 edram_sync_rov_to_tier_a_color_msaa_fs(
     constant EdramTierSyncParams& params [[buffer(0)]],
     device const uint* raw_edram [[buffer(1)]]) {
   const uint2 px = uint2(in.position.xy);
-  if (px.x >= params.width || px.y >= params.height) {
+  if (px.x >= params.width || px.y < params.y_offset ||
+      px.y >= (params.y_offset + params.height)) {
     discard_fragment();
     return float4(0.0f);
   }
@@ -456,7 +496,8 @@ fragment SyncMsaaDepthOut edram_sync_rov_to_tier_a_depth_msaa_fs(
   SyncMsaaDepthOut out;
   out.depth = 0.0f;
   out.stencil = 0u;
-  if (px.x >= params.width || px.y >= params.height) {
+  if (px.x >= params.width || px.y < params.y_offset ||
+      px.y >= (params.y_offset + params.height)) {
     discard_fragment();
     return out;
   }
@@ -466,6 +507,43 @@ fragment SyncMsaaDepthOut edram_sync_rov_to_tier_a_depth_msaa_fs(
   out.depth = (params.format == 1u) ? sync_20e4_to_float32(word >> 8u)
                                     : (float(word >> 8u) / 16777215.0f);
   out.stencil = word & 0xFFu;
+  return out;
+}
+
+struct SyncMsaaColorDepthOut {
+  float4 color0 [[color(0)]];
+  float depth [[depth(any)]];
+  uint stencil [[stencil]];
+};
+
+fragment SyncMsaaColorDepthOut edram_sync_rov_to_tier_a_color_depth_msaa_fs(
+    SyncMsaaUnpackStage in [[stage_in]], uint sample_id [[sample_id]],
+    constant EdramTierSyncCombinedMsaaParams& params [[buffer(0)]],
+    device const uint* raw_edram [[buffer(1)]]) {
+  const uint2 px = uint2(in.position.xy);
+  SyncMsaaColorDepthOut out;
+  out.color0 = float4(0.0f);
+  out.depth = 0.0f;
+  out.stencil = 0u;
+  if (px.x >= params.color.width || px.y < params.color.y_offset ||
+      px.y >= (params.color.y_offset + params.color.height)) {
+    discard_fragment();
+    return out;
+  }
+  const bool is_64bpp = sync_is_64bpp_rt(params.color.format);
+  const uint c_idx = sync_sample_word_index(params.color.edram_base, params.color.edram_pitch_tiles,
+                                            px.x, px.y, sample_id, params.color.msaa_samples,
+                                            is_64bpp, false);
+  const uint2 raw_words = uint2(raw_edram[c_idx], is_64bpp ? raw_edram[c_idx + 1u] : 0u);
+  out.color0 = sync_unpack_color_words(raw_words, params.color.format);
+
+  const uint d_idx = sync_sample_word_index(params.depth.edram_base, params.depth.edram_pitch_tiles,
+                                            px.x, px.y, sample_id, params.depth.msaa_samples,
+                                            false, true);
+  const uint d_word = raw_edram[d_idx];
+  out.depth = (params.depth.format == 1u) ? sync_20e4_to_float32(d_word >> 8u)
+                                          : (float(d_word >> 8u) / 16777215.0f);
+  out.stencil = d_word & 0xFFu;
   return out;
 }
 
@@ -557,6 +635,45 @@ struct LiveTierASurfaceRecord {
     }
   }
   return false;
+}
+
+struct SyncRowRange {
+  std::uint32_t y_begin = 0U;
+  std::uint32_t y_count = 0U;
+};
+
+[[nodiscard]] SyncRowRange ComputeSyncRowRange(std::uint32_t edram_base, std::uint32_t pitch_tiles,
+                                               std::uint32_t surface_height_px, MsaaSamples msaa,
+                                               std::uint32_t sync_tile_begin,
+                                               std::uint32_t sync_tile_end) noexcept {
+  if (surface_height_px == 0U || pitch_tiles == 0U) {
+    return {};
+  }
+  if (sync_tile_begin >= sync_tile_end || sync_tile_end > edram_tile_count) {
+    return SyncRowRange{.y_begin = 0U, .y_count = surface_height_px};
+  }
+  const std::uint32_t tile_h_px = (msaa == MsaaSamples::k1X) ? 16U : 8U;
+  const std::uint32_t height_tiles =
+      std::max<std::uint32_t>(1U, (surface_height_px + tile_h_px - 1U) / tile_h_px);
+  const std::uint32_t surf_base = edram_base & (edram_tile_count - 1U);
+  const std::uint32_t surf_tiles = pitch_tiles * height_tiles;
+  if ((surf_base + surf_tiles) > edram_tile_count) {
+    return SyncRowRange{.y_begin = 0U, .y_count = surface_height_px};
+  }
+  const std::uint32_t surf_end = surf_base + surf_tiles;
+  const std::uint32_t ov_begin = std::max(surf_base, sync_tile_begin);
+  const std::uint32_t ov_end = std::min(surf_end, sync_tile_end);
+  if (ov_begin >= ov_end) {
+    return {};
+  }
+  const std::uint32_t first_tile_row = (ov_begin - surf_base) / pitch_tiles;
+  const std::uint32_t last_tile_row = (ov_end - 1U - surf_base) / pitch_tiles;
+  const std::uint32_t y_begin = std::min(first_tile_row * tile_h_px, surface_height_px);
+  const std::uint32_t y_end = std::min((last_tile_row + 1U) * tile_h_px, surface_height_px);
+  if (y_begin >= y_end) {
+    return {};
+  }
+  return SyncRowRange{.y_begin = y_begin, .y_count = y_end - y_begin};
 }
 
 [[nodiscard]] bool SurfaceHasResidentTierTiles(const EdramTileTracker& tracker,
@@ -716,15 +833,35 @@ TierADepthBiasParams ComputeTierADepthBias(const RegisterFile& regs) noexcept {
 
   const float finite_scale = std::isfinite(raw_scale) ? raw_scale : 0.0F;
   const float finite_offset = std::isfinite(raw_offset) ? raw_offset : 0.0F;
-  const float offset_scale = (depth_fmt == DepthRenderTargetFormat::kD24FS8)
-                                 ? k_d24fs8_depth_bias_scale
-                                 : k_d24s8_depth_bias_scale;
+
+  const RbDepthControl dc = regs.rb_depth_control();
+  const CompareFunction z_func = dc.z_func();
+  const ViewportState vp = regs.GetViewport();
+  const bool reversed_z = (dc.z_enable() && (z_func == CompareFunction::kGreater ||
+                                             z_func == CompareFunction::kGreaterEqual)) ||
+                          (std::isfinite(vp.z_scale) && vp.z_scale < 0.0F);
 
   out.enabled = true;
   out.using_back_face = use_back;
+  out.reversed_z = reversed_z;
   out.slope_scale = finite_scale * k_xenos_poly_offset_slope_scale;
-  out.depth_bias = finite_offset * offset_scale;
-  out.clamp = 0.0F;
+
+  if (depth_fmt == DepthRenderTargetFormat::kD24FS8 && reversed_z && finite_offset != 0.0F) {
+    const float comp =
+        (finite_scale == 0.0F) ? k_d24fs8_reversed_z_const_comp : k_d24fs8_reversed_z_sloped_comp;
+    const float scaled = finite_offset * (k_d24fs8_depth_bias_scale * comp);
+    out.depth_bias =
+        std::isfinite(scaled)
+            ? std::clamp(scaled, -k_max_safe_depth_bias, k_max_safe_depth_bias)
+            : ((finite_offset > 0.0F) ? k_max_safe_depth_bias : -k_max_safe_depth_bias);
+    out.clamp = (finite_scale == 0.0F) ? finite_offset : 0.0F;
+  } else {
+    const float offset_scale = (depth_fmt == DepthRenderTargetFormat::kD24FS8)
+                                   ? k_d24fs8_depth_bias_scale
+                                   : k_d24s8_depth_bias_scale;
+    out.depth_bias = finite_offset * offset_scale;
+    out.clamp = 0.0F;
+  }
   return out;
 }
 
@@ -758,6 +895,8 @@ struct EdramManager::Impl {
   id<MTLComputePipelineState> sync_rov_to_tier_a_color_buf_pso = nil;
   id<MTLComputePipelineState> sync_rov_to_tier_a_depth_buf_pso = nil;
   std::unordered_map<std::uint32_t, id<MTLRenderPipelineState>> sync_rov_to_tier_a_color_msaa_psos;
+  std::unordered_map<std::uint32_t, id<MTLRenderPipelineState>>
+      sync_rov_to_tier_a_color_depth_msaa_psos;
   std::array<id<MTLRenderPipelineState>, 2U> sync_rov_to_tier_a_depth_msaa_psos{};
   std::array<id<MTLRenderPipelineState>, 3U> depth_rect_clear_psos{};
   id<MTLDepthStencilState> sync_msaa_depth_write_dss = nil;
@@ -768,6 +907,12 @@ struct EdramManager::Impl {
   std::unordered_map<SurfaceCacheKey, CachedEdramSurface, SurfaceCacheKeyHash> surface_cache;
   std::vector<LiveTierASurfaceRecord> live_tier_a_surfaces;
   std::vector<LiveTierASurfaceRecord> sync_scratch;
+  std::vector<SyncRowRange> sync_row_ranges;
+  std::vector<LiveTierASurfaceRecord> retained_tier_a_surfaces;
+  // Exact per-tile Tier-A backing MTLTexture pointer identity (never dereferenced; cleared on
+  // Tier-B claim, ClearSurface/ClearTiles, ResetTileTracker, eviction, and Shutdown). Ensures
+  // partial-row UnpackRovToTierASurfaces only preserves rows still owned by the exact same texture.
+  std::array<const void*, edram_tile_count> tile_tier_a_owner{};
   std::uint64_t use_seq = 0U;
 
   // Pre-allocated per-MSAA-count MTL4RenderPassDescriptors (0=1x, 1=2x, 2=4x; zero steady-state
@@ -861,6 +1006,32 @@ struct EdramManager::Impl {
     std::erase_if(live_tier_a_surfaces, [&](const LiveTierASurfaceRecord& rec) noexcept {
       return SurfaceOverlapsTileSet(rec, cleared_bits);
     });
+  }
+
+  void SetTileTierAOwner(std::uint32_t tile_begin, std::uint32_t tile_count,
+                         const void* owner) noexcept {
+    if (tile_count == 0U) {
+      return;
+    }
+    if (tile_count >= edram_tile_count) {
+      tile_tier_a_owner.fill(owner);
+      return;
+    }
+    for (std::uint32_t i = 0U; i < tile_count; ++i) {
+      const std::uint32_t tile = (tile_begin + i) & (edram_tile_count - 1U);
+      tile_tier_a_owner[tile] = owner;
+    }
+  }
+
+  void InvalidateTileTierAOwnerForTexture(const void* owner) noexcept {
+    if (owner == nullptr) {
+      return;
+    }
+    for (const void*& slot : tile_tier_a_owner) {
+      if (slot == owner) {
+        slot = nullptr;
+      }
+    }
   }
 
   bool EnsureColorStagingBuffer(std::size_t bytes) {
@@ -1039,6 +1210,54 @@ struct EdramManager::Impl {
     }
   }
 
+  id<MTLRenderPipelineState> GetOrCreateMsaaColorDepthUnpackPso(std::uint8_t sample_count,
+                                                                MTLPixelFormat fmt) {
+    const std::uint32_t key = (static_cast<std::uint32_t>(sample_count) << 24U) |
+                              (static_cast<std::uint32_t>(fmt) & 0xFFFFFFU);
+    if (const auto it = sync_rov_to_tier_a_color_depth_msaa_psos.find(key);
+        it != sync_rov_to_tier_a_color_depth_msaa_psos.end()) {
+      return it->second;
+    }
+    if (tier_sync_library == nil || compiler == nil) {
+      return nil;
+    }
+    @autoreleasepool {
+      MTL4LibraryFunctionDescriptor* vs_fn = [[MTL4LibraryFunctionDescriptor alloc] init];
+      vs_fn.library = tier_sync_library;
+      vs_fn.name = @"edram_sync_rov_to_tier_a_msaa_vs";
+
+      MTL4LibraryFunctionDescriptor* fs_fn = [[MTL4LibraryFunctionDescriptor alloc] init];
+      fs_fn.library = tier_sync_library;
+      fs_fn.name = @"edram_sync_rov_to_tier_a_color_depth_msaa_fs";
+
+      MTL4RenderPipelineDescriptor* desc = [[MTL4RenderPipelineDescriptor alloc] init];
+      desc.vertexFunctionDescriptor = vs_fn;
+      desc.fragmentFunctionDescriptor = fs_fn;
+      desc.rasterizationEnabled = YES;
+      desc.rasterSampleCount = sample_count;
+      desc.colorAttachmentMappingState = MTL4LogicalToPhysicalColorAttachmentMappingStateIdentity;
+      desc.colorAttachments[0].pixelFormat = fmt;
+      desc.colorAttachments[0].blendingState = MTL4BlendStateDisabled;
+      desc.label = [NSString stringWithFormat:@"Xello-SyncRovToTierAColorDepthMsaa-%ux-%u",
+                                              sample_count, static_cast<unsigned>(fmt)];
+
+      NSError* err = nil;
+      id<MTLRenderPipelineState> pso = [compiler newRenderPipelineStateWithDescriptor:desc
+                                                                  compilerTaskOptions:nil
+                                                                                error:&err];
+      if (pso == nil) {
+        XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                        "EdramManager: MSAA color+depth unpack PSO ({}x) failed: {}", sample_count,
+                        (err != nil && err.localizedDescription != nil)
+                            ? [err.localizedDescription UTF8String]
+                            : "unknown");
+        return nil;
+      }
+      sync_rov_to_tier_a_color_depth_msaa_psos.emplace(key, pso);
+      return pso;
+    }
+  }
+
   id<MTLRenderPipelineState> GetOrCreateMsaaDepthUnpackPso(std::uint8_t sample_count) {
     const std::size_t slot = (sample_count >= 4U) ? 1U : 0U;
     if (sync_rov_to_tier_a_depth_msaa_psos[slot] != nil) {
@@ -1212,23 +1431,85 @@ struct EdramManager::Impl {
     return true;
   }
 
-  bool MaterializeTierASurfacesToRov(const EdramPassDesc& /*incoming_desc*/) {
+  bool MaterializeTierASurfacesToRov(const EdramPassDesc& incoming_desc,
+                                     const EdramTierDecision& decision, bool materialize_all) {
     if (rov_engine == nullptr || !rov_engine->IsInitialized() || context == nullptr ||
         !context->IsFrameActive() || live_tier_a_surfaces.empty()) {
       return false;
     }
 
-    // Materialize every live persistent Tier-A surface into the 10 MiB raw eDRAM buffer on
-    // Tier-A -> Tier-B transition so any aliased or subsequent Tier-B ROV pass observes exact
-    // tile bytes (explicitly cleared surfaces in the incoming pass are overwritten right after).
-    sync_scratch.clear();
-    for (const auto& rec : live_tier_a_surfaces) {
-      if (rec.texture != nil && rec.texture.storageMode != MTLStorageModeMemoryless &&
-          rec.tile_count > 0U) {
-        sync_scratch.push_back(rec);
+    // Build tile masks for the incoming Tier-B pass so disjoint live Tier-A surfaces remain
+    // untouched on Tier-A, fully cleared surfaces skip materialization, and contained surfaces
+    // dispatch only the tight tile-row band intersecting [sync_tile_begin, sync_tile_end).
+    std::array<std::uint64_t, edram_tile_count / 64U> claimed_bits{};
+    std::array<std::uint64_t, edram_tile_count / 64U> cleared_bits{};
+    std::array<std::uint64_t, edram_tile_count / 64U> non_cleared_bits{};
+    if (!materialize_all) {
+      const auto mark_surf = [&](const EdramSurfaceDesc& sd) noexcept {
+        if (!sd.active || sd.TileCount() == 0U) {
+          return;
+        }
+        const std::uint32_t n = std::min(sd.TileCount(), edram_tile_count);
+        for (std::uint32_t i = 0U; i < n; ++i) {
+          const std::uint32_t tile = (sd.edram_base + i) & (edram_tile_count - 1U);
+          const std::uint64_t bit = 1ULL << (tile & 63U);
+          claimed_bits[tile >> 6U] |= bit;
+          if (sd.cleared_before_load) {
+            cleared_bits[tile >> 6U] |= bit;
+          } else {
+            non_cleared_bits[tile >> 6U] |= bit;
+          }
+        }
+      };
+      for (const auto& ct : incoming_desc.color_targets) {
+        mark_surf(ct);
+      }
+      mark_surf(incoming_desc.depth_target);
+      for (std::size_t wi = 0U; wi < cleared_bits.size(); ++wi) {
+        cleared_bits[wi] &= ~non_cleared_bits[wi];
       }
     }
+
+    sync_scratch.clear();
+    sync_row_ranges.clear();
+    retained_tier_a_surfaces.clear();
+    (void)decision;
+
+    for (const auto& rec : live_tier_a_surfaces) {
+      if (rec.texture == nil || rec.texture.storageMode == MTLStorageModeMemoryless ||
+          rec.tile_count == 0U) {
+        continue;
+      }
+      const std::uint32_t w =
+          std::min<std::uint32_t>(rec.width, static_cast<std::uint32_t>(rec.texture.width));
+      const std::uint32_t h =
+          std::min<std::uint32_t>(rec.height, static_cast<std::uint32_t>(rec.texture.height));
+      if (w == 0U || h == 0U) {
+        continue;
+      }
+      if (materialize_all) {
+        sync_scratch.push_back(rec);
+        sync_row_ranges.push_back(SyncRowRange{.y_begin = 0U, .y_count = h});
+        continue;
+      }
+      if (!SurfaceOverlapsTileSet(rec, claimed_bits)) {
+        // Completely disjoint from the incoming Tier-B pass: keep resident on Tier-A!
+        retained_tier_a_surfaces.push_back(rec);
+        continue;
+      }
+      if (SurfaceContainedInTileSet(rec, cleared_bits)) {
+        // 100% overwritten by cleared_before_load tiles in the incoming pass: drop without sync.
+        continue;
+      }
+      // Materialize the full height [0, h) of any surviving overlapping surface before removing
+      // `rec` from `live_tier_a_surfaces`, so no non-window rows are ever orphaned unmaterialized.
+      sync_scratch.push_back(rec);
+      sync_row_ranges.push_back(SyncRowRange{.y_begin = 0U, .y_count = h});
+    }
     if (sync_scratch.empty()) {
+      if (!materialize_all) {
+        live_tier_a_surfaces.swap(retained_tier_a_surfaces);
+      }
       return false;
     }
 
@@ -1243,7 +1524,9 @@ struct EdramManager::Impl {
       if (comp_enc == nil) {
         return false;
       }
-      comp_enc.label = @"Xello-EdramMaterializeTierAToTierB";
+      if (context->IsCaptureActive()) {
+        comp_enc.label = @"Xello-EdramMaterializeTierAToTierB";
+      }
 
       if (barrier_tracker != nullptr) {
         barrier_tracker->BeginEncoder(EncoderDomain::kCompute);
@@ -1261,12 +1544,13 @@ struct EdramManager::Impl {
       id<MTLTextureViewPool> pool = context->impl()->texture_view_pool;
       const std::uint64_t raw_edram_addr = rov_engine->raw_edram_buffer_gpu_address();
 
-      for (const auto& rec : sync_scratch) {
+      for (std::size_t si = 0U; si < sync_scratch.size(); ++si) {
+        const auto& rec = sync_scratch[si];
+        const SyncRowRange range = sync_row_ranges[si];
         const std::uint32_t w =
             std::min<std::uint32_t>(rec.width, static_cast<std::uint32_t>(rec.texture.width));
-        const std::uint32_t h =
-            std::min<std::uint32_t>(rec.height, static_cast<std::uint32_t>(rec.texture.height));
-        if (w == 0U || h == 0U) {
+        const std::uint32_t row_h = range.y_count;
+        if (w == 0U || row_h == 0U) {
           continue;
         }
 
@@ -1280,10 +1564,11 @@ struct EdramManager::Impl {
         params.edram_base = rec.edram_base & (edram_tile_count - 1U);
         params.edram_pitch_tiles = pitch_tiles;
         params.width = w;
-        params.height = h;
+        params.height = row_h;
         params.msaa_samples = static_cast<std::uint32_t>(rec.msaa_samples);
         params.format = rec.is_depth ? static_cast<std::uint32_t>(rec.depth_format)
                                      : static_cast<std::uint32_t>(rec.color_format);
+        params.y_offset = range.y_begin;
 
         if (!rec.is_depth) {
           const ConstantRingSlice param_slice =
@@ -1301,13 +1586,13 @@ struct EdramManager::Impl {
           [comp_enc setArgumentTable:comp_tbl];
           [comp_enc setComputePipelineState:is_msaa ? sync_tier_a_color_msaa_to_rov_pso
                                                     : sync_tier_a_color_1x_to_rov_pso];
-          [comp_enc dispatchThreads:MTLSizeMake(w, h, 1)
+          [comp_enc dispatchThreads:MTLSizeMake(w, row_h, 1)
               threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
           synced_any = true;
         } else if (!is_msaa) {
           const std::uint32_t buf_pitch = xello::base::AlignUp(w, k_depth_staging_pitch_align);
           const std::size_t staging_pixels =
-              static_cast<std::size_t>(buf_pitch) * static_cast<std::size_t>(h);
+              static_cast<std::size_t>(buf_pitch) * static_cast<std::size_t>(row_h);
           if (!EnsureDepthStagingBuffers(staging_pixels)) {
             continue;
           }
@@ -1323,8 +1608,8 @@ struct EdramManager::Impl {
           [comp_enc barrierAfterQueueStages:(MTLStageDispatch | MTLStageBlit)
                                beforeStages:MTLStageBlit
                           visibilityOptions:MTL4VisibilityOptionNone];
-          const MTLOrigin origin = MTLOriginMake(0, 0, 0);
-          const MTLSize size = MTLSizeMake(w, h, 1);
+          const MTLOrigin origin = MTLOriginMake(0, range.y_begin, 0);
+          const MTLSize size = MTLSizeMake(w, row_h, 1);
           [comp_enc copyFromTexture:rec.texture
                            sourceSlice:0
                            sourceLevel:0
@@ -1362,7 +1647,7 @@ struct EdramManager::Impl {
           [comp_tbl setAddress:raw_edram_addr atIndex:3];
           [comp_enc setArgumentTable:comp_tbl];
           [comp_enc setComputePipelineState:sync_tier_a_depth_buf_to_rov_pso];
-          [comp_enc dispatchThreads:MTLSizeMake(w, h, 1)
+          [comp_enc dispatchThreads:MTLSizeMake(w, row_h, 1)
               threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
           depth_staging_last_used_fence =
               std::max(depth_staging_last_used_fence, context->LastSubmittedFenceValue() + 1U);
@@ -1390,7 +1675,7 @@ struct EdramManager::Impl {
           [comp_tbl setTexture:stencil_id atIndex:1];
           [comp_enc setArgumentTable:comp_tbl];
           [comp_enc setComputePipelineState:sync_tier_a_depth_msaa_to_rov_pso];
-          [comp_enc dispatchThreads:MTLSizeMake(w, h, 1)
+          [comp_enc dispatchThreads:MTLSizeMake(w, row_h, 1)
               threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
           synced_any = true;
         }
@@ -1411,7 +1696,11 @@ struct EdramManager::Impl {
                visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
         }
         ++stats.tier_a_to_b_materializations;
-        live_tier_a_surfaces.clear();
+        if (materialize_all) {
+          live_tier_a_surfaces.clear();
+        } else {
+          live_tier_a_surfaces.swap(retained_tier_a_surfaces);
+        }
       }
 
       [comp_enc endEncoding];
@@ -1423,7 +1712,9 @@ struct EdramManager::Impl {
   }
 
   bool UnpackRovToTierASurfaces(const EdramPassDesc& incoming_desc,
+                                const EdramTierDecision& decision,
                                 const std::array<bool, 4U>& unpack_color_mask, bool unpack_depth,
+                                const std::array<bool, 4U>& color_first_init, bool depth_first_init,
                                 std::uint32_t width, std::uint32_t height) {
     if (rov_engine == nullptr || !rov_engine->IsInitialized() || context == nullptr ||
         !context->IsFrameActive()) {
@@ -1450,6 +1741,49 @@ struct EdramManager::Impl {
       return false;
     }
 
+    const auto compute_unpack_rows = [&](const EdramSurfaceDesc& sd, std::uint32_t pitch_tiles,
+                                         std::uint32_t h, bool first_init,
+                                         id<MTLTexture> dst_tex) noexcept -> SyncRowRange {
+      if (first_init || dst_tex == nil || h == 0U || pitch_tiles == 0U) {
+        return SyncRowRange{.y_begin = 0U, .y_count = h};
+      }
+      const void* const dst_ptr = (__bridge const void*)dst_tex;
+      const std::uint32_t n = std::min(sd.TileCount(), edram_tile_count);
+      const std::uint32_t surf_base = sd.edram_base & (edram_tile_count - 1U);
+      if ((surf_base + n) > edram_tile_count) {
+        return SyncRowRange{.y_begin = 0U, .y_count = h};
+      }
+      std::uint32_t min_dirty = edram_tile_count;
+      std::uint32_t max_dirty = 0U;
+      bool any_dirty = false;
+      for (std::uint32_t i = 0U; i < n; ++i) {
+        const std::uint32_t tile = surf_base + i;
+        if (tile_tier_a_owner[tile] != dst_ptr) {
+          min_dirty = std::min(min_dirty, tile);
+          max_dirty = std::max(max_dirty, tile);
+          any_dirty = true;
+        }
+      }
+      if (!any_dirty) {
+        if (decision.sync_tile_begin < decision.sync_tile_end) {
+          return ComputeSyncRowRange(sd.edram_base, pitch_tiles, h, sd.msaa_samples,
+                                     decision.sync_tile_begin, decision.sync_tile_end);
+        }
+        return SyncRowRange{.y_begin = 0U, .y_count = h};
+      }
+      if (decision.sync_tile_begin < decision.sync_tile_end) {
+        const std::uint32_t surf_end = surf_base + n;
+        const std::uint32_t ov_begin = std::max(surf_base, decision.sync_tile_begin);
+        const std::uint32_t ov_end = std::min(surf_end, decision.sync_tile_end);
+        if (ov_begin < ov_end) {
+          min_dirty = std::min(min_dirty, ov_begin);
+          max_dirty = std::max(max_dirty, ov_end - 1U);
+        }
+      }
+      return ComputeSyncRowRange(sd.edram_base, pitch_tiles, h, sd.msaa_samples, min_dirty,
+                                 max_dirty + 1U);
+    };
+
     bool unpacked_any = false;
     @autoreleasepool {
       id<MTL4CommandBuffer> cmd_buf = context->impl()->ActiveCommandBuffer();
@@ -1457,7 +1791,156 @@ struct EdramManager::Impl {
 
       if (any_msaa_work) {
         id<MTL4ArgumentTable> fs_tbl = context->impl()->fragment_argument_table;
-        for (std::uint32_t i = 0U; i < 4U; ++i) {
+        bool rt0_and_depth_fused = false;
+
+        // Fast path: fuse RT0 + Depth MSAA unpack into a single MTL4RenderCommandEncoder when both
+        // target matching MSAA dimensions and row bounds (halves encoder/barrier overhead!).
+        if (unpack_color_mask[0] && unpack_depth && active_color_textures[0] != nil &&
+            active_depth_texture != nil &&
+            active_color_textures[0].storageMode != MTLStorageModeMemoryless &&
+            active_depth_texture.storageMode != MTLStorageModeMemoryless &&
+            active_color_textures[0].sampleCount > 1U &&
+            active_color_textures[0].sampleCount == active_depth_texture.sampleCount &&
+            active_color_textures[0].width == active_depth_texture.width &&
+            active_color_textures[0].height == active_depth_texture.height &&
+            sync_msaa_depth_write_dss != nil) {
+          id<MTLTexture> dst_ctex = active_color_textures[0];
+          id<MTLTexture> dst_dtex = active_depth_texture;
+          const auto sc = static_cast<std::uint8_t>(dst_ctex.sampleCount);
+          const EdramSurfaceDesc& sd = incoming_desc.color_targets[0];
+          const EdramSurfaceDesc& dd = incoming_desc.depth_target;
+          const std::uint32_t cw = std::min<std::uint32_t>(
+              (sd.pitch_pixels != 0U) ? std::min(width, sd.pitch_pixels) : width,
+              static_cast<std::uint32_t>(dst_ctex.width));
+          const std::uint32_t ch = std::min<std::uint32_t>(
+              (sd.height_pixels != 0U) ? std::min(height, sd.height_pixels) : height,
+              static_cast<std::uint32_t>(dst_ctex.height));
+          const std::uint32_t dw = std::min<std::uint32_t>(
+              (dd.pitch_pixels != 0U) ? std::min(width, dd.pitch_pixels) : width,
+              static_cast<std::uint32_t>(dst_dtex.width));
+          const std::uint32_t dh = std::min<std::uint32_t>(
+              (dd.height_pixels != 0U) ? std::min(height, dd.height_pixels) : height,
+              static_cast<std::uint32_t>(dst_dtex.height));
+          const bool c_64bpp = IsColorRenderTargetFormat64Bpp(sd.color_format);
+          const std::uint32_t c_pitch_tiles = std::max<std::uint32_t>(
+              1U, EdramSurfacePitchTiles((sd.pitch_pixels != 0U) ? sd.pitch_pixels : cw,
+                                         sd.msaa_samples, c_64bpp));
+          const std::uint32_t d_pitch_tiles = std::max<std::uint32_t>(
+              1U, EdramSurfacePitchTiles((dd.pitch_pixels != 0U) ? dd.pitch_pixels : dw,
+                                         dd.msaa_samples, false));
+          const SyncRowRange c_rows =
+              compute_unpack_rows(sd, c_pitch_tiles, ch, color_first_init[0], dst_ctex);
+          const SyncRowRange d_rows =
+              compute_unpack_rows(dd, d_pitch_tiles, dh, depth_first_init, dst_dtex);
+          if (cw > 0U && cw == dw && c_rows.y_count > 0U && c_rows.y_begin == d_rows.y_begin &&
+              c_rows.y_count == d_rows.y_count) {
+            id<MTLRenderPipelineState> pso =
+                GetOrCreateMsaaColorDepthUnpackPso(sc, active_color_pixel_formats[0]);
+            MTL4RenderPassDescriptor* mrp = msaa_unpack_rp_descs[(sc >= 4U) ? 1U : 0U];
+            if (pso != nil && mrp != nil) {
+              EdramTierSyncCombinedMsaaParams cparams{};
+              cparams.color.edram_base = sd.edram_base & (edram_tile_count - 1U);
+              cparams.color.edram_pitch_tiles = c_pitch_tiles;
+              cparams.color.width = cw;
+              cparams.color.height = c_rows.y_count;
+              cparams.color.msaa_samples = static_cast<std::uint32_t>(sd.msaa_samples);
+              cparams.color.format = static_cast<std::uint32_t>(sd.color_format);
+              cparams.color.y_offset = c_rows.y_begin;
+
+              cparams.depth.edram_base = dd.edram_base & (edram_tile_count - 1U);
+              cparams.depth.edram_pitch_tiles = d_pitch_tiles;
+              cparams.depth.width = dw;
+              cparams.depth.height = d_rows.y_count;
+              cparams.depth.msaa_samples = static_cast<std::uint32_t>(dd.msaa_samples);
+              cparams.depth.format = static_cast<std::uint32_t>(dd.depth_format);
+              cparams.depth.y_offset = d_rows.y_begin;
+
+              const ConstantRingSlice param_slice =
+                  context->AllocateConstants(sizeof(EdramTierSyncCombinedMsaaParams), 16U);
+              if (param_slice.valid()) {
+                std::memcpy(param_slice.cpu_ptr, &cparams, sizeof(cparams));
+                const bool full_cover = (cw == dst_ctex.width && c_rows.y_begin == 0U &&
+                                         c_rows.y_count == dst_ctex.height);
+                const MTLLoadAction c_load =
+                    full_cover ? MTLLoadActionDontCare
+                               : (color_first_init[0] ? MTLLoadActionClear : MTLLoadActionLoad);
+                const MTLLoadAction d_load =
+                    full_cover ? MTLLoadActionDontCare
+                               : (depth_first_init ? MTLLoadActionClear : MTLLoadActionLoad);
+                mrp.colorAttachments[0].texture = dst_ctex;
+                mrp.colorAttachments[0].loadAction = c_load;
+                mrp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                mrp.depthAttachment.texture = dst_dtex;
+                mrp.depthAttachment.clearDepth = 1.0;
+                mrp.depthAttachment.loadAction = d_load;
+                mrp.depthAttachment.storeAction = MTLStoreActionStore;
+                mrp.stencilAttachment.texture = dst_dtex;
+                mrp.stencilAttachment.clearStencil = 0U;
+                mrp.stencilAttachment.loadAction = d_load;
+                mrp.stencilAttachment.storeAction = MTLStoreActionStore;
+                mrp.renderTargetWidth = dst_ctex.width;
+                mrp.renderTargetHeight = dst_ctex.height;
+                mrp.defaultRasterSampleCount = sc;
+
+                id<MTL4RenderCommandEncoder> renc =
+                    [cmd_buf renderCommandEncoderWithDescriptor:mrp];
+                mrp.colorAttachments[0].texture = nil;
+                mrp.depthAttachment.texture = nil;
+                mrp.stencilAttachment.texture = nil;
+                if (renc != nil) {
+                  if (context->IsCaptureActive()) {
+                    renc.label = @"Xello-EdramUnpackTierBToTierAMsaaColorDepth";
+                  }
+                  if (barrier_tracker != nullptr) {
+                    barrier_tracker->BeginEncoder(EncoderDomain::kRender);
+                    (void)EmitReadBarriersOnEncoder(renc, barrier_tracker,
+                                                    ResourceDomain::kEdramBuffer,
+                                                    GpuStage::kFragment, /*aliased_read=*/true);
+                  } else {
+                    [renc barrierAfterQueueStages:MTLStageFragment | MTLStageDispatch
+                                     beforeStages:MTLStageFragment
+                                visibilityOptions:MTL4VisibilityOptionDevice |
+                                                  MTL4VisibilityOptionResourceAlias];
+                  }
+                  [fs_tbl setAddress:param_slice.gpu_address atIndex:0];
+                  [fs_tbl setAddress:raw_edram_addr atIndex:1];
+                  [renc setArgumentTable:fs_tbl atStages:MTLRenderStageFragment];
+                  [renc setRenderPipelineState:pso];
+                  [renc setDepthStencilState:sync_msaa_depth_write_dss];
+                  [renc setViewport:MTLViewport{.originX = 0.0,
+                                                .originY = static_cast<double>(c_rows.y_begin),
+                                                .width = static_cast<double>(cw),
+                                                .height = static_cast<double>(c_rows.y_count),
+                                                .znear = 0.0,
+                                                .zfar = 1.0}];
+                  [renc setScissorRect:MTLScissorRect{
+                                           .x = 0U,
+                                           .y = c_rows.y_begin,
+                                           .width = cw,
+                                           .height = c_rows.y_count,
+                                       }];
+                  [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                  if (barrier_tracker != nullptr) {
+                    barrier_tracker->RecordWrite(ResourceDomain::kRenderTarget, GpuStage::kFragment,
+                                                 /*resource_aliased=*/true);
+                    const BarrierRecord prod = barrier_tracker->PlanProducerBarrier(
+                        ResourceDomain::kRenderTarget, GpuStage::kFragment, GpuStage::kFragment,
+                        BarrierVisibility::kDeviceAndAlias);
+                    EmitBarrierOnEncoder(renc, prod);
+                  }
+                  [renc endEncoding];
+                  if (barrier_tracker != nullptr) {
+                    barrier_tracker->EndEncoder();
+                  }
+                  rt0_and_depth_fused = true;
+                  unpacked_any = true;
+                }
+              }
+            }
+          }
+        }
+
+        for (std::uint32_t i = rt0_and_depth_fused ? 1U : 0U; i < 4U; ++i) {
           id<MTLTexture> dst_tex = active_color_textures[i];
           if (!unpack_color_mask[i] || dst_tex == nil ||
               dst_tex.storageMode == MTLStorageModeMemoryless || dst_tex.sampleCount <= 1U) {
@@ -1476,22 +1959,29 @@ struct EdramManager::Impl {
           if (w == 0U || h == 0U) {
             continue;
           }
+          const bool is_64bpp = IsColorRenderTargetFormat64Bpp(sd.color_format);
+          const std::uint32_t pitch_px = (sd.pitch_pixels != 0U) ? sd.pitch_pixels : w;
+          const std::uint32_t pitch_tiles = std::max<std::uint32_t>(
+              1U, EdramSurfacePitchTiles(pitch_px, sd.msaa_samples, is_64bpp));
+          const SyncRowRange rows =
+              compute_unpack_rows(sd, pitch_tiles, h, color_first_init[i], dst_tex);
+          if (rows.y_count == 0U) {
+            continue;
+          }
           id<MTLRenderPipelineState> pso =
               GetOrCreateMsaaColorUnpackPso(sc, active_color_pixel_formats[i]);
           MTL4RenderPassDescriptor* mrp = msaa_unpack_rp_descs[(sc >= 4U) ? 1U : 0U];
           if (pso == nil || mrp == nil) {
             continue;
           }
-          const bool is_64bpp = IsColorRenderTargetFormat64Bpp(sd.color_format);
-          const std::uint32_t pitch_px = (sd.pitch_pixels != 0U) ? sd.pitch_pixels : w;
           EdramTierSyncParams params{};
           params.edram_base = sd.edram_base & (edram_tile_count - 1U);
-          params.edram_pitch_tiles = std::max<std::uint32_t>(
-              1U, EdramSurfacePitchTiles(pitch_px, sd.msaa_samples, is_64bpp));
+          params.edram_pitch_tiles = pitch_tiles;
           params.width = w;
-          params.height = h;
+          params.height = rows.y_count;
           params.msaa_samples = static_cast<std::uint32_t>(sd.msaa_samples);
           params.format = static_cast<std::uint32_t>(sd.color_format);
+          params.y_offset = rows.y_begin;
           const ConstantRingSlice param_slice =
               context->AllocateConstants(sizeof(EdramTierSyncParams), 16U);
           if (!param_slice.valid()) {
@@ -1499,10 +1989,12 @@ struct EdramManager::Impl {
           }
           std::memcpy(param_slice.cpu_ptr, &params, sizeof(params));
 
+          const bool full_cover =
+              (w == dst_tex.width && rows.y_begin == 0U && rows.y_count == dst_tex.height);
           mrp.colorAttachments[0].texture = dst_tex;
-          mrp.colorAttachments[0].loadAction = (w < dst_tex.width || h < dst_tex.height)
-                                                   ? MTLLoadActionClear
-                                                   : MTLLoadActionDontCare;
+          mrp.colorAttachments[0].loadAction =
+              full_cover ? MTLLoadActionDontCare
+                         : (color_first_init[i] ? MTLLoadActionClear : MTLLoadActionLoad);
           mrp.colorAttachments[0].storeAction = MTLStoreActionStore;
           mrp.depthAttachment.texture = nil;
           mrp.depthAttachment.loadAction = MTLLoadActionDontCare;
@@ -1519,7 +2011,9 @@ struct EdramManager::Impl {
           if (renc == nil) {
             continue;
           }
-          renc.label = @"Xello-EdramUnpackTierBToTierAMsaaColor";
+          if (context->IsCaptureActive()) {
+            renc.label = @"Xello-EdramUnpackTierBToTierAMsaaColor";
+          }
           if (barrier_tracker != nullptr) {
             barrier_tracker->BeginEncoder(EncoderDomain::kRender);
             (void)EmitReadBarriersOnEncoder(renc, barrier_tracker, ResourceDomain::kEdramBuffer,
@@ -1535,12 +2029,13 @@ struct EdramManager::Impl {
           [renc setArgumentTable:fs_tbl atStages:MTLRenderStageFragment];
           [renc setRenderPipelineState:pso];
           [renc setViewport:MTLViewport{.originX = 0.0,
-                                        .originY = 0.0,
+                                        .originY = static_cast<double>(rows.y_begin),
                                         .width = static_cast<double>(w),
-                                        .height = static_cast<double>(h),
+                                        .height = static_cast<double>(rows.y_count),
                                         .znear = 0.0,
                                         .zfar = 1.0}];
-          [renc setScissorRect:MTLScissorRect{.x = 0U, .y = 0U, .width = w, .height = h}];
+          [renc setScissorRect:MTLScissorRect{
+                                   .x = 0U, .y = rows.y_begin, .width = w, .height = rows.y_count}];
           [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
           if (barrier_tracker != nullptr) {
             barrier_tracker->RecordWrite(ResourceDomain::kRenderTarget, GpuStage::kFragment,
@@ -1557,7 +2052,7 @@ struct EdramManager::Impl {
           unpacked_any = true;
         }
 
-        if (unpack_depth && active_depth_texture != nil &&
+        if (!rt0_and_depth_fused && unpack_depth && active_depth_texture != nil &&
             active_depth_texture.storageMode != MTLStorageModeMemoryless &&
             active_depth_texture.sampleCount > 1U && sync_msaa_depth_write_dss != nil) {
           id<MTLTexture> dst_dtex = active_depth_texture;
@@ -1571,25 +2066,31 @@ struct EdramManager::Impl {
               std::min<std::uint32_t>(dd_w, static_cast<std::uint32_t>(dst_dtex.width));
           const std::uint32_t h =
               std::min<std::uint32_t>(dd_h, static_cast<std::uint32_t>(dst_dtex.height));
+          const std::uint32_t pitch_px = (dd.pitch_pixels != 0U) ? dd.pitch_pixels : w;
+          const std::uint32_t pitch_tiles =
+              std::max<std::uint32_t>(1U, EdramSurfacePitchTiles(pitch_px, dd.msaa_samples, false));
+          const SyncRowRange rows =
+              compute_unpack_rows(dd, pitch_tiles, h, depth_first_init, dst_dtex);
           id<MTLRenderPipelineState> pso = GetOrCreateMsaaDepthUnpackPso(sc);
           MTL4RenderPassDescriptor* mrp = msaa_unpack_rp_descs[(sc >= 4U) ? 1U : 0U];
-          if (w > 0U && h > 0U && pso != nil && mrp != nil) {
-            const std::uint32_t pitch_px = (dd.pitch_pixels != 0U) ? dd.pitch_pixels : w;
+          if (w > 0U && rows.y_count > 0U && pso != nil && mrp != nil) {
             EdramTierSyncParams params{};
             params.edram_base = dd.edram_base & (edram_tile_count - 1U);
-            params.edram_pitch_tiles = std::max<std::uint32_t>(
-                1U, EdramSurfacePitchTiles(pitch_px, dd.msaa_samples, false));
+            params.edram_pitch_tiles = pitch_tiles;
             params.width = w;
-            params.height = h;
+            params.height = rows.y_count;
             params.msaa_samples = static_cast<std::uint32_t>(dd.msaa_samples);
             params.format = static_cast<std::uint32_t>(dd.depth_format);
+            params.y_offset = rows.y_begin;
             const ConstantRingSlice param_slice =
                 context->AllocateConstants(sizeof(EdramTierSyncParams), 16U);
             if (param_slice.valid()) {
               std::memcpy(param_slice.cpu_ptr, &params, sizeof(params));
-              const MTLLoadAction ds_load = (w < dst_dtex.width || h < dst_dtex.height)
-                                                ? MTLLoadActionClear
-                                                : MTLLoadActionDontCare;
+              const bool full_cover =
+                  (w == dst_dtex.width && rows.y_begin == 0U && rows.y_count == dst_dtex.height);
+              const MTLLoadAction ds_load =
+                  full_cover ? MTLLoadActionDontCare
+                             : (depth_first_init ? MTLLoadActionClear : MTLLoadActionLoad);
               mrp.colorAttachments[0].texture = nil;
               mrp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
               mrp.colorAttachments[0].storeAction = MTLStoreActionDontCare;
@@ -1609,7 +2110,9 @@ struct EdramManager::Impl {
               mrp.depthAttachment.texture = nil;
               mrp.stencilAttachment.texture = nil;
               if (renc != nil) {
-                renc.label = @"Xello-EdramUnpackTierBToTierAMsaaDepth";
+                if (context->IsCaptureActive()) {
+                  renc.label = @"Xello-EdramUnpackTierBToTierAMsaaDepth";
+                }
                 if (barrier_tracker != nullptr) {
                   barrier_tracker->BeginEncoder(EncoderDomain::kRender);
                   (void)EmitReadBarriersOnEncoder(renc, barrier_tracker,
@@ -1627,12 +2130,15 @@ struct EdramManager::Impl {
                 [renc setRenderPipelineState:pso];
                 [renc setDepthStencilState:sync_msaa_depth_write_dss];
                 [renc setViewport:MTLViewport{.originX = 0.0,
-                                              .originY = 0.0,
+                                              .originY = static_cast<double>(rows.y_begin),
                                               .width = static_cast<double>(w),
-                                              .height = static_cast<double>(h),
+                                              .height = static_cast<double>(rows.y_count),
                                               .znear = 0.0,
                                               .zfar = 1.0}];
-                [renc setScissorRect:MTLScissorRect{.x = 0U, .y = 0U, .width = w, .height = h}];
+                [renc setScissorRect:MTLScissorRect{.x = 0U,
+                                                    .y = rows.y_begin,
+                                                    .width = w,
+                                                    .height = rows.y_count}];
                 [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                 if (barrier_tracker != nullptr) {
                   barrier_tracker->RecordWrite(ResourceDomain::kRenderTarget, GpuStage::kFragment,
@@ -1667,7 +2173,9 @@ struct EdramManager::Impl {
         }
         return unpacked_any;
       }
-      comp_enc.label = @"Xello-EdramUnpackTierBToTierA";
+      if (context->IsCaptureActive()) {
+        comp_enc.label = @"Xello-EdramUnpackTierBToTierA";
+      }
 
       if (barrier_tracker != nullptr) {
         barrier_tracker->BeginEncoder(EncoderDomain::kCompute);
@@ -1705,28 +2213,35 @@ struct EdramManager::Impl {
         if (w == 0U || h == 0U) {
           continue;
         }
+        const bool is_64bpp = IsColorRenderTargetFormat64Bpp(sd.color_format);
+        const std::uint32_t pitch_px = (sd.pitch_pixels != 0U) ? sd.pitch_pixels : w;
+        const std::uint32_t pitch_tiles = std::max<std::uint32_t>(
+            1U, EdramSurfacePitchTiles(pitch_px, sd.msaa_samples, is_64bpp));
+        const SyncRowRange rows =
+            compute_unpack_rows(sd, pitch_tiles, h, color_first_init[i], active_color_textures[i]);
+        if (rows.y_count == 0U) {
+          continue;
+        }
 
         std::uint32_t bpp = 4U;
         const std::uint32_t fmt_kind = MtlColorFormatKind(active_color_pixel_formats[i], &bpp);
         const std::uint32_t row_bytes = xello::base::AlignUp(w * bpp, k_color_staging_row_align);
         const std::uint32_t buf_pitch_px = row_bytes / bpp;
         if (!EnsureColorStagingBuffer(static_cast<std::size_t>(row_bytes) *
-                                      static_cast<std::size_t>(h))) {
+                                      static_cast<std::size_t>(rows.y_count))) {
           continue;
         }
 
-        const bool is_64bpp = IsColorRenderTargetFormat64Bpp(sd.color_format);
-        const std::uint32_t pitch_px = (sd.pitch_pixels != 0U) ? sd.pitch_pixels : w;
         EdramTierSyncParams params{};
         params.edram_base = sd.edram_base & (edram_tile_count - 1U);
-        params.edram_pitch_tiles = std::max<std::uint32_t>(
-            1U, EdramSurfacePitchTiles(pitch_px, sd.msaa_samples, is_64bpp));
+        params.edram_pitch_tiles = pitch_tiles;
         params.width = w;
-        params.height = h;
+        params.height = rows.y_count;
         params.msaa_samples = static_cast<std::uint32_t>(sd.msaa_samples);
         params.format = static_cast<std::uint32_t>(sd.color_format);
         params.mtl_pixel_format_kind = fmt_kind;
         params.buffer_pitch_pixels = buf_pitch_px;
+        params.y_offset = rows.y_begin;
 
         const ConstantRingSlice param_slice =
             context->AllocateConstants(sizeof(EdramTierSyncParams), 16U);
@@ -1740,7 +2255,8 @@ struct EdramManager::Impl {
         [comp_tbl setAddress:color_staging_buf.gpuAddress atIndex:2];
         [comp_enc setArgumentTable:comp_tbl];
         [comp_enc setComputePipelineState:sync_rov_to_tier_a_color_buf_pso];
-        [comp_enc dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [comp_enc dispatchThreads:MTLSizeMake(w, rows.y_count, 1)
+            threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
 
         if (barrier_tracker != nullptr) {
           barrier_tracker->RecordWrite(ResourceDomain::kStagingBuffer, GpuStage::kDispatch);
@@ -1756,11 +2272,11 @@ struct EdramManager::Impl {
                     sourceOffset:0
                sourceBytesPerRow:static_cast<NSUInteger>(row_bytes)
              sourceBytesPerImage:0
-                      sourceSize:MTLSizeMake(w, h, 1)
+                      sourceSize:MTLSizeMake(w, rows.y_count, 1)
                        toTexture:active_color_textures[i]
                 destinationSlice:0
                 destinationLevel:0
-               destinationOrigin:MTLOriginMake(0, 0, 0)];
+               destinationOrigin:MTLOriginMake(0, rows.y_begin, 0)];
         color_staging_last_used_fence =
             std::max(color_staging_last_used_fence, context->LastSubmittedFenceValue() + 1U);
         // Unconditional WAR barrier so subsequent MRT iterations do not overwrite color_staging_buf
@@ -1783,21 +2299,25 @@ struct EdramManager::Impl {
             std::min<std::uint32_t>(dd_w, static_cast<std::uint32_t>(active_depth_texture.width));
         const std::uint32_t h =
             std::min<std::uint32_t>(dd_h, static_cast<std::uint32_t>(active_depth_texture.height));
-        if (w > 0U && h > 0U) {
+        const std::uint32_t pitch_px = (dd.pitch_pixels != 0U) ? dd.pitch_pixels : w;
+        const std::uint32_t pitch_tiles =
+            std::max<std::uint32_t>(1U, EdramSurfacePitchTiles(pitch_px, dd.msaa_samples, false));
+        const SyncRowRange rows =
+            compute_unpack_rows(dd, pitch_tiles, h, depth_first_init, active_depth_texture);
+        if (w > 0U && rows.y_count > 0U) {
           const std::uint32_t buf_pitch = xello::base::AlignUp(w, k_depth_staging_pitch_align);
           const std::size_t staging_pixels =
-              static_cast<std::size_t>(buf_pitch) * static_cast<std::size_t>(h);
+              static_cast<std::size_t>(buf_pitch) * static_cast<std::size_t>(rows.y_count);
           if (EnsureDepthStagingBuffers(staging_pixels)) {
-            const std::uint32_t pitch_px = (dd.pitch_pixels != 0U) ? dd.pitch_pixels : w;
             EdramTierSyncParams params{};
             params.edram_base = dd.edram_base & (edram_tile_count - 1U);
-            params.edram_pitch_tiles = std::max<std::uint32_t>(
-                1U, EdramSurfacePitchTiles(pitch_px, dd.msaa_samples, false));
+            params.edram_pitch_tiles = pitch_tiles;
             params.width = w;
-            params.height = h;
+            params.height = rows.y_count;
             params.msaa_samples = static_cast<std::uint32_t>(dd.msaa_samples);
             params.format = static_cast<std::uint32_t>(dd.depth_format);
             params.buffer_pitch_pixels = buf_pitch;
+            params.y_offset = rows.y_begin;
 
             const ConstantRingSlice param_slice =
                 context->AllocateConstants(sizeof(EdramTierSyncParams), 16U);
@@ -1809,7 +2329,7 @@ struct EdramManager::Impl {
               [comp_tbl setAddress:stencil_staging_buf.gpuAddress atIndex:3];
               [comp_enc setArgumentTable:comp_tbl];
               [comp_enc setComputePipelineState:sync_rov_to_tier_a_depth_buf_pso];
-              [comp_enc dispatchThreads:MTLSizeMake(w, h, 1)
+              [comp_enc dispatchThreads:MTLSizeMake(w, rows.y_count, 1)
                   threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
 
               if (barrier_tracker != nullptr) {
@@ -1822,8 +2342,8 @@ struct EdramManager::Impl {
                                   visibilityOptions:MTL4VisibilityOptionDevice];
               }
 
-              const MTLSize copy_size = MTLSizeMake(w, h, 1);
-              const MTLOrigin dst_origin = MTLOriginMake(0, 0, 0);
+              const MTLSize copy_size = MTLSizeMake(w, rows.y_count, 1);
+              const MTLOrigin dst_origin = MTLOriginMake(0, rows.y_begin, 0);
               [comp_enc copyFromBuffer:depth_staging_buf
                           sourceOffset:0
                      sourceBytesPerRow:static_cast<NSUInteger>(buf_pitch) * sizeof(float)
@@ -1898,6 +2418,10 @@ struct EdramManager::Impl {
     if (context == nullptr || context->impl() == nullptr) {
       return;
     }
+    if (depth_staging_bytes <= k_edram_staging_trim_threshold_bytes &&
+        color_staging_bytes <= k_edram_staging_trim_threshold_bytes) {
+      return;
+    }
     const std::uint64_t cur_frame = CurrentContextFrame();
     bool trimmed_any = false;
 
@@ -1932,17 +2456,21 @@ struct EdramManager::Impl {
     }
 
     if (trimmed_any) {
-      UpdateMemoryStats();
+      stats.staging_buffer_bytes = static_cast<std::uint64_t>(depth_staging_bytes) +
+                                   static_cast<std::uint64_t>(color_staging_bytes);
     }
   }
 
   void EvictSurfacesIfNeeded(bool reserve_one_slot = false) {
     TrimIdleStagingBuffers();
-    UpdateMemoryStats();
 
     const std::uint32_t cap = std::max<std::uint32_t>(config.max_cached_surfaces, 8U);
     const std::size_t count_limit =
         reserve_one_slot ? static_cast<std::size_t>(cap - 1U) : static_cast<std::size_t>(cap);
+    if (stats.private_resident_bytes <= config.max_private_resident_bytes &&
+        surface_cache.size() <= count_limit) {
+      return;
+    }
     const std::uint64_t submitted = context->LastSubmittedFenceValue();
 
     while (stats.private_resident_bytes > config.max_private_resident_bytes ||
@@ -1991,20 +2519,31 @@ struct EdramManager::Impl {
       }
       id<MTLTexture> evicted_tex = oldest->second.texture;
       const std::uint64_t retire_fence = oldest->second.last_used_fence;
-      if (!oldest->second.memoryless && evicted_tex != nil) {
+      const std::uint64_t evicted_bytes = oldest->second.allocated_bytes;
+      const bool evicted_memoryless = oldest->second.memoryless;
+      if (!evicted_memoryless && evicted_tex != nil) {
         context->impl()->RetireAllocation(evicted_tex, retire_fence);
       }
       if (oldest->second.stencil_view != nil) {
         context->impl()->RetireAllocation(oldest->second.stencil_view, retire_fence);
       }
       if (evicted_tex != nil) {
+        InvalidateTileTierAOwnerForTexture((__bridge const void*)evicted_tex);
         std::erase_if(live_tier_a_surfaces, [&](const LiveTierASurfaceRecord& rec) noexcept {
           return rec.texture == evicted_tex;
         });
       }
       surface_cache.erase(oldest);
+      if (evicted_memoryless) {
+        stats.memoryless_resident_bytes = (stats.memoryless_resident_bytes >= evicted_bytes)
+                                              ? (stats.memoryless_resident_bytes - evicted_bytes)
+                                              : 0U;
+      } else {
+        stats.private_resident_bytes = (stats.private_resident_bytes >= evicted_bytes)
+                                           ? (stats.private_resident_bytes - evicted_bytes)
+                                           : 0U;
+      }
       ++stats.surface_evictions;
-      UpdateMemoryStats();
     }
   }
 
@@ -2118,7 +2657,11 @@ struct EdramManager::Impl {
         }
         return &ins_it->second;
       }
-      UpdateMemoryStats();
+      if (memoryless) {
+        stats.memoryless_resident_bytes += alloc_bytes;
+      } else {
+        stats.private_resident_bytes += alloc_bytes;
+      }
       EvictSurfacesIfNeeded(/*reserve_one_slot=*/false);
       return &ins_it->second;
     }
@@ -2256,7 +2799,17 @@ struct EdramManager::Impl {
 
 EdramManager::EdramManager() : impl_(std::make_unique<Impl>()) {}
 
-EdramManager::~EdramManager() { Shutdown(); }
+EdramManager::~EdramManager() {
+  try {
+    Shutdown();
+  } catch (const std::exception& e) {
+    (void)std::fputs("EdramManager::~EdramManager suppressed exception: ", stderr);
+    (void)std::fputs(e.what(), stderr);
+    (void)std::fputc('\n', stderr);
+  } catch (...) {
+    (void)std::fputs("EdramManager::~EdramManager suppressed unknown exception\n", stderr);
+  }
+}
 
 bool EdramManager::Initialize(Metal4Context* context, xello::memory::Memory* memory,
                               const EdramManagerConfig& config) {
@@ -2336,9 +2889,27 @@ bool EdramManager::Initialize(Metal4Context* context, xello::memory::Memory* mem
     impl_->surface_cache.reserve(32U);
     impl_->live_tier_a_surfaces.reserve(16U);
     impl_->sync_scratch.reserve(16U);
-    for (auto& rp_slot : impl_->render_pass_descs) {
-      rp_slot = [[MTL4RenderPassDescriptor alloc] init];
+    impl_->sync_row_ranges.reserve(16U);
+    impl_->retained_tier_a_surfaces.reserve(16U);
+    for (std::size_t si = 0U; si < impl_->render_pass_descs.size(); ++si) {
+      MTL4RenderPassDescriptor* rp_slot = [[MTL4RenderPassDescriptor alloc] init];
       rp_slot.supportColorAttachmentMapping = YES;
+      const std::uint8_t sc = (si == 2U) ? 4U : ((si == 1U) ? 2U : 1U);
+      rp_slot.defaultRasterSampleCount = sc;
+      // Pre-program exact Xenos 2x/4x MSAA sample positions once per descriptor slot (slot 0 for
+      // 1x never programs custom positions, avoiding macOS 27 4x -> 1x validation assertions).
+      if (sc >= 2U && device.areProgrammableSamplePositionsSupported) {
+        const MsaaSamples ms = (sc == 4U) ? MsaaSamples::k4X : MsaaSamples::k2X;
+        const auto positions = GetXenosMsaaSamplePositions(ms);
+        if (positions.size() == sc && positions.size() <= 4U) {
+          std::array<MTLSamplePosition, 4U> mtl_positions{};
+          for (std::size_t pi = 0U; pi < positions.size(); ++pi) {
+            mtl_positions[pi] = MTLSamplePositionMake(positions[pi].x, positions[pi].y);
+          }
+          [rp_slot setSamplePositions:mtl_positions.data() count:positions.size()];
+        }
+      }
+      impl_->render_pass_descs[si] = rp_slot;
     }
     for (std::size_t si = 0U; si < impl_->msaa_unpack_rp_descs.size(); ++si) {
       MTL4RenderPassDescriptor* mrp = [[MTL4RenderPassDescriptor alloc] init];
@@ -2375,6 +2946,40 @@ void EdramManager::Shutdown() {
   if (!impl_) {
     return;
   }
+  if (impl_->initialized) {
+    const EdramTierPolicyStats pstats = impl_->ActiveTierPolicy().Stats();
+    if ((pstats.tier_a_passes + pstats.tier_b_passes) > 0U) {
+      const EdramRovStats rstats =
+          (impl_->rov_engine != nullptr) ? impl_->rov_engine->Stats() : EdramRovStats{};
+      std::array<char, 512U> reasons_buf{};
+      std::size_t pos = 0U;
+      for (std::uint32_t bit = 0U; bit < edram_escalation_reason_bit_count; ++bit) {
+        const std::uint64_t cnt = pstats.escalation_reason_counts[bit];
+        if (cnt == 0U || pos + 1U >= reasons_buf.size()) {
+          continue;
+        }
+        const std::string_view name = EdramEscalationReasonBitName(bit);
+        const int written =
+            std::snprintf(reasons_buf.data() + pos, reasons_buf.size() - pos, "%s%.*s=%llu",
+                          (pos > 0U) ? ", " : "", static_cast<int>(name.size()), name.data(),
+                          static_cast<unsigned long long>(cnt));
+        if (written > 0) {
+          pos = std::min(pos + static_cast<std::size_t>(written), reasons_buf.size() - 1U);
+        }
+      }
+      const std::string_view reasons_view =
+          (pos > 0U) ? std::string_view(reasons_buf.data(), pos) : std::string_view("none");
+      XELLO_LOG_INFO(xello::base::LogCategory::kGpu,
+                     "EdramManager summary: tier_a_passes={} tier_b_passes={} "
+                     "escalations_to_tier_b={} tier_a_to_b_transitions={} (mat={}) "
+                     "tier_b_to_a_transitions={} (unpack={}) imageblock_cached_passes={} "
+                     "direct_rov_passes={} escalation_reasons=[{}]",
+                     pstats.tier_a_passes, pstats.tier_b_passes, pstats.escalations_to_tier_b,
+                     pstats.tier_a_to_b_transitions, impl_->stats.tier_a_to_b_materializations,
+                     pstats.tier_b_to_a_transitions, impl_->stats.tier_b_to_a_unpacks,
+                     rstats.imageblock_cached_passes, rstats.direct_rov_passes, reasons_view);
+    }
+  }
   @autoreleasepool {
     if (impl_->context != nullptr && impl_->context->IsInitialized()) {
       impl_->context->WaitForIdle(5000U);
@@ -2403,7 +3008,13 @@ void EdramManager::Shutdown() {
     }
     impl_->live_tier_a_surfaces.clear();
     impl_->sync_scratch.clear();
+    impl_->sync_row_ranges.clear();
+    impl_->retained_tier_a_surfaces.clear();
+    impl_->tile_tier_a_owner.fill(nullptr);
     impl_->surface_cache.clear();
+    impl_->stats.memoryless_resident_bytes = 0U;
+    impl_->stats.private_resident_bytes = 0U;
+    impl_->stats.staging_buffer_bytes = 0U;
     impl_->tile_psos.clear();
     impl_->active_color_textures.fill(nil);
     impl_->active_resolve_textures.fill(nil);
@@ -2425,6 +3036,7 @@ void EdramManager::Shutdown() {
     impl_->msaa_unpack_rp_descs.fill(nil);
     impl_->depth_rect_clear_rp_descs.fill(nil);
     impl_->sync_rov_to_tier_a_color_msaa_psos.clear();
+    impl_->sync_rov_to_tier_a_color_depth_msaa_psos.clear();
     impl_->sync_rov_to_tier_a_depth_msaa_psos.fill(nil);
     impl_->depth_rect_clear_psos.fill(nil);
     impl_->sync_msaa_depth_write_dss = nil;
@@ -2511,9 +3123,10 @@ bool EdramManager::PrepareRenderPass(const EdramRenderPassRequest& request,
   const bool depth_needs_tier_b_unpack = SurfaceHasResidentTierTiles(
       policy.tile_tracker(), eval_desc.depth_target, EdramTier::kTierB_BitExactROV);
 
-  // Metal forbids copyFromBuffer:toTexture: into MTLTextureType2DMultisample attachments. When an
-  // MSAA surface still holds live non-cleared Tier-B ROV tiles and ROV is available, keep the pass
-  // on Tier-B ROV until cleared so Tier-A never loads uninitialized MSAA attachments.
+  // Keep non-cleared 2x/4x MSAA surfaces resident on Tier-B ROV until cleared/resolved so MSAA
+  // passes do not ping-pong Tier-B -> (expensive MSAA unpack) -> Tier-A -> (materialize) -> Tier-B
+  // every few draws; cleared MSAA passes have `any_needs_tier_b_unpack == false` and de-escalate
+  // immediately to Tier-A Native TBDR with zero unpack cost.
   const bool any_needs_tier_b_unpack =
       depth_needs_tier_b_unpack || surface_needs_tier_b_unpack[0] ||
       surface_needs_tier_b_unpack[1] || surface_needs_tier_b_unpack[2] ||
@@ -2582,15 +3195,28 @@ bool EdramManager::PrepareRenderPass(const EdramRenderPassRequest& request,
 
   if (executed_tier == EdramTier::kTierB_BitExactROV) {
     // Live Tier-B Bit-Exact ROV Escalation Dispatch (P0-3):
-    // 1. On Tier-A -> Tier-B transition, materialize overlapping live Tier-A surfaces into the
-    //    10 MiB raw eDRAM buffer with explicit MTL4VisibilityOptionDevice | ResourceAlias barrier.
-    if (decision.transition == EdramTierTransition::kMaterializeTierAToTierB ||
-        !impl_->live_tier_a_surfaces.empty()) {
+    // 1. On Tier-A -> Tier-B transition (or partial overlap of a live Tier-A surface), materialize
+    //    only the overlapping non-cleared live Tier-A surfaces into the 10 MiB raw eDRAM buffer
+    //    with a single MTL4VisibilityOptionDevice | ResourceAlias producer barrier.
+    const bool cpu_readback_materialize_all =
+        (impl_->rov_engine->raw_edram_cpu_ptr() != nullptr) &&
+        (decision.transition == EdramTierTransition::kMaterializeTierAToTierB);
+    const bool materialized =
+        !impl_->live_tier_a_surfaces.empty() &&
+        impl_->MaterializeTierASurfacesToRov(eval_desc, decision, cpu_readback_materialize_all);
+    if (materialized) {
+      transition_barrier = BarrierRecord{
+          .kind = BarrierKind::kProducerQueue,
+          .after_stages = GpuStage::kDispatch,
+          .before_stages = GpuStage::kFragment | GpuStage::kDispatch,
+          .visibility = BarrierVisibility::kDeviceAndAlias,
+      };
+      ++impl_->stats.tier_transition_barriers;
+    } else if (decision.transition == EdramTierTransition::kMaterializeTierAToTierB) {
       transition_barrier = impl_->rov_engine->RecordTierTransitionBarrier(
           EdramTier::kTierA_NativeTBDR, EdramTier::kTierB_BitExactROV, GpuStage::kFragment,
           GpuStage::kFragment);
       ++impl_->stats.tier_transition_barriers;
-      (void)impl_->MaterializeTierASurfacesToRov(eval_desc);
     }
 
     // Any tiles claimed by this Tier-B ROV pass are now authoritative in raw_edram; prune
@@ -2598,17 +3224,60 @@ bool EdramManager::PrepareRenderPass(const EdramRenderPassRequest& request,
     for (const auto& sd : eval_desc.color_targets) {
       if (sd.active && sd.TileCount() > 0U) {
         impl_->ClearLiveTierASurfacesInRange(sd.edram_base, sd.TileCount());
+        impl_->SetTileTierAOwner(sd.edram_base, sd.TileCount(), nullptr);
       }
     }
     if (eval_desc.depth_target.active && eval_desc.depth_target.TileCount() > 0U) {
       impl_->ClearLiveTierASurfacesInRange(eval_desc.depth_target.edram_base,
                                            eval_desc.depth_target.TileCount());
+      impl_->SetTileTierAOwner(eval_desc.depth_target.edram_base,
+                               eval_desc.depth_target.TileCount(), nullptr);
     }
 
     // 2. Dispatch Tier-B ROV compute clears ONLY for surfaces explicitly marked cleared_before_load
-    //    so materialized/aliased live tiles are never clobbered.
+    //    so materialized/aliased live tiles are never clobbered. Combine RT0 + Depth into a single
+    //    compute dispatch when both clear matching dimensions.
     if (impl_->context->IsFrameActive()) {
-      for (std::uint32_t i = 0U; i < 4U; ++i) {
+      const EdramSurfaceDesc& sd0 = eval_desc.color_targets[0];
+      const bool clear_rt0 = sd0.active && sd0.cleared_before_load && request.clear_color[0] &&
+                             !request.clear_color_already_in_rov[0];
+      const EdramSurfaceDesc& dd = eval_desc.depth_target;
+      const bool clear_ds = request.enable_depth_stencil && dd.active && dd.cleared_before_load &&
+                            (request.clear_depth || request.clear_stencil) &&
+                            !request.clear_depth_already_in_rov;
+      const std::uint32_t rt0_w =
+          clear_rt0 ? ((sd0.pitch_pixels != 0U) ? std::min(width, sd0.pitch_pixels) : width) : 0U;
+      const std::uint32_t rt0_h =
+          clear_rt0 ? ((sd0.height_pixels != 0U) ? std::min(height, sd0.height_pixels) : height)
+                    : 0U;
+      const std::uint32_t ds_w =
+          clear_ds ? ((dd.pitch_pixels != 0U) ? std::min(width, dd.pitch_pixels) : width) : 0U;
+      const std::uint32_t ds_h =
+          clear_ds ? ((dd.height_pixels != 0U) ? std::min(height, dd.height_pixels) : height) : 0U;
+      const bool fuse_rt0_and_ds = clear_rt0 && clear_ds && (rt0_w == ds_w) && (rt0_h == ds_h);
+
+      if (fuse_rt0_and_ds) {
+        EdramRovClearRequest both_req{};
+        both_req.rect_width = rt0_w;
+        both_req.rect_height = rt0_h;
+        both_req.msaa_samples = request.msaa_samples;
+        both_req.clear_color = true;
+        both_req.color_edram_base = sd0.edram_base;
+        both_req.color_pitch_tiles = sd0.PitchTiles();
+        both_req.color_format = sd0.color_format;
+        both_req.color_write_mask = 0xFU;
+        both_req.clear_color_value = request.clear_color_values[0];
+        both_req.clear_depth = request.clear_depth;
+        both_req.clear_stencil = request.clear_stencil;
+        both_req.depth_edram_base = dd.edram_base;
+        both_req.depth_pitch_tiles = dd.PitchTiles();
+        both_req.depth_format = dd.depth_format;
+        both_req.clear_depth_value = request.clear_depth_value;
+        both_req.clear_stencil_value = request.clear_stencil_value;
+        (void)impl_->rov_engine->EncodeRovClear(both_req);
+      }
+
+      for (std::uint32_t i = fuse_rt0_and_ds ? 1U : 0U; i < 4U; ++i) {
         const EdramSurfaceDesc& sd = eval_desc.color_targets[i];
         if (sd.active && sd.cleared_before_load && request.clear_color[i] &&
             !request.clear_color_already_in_rov[i]) {
@@ -2625,13 +3294,10 @@ bool EdramManager::PrepareRenderPass(const EdramRenderPassRequest& request,
           (void)impl_->rov_engine->EncodeRovClear(creq);
         }
       }
-      if (request.enable_depth_stencil && eval_desc.depth_target.active &&
-          eval_desc.depth_target.cleared_before_load &&
-          (request.clear_depth || request.clear_stencil) && !request.clear_depth_already_in_rov) {
-        const EdramSurfaceDesc& dd = eval_desc.depth_target;
+      if (clear_ds && !fuse_rt0_and_ds) {
         EdramRovClearRequest dreq{};
-        dreq.rect_width = (dd.pitch_pixels != 0U) ? std::min(width, dd.pitch_pixels) : width;
-        dreq.rect_height = (dd.height_pixels != 0U) ? std::min(height, dd.height_pixels) : height;
+        dreq.rect_width = ds_w;
+        dreq.rect_height = ds_h;
         dreq.msaa_samples = request.msaa_samples;
         dreq.clear_depth = request.clear_depth;
         dreq.clear_stencil = request.clear_stencil;
@@ -2703,6 +3369,8 @@ bool EdramManager::PrepareRenderPass(const EdramRenderPassRequest& request,
     rp.imageblockSampleLength = 0U;
     rp.supportColorAttachmentMapping = YES;
 
+    std::array<bool, 4U> color_first_init = {false, false, false, false};
+    bool depth_first_init = false;
     for (std::uint32_t i = 0U; i < 4U; ++i) {
       MTLRenderPassColorAttachmentDescriptor* att = rp.colorAttachments[i];
       const EdramSurfaceDesc& surf_desc = eval_desc.color_targets[i];
@@ -2742,6 +3410,7 @@ bool EdramManager::PrepareRenderPass(const EdramRenderPassRequest& request,
       impl_->active_color_pixel_formats[i] = mtl_fmt;
       active_fmts[i] = surf_desc.color_format;
       color_mask |= static_cast<std::uint8_t>(1U << i);
+      color_first_init[i] = !surf->initialized;
       surf->initialized = true;
       if (surf->memoryless) {
         pass_memoryless_bytes += surf->allocated_bytes;
@@ -2814,6 +3483,7 @@ bool EdramManager::PrepareRenderPass(const EdramRenderPassRequest& request,
       impl_->active_depth_texture = ds->texture;
       impl_->active_depth_stencil_view = ds->stencil_view;
       const bool ds_first_init = !ds->initialized;
+      depth_first_init = ds_first_init;
       ds->initialized = true;
       if (ds->memoryless) {
         pass_memoryless_bytes += ds->allocated_bytes;
@@ -2872,32 +3542,56 @@ bool EdramManager::PrepareRenderPass(const EdramRenderPassRequest& request,
       rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
     }
 
-    // If transitioning Tier-B -> Tier-A with live non-cleared tiles, emit explicit
-    // MTL4VisibilityOptionDevice | ResourceAlias barrier and unpack raw eDRAM into Tier-A targets.
+    // If transitioning Tier-B -> Tier-A with live non-cleared tiles, unpack only the dirty
+    // tile-row bands from raw eDRAM into Tier-A targets with a single Device|Alias barrier.
     if (decision.transition == EdramTierTransition::kUnpackTierBToTierA && rov_available) {
-      transition_barrier = impl_->rov_engine->RecordTierTransitionBarrier(
-          EdramTier::kTierB_BitExactROV, EdramTier::kTierA_NativeTBDR, GpuStage::kFragment,
-          GpuStage::kFragment);
-      ++impl_->stats.tier_transition_barriers;
-      (void)impl_->UnpackRovToTierASurfaces(eval_desc, surface_needs_tier_b_unpack,
-                                            need_depth_unpack, width, height);
+      const bool unpacked = impl_->UnpackRovToTierASurfaces(
+          eval_desc, decision, surface_needs_tier_b_unpack, need_depth_unpack, color_first_init,
+          depth_first_init, width, height);
+      if (unpacked) {
+        transition_barrier = BarrierRecord{
+            .kind = BarrierKind::kProducerQueue,
+            .after_stages = (sample_count > 1U) ? GpuStage::kFragment : GpuStage::kBlit,
+            .before_stages = GpuStage::kFragment,
+            .visibility = BarrierVisibility::kDeviceAndAlias,
+        };
+        ++impl_->stats.tier_transition_barriers;
+      } else {
+        transition_barrier = impl_->rov_engine->RecordTierTransitionBarrier(
+            EdramTier::kTierB_BitExactROV, EdramTier::kTierA_NativeTBDR, GpuStage::kFragment,
+            GpuStage::kFragment);
+        ++impl_->stats.tier_transition_barriers;
+      }
+    }
+
+    // Record exact per-tile Tier-A texture ownership AFTER unpack completes so subsequent
+    // partial-row unpacks only skip rows still owned by the exact same Metal texture.
+    for (std::uint32_t i = 0U; i < 4U; ++i) {
+      const EdramSurfaceDesc& sd = eval_desc.color_targets[i];
+      if (sd.active && sd.TileCount() > 0U) {
+        id<MTLTexture> tex = impl_->active_color_textures[i];
+        const void* const owner = (tex != nil && tex.storageMode != MTLStorageModeMemoryless)
+                                      ? (__bridge const void*)tex
+                                      : nullptr;
+        impl_->SetTileTierAOwner(sd.edram_base, sd.TileCount(), owner);
+      }
+    }
+    if (request.enable_depth_stencil && eval_desc.depth_target.active &&
+        eval_desc.depth_target.TileCount() > 0U) {
+      id<MTLTexture> dtex = impl_->active_depth_texture;
+      const void* const owner = (dtex != nil && dtex.storageMode != MTLStorageModeMemoryless)
+                                    ? (__bridge const void*)dtex
+                                    : nullptr;
+      impl_->SetTileTierAOwner(eval_desc.depth_target.edram_base,
+                               eval_desc.depth_target.TileCount(), owner);
     }
   }
 
-  // Configure exact Xenos 2x/4x MSAA sample positions via setSamplePositions:count:.
-  // Slot 0 (1x MSAA) never has custom sample positions programmed, avoiding macOS 27 validation
-  // assertions when transitioning from 4x/2x MSAA back to 1x.
+  // Exact Xenos 2x/4x MSAA sample positions are pre-programmed once per MSAA descriptor slot in
+  // Initialize(); slot 0 (1x) never programs custom positions.
   if (sample_count >= 2U &&
       impl_->context->impl()->device.areProgrammableSamplePositionsSupported) {
-    const auto positions = GetXenosMsaaSamplePositions(request.msaa_samples);
-    if (positions.size() == sample_count && positions.size() <= 4U) {
-      std::array<MTLSamplePosition, 4U> mtl_positions{};
-      for (std::size_t i = 0U; i < positions.size(); ++i) {
-        mtl_positions[i] = MTLSamplePositionMake(positions[i].x, positions[i].y);
-      }
-      [rp setSamplePositions:mtl_positions.data() count:positions.size()];
-      ++impl_->stats.msaa_custom_position_passes;
-    }
+    ++impl_->stats.msaa_custom_position_passes;
   }
 
   // Enforce private surface byte-budget LRU & idle staging trim after binding active attachments
@@ -2953,6 +3647,7 @@ void EdramManager::ClearSurface(const EdramSurfaceDesc& surface) noexcept {
   impl_->ActiveTierPolicy().NotifyClearSurface(surface);
   if (surface.active && surface.TileCount() > 0U) {
     impl_->ClearLiveTierASurfacesInRange(surface.edram_base, surface.TileCount());
+    impl_->SetTileTierAOwner(surface.edram_base, surface.TileCount(), nullptr);
   }
   impl_->stats.tracker = impl_->ActiveTierPolicy().tile_tracker().stats();
 }
@@ -2960,12 +3655,14 @@ void EdramManager::ClearSurface(const EdramSurfaceDesc& surface) noexcept {
 void EdramManager::ClearTiles(std::uint32_t tile_begin, std::uint32_t tile_count) noexcept {
   impl_->ActiveTierPolicy().NotifyClearTiles(tile_begin, tile_count);
   impl_->ClearLiveTierASurfacesInRange(tile_begin, tile_count);
+  impl_->SetTileTierAOwner(tile_begin, tile_count, nullptr);
   impl_->stats.tracker = impl_->ActiveTierPolicy().tile_tracker().stats();
 }
 
 void EdramManager::ResetTileTracker() noexcept {
   impl_->ActiveTierPolicy().Reset();
   impl_->live_tier_a_surfaces.clear();
+  impl_->tile_tier_a_owner.fill(nullptr);
   impl_->stats.tracker = impl_->ActiveTierPolicy().tile_tracker().stats();
 }
 
@@ -3179,20 +3876,27 @@ bool EdramManager::ResolveDepthToGuestRam(const EdramDepthTransferRequest& reque
     (void)impl_->ClearDepthTextureRect(
         depth_tex, request.rect_x, request.rect_y, request.rect_width, request.rect_height,
         request.clear_depth_value, request.clear_stencil_value, barrier_tracker);
+    const EdramSurfaceDesc& dt = impl_->active_pass_desc.depth_target;
+    const std::uint32_t raw_w =
+        (dt.active && dt.pitch_pixels != 0U)
+            ? dt.pitch_pixels
+            : ((impl_->active_pass.width != 0U) ? impl_->active_pass.width
+                                                : static_cast<std::uint32_t>(depth_tex.width));
     const std::uint32_t surf_w =
-        (impl_->active_pass.width != 0U)
-            ? std::min<std::uint32_t>(impl_->active_pass.width,
-                                      static_cast<std::uint32_t>(depth_tex.width))
-            : static_cast<std::uint32_t>(depth_tex.width);
+        std::min<std::uint32_t>(raw_w, static_cast<std::uint32_t>(depth_tex.width));
+    const std::uint32_t raw_h =
+        (dt.active && dt.height_pixels != 0U)
+            ? dt.height_pixels
+            : ((impl_->active_pass.height != 0U) ? impl_->active_pass.height
+                                                 : static_cast<std::uint32_t>(depth_tex.height));
     const std::uint32_t surf_h =
-        (impl_->active_pass.height != 0U)
-            ? std::min<std::uint32_t>(impl_->active_pass.height,
-                                      static_cast<std::uint32_t>(depth_tex.height))
-            : static_cast<std::uint32_t>(depth_tex.height);
+        std::min<std::uint32_t>(raw_h, static_cast<std::uint32_t>(depth_tex.height));
+    const std::uint32_t tile_w_px = (request.msaa_samples == MsaaSamples::k4X) ? 40U : 80U;
     const bool is_full_surface = (request.rect_x == 0U && request.rect_y == 0U &&
-                                  request.rect_width >= surf_w && request.rect_height >= surf_h);
-    if (is_full_surface && impl_->active_pass_desc.depth_target.active) {
-      ClearSurface(impl_->active_pass_desc.depth_target);
+                                  xello::base::AlignUp(request.rect_width, tile_w_px) >= surf_w &&
+                                  request.rect_height >= surf_h);
+    if (is_full_surface && dt.active) {
+      ClearSurface(dt);
     }
   }
 
@@ -3488,7 +4192,8 @@ bool EdramManager::MaterializeLiveTierAToRovForResolve() {
   if (!impl_->initialized || impl_->rov_engine == nullptr || !impl_->rov_engine->IsInitialized()) {
     return false;
   }
-  if (!impl_->MaterializeTierASurfacesToRov(EdramPassDesc{})) {
+  if (!impl_->MaterializeTierASurfacesToRov(EdramPassDesc{}, EdramTierDecision{},
+                                            /*materialize_all=*/true)) {
     return false;
   }
   EdramTileTracker& tracker = impl_->ActiveTierPolicy().tile_tracker();

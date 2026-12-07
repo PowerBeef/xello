@@ -252,6 +252,10 @@ struct PipelineCacheStats {
   double max_get_or_create_ms = 0.0;
   std::uint64_t hitches_gt_100ms = 0U;
   std::uint64_t async_specializations_completed = 0U;
+
+  // Sprint #14 Wave 2: Fast synchronous specializations from cached unspecialized base PSOs
+  // via MTL4Compiler::newRenderPipelineStateBySpecializationWithDescriptor:pipeline:error:.
+  std::uint64_t fast_specializations = 0U;
 };
 
 // Asynchronous MTL4Compiler pipeline cache implementing Metal 4.1's unspecialized-first
@@ -300,10 +304,17 @@ class PipelineCache {
   [[nodiscard]] std::vector<ucode::RgbVFetchBinding> FindRgbVFetchBindings(
       std::uint64_t shader_hash) const;
 
-  // Retrieves a specialized PSO if ready, otherwise synchronously builds/returns the unspecialized
-  // flexible PSO (MTLPixelFormatUnspecialized, MTL4BlendStateUnspecialized, Inherited mapping)
-  // and triggers asynchronous background specialization on QOS_CLASS_UTILITY Efficiency cores.
-  // Supports Tier-B Bit-Exact ROV render pipelines when key.rov_edram_mode == true.
+  // Retrieves a specialized PSO if ready. For opaque full-write-mask HW draws when async
+  // specialization is enabled, synchronously builds/returns an unspecialized flexible PSO
+  // (all 8 blend/write-mask states deferred via *Unspecialized, Inherited mapping) and triggers
+  // asynchronous background specialization on QOS_CLASS_UTILITY Efficiency cores. When any active
+  // attachment has blending enabled, programmable blending active, dual-source SRC1 blending, or a
+  // partial write mask, synchronously produces the exact specialized PSO so Frame 1 (including
+  // single-shot RTT passes) never renders with blending disabled — reusing cached unspecialized
+  // base PSOs via
+  // MTL4Compiler::newRenderPipelineStateBySpecializationWithDescriptor:pipeline:error:
+  // (< 1-2 ms epilogue patch) whenever possible. Supports Tier-B Bit-Exact ROV when
+  // key.rov_edram_mode == true.
   [[nodiscard]] RenderPipelineLookupResult GetOrCreateRenderPipeline(const RenderPipelineKey& key);
 
   // Builds and caches an MTLComputePipelineState for a vertex shader lowered with
@@ -341,8 +352,8 @@ class PipelineCache {
 
   // Opens (or prepares) the persistent per-TitleID MTL4Archive session:
   //   <resolved_cache_dir>/<TITLE_ID_HEX8>_<gpu_family_tag>.mtl4archive
-  // Attaches MTL4PipelineDataSetSerializer (CaptureBinaries only; Pitfall #1 — CaptureDescriptors
-  // fails serialization on macOS 27 / Metal 4.1) to MTL4Compiler,
+  // Attaches MTL4PipelineDataSetSerializer (CaptureBinaries only — macOS 27 / Metal 4.1 Pitfall #1
+  // prohibits CaptureDescriptors during archive serialization) to MTL4Compiler,
   // loads any existing archive via MTLDevice::newArchiveWithURL:error: into
   // MTL4CompilerTaskOptions.lookupArchives, and automatically logs + removes corrupt/incompatible
   // files before proceeding cleanly with cold compilation.
@@ -393,5 +404,24 @@ class PipelineCache {
  private:
   std::unique_ptr<Impl> impl_;
 };
+
+// Pure C++23 policy helper (single source of truth for PipelineCache::GetOrCreateRenderPipeline):
+// returns true when the render pipeline MUST be compiled directly as a specialized PSO rather than
+// returning an unspecialized MTL4BlendStateUnspecialized Frame-1 placeholder (e.g., when any
+// active RT enables fixed-function blending, programmable blending, dual-source SRC1, a partial
+// write mask, or when async specialization is disabled).
+[[nodiscard]] bool RequiresDirectSpecializedRenderPipeline(
+    const RenderPipelineKey& key, bool enable_async_specialization,
+    std::uint8_t ps_prog_blend_rt_mask = 0U) noexcept;
+
+// Pure C++23 canonicalizer (single source of truth for PipelineCache keys & MTL4Archive labels):
+// strips non-semantic register noise (stale inactive color attachments, unused blend factors/ops
+// when fixed-function blending is disabled or programmable blending handles blending dynamically,
+// unmasked unused interpolator qualifier bits, redundant non-depth-only alpha_test_enable,
+// depth-only skipped fragment shader state, and bit-identical eDRAM format aliases) so
+// semantically identical Metal 4.1 pipelines always share one cache & archive entry.
+[[nodiscard]] RenderPipelineKey CanonicalizeRenderPipelineKey(
+    const RenderPipelineKey& key, const ucode::ShaderMetadata* ps_metadata = nullptr,
+    std::uint8_t ps_prog_blend_rt_mask = 0U, bool ps_can_synthesize_prog_blend = true) noexcept;
 
 }  // namespace xello::gpu::metal4

@@ -404,6 +404,33 @@ std::string_view EdramTierName(EdramTier tier) noexcept {
   return "Unknown";
 }
 
+std::string_view EdramEscalationReasonBitName(std::uint32_t bit_index) noexcept {
+  switch (bit_index) {
+    case 0U:
+      return "ColorDepthTileOverlap";
+    case 1U:
+      return "FormatReinterpretation";
+    case 2U:
+      return "PitchMismatch";
+    case 3U:
+      return "MidTileAlias";
+    case 4U:
+      return "DepthColumnSwapAlias";
+    case 5U:
+      return "ForcedByProfile";
+    case 6U:
+      return "OverlappingMrtTiles";
+    case 7U:
+      return "Exact20e4Equality";
+    case 8U:
+      return "CrossStripPartialClear";
+    case 9U:
+      return "DualSourceMrtConflict";
+    default:
+      return "Unknown";
+  }
+}
+
 std::uint32_t EdramSurfaceDesc::SurfaceHash() const noexcept {
   std::uint32_t h = fnv_offset_basis;
   h = MixHash(h, edram_base);

@@ -22,18 +22,7 @@ namespace xello::kernel::xam {
 
 namespace {
 
-// Converts a Win32/Xbox X_ERROR_* code into the authentic Xbox 360 XOVERLAPPED::dwExtendedError
-// HRESULT (`S_OK` on success, `HRESULT_FROM_WIN32(err)` on Win32 errors such as
-// `ERROR_NO_MORE_FILES` -> `0x80070012`, preserving existing HRESULTs verbatim).
-[[nodiscard]] constexpr std::uint32_t ToOverlappedExtendedError(std::uint32_t err) noexcept {
-  if (err == x_error_success) {
-    return 0U;
-  }
-  if ((err & 0x80000000U) != 0U) {
-    return err;
-  }
-  return 0x80070000U | (err & 0xFFFFU);
-}
+using detail::ToOverlappedExtendedError;
 
 [[nodiscard]] ContentPackageInfo ReadGuestContentData(const memory::Memory& memory,
                                                       std::uint32_t content_data_ptr) {
@@ -936,6 +925,73 @@ void XamContentFlush_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   ReturnU32(ctx, err);
 }
 
+// Ordinal 0x0269 (617): XamContentOpenFile(user_index, root_name_ptr, file_path_ptr, flags,
+//                                          disposition_ptr, license_mask_ptr, overlapped_ptr)
+void XamContentOpenFile_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t user_index = ArgU32(ctx, 0U);
+  const std::uint32_t root_name_ptr = ArgGuestAddr(ctx, 1U);
+  const std::uint32_t file_path_ptr = ArgGuestAddr(ctx, 2U);
+  const std::uint32_t flags = ArgU32(ctx, 3U);
+  const std::uint32_t disposition_ptr = ArgGuestAddr(ctx, 4U);
+  const std::uint32_t license_mask_ptr = ArgGuestAddr(ctx, 5U);
+  const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 6U);
+
+  if (overlapped_ptr != 0U &&
+      (ks.memory() == nullptr ||
+       !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                       /*require_write=*/true))) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+
+  const auto finish = [&](std::uint32_t err, std::uint32_t disp_out) {
+    if (overlapped_ptr != 0U) {
+      CompleteOverlapped(ks, overlapped_ptr, err, ToOverlappedExtendedError(err),
+                         (err == x_error_success) ? disp_out : 0U);
+      ReturnU32(ctx, x_error_io_pending);
+    } else {
+      ReturnU32(ctx, err);
+    }
+  };
+
+  if (root_name_ptr == 0U || file_path_ptr == 0U || ks.memory() == nullptr ||
+      !ks.memory()->IsInitialized()) {
+    finish(x_error_invalid_parameter, 0U);
+    return;
+  }
+
+  const std::string root_name = ReadGuestString(*ks.memory(), root_name_ptr, 128U);
+  const std::string file_path = ReadGuestString(*ks.memory(), file_path_ptr, 512U);
+  if (root_name.empty() || file_path.empty()) {
+    finish(x_error_invalid_parameter, 0U);
+    return;
+  }
+
+  XamState& xam = GetXamState(ks);
+  std::uint32_t disposition = content_disposition_existing;
+  const std::uint32_t err =
+      xam.content_manager().OpenContentFile(user_index, root_name, file_path, flags, &disposition);
+
+  XELLO_LOG_DEBUG(base::LogCategory::kKernel,
+                  "XamContentOpenFile(user={}, root='{}', path='{}', flags=0x{:X}, ov=0x{:08X}) "
+                  "-> err=0x{:X}",
+                  user_index, root_name, file_path, flags, overlapped_ptr, err);
+
+  if (err == x_error_success) {
+    if (disposition_ptr != 0U &&
+        detail::IsGuestRangeAccessible(*ks.memory(), disposition_ptr, sizeof(std::uint32_t),
+                                       /*require_write=*/true)) {
+      ks.memory()->Write<std::uint32_t>(disposition_ptr, disposition);
+    }
+    if (license_mask_ptr != 0U &&
+        detail::IsGuestRangeAccessible(*ks.memory(), license_mask_ptr, sizeof(std::uint32_t),
+                                       /*require_write=*/true)) {
+      ks.memory()->Write<std::uint32_t>(license_mask_ptr, xam.content_manager().license_mask());
+    }
+  }
+  finish(err, disposition);
+}
+
 // Ordinal 0x0257 (599): XamContentLaunchImageFromFileInternal(image_location_ptr, xex_name_ptr)
 void XamContentLaunchImageFromFileInternal_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t image_location_ptr = ArgGuestAddr(ctx, 0U);
@@ -1239,11 +1295,12 @@ std::size_t RegisterXamContentExports(KernelState& ks) {
   detail::RegisterHleOrdinal(ks, lib, 0x0266U, "XamContentGetLicenseMask",
                              &XamContentGetLicenseMask_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0267U, "XamContentFlush", &XamContentFlush_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0269U, "XamContentOpenFile", &XamContentOpenFile_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0271U, "XamContentCreateInternal",
                              &XamContentCreateInternal_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0279U, "XamContentAggregateCreateEnumerator",
                              &XamContentAggregateCreateEnumerator_Shim);
-  return 20U;
+  return 21U;
 }
 
 }  // namespace xello::kernel::xam

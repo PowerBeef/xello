@@ -360,8 +360,11 @@ class MetalFxPresenter {
       bool enable_prototype = false) const;
 
   // Builds or reuses MTL4Compiler-compiled MetalFX 4.1 scalers.
+  // Spatial scalers are cached per SpatialScalerDesc (pixel format / dimensions / color mode) so
+  // alternating RGBA8Unorm readback and RGBA16Float EDR passes never thrash scaler allocations.
   [[nodiscard]] bool EnsureSpatialScaler(const SpatialScalerDesc& desc,
                                          std::string* error_out = nullptr);
+  [[nodiscard]] std::size_t SpatialScalerCacheSize() const noexcept;
   [[nodiscard]] bool EnsureTemporalScaler(const TemporalScalerDesc& desc,
                                           std::string* error_out = nullptr);
   [[nodiscard]] bool EnsureFrameInterpolator(const FrameInterpolatorDesc& desc,

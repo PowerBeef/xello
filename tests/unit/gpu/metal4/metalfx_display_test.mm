@@ -649,4 +649,88 @@ TEST_CASE(
   ctx.Shutdown();
 }
 
+TEST_CASE("Sprint 14 P1-GPU-09 & P2-GPU-14: DisplayLink VRR lock helpers, SpatialScaler "
+          "per-format cache, and zero-alloc PresentBlit descriptor reuse",
+          "[gpu][metal4][metalfx][p1_gpu_09][p2_gpu_14]") {
+  // 1. Headless/sandbox-safe Metal4DisplayLink VRR lock & thread-safe state accessors.
+  {
+    Metal4DisplayLink link;
+    REQUIRE(link.AttachToMetalLayer(nullptr, nullptr));
+    link.SetTargetFps(60U);
+    CHECK(link.ConfiguredTargetFps() == 60U);
+    CHECK_FALSE(link.HasActiveDisplayLinkRunLoop());
+    CHECK(link.EffectiveEdrHeadroom() >= 1.0F);
+
+    std::uint64_t guarded_counter = 0U;
+    {
+      auto lock = link.LockVrrPresentState();
+      CHECK(lock.owns_lock());
+      // Calling DisplayLink methods while holding VrrPresentMutex must never deadlock.
+      CHECK(link.ConfiguredTargetFps() == 60U);
+      CHECK(link.EffectiveEdrHeadroom() >= 1.0F);
+      ++guarded_counter;
+    }
+    const std::uint64_t result = link.WithVrrPresentLock([&]() {
+      ++guarded_counter;
+      return guarded_counter;
+    });
+    CHECK(result == 2U);
+    link.Detach();
+  }
+
+  // 2. Live Metal 4.1 verification: alternating RGBA8Unorm readback & RGBA16Float EDR spatial
+  //    scaler descriptors must hit the per-format cache with 0 ping-pong recreations.
+  if (!RequireLiveMetal4Device()) {
+    return;
+  }
+
+  Metal4Context ctx;
+  REQUIRE(ctx.Initialize(nullptr));
+
+  MetalFxPresenter presenter;
+  REQUIRE(presenter.Initialize(&ctx));
+  if (!presenter.Capabilities().supports_spatial_mtl4fx) {
+    presenter.Shutdown();
+    ctx.Shutdown();
+    return;
+  }
+
+  SpatialScalerDesc rgba8_desc{};
+  rgba8_desc.input_width = 640U;
+  rgba8_desc.input_height = 360U;
+  rgba8_desc.output_width = 1280U;
+  rgba8_desc.output_height = 720U;
+  rgba8_desc.color_format = PresentPixelFormat::kRgba8Unorm;
+  rgba8_desc.output_format = PresentPixelFormat::kRgba8Unorm;
+  rgba8_desc.color_processing_mode = SpatialColorProcessingMode::kPerceptual;
+
+  SpatialScalerDesc edr16_desc = rgba8_desc;
+  edr16_desc.color_format = PresentPixelFormat::kRgba16Float;
+  edr16_desc.output_format = PresentPixelFormat::kRgba16Float;
+  edr16_desc.color_processing_mode = SpatialColorProcessingMode::kHdr;
+
+  std::string err;
+  REQUIRE(presenter.EnsureSpatialScaler(rgba8_desc, &err));
+  REQUIRE(presenter.EnsureSpatialScaler(edr16_desc, &err));
+  CHECK(presenter.SpatialScalerCacheSize() == 2U);
+  CHECK(presenter.Stats().scaler_recreations == 2U);
+
+  // Alternate 20 times between RGBA8Unorm readback and RGBA16Float EDR -> 0 extra recreations!
+  for (int i = 0; i < 20; ++i) {
+    REQUIRE(presenter.EnsureSpatialScaler((i % 2 == 0) ? rgba8_desc : edr16_desc, &err));
+  }
+  CHECK(presenter.SpatialScalerCacheSize() == 2U);
+  CHECK(presenter.Stats().scaler_recreations == 2U);
+
+  // Verify pre-allocated MTL4RenderPassDescriptor reuse across repeated PresentBlit calls.
+  const MetalFxVerifyResult edr_a = presenter.VerifyEdrPresentBlit(2.5F, 4.0F, false);
+  REQUIRE(edr_a.ok);
+  const MetalFxVerifyResult edr_b = presenter.VerifyEdrPresentBlit(3.0F, 4.0F, false);
+  REQUIRE(edr_b.ok);
+  CHECK(presenter.Stats().present_blits_encoded >= 2U);
+
+  presenter.Shutdown();
+  ctx.Shutdown();
+}
+
 }  // namespace xello::gpu::metal4

@@ -1094,6 +1094,208 @@ TEST_CASE("Sprint 1 P0-7: Tier-A PA_SU_POLY_OFFSET Depth Bias Math and Live Meta
   gpu.Shutdown();
 }
 
+TEST_CASE("Sprint 14 P1-GPU-11: Tier-A Reversed-Z D24FS8 (20e4) depth-bias compensation",
+          "[gpu][metal4][edram][p1_gpu_11]") {
+  // Pure C++23 register & math verification (runs even in sandboxed CPU-only CTest).
+  auto simulate_metal_fp32_bias = [](float z, const TierADepthBiasParams& p,
+                                     float max_slope = 0.0F) noexcept -> float {
+    int exp2_val = 0;
+    (void)std::frexp(std::abs(z), &exp2_val);
+    // IEEE-754 exponent of z = exp2_val - 1; Metal Depth32Float r(z) = 2^(exp(z) - 23).
+    const float r = std::ldexp(1.0F, (exp2_val - 1) - 23);
+    float bias = p.depth_bias * r + p.slope_scale * max_slope;
+    if (p.clamp > 0.0F) {
+      bias = std::min(bias, p.clamp);
+    } else if (p.clamp < 0.0F) {
+      bias = std::max(bias, p.clamp);
+    }
+    return bias;
+  };
+
+  {
+    RegisterFile regs;
+    PaSuScModeCntl mode{};
+    mode.set_poly_offset_front_enable(true);
+    mode.set_cull_mode(CullMode::kNone);
+    regs.Write(Register::kPaSuScModeCntl, mode.raw);
+
+    RbDepthInfo di{};
+    di.set_depth_format(DepthRenderTargetFormat::kD24FS8);
+    regs.Write(Register::kRbDepthInfo, di.raw);
+
+    // 1. Forward-Z D24FS8 stays strictly on 2^23 scale with clamp == 0.
+    RbDepthControl dc{};
+    dc.set_z_enable(true);
+    dc.set_z_func(CompareFunction::kLessEqual);
+    regs.Write(Register::kRbDepthControl, dc.raw);
+    regs.WriteFloat(Register::kPaClVportZScale, 1.0F);
+    regs.WriteFloat(k_reg_pa_su_poly_offset_front_scale, 0.0F);
+    regs.WriteFloat(k_reg_pa_su_poly_offset_front_offset, 1.0e-5F);
+
+    const TierADepthBiasParams fwd = ComputeTierADepthBias(regs);
+    REQUIRE(fwd.enabled);
+    CHECK_FALSE(fwd.reversed_z);
+    CHECK(fwd.depth_bias == Catch::Approx(1.0e-5F * 8388608.0F));
+    CHECK(fwd.clamp == 0.0F);
+
+    // 2. Reversed-Z D24FS8 (via kGreaterEqual) with pure constant offset:
+    //    exact constant bias across [2^-10 (~0.001), 1.0] with zero near-Z over-bias!
+    dc.set_z_func(CompareFunction::kGreaterEqual);
+    regs.Write(Register::kRbDepthControl, dc.raw);
+
+    const TierADepthBiasParams rev_const = ComputeTierADepthBias(regs);
+    REQUIRE(rev_const.enabled);
+    CHECK(rev_const.reversed_z);
+    CHECK(rev_const.depth_bias == Catch::Approx(1.0e-5F * 8388608.0F * 1024.0F));
+    CHECK(rev_const.clamp == Catch::Approx(1.0e-5F));
+
+    for (const float z : {1.0F, 0.5F, 0.05F, 0.01F, 0.002F, 0.001F}) {
+      CHECK(simulate_metal_fp32_bias(z, rev_const) == Catch::Approx(1.0e-5F).epsilon(1e-5F));
+    }
+
+    // Negative reversed-Z offset clamps symmetrically from below without near-Z over-bias.
+    regs.WriteFloat(k_reg_pa_su_poly_offset_front_offset, -2.0e-5F);
+    const TierADepthBiasParams rev_neg = ComputeTierADepthBias(regs);
+    REQUIRE(rev_neg.enabled);
+    CHECK(rev_neg.reversed_z);
+    CHECK(rev_neg.clamp == Catch::Approx(-2.0e-5F));
+    for (const float z : {1.0F, 0.25F, 0.01F, 0.001F}) {
+      CHECK(simulate_metal_fp32_bias(z, rev_neg) == Catch::Approx(-2.0e-5F).epsilon(1e-5F));
+    }
+
+    // 3. Reversed-Z detected via PA_CL_VPORT_ZSCALE < 0 even when z_func == kAlways, and combined
+    //    slope + offset leaves clamp == 0 so grazing-angle slopeScale is never clipped.
+    dc.set_z_func(CompareFunction::kAlways);
+    regs.Write(Register::kRbDepthControl, dc.raw);
+    regs.WriteFloat(Register::kPaClVportZScale, -1.0F);
+    regs.WriteFloat(k_reg_pa_su_poly_offset_front_scale, 32.0F);
+    regs.WriteFloat(k_reg_pa_su_poly_offset_front_offset, 1.0e-5F);
+
+    const TierADepthBiasParams rev_sloped = ComputeTierADepthBias(regs);
+    REQUIRE(rev_sloped.enabled);
+    CHECK(rev_sloped.reversed_z);
+    CHECK(rev_sloped.slope_scale == Catch::Approx(2.0F));
+    CHECK(rev_sloped.depth_bias == Catch::Approx(1.0e-5F * 8388608.0F * 64.0F));
+    CHECK(rev_sloped.clamp == 0.0F);
+
+    // 4. D24S8 (24-bit fixed UNORM) remains strictly on 2^24 scale with clamp == 0.
+    di.set_depth_format(DepthRenderTargetFormat::kD24S8);
+    regs.Write(Register::kRbDepthInfo, di.raw);
+    regs.WriteFloat(k_reg_pa_su_poly_offset_front_scale, 0.0F);
+    const TierADepthBiasParams d24s8_rev = ComputeTierADepthBias(regs);
+    REQUIRE(d24s8_rev.enabled);
+    CHECK(d24s8_rev.depth_bias == Catch::Approx(1.0e-5F * 16777216.0F));
+    CHECK(d24s8_rev.clamp == 0.0F);
+  }
+
+  // Live Metal 4.1 far reversed-Z decal verification at Z = 0.002F (where old 2^23 scale shrank
+  // bias by 512x, failing to overcome a 5e-6F separation).
+  if (!RequireLiveMetal4Device()) {
+    return;
+  }
+
+  ScopedEdramModeReset mode_guard;
+  xello::memory::Memory memory;
+  REQUIRE(memory.Initialize());
+
+  Metal4GraphicsConfig cfg{};
+  cfg.default_width = 64U;
+  cfg.default_height = 64U;
+  cfg.enable_vblank_thread = false;
+  cfg.start_command_processor_thread = false;
+  cfg.enable_mmio_hooks = false;
+  cfg.enable_readback_capture = true;
+  cfg.enable_tier_b_rov = false;
+
+  Metal4GraphicsSystem gpu(cfg);
+  REQUIRE(gpu.Initialize(&memory));
+
+  RegisterFile& regs = gpu.command_processor()->register_file();
+  gpu.OnShaderLoad(ShaderType::kVertex, 0x00108000U, BuildSimplePosColorVsUcode());
+  gpu.OnShaderLoad(ShaderType::kPixel, 0x00109000U, BuildPassThroughPsUcode());
+
+  constexpr std::uint32_t k_base_vb_phys = 0x00482000U;
+  constexpr std::uint32_t k_decal_vb_phys = 0x00483000U;
+
+  // Base red surface at far reversed-Z = 0.002005F.
+  WriteBeFloat4ToPhysical(memory, k_base_vb_phys + 0U, {-1.0F, -1.0F, 0.002005F, 1.0F});
+  WriteBeFloat4ToPhysical(memory, k_base_vb_phys + 16U, {1.0F, 0.0F, 0.0F, 1.0F});
+  WriteBeFloat4ToPhysical(memory, k_base_vb_phys + 32U, {3.0F, -1.0F, 0.002005F, 1.0F});
+  WriteBeFloat4ToPhysical(memory, k_base_vb_phys + 48U, {1.0F, 0.0F, 0.0F, 1.0F});
+  WriteBeFloat4ToPhysical(memory, k_base_vb_phys + 64U, {-1.0F, 3.0F, 0.002005F, 1.0F});
+  WriteBeFloat4ToPhysical(memory, k_base_vb_phys + 80U, {1.0F, 0.0F, 0.0F, 1.0F});
+
+  // Green decal slightly behind at Z = 0.002000F; +1e-5F bias brings it to 0.002010F > 0.002005F!
+  WriteBeFloat4ToPhysical(memory, k_decal_vb_phys + 0U, {-1.0F, -1.0F, 0.002000F, 1.0F});
+  WriteBeFloat4ToPhysical(memory, k_decal_vb_phys + 16U, {0.0F, 1.0F, 0.0F, 1.0F});
+  WriteBeFloat4ToPhysical(memory, k_decal_vb_phys + 32U, {3.0F, -1.0F, 0.002000F, 1.0F});
+  WriteBeFloat4ToPhysical(memory, k_decal_vb_phys + 48U, {0.0F, 1.0F, 0.0F, 1.0F});
+  WriteBeFloat4ToPhysical(memory, k_decal_vb_phys + 64U, {-1.0F, 3.0F, 0.002000F, 1.0F});
+  WriteBeFloat4ToPhysical(memory, k_decal_vb_phys + 80U, {0.0F, 1.0F, 0.0F, 1.0F});
+
+  RbModeControl mc{};
+  mc.set_edram_mode(EdramMode::kColorDepth);
+  regs.Write(Register::kRbModeControl, mc.raw);
+
+  RbColorInfo ci{};
+  ci.set_color_base(0U);
+  ci.set_color_format(ColorRenderTargetFormat::k_8_8_8_8);
+  regs.Write(Register::kRbColorInfo, ci.raw);
+
+  RbDepthInfo di{};
+  di.set_depth_base(1024U);
+  di.set_depth_format(DepthRenderTargetFormat::kD24FS8);
+  regs.Write(Register::kRbDepthInfo, di.raw);
+
+  // Clear depth to 0.0F for reversed-Z (near=1.0, far=0.0).
+  ResolveInfo clr{};
+  clr.copy_control.set_copy_command(CopyCommand::kNull);
+  clr.copy_control.set_depth_clear_enable(true);
+  clr.depth_clear_value.raw = 0U;
+  clr.source_depth_info = di;
+  clr.window_scissor = ScissorRect{.left = 0U, .top = 0U, .right = 64U, .bottom = 64U};
+  gpu.OnResolve(clr);
+
+  RbDepthControl dc{};
+  dc.set_z_enable(true);
+  dc.set_z_write_enable(true);
+  dc.set_z_func(CompareFunction::kGreaterEqual);
+  regs.Write(Register::kRbDepthControl, dc.raw);
+  ConfigureVfc0(regs, k_base_vb_phys, 24U, Endian::k8in32);
+
+  DrawCallInfo draw{};
+  draw.primitive_type = PrimitiveType::kTriangleList;
+  draw.index_source = IndexSource::kAutoIndex;
+  draw.index_count = 3U;
+  gpu.OnDraw(draw);
+
+  dc.set_z_func(CompareFunction::kGreater);
+  dc.set_z_write_enable(false);
+  regs.Write(Register::kRbDepthControl, dc.raw);
+
+  PaSuScModeCntl decal_mode{};
+  decal_mode.set_poly_offset_front_enable(true);
+  decal_mode.set_cull_mode(CullMode::kNone);
+  regs.Write(Register::kPaSuScModeCntl, decal_mode.raw);
+  regs.WriteFloat(k_reg_pa_su_poly_offset_front_scale, 0.0F);
+  regs.WriteFloat(k_reg_pa_su_poly_offset_front_offset, 1.0e-5F);
+  ConfigureVfc0(regs, k_decal_vb_phys, 24U, Endian::k8in32);
+  gpu.OnDraw(draw);
+
+  gpu.OnSwap(0U, 64U, 64U);
+
+  std::vector<std::uint8_t> rgba;
+  std::uint32_t out_w = 0U;
+  std::uint32_t out_h = 0U;
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba, &out_w, &out_h));
+  const std::size_t center_off = (32U * 64U + 32U) * 4U;
+  CHECK(rgba[center_off + 0U] <= 5U);
+  CHECK(rgba[center_off + 1U] >= 250U);
+  CHECK(rgba[center_off + 2U] <= 5U);
+
+  gpu.Shutdown();
+}
+
 // =============================================================================
 // Sprint 1 Wave 1A — P0-6: 3-Mode Zero-Copy UMA gpu.readback_mode
 // =============================================================================

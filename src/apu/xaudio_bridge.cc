@@ -66,6 +66,7 @@ bool XAudioBridge::Initialize(xello::memory::Memory* memory, SpscAudioRingBuffer
     driver_ = driver;
     if (driver_ != nullptr) {
       driver_->SetIdleWhenEmpty(true);
+      driver_->SetStartupPrerollFrames(config_.startup_preroll_frames);
     }
     for (auto& slot : clients_) {
       slot = ClientSlot{};
@@ -103,6 +104,7 @@ void XAudioBridge::Shutdown() noexcept {
     ring_buffer_ = nullptr;
     if (driver_ != nullptr) {
       driver_->SetIdleWhenEmpty(true);
+      driver_->SetStartupPrerollFrames(config_.startup_preroll_frames);
     }
     driver_ = nullptr;
     for (std::size_t i = 0U; i < clients_.size(); ++i) {
@@ -127,7 +129,7 @@ std::uint32_t XAudioBridge::ActiveClientMaskLocked() const noexcept {
   return mask;
 }
 
-void XAudioBridge::FlushMixQuantumLocked() noexcept {
+void XAudioBridge::FlushMixQuantumLocked(bool mark_stream_active) noexcept {
   if (!mix_has_samples_) {
     mix_submitted_mask_ = 0U;
     return;
@@ -136,7 +138,7 @@ void XAudioBridge::FlushMixQuantumLocked() noexcept {
     if (AudioFrame* slot = ring_buffer_->BeginWrite(); slot != nullptr) {
       *slot = mix_accum_frame_;
       ring_buffer_->CommitWrite();
-      if (driver_ != nullptr) {
+      if (mark_stream_active && driver_ != nullptr) {
         driver_->SetIdleWhenEmpty(false);
       }
     }
@@ -190,7 +192,7 @@ bool XAudioBridge::UnregisterClient(std::uint32_t client_index) {
     const std::uint32_t active_mask = ActiveClientMaskLocked();
     if (pump_quantum_depth_ == 0U && mix_has_samples_ &&
         (active_mask == 0U || (mix_submitted_mask_ & active_mask) == active_mask)) {
-      FlushMixQuantumLocked();
+      FlushMixQuantumLocked(/*mark_stream_active=*/active_mask != 0U);
     }
     if (active_mask == 0U && driver_ != nullptr) {
       driver_->SetIdleWhenEmpty(true);
@@ -380,6 +382,7 @@ void XAudioBridge::PumpThreadMain() {
   // transitions or temporary DAC stalls never freeze guest audio pumping.
   constexpr auto hw_poll_slice = std::chrono::milliseconds(1);
   constexpr auto hw_stall_timeout = std::chrono::milliseconds(25);
+  constexpr auto topup_cooldown = std::chrono::milliseconds(2);
   constexpr std::uint64_t max_catchup_samples =
       static_cast<std::uint64_t>(xaudio_frame_samples) * 4U;
   const auto interval = std::chrono::microseconds(config_.frame_interval_us);
@@ -387,9 +390,12 @@ void XAudioBridge::PumpThreadMain() {
   std::uint64_t next_hw_sample = 0U;
   std::uint64_t last_hw_rendered = 0U;
   std::uint64_t last_device_epoch = 0U;
+  std::uint64_t last_topup_submitted = frames_submitted_.load(std::memory_order_acquire);
   auto last_hw_progress = std::chrono::steady_clock::now();
+  auto last_topup_time = last_hw_progress;
   bool hw_stalled = false;
   bool had_clients = false;
+  bool cushion_reached = false;
   bool was_live_hw = false;
   auto next_tick = std::chrono::steady_clock::now() + interval;
 
@@ -419,12 +425,18 @@ void XAudioBridge::PumpThreadMain() {
         last_hw_rendered = hw_rendered;
         last_device_epoch = cur_epoch;
         last_hw_progress = now;
+        last_topup_submitted = frames_submitted_.load(std::memory_order_acquire);
+        last_topup_time = now;
+        cushion_reached = false;
         hw_stalled = false;
         was_live_hw = true;
       } else if (hw_rendered > last_hw_rendered) {
         if (hw_stalled) {
           // Resuming from steady_clock fallback: rebase crystal-locked phase onto live hardware.
           next_hw_sample = hw_rendered;
+          last_topup_submitted = frames_submitted_.load(std::memory_order_acquire);
+          last_topup_time = now;
+          cushion_reached = false;
           hw_stalled = false;
         }
         last_hw_rendered = hw_rendered;
@@ -454,7 +466,8 @@ void XAudioBridge::PumpThreadMain() {
 
       // Crystal-lock the 256-sample (5.333 ms) XAudio2 pump cadence directly to CoreAudio's exact
       // 48 kHz hardware sample counter (`driver_->frames_rendered()`), eliminating macOS timer
-      // coalescing drops and guest<->host clock drift while keeping steady-state latency <= 8 ms.
+      // coalescing drops and guest<->host clock drift while smoothly maintaining the scaled
+      // steady-state ring cushion (`ComputeTargetQueuedFrames(max_q)`).
       if (hw_rendered == 0U) {
         std::unique_lock lock(pump_mutex_);
         if (pump_cv_.wait_for(lock, hw_poll_slice, [this]() { return pump_stop_requested_; })) {
@@ -464,24 +477,63 @@ void XAudioBridge::PumpThreadMain() {
       }
 
       const bool has_clients = active_client_count() > 0U;
+      const std::uint64_t submitted_now = frames_submitted_.load(std::memory_order_acquire);
+      const std::uint32_t target_cushion =
+          (ring_buffer_ != nullptr) ? ComputeTargetQueuedFrames(ring_buffer_->max_queued_frames())
+                                    : default_target_queued_frames;
+
       if (!has_clients) {
         had_clients = false;
+        cushion_reached = false;
         next_hw_sample = hw_rendered;
+        last_topup_submitted = submitted_now;
+        last_topup_time = now;
       } else if (!had_clients) {
         PumpOnce();
         had_clients = true;
-        // Schedule the second quantum immediately on the next 1 ms poll slice so the ring starts
-        // with a 2-frame cushion (~10.67 ms, right at VdspMixer's midpoint target) and absorbs
-        // guest DPC dispatch jitter without a startup underrun.
+        cushion_reached = false;
+        // Schedule the second quantum immediately on the next 1 ms poll slice while the RT
+        // pre-roll gate holds clean silence, then allow feedback-paced top-ups to fill cleanly up
+        // to target_cushion without burst overdrive or DPC queue flooding.
         next_hw_sample = hw_rendered;
+        last_topup_submitted = submitted_now;
+        last_topup_time = now;
       } else {
         if (hw_rendered > next_hw_sample + max_catchup_samples) {
           next_hw_sample = hw_rendered;
         }
+        bool pumped_this_slice = false;
         while (hw_rendered >= next_hw_sample &&
                !pump_stop_atomic_.load(std::memory_order_acquire)) {
           PumpOnce();
           next_hw_sample += xaudio_frame_samples;
+          pumped_this_slice = true;
+        }
+
+        // Smooth feedback-paced cushion replenishment with 1-frame hysteresis:
+        //  - Normal steady-state 1-frame pop/push oscillation ([target - 1, target]) keeps pure
+        //    1:1 crystal-locked 48 kHz cadence with zero extra pumps and zero pitch warble.
+        //  - On initial startup fill or genuine cushion erosion (queued <= target - 2 after a
+        //    zone-load DPC stall), issue at most one extra pump per `topup_cooldown` ONLY after
+        //    `frames_submitted_` advances, preventing DPC queue flooding during a stall and
+        //    preventing spurious bursts when a callback does not submit frames.
+        const std::uint64_t submitted_after_hw = frames_submitted_.load(std::memory_order_acquire);
+        const std::uint32_t queued_after_hw =
+            (ring_buffer_ != nullptr) ? ring_buffer_->QueuedFrames() : 0U;
+        if (queued_after_hw >= target_cushion) {
+          cushion_reached = true;
+          last_topup_submitted = submitted_after_hw;
+        } else if (queued_after_hw + 1U < target_cushion) {
+          cushion_reached = false;
+        }
+
+        if (!pumped_this_slice && !cushion_reached &&
+            !pump_stop_atomic_.load(std::memory_order_acquire) &&
+            queued_after_hw < target_cushion && submitted_after_hw > last_topup_submitted &&
+            (now - last_topup_time) >= topup_cooldown) {
+          last_topup_submitted = submitted_after_hw;
+          last_topup_time = now;
+          PumpOnce();
         }
       }
 

@@ -1401,4 +1401,43 @@ TEST_CASE("Sprint 12 live Metal4GraphicsSystem neural optical flow & interpolati
   gfx.Shutdown();
 }
 
+TEST_CASE("Sprint 14 P2-GPU-16: Metal4BarrierTracker Compute -> Optional ML -> Present handoff",
+          "[gpu][metal4][sprint12][neural_flow][p2_gpu_16]") {
+  // Verify Metal4BarrierTracker cleanly sequences the compute optical-flow encoder, optional
+  // ML-encoder handoff, and downstream MetalFX/Present consumer with no dangling active encoder.
+  Metal4BarrierTracker tracker;
+  tracker.Reset();
+
+  // 1. Upstream compute optical flow pass closes its encoder after recording writes.
+  tracker.BeginEncoder(EncoderDomain::kCompute);
+  tracker.RecordWrite(ResourceDomain::kTextureCache, GpuStage::kDispatch, false);
+  tracker.RecordWrite(ResourceDomain::kRenderTarget, GpuStage::kDispatch, false);
+  tracker.EndEncoder();
+
+  // 2. Optional ML encoder consumes compute outputs and records its own writes cleanly.
+  tracker.BeginEncoder(EncoderDomain::kCompute);
+  std::array<BarrierRecord, 2U> tex_recs{};
+  std::array<BarrierRecord, 2U> rt_recs{};
+  const std::size_t tex_cnt =
+      tracker.PlanReadBarriers(ResourceDomain::kTextureCache, GpuStage::kDispatch, false, tex_recs);
+  const std::size_t rt_cnt =
+      tracker.PlanReadBarriers(ResourceDomain::kRenderTarget, GpuStage::kDispatch, false, rt_recs);
+  CHECK(tex_cnt >= 1U);
+  CHECK(rt_cnt >= 1U);
+  CHECK(tex_recs[0].kind == BarrierKind::kConsumerQueue);
+  CHECK(rt_recs[0].kind == BarrierKind::kConsumerQueue);
+  tracker.RecordWrite(ResourceDomain::kTextureCache, GpuStage::kDispatch, false);
+  tracker.RecordWrite(ResourceDomain::kRenderTarget, GpuStage::kDispatch, false);
+  tracker.EndEncoder();
+
+  // 3. Downstream Present / MetalFX render pass sees the dirty render-target/texture state.
+  tracker.BeginEncoder(EncoderDomain::kRender);
+  std::array<BarrierRecord, 2U> present_recs{};
+  const std::size_t present_cnt = tracker.PlanReadBarriers(
+      ResourceDomain::kRenderTarget, GpuStage::kFragment, false, present_recs);
+  CHECK(present_cnt >= 1U);
+  CHECK(present_recs[0].kind == BarrierKind::kConsumerQueue);
+  tracker.EndEncoder();
+}
+
 }  // namespace xello::gpu::metal4

@@ -107,6 +107,9 @@ class XTimer final : public XObject {
   [[nodiscard]] bool is_armed() const noexcept;
   [[nodiscard]] std::uint32_t period_ms() const noexcept;
   [[nodiscard]] std::uint64_t fire_count() const noexcept;
+  // Returns remaining time until next expiration in 100-ns NT ticks (positive while armed and
+  // unexpired; 0 when unarmed, cancelled, or already due).
+  [[nodiscard]] std::int64_t QueryRemainingTime100ns() const noexcept;
 
  protected:
   friend class TimerWheel;
@@ -129,6 +132,7 @@ class XTimer final : public XObject {
   // All mutable runtime fields below are guarded by wait_coordinator().mutex().
   bool signaled_ = false;
   bool armed_ = false;
+  std::chrono::steady_clock::time_point due_time_{};
   std::uint64_t schedule_token_ = 0U;
   std::uint32_t period_ms_ = 0U;
   std::uint32_t dpc_routine_ = 0U;

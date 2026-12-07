@@ -36,6 +36,7 @@ inline constexpr std::uint32_t k_reg_pa_su_poly_offset_back_offset = 0x2383U;
 struct TierADepthBiasParams {
   bool enabled = false;
   bool using_back_face = false;
+  bool reversed_z = false;
   DepthRenderTargetFormat depth_format = DepthRenderTargetFormat::kD24S8;
   float depth_bias = 0.0F;
   float slope_scale = 0.0F;
@@ -291,9 +292,8 @@ class EdramManager {
     return 1U;
   }
 
-  // Evaluates the exact Two-Tier execution tier `PrepareRenderPass` would choose (including
-  // MSAA Tier-B retention when live non-cleared Tier-B tiles cannot be unpacked to MSAA textures)
-  // without mutating tile ownership or stats.
+  // Evaluates the exact Two-Tier execution tier `PrepareRenderPass` would choose without mutating
+  // tile ownership or stats.
   [[nodiscard]] EdramTier PredictRenderPassTier(const EdramPassDesc& pass_desc,
                                                 MsaaSamples msaa_samples,
                                                 bool force_tier_a = false) const noexcept;

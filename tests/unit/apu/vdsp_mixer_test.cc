@@ -397,22 +397,26 @@ TEST_CASE("VdspMixer drift micro-resampler achieves > 60 dB SNR and low THD on 1
     CHECK(thd_pct < 0.1);
   }
 
-  // Verify drift ratio controller stays strictly within [0.995, 1.005] and locks to 1 queued frame.
-  VdspMixer ctrl;
-  CHECK(ctrl.UpdateDriftRatio(1U, 4U) == Catch::Approx(1.0));
-  CHECK(ctrl.UpdateDriftRatio(2U, 4U) > 1.0);
-  for (int i = 0; i < 100; ++i) {
-    const double r_high = ctrl.UpdateDriftRatio(4U, 4U);
-    CHECK(r_high >= xello::apu::min_drift_resample_ratio);
-    CHECK(r_high <= xello::apu::max_drift_resample_ratio);
+  // Verify drift ratio controller stays strictly within [0.995, 1.005] and locks to the scaled
+  // steady-state target depth across low-latency (cap 2/4/8) and default (cap 12) capacities.
+  for (const auto [cap, expected_target] : std::array<std::pair<std::uint32_t, std::uint32_t>, 4>{
+           {{2U, 1U}, {4U, 2U}, {8U, 4U}, {12U, 6U}}}) {
+    VdspMixer ctrl;
+    CHECK(ctrl.UpdateDriftRatio(expected_target, cap) == Catch::Approx(1.0));
+    CHECK(ctrl.UpdateDriftRatio(expected_target + 1U, cap) > 1.0);
+    for (int i = 0; i < 100; ++i) {
+      const double r_high = ctrl.UpdateDriftRatio(cap, cap);
+      CHECK(r_high >= xello::apu::min_drift_resample_ratio);
+      CHECK(r_high <= xello::apu::max_drift_resample_ratio);
+    }
+    CHECK(ctrl.current_ratio() > 1.0);
+    for (int i = 0; i < 100; ++i) {
+      const double r_low = ctrl.UpdateDriftRatio(0U, cap);
+      CHECK(r_low >= xello::apu::min_drift_resample_ratio);
+      CHECK(r_low <= xello::apu::max_drift_resample_ratio);
+    }
+    CHECK(ctrl.current_ratio() < 1.0);
   }
-  CHECK(ctrl.current_ratio() > 1.0);
-  for (int i = 0; i < 100; ++i) {
-    const double r_low = ctrl.UpdateDriftRatio(0U, 4U);
-    CHECK(r_low >= xello::apu::min_drift_resample_ratio);
-    CHECK(r_low <= xello::apu::max_drift_resample_ratio);
-  }
-  CHECK(ctrl.current_ratio() < 1.0);
 }
 
 TEST_CASE(
@@ -481,6 +485,40 @@ TEST_CASE(
   CHECK(driver.frames_rendered() == 1024U);
   CHECK(driver.render_callbacks() == 4U);
   driver.Stop();
+
+  // 3. Prove startup pre-roll silence, active release, 32 ms stall absorption, and idle fade-out
+  //    reset perform ZERO heap allocations on the RT callback thread!
+  SpscAudioRingBuffer preroll_ring(12U);
+  AuhalDriver preroll_driver(&preroll_ring);
+  AuhalDriverConfig pr_cfg{};
+  pr_cfg.force_stereo = true;
+  pr_cfg.requested_buffer_frames = 128U;
+  pr_cfg.startup_preroll_frames = xello::apu::auto_startup_preroll_frames;
+  REQUIRE(preroll_driver.StartHeadless(pr_cfg));
+  preroll_driver.SetIdleWhenEmpty(false);
+
+  std::uint64_t preroll_rt_allocs = 0U;
+  {
+    AllocationTrapScope trap;
+    REQUIRE(preroll_ring.TryPush(frame));
+    preroll_driver.RenderForTest(rt_out.data(), 256U);  // Pre-roll silence (queued=1 < 4)
+    for (int i = 0; i < 6; ++i) {
+      REQUIRE(preroll_ring.TryPush(frame));
+    }
+    preroll_driver.RenderForTest(rt_out.data(), 128U);  // Pre-roll release (queued=7 >= 4)
+    // Absorb a full 32 ms stall (12 x 128 = 1,536 samples) with 0 pushes and 0 underruns!
+    for (int i = 0; i < 12; ++i) {
+      preroll_driver.RenderForTest(rt_out.data(), 128U);
+    }
+    preroll_driver.SetIdleWhenEmpty(true);
+    for (int i = 0; i < 8; ++i) {
+      preroll_driver.RenderForTest(rt_out.data(), 256U);  // Drain + fade-out + idle reset
+    }
+    preroll_rt_allocs = trap.allocations();
+  }
+  CHECK(preroll_rt_allocs == 0U);
+  CHECK(preroll_ring.underruns() == 0U);
+  preroll_driver.Stop();
 }
 
 TEST_CASE("VdspMixer unity-to-fractional transition continuity and empty-reservoir phase safety",

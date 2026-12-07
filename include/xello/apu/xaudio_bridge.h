@@ -24,6 +24,7 @@ class AuhalDriver;
 struct XAudioBridgeConfig {
   bool enable_pump_thread = true;
   std::uint32_t frame_interval_us = default_audio_frame_interval_us;  // 5333 us (256 / 48 kHz)
+  std::uint32_t startup_preroll_frames = auto_startup_preroll_frames;
 };
 
 // Bridges Xbox 360 XAudio2 render clients (up to 8 slots via XAudioRegisterRenderDriverClient)
@@ -85,7 +86,7 @@ class XAudioBridge {
   };
 
   void PumpThreadMain();
-  void FlushMixQuantumLocked() noexcept;
+  void FlushMixQuantumLocked(bool mark_stream_active = true) noexcept;
   [[nodiscard]] std::uint32_t ActiveClientMaskLocked() const noexcept;
 
   XAudioBridgeConfig config_{};

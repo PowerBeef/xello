@@ -10,6 +10,10 @@ xello_add_library(xello-gpu-metal4
     metal4_barrier_tracker.mm
     metal4_context.mm
     metal4_graphics_system.mm
+    metal4_gs_constants.mm
+    metal4_gs_draw_dispatch.mm
+    metal4_gs_resolve_readback.mm
+    metal4_gs_vrr_present.mm
     metalfx_presenter.mm
     neural_optical_flow.mm
     pipeline_cache.mm

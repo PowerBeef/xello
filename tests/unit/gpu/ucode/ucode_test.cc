@@ -4295,8 +4295,9 @@ TEST_CASE("Sprint #2 D3D9 MSL 4.1 emitter gaps (GAP-02/03/05/06/07)",
   SECTION(
       "D3D9-GAP-03 & GAP-06: XelloSystemConstantsLayout, PackD3D9StateFlags, VS epilogue, "
       "PS param_gen VPOS/VFACE") {
-    STATIC_CHECK(sizeof(XelloSystemConstantsLayout) == 384U);
+    STATIC_CHECK(sizeof(XelloSystemConstantsLayout) == 400U);
     STATIC_CHECK(offsetof(XelloSystemConstantsLayout, blend_constant) == 368U);
+    STATIC_CHECK(offsetof(XelloSystemConstantsLayout, edram_blend_control) == 384U);
     STATIC_CHECK(sizeof(XelloMeshDrawParamsLayout) == 64U);
 
     RegisterFile regs;
@@ -6634,8 +6635,9 @@ TEST_CASE("Sprint 7: Raw-XDK reserved scalar clamp, addsc0 c0/c1, exp_bias, tex_
 
 TEST_CASE("Sprint 8: FP32 HDR blend_constant ABI, Tier-A Dual-Source SRC1 & Programmable Blend MSL",
           "[gpu][ucode][msl4][sprint8]") {
-  STATIC_REQUIRE(sizeof(XelloSystemConstantsLayout) == 384U);
+  STATIC_REQUIRE(sizeof(XelloSystemConstantsLayout) == 400U);
   STATIC_REQUIRE(offsetof(XelloSystemConstantsLayout, blend_constant) == 368U);
+  STATIC_REQUIRE(offsetof(XelloSystemConstantsLayout, edram_blend_control) == 384U);
   STATIC_REQUIRE(sizeof(XelloRovOmParamsLayout) == 128U);
   STATIC_REQUIRE(offsetof(XelloRovOmParamsLayout, blend_constant) == 112U);
 
@@ -6674,7 +6676,7 @@ TEST_CASE("Sprint 8: FP32 HDR blend_constant ABI, Tier-A Dual-Source SRC1 & Prog
     const CompiledShader ps = CompileUcodeToMsl4(dwords, ShaderType::kPixel, opts);
     REQUIRE(ps.ok);
     CHECK(ps.msl_source.find("float4 blend_constant;") != std::string::npos);
-    CHECK(ps.msl_source.find("static_assert(sizeof(XelloSystemConstants) == 384u") !=
+    CHECK(ps.msl_source.find("static_assert(sizeof(XelloSystemConstants) == 400u") !=
           std::string::npos);
     CHECK(ps.msl_source.find("float4 color0 [[color(0), index(0)]];") != std::string::npos);
     CHECK(ps.msl_source.find("float4 color1 [[color(0), index(1)]];") != std::string::npos);
@@ -6699,7 +6701,8 @@ TEST_CASE("Sprint 8: FP32 HDR blend_constant ABI, Tier-A Dual-Source SRC1 & Prog
     CHECK(ps.msl_source.find("case 19u: return float4(src1.a);") != std::string::npos);
     CHECK(ps.msl_source.find("case 20u: return float4(1.0f - src1.a);") != std::string::npos);
     CHECK(ps.msl_source.find("dual_src1, xenos_quantize_7e3(dst_color0), "
-                             "sys.edram_format_flags, sys.blend_constant") != std::string::npos);
+                             "sys.edram_blend_control[0], sys.blend_constant") !=
+          std::string::npos);
     CHECK(ps.msl_source.find("sys.padding_0") == std::string::npos);
   }
 
@@ -7009,7 +7012,7 @@ TEST_CASE("Sprint 9 GPU fixes: 7e3 full-precision src blend & inline ROV interlo
   REQUIRE(blend_ps.ok);
   CHECK(blend_ps.msl_source.find("out.color0 = xenos_quantize_7e3(xenos_programmable_blend("
                                  "out.color0, float4(0.0f), xenos_quantize_7e3(dst_color0), "
-                                 "sys.edram_format_flags, sys.blend_constant));") !=
+                                 "sys.edram_blend_control[0], sys.blend_constant));") !=
         std::string::npos);
   CHECK(blend_ps.msl_source.find("xenos_programmable_blend(xenos_quantize_7e3(out.color0)") ==
         std::string::npos);
@@ -7708,6 +7711,424 @@ TEST_CASE(
     CHECK(res.msl_source.find("const uint quad_id = (domain_uvw.y > 0.5f)") != std::string::npos);
     CHECK(res.msl_source.find("return float4(float(quad_id), float(patch_index), 0.0f, 0.0f);") !=
           std::string::npos);
+  }
+}
+
+TEST_CASE(
+    "Sprint 14 Wave 1 [P1-GPU-06/07/12/13]: tfetch basemap/explicit-lod/getWeights, "
+    "per-RT edram_blend_control[4], explicit all-flat SQ_INTERPOLATOR_CNTL==0, "
+    "signed vfetch offset + fc.y bounds + mesh_vs_mode invariant",
+    "[gpu][ucode][msl4][sprint14]") {
+  SECTION("[P1-GPU-06] MipFilter=basemap, explicit-LOD lod_bias, and 1D/3D getWeights") {
+    UcodeProgramBuilder b;
+    // Slot 0: setTexLOD r0.w
+    TextureFetchInstruction set_lod{};
+    set_lod.opcode = FetchOpcode::kSetTextureLod;
+    set_lod.src_reg = 0U;
+    set_lod.src_swiz =
+        EncodeTextureSrcSwizzle({SwizzleChannel::kW, SwizzleChannel::kW, SwizzleChannel::kW});
+    const std::uint32_t s_fetch0 = b.AddTFetchSlot(set_lod);
+
+    // Slot 1: setGradientH r0.xyz
+    TextureFetchInstruction set_gh{};
+    set_gh.opcode = FetchOpcode::kSetTextureGradientsH;
+    set_gh.src_reg = 0U;
+    b.AddTFetchSlot(set_gh);
+
+    // Slot 2: setGradientV r1.xyz
+    TextureFetchInstruction set_gv{};
+    set_gv.opcode = FetchOpcode::kSetTextureGradientsV;
+    set_gv.src_reg = 1U;
+    b.AddTFetchSlot(set_gv);
+
+    // Slot 3: tfetch2D with MipFilter=basemap (Forza 4 HDR exposure / bloom / UI atlas) ->
+    // must emit level(0.0f) even when use_computed_lod == true!
+    TextureFetchInstruction tf_basemap{};
+    tf_basemap.opcode = FetchOpcode::kTextureFetch;
+    tf_basemap.src_reg = 0U;
+    tf_basemap.dst_reg = 2U;
+    tf_basemap.const_index = 0U;
+    tf_basemap.dimension = TextureDimension::k2D;
+    tf_basemap.mip_filter = TextureFilter::kBaseMap;
+    tf_basemap.use_computed_lod = true;
+    tf_basemap.lod_bias = 16;  // Must be ignored when MipFilter=basemap!
+    b.AddTFetchSlot(tf_basemap);
+
+    // Slot 4: tfetch2D explicit register LOD + positive instruction lod_bias (+1.5 = 24/16)
+    TextureFetchInstruction tf_reglod_pos{};
+    tf_reglod_pos.opcode = FetchOpcode::kTextureFetch;
+    tf_reglod_pos.src_reg = 0U;
+    tf_reglod_pos.dst_reg = 3U;
+    tf_reglod_pos.const_index = 1U;
+    tf_reglod_pos.dimension = TextureDimension::k2D;
+    tf_reglod_pos.use_computed_lod = false;
+    tf_reglod_pos.use_register_lod = true;
+    tf_reglod_pos.lod_bias = 24;
+    b.AddTFetchSlot(tf_reglod_pos);
+
+    // Slot 5: tfetch2D explicit register LOD + negative instruction lod_bias (-0.5 = -8/16)
+    TextureFetchInstruction tf_reglod_neg{};
+    tf_reglod_neg.opcode = FetchOpcode::kTextureFetch;
+    tf_reglod_neg.src_reg = 0U;
+    tf_reglod_neg.dst_reg = 4U;
+    tf_reglod_neg.const_index = 1U;
+    tf_reglod_neg.dimension = TextureDimension::k2D;
+    tf_reglod_neg.use_computed_lod = false;
+    tf_reglod_neg.use_register_lod = true;
+    tf_reglod_neg.lod_bias = -8;
+    b.AddTFetchSlot(tf_reglod_neg);
+
+    // Clause 2: explicit non-computed LOD w/ lod_bias, explicit reg gradients w/ lod_bias,
+    // and 1D/3D getWeights (normalized & unnormalized).
+    // Slot 6: tfetch2D UseComputedLOD=false with lod_bias = -1.0 (-16/16) -> must keep
+    // signed bias + xenos_sampler_lod_bias inside level(max(0.0f, ...))!
+    TextureFetchInstruction tf_expl_lod{};
+    tf_expl_lod.opcode = FetchOpcode::kTextureFetch;
+    tf_expl_lod.src_reg = 0U;
+    tf_expl_lod.dst_reg = 5U;
+    tf_expl_lod.const_index = 2U;
+    tf_expl_lod.dimension = TextureDimension::k2D;
+    tf_expl_lod.use_computed_lod = false;
+    tf_expl_lod.use_register_lod = false;
+    tf_expl_lod.lod_bias = -16;
+    const std::uint32_t s_fetch1 = b.AddTFetchSlot(tf_expl_lod);
+
+    // Slot 7: tfetch2D UseRegisterGradients=true with lod_bias = +1.0 (+16/16 => scale 2.0f)
+    TextureFetchInstruction tf_grad_bias{};
+    tf_grad_bias.opcode = FetchOpcode::kTextureFetch;
+    tf_grad_bias.src_reg = 0U;
+    tf_grad_bias.dst_reg = 6U;
+    tf_grad_bias.const_index = 3U;
+    tf_grad_bias.dimension = TextureDimension::k2D;
+    tf_grad_bias.use_register_gradients = true;
+    tf_grad_bias.lod_bias = 16;
+    b.AddTFetchSlot(tf_grad_bias);
+
+    // Slot 8: getWeights1D (normalized) on tf4
+    TextureFetchInstruction tf_w1d{};
+    tf_w1d.opcode = FetchOpcode::kGetTextureWeights;
+    tf_w1d.src_reg = 0U;
+    tf_w1d.dst_reg = 7U;
+    tf_w1d.const_index = 4U;
+    tf_w1d.dimension = TextureDimension::k1D;
+    b.AddTFetchSlot(tf_w1d);
+
+    // Slot 9: getWeights3D (normalized) on tf5
+    TextureFetchInstruction tf_w3d{};
+    tf_w3d.opcode = FetchOpcode::kGetTextureWeights;
+    tf_w3d.src_reg = 0U;
+    tf_w3d.dst_reg = 8U;
+    tf_w3d.const_index = 5U;
+    tf_w3d.dimension = TextureDimension::k3D;
+    b.AddTFetchSlot(tf_w3d);
+
+    // Slot 10: getWeights1D (unnormalized) on tf4
+    TextureFetchInstruction tf_w1d_unnorm{};
+    tf_w1d_unnorm.opcode = FetchOpcode::kGetTextureWeights;
+    tf_w1d_unnorm.src_reg = 0U;
+    tf_w1d_unnorm.dst_reg = 9U;
+    tf_w1d_unnorm.const_index = 4U;
+    tf_w1d_unnorm.dimension = TextureDimension::k1D;
+    tf_w1d_unnorm.unnormalized_coords = true;
+    b.AddTFetchSlot(tf_w1d_unnorm);
+
+    // Slot 11: getWeights3D (unnormalized) on tf5
+    TextureFetchInstruction tf_w3d_unnorm{};
+    tf_w3d_unnorm.opcode = FetchOpcode::kGetTextureWeights;
+    tf_w3d_unnorm.src_reg = 0U;
+    tf_w3d_unnorm.dst_reg = 10U;
+    tf_w3d_unnorm.const_index = 5U;
+    tf_w3d_unnorm.dimension = TextureDimension::k3D;
+    tf_w3d_unnorm.unnormalized_coords = true;
+    b.AddTFetchSlot(tf_w3d_unnorm);
+
+    // Combine all fetched registers into oC0 so DCE keeps every fetch alive.
+    const std::uint32_t s_alu = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = 11U,
+        .vector_write_mask = 0xFU,
+        .src_reg = {2U, 3U, 0U},
+    });
+    b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = 11U,
+        .vector_write_mask = 0xFU,
+        .src_reg = {11U, 4U, 0U},
+    });
+    b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = 11U,
+        .vector_write_mask = 0xFU,
+        .src_reg = {11U, 5U, 0U},
+    });
+    b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = 11U,
+        .vector_write_mask = 0xFU,
+        .src_reg = {11U, 6U, 0U},
+    });
+    b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = 11U,
+        .vector_write_mask = 0xFU,
+        .src_reg = {11U, 7U, 0U},
+    });
+    b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = 11U,
+        .vector_write_mask = 0xFU,
+        .src_reg = {11U, 8U, 0U},
+    });
+    const std::uint32_t s_alu2 = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = 11U,
+        .vector_write_mask = 0xFU,
+        .src_reg = {11U, 9U, 0U},
+    });
+    b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {11U, 10U, 0U},
+    });
+
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec,
+        .address = s_fetch0,
+        .count = 6U,
+        .serialize = MakeFetchSequence(6U, true),
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec,
+        .address = s_fetch1,
+        .count = 6U,
+        .serialize = MakeFetchSequence(6U, true),
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec,
+        .address = s_alu,
+        .count = 6U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+        .alloc_size = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = s_alu2,
+        .count = 2U,
+    });
+
+    const CompiledShader ps = CompileUcodeToMsl4(b.Build(), ShaderType::kPixel);
+    REQUIRE(ps.ok);
+    // 1. MipFilter=basemap forces level(0.0f) on tex_0 (ignoring computed LOD & lod_bias).
+    CHECK(ps.msl_source.find("tex_0.sample(smp_0, float2(r[0].x, r[0].y), level(0.0f));") !=
+          std::string::npos);
+    // 2. Explicit register LOD honors positive & negative tf.lod_bias.
+    CHECK(ps.msl_source.find("level(tex_reg_lod + 1.5f)") != std::string::npos);
+    CHECK(ps.msl_source.find("level(tex_reg_lod - 0.5f)") != std::string::npos);
+    // 3. Explicit non-computed LOD combines signed tf.lod_bias + sampler lod_bias before clamping.
+    CHECK(
+        ps.msl_source.find("level(max(0.0f, -1.0f + xenos_sampler_lod_bias(fetch_consts, 2u)))") !=
+        std::string::npos);
+    // 4. Explicit register gradients apply tf.lod_bias via 2^bias scaling.
+    CHECK(ps.msl_source.find("gradient2d(tex_grad_h.xy * 2.0f, tex_grad_v.xy * 2.0f)") !=
+          std::string::npos);
+    // 5. Real 1D and 3D fractional filter weights (normalized & unnormalized; never hardcoded
+    // 0.0f).
+    CHECK(ps.msl_source.find(
+              "float4(fract(r[0].x * float(tex_4.get_width()) - 0.5f), 0.0f, 0.0f, 0.0f);") !=
+          std::string::npos);
+    CHECK(ps.msl_source.find(
+              "float4(fract(float3(r[0].x, r[0].y, r[0].z) * float3(float(tex_5.get_width()), "
+              "float(tex_5.get_height()), float(tex_5.get_depth())) - 0.5f), 0.0f);") !=
+          std::string::npos);
+    CHECK(ps.msl_source.find("float4(fract(r[0].x - 0.5f), 0.0f, 0.0f, 0.0f);") !=
+          std::string::npos);
+    CHECK(ps.msl_source.find("float4(fract(float3(r[0].x, r[0].y, r[0].z) - 0.5f), 0.0f);") !=
+          std::string::npos);
+  }
+
+  SECTION("[P1-GPU-07] Per-RT edram_blend_control[4] isolates RT0=RGBA8 and RT1=7e3 MRTs") {
+    STATIC_CHECK(sizeof(XelloSystemConstantsLayout) == 400U);
+    STATIC_CHECK(alignof(XelloSystemConstantsLayout) == 16U);
+    STATIC_CHECK(offsetof(XelloSystemConstantsLayout, edram_blend_control) == 384U);
+
+    // Dual-MRT PS writing oC0 (RT0 = RGBA8 fixed-function) and oC1 (RT1 = 7e3 programmable).
+    UcodeProgramBuilder b;
+    const std::uint32_t s0 = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 0U, 0U},
+    });
+    b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 1U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {1U, 1U, 0U},
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+        .alloc_size = 1U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = s0,
+        .count = 2U,
+    });
+    const auto dwords = b.Build();
+
+    // Case A: RT0 = RGBA8 (kNone), RT1 = 7e3 (k7e3ClampQuantize) -> ONLY RT1 reads dst_color1 and
+    // indexes sys.edram_blend_control[1] (zero RT0 contamination, no sys.edram_format_flags!).
+    {
+      EmitOptions opts{};
+      opts.edram_blend_rt_mask = 0x3U;
+      opts.rt_blend_modes = {
+          EdramBlendMode::kNone,
+          EdramBlendMode::k7e3ClampQuantize,
+          EdramBlendMode::kNone,
+          EdramBlendMode::kNone,
+      };
+      opts.enable_programmable_blend_read = true;
+      const CompiledShader ps = CompileUcodeToMsl4(dwords, ShaderType::kPixel, opts);
+      REQUIRE(ps.ok);
+      CHECK(ps.programmable_blend_rt_mask == 0x2U);
+      CHECK(ps.msl_source.find("uint edram_blend_control[4];") != std::string::npos);
+      CHECK(ps.msl_source.find("edram_format_flags") == std::string::npos);
+      CHECK(ps.msl_source.find("dst_color0") == std::string::npos);
+      CHECK(ps.msl_source.find("float4 dst_color1 [[color(1)]]") != std::string::npos);
+      CHECK(ps.msl_source.find("sys.edram_blend_control[0]") == std::string::npos);
+      CHECK(ps.msl_source.find("out.color1 = xenos_quantize_7e3(xenos_programmable_blend("
+                               "out.color1, float4(0.0f), xenos_quantize_7e3(dst_color1), "
+                               "sys.edram_blend_control[1], sys.blend_constant));") !=
+            std::string::npos);
+    }
+
+    // Case B: RT0 = PWL + RT1 = 7e3 -> independent sys.edram_blend_control[0] vs [1].
+    {
+      EmitOptions opts{};
+      opts.edram_blend_rt_mask = 0x3U;
+      opts.rt_blend_modes = {
+          EdramBlendMode::kPwlGamma,
+          EdramBlendMode::k7e3ClampQuantize,
+          EdramBlendMode::kNone,
+          EdramBlendMode::kNone,
+      };
+      opts.enable_programmable_blend_read = true;
+      const CompiledShader ps = CompileUcodeToMsl4(dwords, ShaderType::kPixel, opts);
+      REQUIRE(ps.ok);
+      CHECK(ps.programmable_blend_rt_mask == 0x3U);
+      CHECK(ps.msl_source.find("sys.edram_blend_control[0], sys.blend_constant") !=
+            std::string::npos);
+      CHECK(ps.msl_source.find("sys.edram_blend_control[1], sys.blend_constant") !=
+            std::string::npos);
+    }
+  }
+
+  SECTION("[P1-GPU-12] Explicit all-flat SQ_INTERPOLATOR_CNTL == 0 honors [[flat]]") {
+    RegisterFile regs;
+    // 1. Fresh/uninitialized RegisterFile (never written) -> default smooth/center.
+    const InterpolatorQualifierMasks uninit_masks = ComputeInterpolatorQualifierMasks(regs);
+    CHECK(uninit_masks.flat_mask == 0U);
+    CHECK(uninit_masks.centroid_mask == 0U);
+
+    // 2. Explicitly programmed SQ_INTERPOLATOR_CNTL = 0x00000000 -> all 16 interpolators flat!
+    regs.Write(Register::kSqInterpolatorCntl, 0x00000000U);
+    const InterpolatorQualifierMasks all_flat = ComputeInterpolatorQualifierMasks(regs);
+    CHECK(all_flat.flat_mask == 0xFFFFU);
+    CHECK(all_flat.centroid_mask == 0U);
+
+    // 3. Explicit all-flat with param_gen enabled on slot 3 -> slot 3 excluded from flat_mask.
+    regs.Write(Register::kSqProgramCntl, 1U << 18U);
+    regs.Write(Register::kSqContextMisc, 3U << 8U);
+    const InterpolatorQualifierMasks flat_excl_pg = ComputeInterpolatorQualifierMasks(regs);
+    CHECK(flat_excl_pg.flat_mask == static_cast<std::uint16_t>(~(1U << 3U)));
+    CHECK(flat_excl_pg.centroid_mask == 0U);
+
+    // 4. Reset() restores uninitialized default smooth behavior.
+    regs.Reset();
+    const InterpolatorQualifierMasks after_reset = ComputeInterpolatorQualifierMasks(regs);
+    CHECK(after_reset.flat_mask == 0U);
+    CHECK(after_reset.centroid_mask == 0U);
+  }
+
+  SECTION(
+      "[P1-GPU-13] Negative signed vfetch offset, fc.y size_dwords bounds & mesh [[invariant]]") {
+    UcodeProgramBuilder b;
+    // Negative signed vfetch offset = -4 on vf0 (stride 8).
+    const std::uint32_t s_vf = b.AddVFetchSlot(VertexFetchInstruction{
+        .opcode = FetchOpcode::kVertexFetch,
+        .src_reg = 0U,
+        .dst_reg = 1U,
+        .dst_swiz = 0x688U,
+        .const_index = 0U,
+        .const_index_sel = 0U,
+        .format = VertexFormat::k32_32_32_32Float,
+        .stride = 8U,
+        .offset = -4,
+    });
+    const std::uint32_t s_pos = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = static_cast<std::uint8_t>(export_position),
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {1U, 1U, 0U},
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec,
+        .address = s_vf,
+        .count = 1U,
+        .serialize = 0x1U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kPosition,
+        .alloc_size = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = s_pos,
+        .count = 1U,
+    });
+    const auto dwords = b.Build();
+
+    // 1. Standard VS: verify signed offset added to fc.x BEFORE bounds checking (never clamped
+    //    to 0 before fc.x!) and fc.y size_dwords upper-bound check emitted cleanly.
+    const CompiledShader vs = CompileUcodeToMsl4(dwords, ShaderType::kVertex);
+    REQUIRE(vs.ok);
+    CHECK(vs.msl_source.find("if (word_idx < 0l || ulong(word_idx) >= min(ulong(limit), "
+                             "0x08000000ul)) {") != std::string::npos);
+    CHECK(vs.msl_source.find("long vf_1_word = long(vf_1_fc.x >> 2u) + long(vf_1_vidx * 8 + "
+                             "(-4));") != std::string::npos);
+    CHECK(vs.msl_source.find("uint vf_1_size = vf_1_fc.y & 0x3FFFFFFFu;") != std::string::npos);
+    CHECK(vs.msl_source.find(
+              "uint vf_1_limit = (vf_1_size != 0u) ? ((vf_1_fc.x >> 2u) + vf_1_size) : 0u;") !=
+          std::string::npos);
+    CHECK(vs.msl_source.find("max(0, vf_1_vidx") == std::string::npos);
+
+    // 2. mesh_vs_mode emits [[position, invariant]] by default (enable_invariant_position = true)
+    //    and respects enable_invariant_position = false cleanly.
+    EmitOptions mesh_inv_opts{};
+    mesh_inv_opts.emit_mesh_callable_vs = true;
+    mesh_inv_opts.enable_invariant_position = true;
+    const CompiledShader mesh_inv = CompileUcodeToMsl4(dwords, ShaderType::kVertex, mesh_inv_opts);
+    REQUIRE(mesh_inv.ok);
+    CHECK(mesh_inv.msl_source.find("float4 position [[position, invariant]];") !=
+          std::string::npos);
+
+    EmitOptions mesh_no_inv_opts = mesh_inv_opts;
+    mesh_no_inv_opts.enable_invariant_position = false;
+    const CompiledShader mesh_no_inv =
+        CompileUcodeToMsl4(dwords, ShaderType::kVertex, mesh_no_inv_opts);
+    REQUIRE(mesh_no_inv.ok);
+    CHECK(mesh_no_inv.msl_source.find("float4 position [[position]];") != std::string::npos);
+    CHECK(mesh_no_inv.msl_source.find("[[position, invariant]]") == std::string::npos);
   }
 }
 

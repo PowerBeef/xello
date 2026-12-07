@@ -63,8 +63,8 @@ capture_frame = -1
 capture_output = ""
 
 [apu]
-# Maximum lock-free SPSC queued audio frames (default 4 = 21.33 ms cap)
-max_queued_frames = 4
+# Maximum lock-free SPSC queued audio frames (default 12 = 64.0 ms cap, 6-frame / 32 ms cushion)
+max_queued_frames = 12
 # Force ITU-R BS.775 5.1 -> stereo downmix via Accelerate vDSP
 force_stereo = false
 # Mute all audio output

@@ -238,6 +238,7 @@ bool XTimer::Initialize(TimerType timer_type, TimerWheel* timer_wheel) {
   }
   SyncGuestSignalState(0);
   armed_ = false;
+  due_time_ = {};
   period_ms_ = 0U;
   dpc_routine_ = 0U;
   dpc_context_ = 0U;
@@ -266,6 +267,7 @@ bool XTimer::SetTimer(std::int64_t due_time_100ns, std::uint32_t period_ms,
     (void)fast_state_.fetch_and(~k_fast_signaled_bit, std::memory_order_acq_rel);
     SyncGuestSignalState(0);
     armed_ = true;
+    due_time_ = due_tp;
     ++schedule_token_;
     const std::uint64_t token = schedule_token_;
     period_ms_ = period_ms;
@@ -302,6 +304,7 @@ bool XTimer::SetTimerApc(std::int64_t due_time_100ns, std::uint32_t period_ms,
     (void)fast_state_.fetch_and(~k_fast_signaled_bit, std::memory_order_acq_rel);
     SyncGuestSignalState(0);
     armed_ = true;
+    due_time_ = due_tp;
     ++schedule_token_;
     const std::uint64_t token = schedule_token_;
     period_ms_ = period_ms;
@@ -335,6 +338,7 @@ bool XTimer::Cancel() {
     std::scoped_lock lock(coord.mutex());
     was_armed = armed_;
     armed_ = false;
+    due_time_ = {};
     ++schedule_token_;
     period_ms_ = 0U;
     apc_thread_id_ = 0U;
@@ -365,6 +369,21 @@ std::uint64_t XTimer::fire_count() const noexcept {
   WaitCoordinator& coord = wait_coordinator();
   std::scoped_lock lock(coord.mutex());
   return fire_count_;
+}
+
+std::int64_t XTimer::QueryRemainingTime100ns() const noexcept {
+  WaitCoordinator& coord = wait_coordinator();
+  std::scoped_lock lock(coord.mutex());
+  if (!armed_) {
+    return 0LL;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  if (due_time_ <= now) {
+    return 0LL;
+  }
+  const auto remaining_ns =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(due_time_ - now).count();
+  return std::max<std::int64_t>(1LL, remaining_ns / 100LL);
 }
 
 void XTimer::OnTimerFired(std::uint64_t token,
@@ -408,6 +427,14 @@ void XTimer::OnTimerFired(std::uint64_t token,
 
       if (period == 0U) {
         armed_ = false;
+        due_time_ = {};
+      } else {
+        const auto now = std::chrono::steady_clock::now();
+        auto tentative_next = fired_due_time + std::chrono::milliseconds(period);
+        if (tentative_next < now) {
+          tentative_next = now + std::chrono::milliseconds(period);
+        }
+        due_time_ = tentative_next;
       }
       if (HasWaitersLocked()) {
         const std::uint32_t max_wake = (timer_type_ == TimerType::kNotificationTimer)
@@ -445,6 +472,7 @@ void XTimer::OnTimerFired(std::uint64_t token,
       WaitCoordinator& coord = wait_coordinator();
       std::scoped_lock lock(coord.mutex());
       if (armed_ && (token == schedule_token_)) {
+        due_time_ = next_due;
         prev_wheel_ref = wheel->ScheduleReplacing(this, next_due, token);
       }
     }

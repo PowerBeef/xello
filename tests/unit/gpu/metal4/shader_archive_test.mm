@@ -607,8 +607,10 @@ TEST_CASE("Phase 8 Wave 8A: Persistent MTL4Archive harvest, atomic flush, warm r
       CHECK(warm_stats.compile_failures == 0U);
       CHECK(warm_stats.archive_lookup_enabled_compiles >=
             static_cast<std::uint64_t>(k_shader_pair_count));
+      // [P1-GPU-08] Even pairs (blend_enabled == false) use unspecialized + async spec; odd pairs
+      // (blend_enabled == true) compile synchronously as specialized PSOs on Frame 1.
       CHECK(warm_stats.compiled_unspecialized_psos ==
-            static_cast<std::uint64_t>(k_shader_pair_count));
+            static_cast<std::uint64_t>((k_shader_pair_count + 1) / 2));
       CHECK(warm_stats.specialized_psos == static_cast<std::uint64_t>(k_shader_pair_count));
 
       INFO("Cold compile total = "
@@ -967,9 +969,8 @@ TEST_CASE("Sprint 9 Track 2: PipelineCache hitch telemetry & provoking-vertex fl
       RenderPipelineKey key{};
       key.vs_hash = vs.ucode_hash;
       key.ps_hash = ps.ucode_hash;
-      key.attachments[0].blend_enabled = true;
-      key.attachments[0].src_rgb = BlendFactor::kSrcAlpha;
-      key.attachments[0].dst_rgb = BlendFactor::kOneMinusSrcAlpha;
+      // Opaque draws exercise the E-core QOS_CLASS_UTILITY async specialization worker.
+      key.attachments[0].blend_enabled = false;
       const auto pso = cold_cache.GetOrCreateRenderPipeline(key);
       REQUIRE(pso.ok);
       CHECK(pso.specialization_scheduled);
@@ -1017,9 +1018,7 @@ TEST_CASE("Sprint 9 Track 2: PipelineCache hitch telemetry & provoking-vertex fl
       RenderPipelineKey key{};
       key.vs_hash = vs.ucode_hash;
       key.ps_hash = ps.ucode_hash;
-      key.attachments[0].blend_enabled = true;
-      key.attachments[0].src_rgb = BlendFactor::kSrcAlpha;
-      key.attachments[0].dst_rgb = BlendFactor::kOneMinusSrcAlpha;
+      key.attachments[0].blend_enabled = false;
       // Retail d3d9.lib upper ~param_shade bits set (0xFFFEU) while active PS slot 0 is smooth!
       key.interpolator_flat_mask = 0xFFFEU;
       const auto pso = warm_cache.GetOrCreateRenderPipeline(key);
@@ -1050,7 +1049,8 @@ TEST_CASE("Sprint 9 Track 2: PipelineCache hitch telemetry & provoking-vertex fl
       RenderPipelineKey ckey{};
       ckey.vs_hash = vs.ucode_hash;
       ckey.ps_hash = ps.ucode_hash;
-      ckey.attachments[0].blend_enabled = true;
+      // Mix opaque (async spec) and blended (sync specialized) background compilations.
+      ckey.attachments[0].blend_enabled = (i % 2 == 1);
       ckey.attachments[0].src_rgb = BlendFactor::kOne;
       ckey.attachments[0].dst_rgb = BlendFactor::kOne;
       bg_cold_keys.push_back(ckey);

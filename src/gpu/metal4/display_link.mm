@@ -463,7 +463,6 @@ PresentResult PresentDrawable(Metal4Context* context, void* mtl4_command_buffer,
 
   @autoreleasepool {
     auto* ctx_impl = context->impl();
-    ctx_impl->FlushResidencySetIfDirty();
 
     id<MTL4CommandQueue> queue = ctx_impl->command_queue;
     auto cmd_buf = (__bridge id<MTL4CommandBuffer>)mtl4_command_buffer;
@@ -497,7 +496,20 @@ PresentResult PresentDrawable(Metal4Context* context, void* mtl4_command_buffer,
     //   5. presentAtTime (when target_presentation_timestamp_s > 0) or present
     std::uint64_t fence = 0U;
     {
+      // [P1-GPU-09] Flush pending residency mutations atomically inside queue_submit_mutex right
+      // before [queue commit:] so cross-thread residency commits never race presentation submits.
       std::scoped_lock qlock(ctx_impl->queue_submit_mutex);
+      if (ctx_impl->residency_dirty.load(std::memory_order_acquire)) {
+        std::scoped_lock rlock(ctx_impl->residency_mutex);
+        if (ctx_impl->residency_set != nil &&
+            ctx_impl->residency_dirty.exchange(false, std::memory_order_acq_rel)) {
+          [ctx_impl->residency_set commit];
+          ctx_impl->stat_resident_allocations.store(
+              static_cast<std::uint64_t>(ctx_impl->residency_set.allocationCount),
+              std::memory_order_release);
+        }
+      }
+
       [queue waitForDrawable:drawable];
       result.executed_steps[0] = PresentationStep::kWaitForDrawable;
 
@@ -595,6 +607,11 @@ struct Metal4DisplayLink::Impl final : public DisplayLinkDelegateBridge {
   DisplayLinkStats stats{};
   std::uint64_t next_frame_index = 1U;
   double last_presented_timestamp_s = 0.0;
+
+  // Dedicated caller-facing VRR present / interpolation synchronization mutex (strictly outside
+  // state_mutex / callback_mutex / stats_mutex so holding it across DisplayLink calls cannot invert
+  // lock order).
+  mutable std::mutex vrr_present_mutex;
 
   void DeliverUpdate(DisplayLinkUpdate update) {
     DisplayLinkCallback cb_copy;
@@ -1158,6 +1175,25 @@ PresentResult Metal4DisplayLink::PresentFrame(void* mtl4_command_buffer, void* c
 
 void Metal4DisplayLink::DispatchSyntheticUpdateForTesting(const DisplayLinkUpdate& update) {
   impl_->DeliverUpdate(update);
+}
+
+std::mutex& Metal4DisplayLink::VrrPresentMutex() const noexcept { return impl_->vrr_present_mutex; }
+
+std::unique_lock<std::mutex> Metal4DisplayLink::LockVrrPresentState() const {
+  return std::unique_lock<std::mutex>(impl_->vrr_present_mutex);
+}
+
+float Metal4DisplayLink::EffectiveEdrHeadroom() const noexcept {
+  return impl_->effective_edr_headroom.load(std::memory_order_acquire);
+}
+
+std::uint32_t Metal4DisplayLink::ConfiguredTargetFps() const noexcept {
+  std::scoped_lock lock(impl_->state_mutex);
+  return impl_->configured_target_fps;
+}
+
+bool Metal4DisplayLink::HasActiveDisplayLinkRunLoop() const noexcept {
+  return impl_->display_link_active.load(std::memory_order_acquire);
 }
 
 id<CAMetalDrawable> AcquireNextDrawableInternal(Metal4DisplayLink& display_link,

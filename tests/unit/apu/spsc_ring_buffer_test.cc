@@ -115,6 +115,30 @@ TEST_CASE("SpscAudioRingBuffer handles uint32_t index wrap-around and dynamic ca
   ring.Reset(true);
   CHECK(ring.underruns() == 0U);
   CHECK(ring.overruns() == 0U);
+
+  // Verify default capacity (12 frames = 64 ms cap) and monotonic scaled cushion/pre-roll helpers.
+  SpscAudioRingBuffer default_ring;
+  CHECK(default_ring.max_queued_frames() == xello::apu::default_max_queued_frames);
+  CHECK(xello::apu::default_max_queued_frames == 12U);
+  CHECK(xello::apu::ComputeTargetQueuedFrames(12U) == 6U);
+  CHECK(xello::apu::ComputeStartupPrerollFrames(12U) == 4U);
+  CHECK(xello::apu::ComputeTargetQueuedFrames(8U) == 4U);
+  CHECK(xello::apu::ComputeStartupPrerollFrames(8U) == 3U);
+  CHECK(xello::apu::ComputeTargetQueuedFrames(4U) == 2U);
+  CHECK(xello::apu::ComputeStartupPrerollFrames(4U) == 2U);
+  CHECK(xello::apu::ComputeTargetQueuedFrames(2U) == 1U);
+  CHECK(xello::apu::ComputeStartupPrerollFrames(2U) == 1U);
+  CHECK(xello::apu::ComputeTargetQueuedFrames(1U) == 1U);
+  CHECK(xello::apu::ComputeStartupPrerollFrames(1U) == 1U);
+  CHECK(xello::apu::ComputeTargetQueuedFrames(32U) == 6U);
+  CHECK(xello::apu::ComputeStartupPrerollFrames(32U) == 4U);
+  for (std::uint32_t cap = 1U; cap <= xello::apu::spsc_ring_max_capacity; ++cap) {
+    const std::uint32_t target = xello::apu::ComputeTargetQueuedFrames(cap);
+    const std::uint32_t preroll = xello::apu::ComputeStartupPrerollFrames(cap);
+    CHECK(preroll >= 1U);
+    CHECK(preroll <= target);
+    CHECK(target <= cap);
+  }
 }
 
 TEST_CASE("SpscAudioRingBuffer multi-threaded lock-free SPSC integrity under contention",
@@ -131,7 +155,7 @@ TEST_CASE("SpscAudioRingBuffer multi-threaded lock-free SPSC integrity under con
     }
     AudioFrame frame{};
     for (std::uint32_t seq = 0U; seq < total_frames; ++seq) {
-      const float val = static_cast<float>(seq);
+      const auto val = static_cast<float>(seq);
       frame.ChannelData(0U)[0U] = val;
       frame.ChannelData(5U)[255U] = val + 0.5F;
       while (!ring.TryPush(frame)) {
@@ -149,7 +173,7 @@ TEST_CASE("SpscAudioRingBuffer multi-threaded lock-free SPSC integrity under con
       while (!ring.TryPop(&frame)) {
         std::this_thread::yield();
       }
-      const float expected_val = static_cast<float>(expected);
+      const auto expected_val = static_cast<float>(expected);
       if (frame.ChannelData(0U)[0U] != expected_val ||
           frame.ChannelData(5U)[255U] != (expected_val + 0.5F)) {
         mismatches.fetch_add(1U, std::memory_order_relaxed);

@@ -1764,6 +1764,89 @@ std::uint32_t ContentManager::OpenContent(std::uint32_t user_index, std::uint64_
                        out_disposition);
 }
 
+std::uint32_t ContentManager::OpenContentFile(std::uint32_t user_index, std::string_view root_name,
+                                              std::string_view vfs_file_path, std::uint32_t flags,
+                                              std::uint32_t* out_disposition) {
+  const std::string norm_root = NormalizeRootName(root_name);
+  if (norm_root.empty() || vfs_file_path.empty()) {
+    return x_error_invalid_parameter;
+  }
+  if (vfs_ == nullptr) {
+    return x_error_file_not_found;
+  }
+
+  std::shared_ptr<vfs::VfsEntry> entry = vfs_->ResolvePathShared(vfs_file_path);
+  if (!entry || entry->is_directory()) {
+    return x_error_file_not_found;
+  }
+
+  const auto probed = ProbeStfsPackageHeader(entry, 0U, 0U);
+  if (!probed.has_value()) {
+    return x_error_file_not_found;
+  }
+
+  const std::uint32_t action = flags & content_flag_action_mask;
+  if (action == content_flag_create_new) {
+    return x_error_file_exists;
+  }
+  if (action == content_flag_truncate_existing) {
+    return x_error_access_denied;
+  }
+
+  const std::string symlink_name = norm_root + ":";
+  const std::string mount_path = std::string(vfs::kContentDevicePath) + "\\" + norm_root;
+  auto device_to_mount = std::make_unique<vfs::StfsContainerDevice>(
+      mount_path, vfs::MakeVfsEntryStfsBackingReader(entry));
+
+  {
+    std::scoped_lock lock(mutex_);
+    if (shut_down_) {
+      return x_error_function_failed;
+    }
+    if (open_packages_.contains(norm_root)) {
+      return x_error_already_exists;
+    }
+    OpenPackage open_record{};
+    open_record.normalized_root = norm_root;
+    open_record.symlink_name = symlink_name;
+    open_record.device_mount_path = mount_path;
+    open_record.info = *probed;
+    open_record.user_index = user_index;
+    open_record.read_only = true;
+    open_record.mounting = true;
+    open_packages_.emplace(norm_root, std::move(open_record));
+  }
+
+  const vfs::VfsStatus status = vfs_->MountDevice(mount_path, std::move(device_to_mount));
+  if (status != vfs::VfsStatus::kSuccess) {
+    {
+      std::scoped_lock lock(mutex_);
+      open_packages_.erase(norm_root);
+    }
+    return x_error_file_not_found;
+  }
+  (void)vfs_->RegisterSymbolicLink(symlink_name, mount_path);
+
+  bool finalized = false;
+  {
+    std::scoped_lock lock(mutex_);
+    if (const auto it = open_packages_.find(norm_root); it != open_packages_.end()) {
+      it->second.mounting = false;
+      finalized = true;
+    }
+  }
+  if (!finalized) {
+    (void)vfs_->UnregisterSymbolicLink(symlink_name);
+    (void)vfs_->UnmountDevice(mount_path);
+    return x_error_function_failed;
+  }
+
+  if (out_disposition != nullptr) {
+    *out_disposition = content_disposition_existing;
+  }
+  return x_error_success;
+}
+
 std::uint32_t ContentManager::CloseContent(std::string_view root_name) {
   const std::string norm_root = NormalizeRootName(root_name);
   if (norm_root.empty()) {

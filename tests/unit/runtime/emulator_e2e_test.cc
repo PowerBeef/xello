@@ -2074,3 +2074,259 @@ TEST_CASE(
 
   emu.Shutdown();
 }
+
+TEST_CASE(
+    "Sprint 14: Disc-embedded 00000002 STFS Marketplace DLC auto-discovered and mounted across "
+    "@0x0257 PIRS relaunch",
+    "[runtime][emulator][e2e][sprint14]") {
+  constexpr std::uint32_t k_launcher_tid = 0x43430840U;
+  constexpr std::uint32_t k_target_tid = 0x5841144CU;
+  constexpr std::uint32_t k_first_thunk_va = k_img_base + 0x2000U;
+  constexpr std::uint32_t k_thunk_stride = 0x10U;
+
+  // Helper building a single-file read-only PIRS STFS container with configurable content_type
+  // and title_id.
+  const auto make_single_file_stfs = [](std::uint32_t title_id, std::uint32_t content_type,
+                                        std::string_view display_name, std::string_view inner_name,
+                                        std::span<const std::byte> payload) {
+    constexpr std::uint64_t k_block_sz = 4096ULL;
+    constexpr std::uint64_t k_hdr_sz = 0xB000ULL;
+    const auto payload_blocks = std::max<std::uint32_t>(
+        1U, static_cast<std::uint32_t>((payload.size() + k_block_sz - 1ULL) / k_block_sz));
+    const auto stfs_bytes =
+        static_cast<std::size_t>(k_hdr_sz + ((2ULL + payload_blocks) * k_block_sz));
+    std::vector<std::byte> stfs(stfs_bytes, std::byte{0});
+    auto* u8 = reinterpret_cast<std::uint8_t*>(stfs.data());
+    StoreBigEndian<std::uint32_t>(u8 + 0x000U, 0x50495253U);  // "PIRS"
+    StoreBigEndian<std::uint32_t>(u8 + 0x340U, static_cast<std::uint32_t>(k_hdr_sz));
+    StoreBigEndian<std::uint32_t>(u8 + 0x344U, content_type);
+    StoreBigEndian<std::uint32_t>(u8 + 0x348U, 2U);
+    StoreBigEndian<std::uint32_t>(u8 + 0x360U, title_id);
+    StoreBigEndian<std::uint32_t>(u8 + 0x3A9U, 0U);  // STFS
+    // UTF-16BE display name at 0x411.
+    for (std::size_t i = 0U; i < display_name.size() && i < 64U; ++i) {
+      StoreBigEndian<std::uint16_t>(u8 + 0x411U + (i * 2U),
+                                    static_cast<std::uint16_t>(display_name[i]));
+    }
+    std::uint8_t* vd = u8 + 0x379U;
+    vd[0] = 0x24U;
+    vd[2] = 0x01U;  // read_only_format = true
+    StoreLittleEndian<std::uint16_t>(vd + 3U, 1U);
+    StoreBigEndian<std::uint32_t>(vd + 28U, 1U + payload_blocks);
+
+    std::uint8_t* ft = u8 + k_hdr_sz + k_block_sz;
+    std::memcpy(ft, inner_name.data(), inner_name.size());
+    ft[0x28U] = static_cast<std::uint8_t>(0x40U | inner_name.size());
+    ft[0x29U] = static_cast<std::uint8_t>(payload_blocks & 0xFFU);
+    ft[0x2AU] = static_cast<std::uint8_t>((payload_blocks >> 8U) & 0xFFU);
+    ft[0x2BU] = static_cast<std::uint8_t>((payload_blocks >> 16U) & 0xFFU);
+    ft[0x2FU] = 1U;
+    StoreBigEndian<std::uint16_t>(ft + 0x32U, 0xFFFFU);
+    StoreBigEndian<std::uint32_t>(ft + 0x34U, static_cast<std::uint32_t>(payload.size()));
+    std::memcpy(u8 + k_hdr_sz + (2ULL * k_block_sz), payload.data(), payload.size());
+    return stfs;
+  };
+
+  // 1. Build target XEX2 (0x5841144C) that:
+  //    a) Calls XamContentCreateEnumerator(0, 0, 2 /*kMarketplaceContent*/, 0, 4, &buf_sz, &enum_h)
+  //    b) Calls XamEnumerate(enum_h, 0, &items_buf, 0x600, &count, 0)
+  //    c) Calls XamContentCreate(0, "ep1", &items_buf, 3 /*OPEN_EXISTING*/, &disp, &lic, 0)
+  //    d) Opens "ep1:\\ep1_data.bin" via NtCreateFile, reads 4-byte magic via NtReadFile
+  //    e) Closes handles + XamContentClose("ep1") + ExTerminateTitleProcess(magic_word)
+  std::vector<SyntheticImport> target_imports = {
+      {.library = "xam.xex", .ordinal = 0x025CU},       // [0] XamContentCreateEnumerator
+      {.library = "xam.xex", .ordinal = 0x0250U},       // [1] XamEnumerate
+      {.library = "xam.xex", .ordinal = 0x0258U},       // [2] XamContentCreate
+      {.library = "xam.xex", .ordinal = 0x025AU},       // [3] XamContentClose
+      {.library = "xboxkrnl.exe", .ordinal = 0x00D2U},  // [4] NtCreateFile
+      {.library = "xboxkrnl.exe", .ordinal = 0x00F0U},  // [5] NtReadFile
+      {.library = "xboxkrnl.exe", .ordinal = 0x00CFU},  // [6] NtClose
+      {.library = "xboxkrnl.exe", .ordinal = 0x001AU},  // [7] ExTerminateTitleProcess
+  };
+  const auto thunk_va = [&](std::uint32_t idx) -> std::uint32_t {
+    return k_first_thunk_va + (idx * k_thunk_stride);
+  };
+
+  constexpr std::uint32_t k_root_str_va = k_rdata_va + 0x500U;
+  constexpr std::uint32_t k_file_str_va = k_rdata_va + 0x520U;
+  constexpr std::uint32_t k_ansi_str_va = k_data_va + 0x100U;
+  constexpr std::uint32_t k_obj_attr_va = k_data_va + 0x110U;
+  constexpr std::uint32_t k_buf_sz_va = k_data_va + 0x130U;
+  constexpr std::uint32_t k_enum_h_va = k_data_va + 0x134U;
+  constexpr std::uint32_t k_count_va = k_data_va + 0x138U;
+  constexpr std::uint32_t k_disp_va = k_data_va + 0x13CU;
+  constexpr std::uint32_t k_lic_va = k_data_va + 0x140U;
+  constexpr std::uint32_t k_file_h_va = k_data_va + 0x144U;
+  constexpr std::uint32_t k_iosb_va = k_data_va + 0x150U;
+  constexpr std::uint32_t k_read_buf_va = k_data_va + 0x160U;
+  constexpr std::uint32_t k_items_buf_va = k_data_va + 0x200U;
+
+  PpcCodeWriter tc{.base_va = k_main_va, .words = {}};
+  // XamContentCreateEnumerator(user=0, dev=0, type=2, flags=0, max=4, &buf_sz, &enum_h)
+  tc.LoadU32(3U, 0U);
+  tc.LoadU32(4U, 0U);
+  tc.LoadU32(5U, 2U);
+  tc.LoadU32(6U, 0U);
+  tc.LoadU32(7U, 4U);
+  tc.LoadU32(8U, k_buf_sz_va);
+  tc.LoadU32(9U, k_enum_h_va);
+  tc.Call(thunk_va(0U));
+
+  // XamEnumerate(enum_h, 0, items_buf, 0x600, &count, 0)
+  tc.LoadU32(11U, k_enum_h_va);
+  tc.Emit(0x806B0000U);  // lwz r3, 0(r11)
+  tc.LoadU32(4U, 0U);
+  tc.LoadU32(5U, k_items_buf_va);
+  tc.LoadU32(6U, 0x600U);
+  tc.LoadU32(7U, k_count_va);
+  tc.LoadU32(8U, 0U);
+  tc.Call(thunk_va(1U));
+
+  // XamContentCreate(user=0, "ep1", items_buf, 3 /*OPEN_EXISTING*/, &disp, &lic, 0)
+  tc.LoadU32(3U, 0U);
+  tc.LoadU32(4U, k_root_str_va);
+  tc.LoadU32(5U, k_items_buf_va);
+  tc.LoadU32(6U, 3U);
+  tc.LoadU32(7U, k_disp_va);
+  tc.LoadU32(8U, k_lic_va);
+  tc.LoadU32(9U, 0U);
+  tc.Call(thunk_va(2U));
+
+  // NtCreateFile(&file_h, GENERIC_READ=0x80000000, &obj_attr, &iosb, 0, 0, 1, 1 /*FILE_OPEN*/, 0)
+  // Zero the 9th stack arg (`create_options` at `r1 + 0x54`) so scribble-filled stacks never set
+  // `FILE_DIRECTORY_FILE`.
+  tc.LoadU32(0U, 0U);
+  tc.Emit(0x90010054U);  // stw r0, 0x54(r1)
+  tc.LoadU32(3U, k_file_h_va);
+  tc.LoadU32(4U, 0x80000000U);
+  tc.LoadU32(5U, k_obj_attr_va);
+  tc.LoadU32(6U, k_iosb_va);
+  tc.LoadU32(7U, 0U);
+  tc.LoadU32(8U, 0U);
+  tc.LoadU32(9U, 1U);
+  tc.LoadU32(10U, 1U);
+  tc.Call(thunk_va(4U));
+
+  // NtReadFile(file_h, 0, 0, 0, &iosb, read_buf, 4, 0)
+  tc.LoadU32(11U, k_file_h_va);
+  tc.Emit(0x806B0000U);  // lwz r3, 0(r11)
+  tc.LoadU32(4U, 0U);
+  tc.LoadU32(5U, 0U);
+  tc.LoadU32(6U, 0U);
+  tc.LoadU32(7U, k_iosb_va);
+  tc.LoadU32(8U, k_read_buf_va);
+  tc.LoadU32(9U, 4U);
+  tc.LoadU32(10U, 0U);
+  tc.Call(thunk_va(5U));
+
+  // NtClose(file_h), NtClose(enum_h), XamContentClose("ep1", 0)
+  tc.LoadU32(11U, k_file_h_va);
+  tc.Emit(0x806B0000U);
+  tc.Call(thunk_va(6U));
+  tc.LoadU32(11U, k_enum_h_va);
+  tc.Emit(0x806B0000U);
+  tc.Call(thunk_va(6U));
+  tc.LoadU32(3U, k_root_str_va);
+  tc.LoadU32(4U, 0U);
+  tc.Call(thunk_va(3U));
+
+  // ExTerminateTitleProcess(*(u32*)read_buf) -> returns exact 4-byte DLC payload magic!
+  tc.LoadU32(11U, k_read_buf_va);
+  tc.Emit(0x806B0000U);
+  tc.Call(thunk_va(7U));
+  tc.Emit(ppc_blr);
+
+  std::vector<std::byte> target_pe(k_img_size, std::byte{0});
+  for (std::size_t i = 0U; i < tc.words.size(); ++i) {
+    StoreBigEndian<std::uint32_t>(target_pe.data() + k_main_rva + (i * 4U), tc.words[i]);
+  }
+  constexpr std::string_view k_root_name = "ep1";
+  constexpr std::string_view k_dlc_file_path = R"(ep1:\ep1_data.bin)";
+  std::memcpy(target_pe.data() + (k_root_str_va - k_img_base), k_root_name.data(),
+              k_root_name.size());
+  std::memcpy(target_pe.data() + (k_file_str_va - k_img_base), k_dlc_file_path.data(),
+              k_dlc_file_path.size());
+  // Populate ANSI_STRING { Length, MaximumLength, Buffer } & OBJECT_ATTRIBUTES { 0, &ansi, 0 }.
+  StoreBigEndian<std::uint16_t>(target_pe.data() + (k_ansi_str_va - k_img_base) + 0U,
+                                static_cast<std::uint16_t>(k_dlc_file_path.size()));
+  StoreBigEndian<std::uint16_t>(target_pe.data() + (k_ansi_str_va - k_img_base) + 2U,
+                                static_cast<std::uint16_t>(k_dlc_file_path.size() + 1U));
+  StoreBigEndian<std::uint32_t>(target_pe.data() + (k_ansi_str_va - k_img_base) + 4U,
+                                k_file_str_va);
+  StoreBigEndian<std::uint32_t>(target_pe.data() + (k_obj_attr_va - k_img_base) + 4U,
+                                k_ansi_str_va);
+
+  const std::vector<std::byte> target_xex = WrapPeIntoXex2(
+      std::move(target_pe), target_imports,
+      {{.begin_rva = k_main_rva, .insn_count = static_cast<std::uint32_t>(tc.words.size())}},
+      k_target_tid, 0x639D55D4U);
+
+  const std::vector<std::byte> base_pirs = make_single_file_stfs(
+      k_target_tid, 0x000D0000U, "Base Episode Package", "default.xex", target_xex);
+
+  constexpr std::array<std::uint8_t, 4> k_ep1_magic = {0x45U, 0x50U, 0x30U, 0x31U};  // 'EP01'
+  const std::vector<std::byte> ep1_dlc =
+      make_single_file_stfs(k_target_tid, 0x00000002U, "Episode 1 DLC", "ep1_data.bin",
+                            std::as_bytes(std::span(k_ep1_magic)));
+
+  // 2. Build launcher XEX2 (0x43430840) calling @0x0257 on the base PIRS package.
+  std::vector<SyntheticImport> launcher_imports = {
+      {.library = "xam.xex", .ordinal = 0x0257U},
+  };
+  constexpr std::uint32_t k_pkg_str_va = k_rdata_va + 0x500U;
+  constexpr std::uint32_t k_xex_str_va = k_rdata_va + 0x580U;
+  PpcCodeWriter lc{.base_va = k_main_va, .words = {}};
+  lc.LoadU32(3U, k_pkg_str_va);
+  lc.LoadU32(4U, k_xex_str_va);
+  lc.Call(k_first_thunk_va);
+  lc.Emit(ppc_blr);
+
+  std::vector<std::byte> launcher_pe(k_img_size, std::byte{0});
+  for (std::size_t i = 0U; i < lc.words.size(); ++i) {
+    StoreBigEndian<std::uint32_t>(launcher_pe.data() + k_main_rva + (i * 4U), lc.words[i]);
+  }
+  constexpr std::string_view k_pirs_vfs_path =
+      R"(game:\Content\0000000000000000\5841144C\000D0000\BASE00000000000000000000000000000000000001)";
+  constexpr std::string_view k_inner_xex = "default.xex";
+  std::memcpy(launcher_pe.data() + (k_pkg_str_va - k_img_base), k_pirs_vfs_path.data(),
+              k_pirs_vfs_path.size());
+  std::memcpy(launcher_pe.data() + (k_xex_str_va - k_img_base), k_inner_xex.data(),
+              k_inner_xex.size());
+  const std::vector<std::byte> launcher_xex = WrapPeIntoXex2(
+      std::move(launcher_pe), launcher_imports,
+      {{.begin_rva = k_main_rva, .insn_count = static_cast<std::uint32_t>(lc.words.size())}},
+      k_launcher_tid, 0x4D8D9CDEU);
+
+  // 3. Lay out authentic retail disc directory structure with a 42-char 00000002/ STFS DLC pack.
+  ScopedTempDir tmp("s14_disc_dlc_relaunch");
+  const fs::path base_dir = tmp.path / "Content" / "0000000000000000" / "5841144C" / "000D0000";
+  const fs::path dlc_dir = tmp.path / "Content" / "0000000000000000" / "5841144C" / "00000002";
+  fs::create_directories(base_dir);
+  fs::create_directories(dlc_dir);
+  WriteBinaryFile(tmp.path / "default.xex", launcher_xex);
+  WriteBinaryFile(base_dir / "BASE00000000000000000000000000000000000001", base_pirs);
+  WriteBinaryFile(dlc_dir / "AF91A53C69B3539F64BE4EC685FC58848C04E7C058", ep1_dlc);
+
+  EmulatorConfig cfg{};
+  cfg.gpu_backend = GpuBackendKind::kNull;
+  cfg.audio_backend = AudioBackendKind::kNull;
+  cfg.input_backend = InputBackendKind::kNull;
+  cfg.enable_vblank_thread = false;
+  cfg.enable_audio_pump = false;
+  cfg.enable_aot_cache = false;
+
+  Emulator emu;
+  REQUIRE(emu.Initialize(cfg));
+  const BootReport rep = emu.LaunchTitle(tmp.path, 5000U);
+  REQUIRE(rep.ok);
+  CHECK_FALSE(rep.crashed);
+  CHECK(rep.title_id == k_target_tid);
+  CHECK(rep.stop_reason == "title_terminated");
+  // Exact 4-byte magic 'EP01' read from disc-embedded 00000002/ STFS DLC AFTER @0x0257 relaunch!
+  CHECK(rep.exit_code == 0x45503031U);
+  REQUIRE(emu.vfs() != nullptr);
+  CHECK(emu.vfs()->ResolveSymbolicLinks("disc:") == std::string(xello::vfs::kCdromDevicePath));
+  REQUIRE(emu.kernel_state() != nullptr);
+  CHECK(emu.kernel_state()->object_table().ActiveHandleCount() == 0U);
+  emu.Shutdown();
+}

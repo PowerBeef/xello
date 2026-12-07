@@ -34,6 +34,19 @@ inline void RegisterHleOrdinal(KernelState& ks, std::string_view library, std::u
   (void)ks.hle_dispatcher().RegisterHandler(library, ordinal, name, handler);
 }
 
+// Converts a Win32/Xbox X_ERROR_* code into the authentic Xbox 360 XOVERLAPPED::dwExtendedError
+// HRESULT (`S_OK` on success, `HRESULT_FROM_WIN32(err)` on Win32 errors such as
+// `ERROR_NO_SUCH_USER` -> `0x80070525`, preserving existing negative HRESULTs verbatim).
+[[nodiscard]] constexpr std::uint32_t ToOverlappedExtendedError(std::uint32_t err) noexcept {
+  if (err == x_error_success) {
+    return 0U;
+  }
+  if ((err & 0x80000000U) != 0U) {
+    return err;
+  }
+  return 0x80070000U | (err & 0xFFFFU);
+}
+
 // Validates that `[guest_addr, guest_addr + byte_size)` is mapped readable (and writable when
 // `require_write == true`) across every covered 4 KiB guest page, excluding MMIO (0x7F000000..).
 [[nodiscard]] inline bool IsGuestRangeAccessible(const memory::Memory& memory,
@@ -238,6 +251,174 @@ struct GuestXamEnumeratorHeader {
   base::be<std::uint32_t> flags{0U};                // +0x14
 };
 static_assert(sizeof(GuestXamEnumeratorHeader) == 0x18U);
+
+// Clean-room Xbox 360 offline XGI session kernel object managed by ObjectTable (supports both
+// XamSessionCreateHandle / XamSessionRefObjByHandle / ObDereferenceObject and NtClose cleanly).
+class XSessionObject final : public XObject {
+ public:
+  static constexpr ObjectType object_type = ObjectType::kEventQueue;
+  static constexpr std::size_t session_info_bytes = 60U;  // XNKID(8) + XNADDR(36) + XNKEY(16)
+
+  explicit XSessionObject(KernelState* ks) noexcept : XObject(ks, ObjectType::kEventQueue) {}
+
+  ~XSessionObject() override { ReleasePrivateBuffer(/*unregister_from_table=*/false); }
+
+  [[nodiscard]] bool IsWaitable() const noexcept override { return false; }
+
+  void SetHandle(std::uint32_t handle) noexcept {
+    std::scoped_lock lock(session_mutex_);
+    handle_ = handle;
+    if (private_guest_ptr_ != 0U && kernel_state_ != nullptr &&
+        kernel_state_->memory() != nullptr && kernel_state_->memory()->IsInitialized()) {
+      kernel_state_->memory()->Write<std::uint32_t>(private_guest_ptr_, handle_);
+    }
+  }
+
+  [[nodiscard]] std::uint32_t handle() const noexcept {
+    std::scoped_lock lock(session_mutex_);
+    return handle_;
+  }
+
+  [[nodiscard]] std::uint32_t EnsurePrivateBuffer() {
+    std::uint32_t newly_allocated = 0U;
+    std::uint32_t result = 0U;
+    {
+      std::scoped_lock lock(session_mutex_);
+      if (private_guest_ptr_ != 0U) {
+        return private_guest_ptr_;
+      }
+      if (kernel_state_ != nullptr && kernel_state_->memory() != nullptr &&
+          kernel_state_->memory()->IsInitialized()) {
+        constexpr std::uint32_t k_session_obj_bytes = 0x40U;
+        private_guest_ptr_ = kernel_state_->AllocateKernelMemory(k_session_obj_bytes, 16U);
+        if (private_guest_ptr_ != 0U) {
+          kernel_state_->memory()->ZeroGuest(private_guest_ptr_, k_session_obj_bytes);
+          if (handle_ != 0U) {
+            kernel_state_->memory()->Write<std::uint32_t>(private_guest_ptr_, handle_);
+          }
+          newly_allocated = private_guest_ptr_;
+        }
+      }
+      result = private_guest_ptr_;
+    }
+    if (newly_allocated != 0U && kernel_state_ != nullptr) {
+      kernel_state_->object_table().RegisterGuestObject(newly_allocated, this);
+    }
+    return result;
+  }
+
+  struct StateSnapshot {
+    std::uint32_t flags = 0U;
+    std::uint32_t user_index = 0U;
+    std::uint32_t max_public_slots = 0U;
+    std::uint32_t max_private_slots = 0U;
+    std::uint32_t member_count = 0U;
+    std::uint64_t nonce = 0ULL;
+    std::array<std::uint8_t, session_info_bytes> session_info{};
+    bool created = false;
+    bool started = false;
+    bool ended = false;
+    bool deleted = false;
+  };
+
+  void Configure(std::uint32_t flags, std::uint32_t user_index, std::uint32_t max_public_slots,
+                 std::uint32_t max_private_slots, std::uint64_t nonce,
+                 const std::array<std::uint8_t, session_info_bytes>& session_info) noexcept {
+    std::scoped_lock lock(session_mutex_);
+    state_.flags = flags;
+    state_.user_index = user_index;
+    state_.max_public_slots = max_public_slots;
+    state_.max_private_slots = max_private_slots;
+    state_.nonce = nonce;
+    state_.session_info = session_info;
+    state_.created = true;
+    state_.started = false;
+    state_.ended = false;
+    state_.deleted = false;
+  }
+
+  void Modify(std::uint32_t flags, std::uint32_t max_public_slots,
+              std::uint32_t max_private_slots) noexcept {
+    std::scoped_lock lock(session_mutex_);
+    state_.flags = flags;
+    state_.max_public_slots = max_public_slots;
+    state_.max_private_slots = max_private_slots;
+  }
+
+  void JoinMembers(std::uint32_t count) noexcept {
+    std::scoped_lock lock(session_mutex_);
+    const std::uint32_t max_total =
+        std::max<std::uint32_t>(state_.max_public_slots + state_.max_private_slots, 1U);
+    state_.member_count = std::min(max_total, state_.member_count + count);
+  }
+
+  void LeaveMembers(std::uint32_t count) noexcept {
+    std::scoped_lock lock(session_mutex_);
+    state_.member_count = (count >= state_.member_count) ? 0U : (state_.member_count - count);
+  }
+
+  void Start() noexcept {
+    std::scoped_lock lock(session_mutex_);
+    state_.started = true;
+    state_.ended = false;
+  }
+
+  void End() noexcept {
+    std::scoped_lock lock(session_mutex_);
+    state_.started = false;
+    state_.ended = true;
+  }
+
+  void MarkDeleted() noexcept {
+    std::scoped_lock lock(session_mutex_);
+    state_.started = false;
+    state_.deleted = true;
+  }
+
+  void UpdateSessionInfo(const std::array<std::uint8_t, session_info_bytes>& info) noexcept {
+    std::scoped_lock lock(session_mutex_);
+    state_.session_info = info;
+  }
+
+  [[nodiscard]] StateSnapshot Snapshot() const noexcept {
+    std::scoped_lock lock(session_mutex_);
+    return state_;
+  }
+
+ protected:
+  void OnAllHandlesClosed() override {
+    if (pointer_ref_count() == 0) {
+      ReleasePrivateBuffer(/*unregister_from_table=*/true);
+    }
+  }
+
+  void OnPointerReferencesZero() override {
+    if (handle_ref_count() == 0) {
+      ReleasePrivateBuffer(/*unregister_from_table=*/true);
+    }
+  }
+
+ private:
+  void ReleasePrivateBuffer(bool unregister_from_table) noexcept {
+    std::uint32_t addr = 0U;
+    {
+      std::scoped_lock lock(session_mutex_);
+      addr = private_guest_ptr_;
+      private_guest_ptr_ = 0U;
+    }
+    if (addr != 0U && kernel_state_ != nullptr) {
+      if (unregister_from_table) {
+        kernel_state_->object_table().UnregisterGuestObject(addr);
+      }
+      kernel_state_->FreeKernelMemory(addr);
+    }
+  }
+
+  mutable std::mutex session_mutex_;
+  std::uint32_t handle_ = 0U;
+  std::uint32_t private_guest_ptr_ = 0U;
+  StateSnapshot state_{};
+};
 
 // Base kernel object for XAM handle-based enumerators (stored inside ObjectTable so NtClose and
 // KernelState::Shutdown() manage ownership cleanly with zero leaks).

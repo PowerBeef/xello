@@ -1642,4 +1642,65 @@ TEST_CASE(
   }
 }
 
+TEST_CASE("Sprint 14 Wave 2: Escalation reason bit names and canonical RT format compatibility",
+          "[gpu][common][edram][sprint14]") {
+  // 1. All 10 EdramEscalationReason bits have distinct non-empty names; out-of-range -> "Unknown".
+  std::set<std::string_view> seen_names;
+  for (std::uint32_t bit = 0U; bit < edram_escalation_reason_bit_count; ++bit) {
+    const std::string_view name = EdramEscalationReasonBitName(bit);
+    CHECK_FALSE(name.empty());
+    CHECK(name != "Unknown");
+    CHECK(seen_names.insert(name).second);
+  }
+  CHECK(EdramEscalationReasonBitName(edram_escalation_reason_bit_count) == "Unknown");
+  CHECK(EdramEscalationReasonBitName(31U) == "Unknown");
+
+  // 2. CanonicalColorRenderTargetFormatId unifies bit-identical 32-bpp *_AS_16_16_16_16 pairs
+  //    while keeping distinct backing formats / blend interpretations strictly separate.
+  CHECK(CanonicalColorRenderTargetFormatId(ColorRenderTargetFormat::k_2_10_10_10) ==
+        CanonicalColorRenderTargetFormatId(ColorRenderTargetFormat::k_2_10_10_10_AS_16_16_16_16));
+  CHECK(CanonicalColorRenderTargetFormatId(ColorRenderTargetFormat::k_2_10_10_10_FLOAT) ==
+        CanonicalColorRenderTargetFormatId(
+            ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16));
+  CHECK(CanonicalColorRenderTargetFormatId(ColorRenderTargetFormat::k_8_8_8_8) !=
+        CanonicalColorRenderTargetFormatId(ColorRenderTargetFormat::k_8_8_8_8_GAMMA));
+  CHECK(CanonicalColorRenderTargetFormatId(ColorRenderTargetFormat::k_16_16) !=
+        CanonicalColorRenderTargetFormatId(ColorRenderTargetFormat::k_16_16_FLOAT));
+  CHECK(CanonicalColorRenderTargetFormatId(ColorRenderTargetFormat::k_16_16_16_16) !=
+        CanonicalColorRenderTargetFormatId(ColorRenderTargetFormat::k_16_16_16_16_FLOAT));
+
+  // 3. SelectRenderPassEdramTier keeps bit-identical 2/10 and 3/12 pairs on Tier-A while still
+  //    escalating genuine format reinterpretation (0 vs 1, 4 vs 6, 5 vs 7) to Tier-B ROV.
+  EdramTileTracker tracker;
+  EdramPassDesc p_base{};
+  p_base.color_targets[0] = EdramSurfaceDesc{
+      .active = true,
+      .is_depth = false,
+      .cleared_before_load = true,
+      .edram_base = 0U,
+      .pitch_pixels = 320U,
+      .height_pixels = 64U,
+      .msaa_samples = MsaaSamples::k1X,
+      .color_format = ColorRenderTargetFormat::k_2_10_10_10_FLOAT,
+  };
+  REQUIRE(tracker.BeginRenderPass(p_base) == EdramTier::kTierA_NativeTBDR);
+
+  EdramPassDesc p_as16 = p_base;
+  p_as16.color_targets[0].cleared_before_load = false;
+  p_as16.color_targets[0].color_format = ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16;
+  EdramEscalationReason reason = EdramEscalationReason::kNone;
+  CHECK(tracker.SelectRenderPassEdramTier(p_as16, &reason) == EdramTier::kTierA_NativeTBDR);
+  CHECK(reason == EdramEscalationReason::kNone);
+
+  // Switch to distinct format (k_8_8_8_8 -> k_8_8_8_8_GAMMA) MUST still trigger Tier-B!
+  tracker.Reset();
+  p_base.color_targets[0].color_format = ColorRenderTargetFormat::k_8_8_8_8;
+  REQUIRE(tracker.BeginRenderPass(p_base) == EdramTier::kTierA_NativeTBDR);
+  EdramPassDesc p_gamma = p_base;
+  p_gamma.color_targets[0].cleared_before_load = false;
+  p_gamma.color_targets[0].color_format = ColorRenderTargetFormat::k_8_8_8_8_GAMMA;
+  CHECK(tracker.SelectRenderPassEdramTier(p_gamma, &reason) == EdramTier::kTierB_BitExactROV);
+  CHECK(HasEscalationReason(reason, EdramEscalationReason::kFormatReinterpretation));
+}
+
 }  // namespace xello::gpu

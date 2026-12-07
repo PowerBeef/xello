@@ -146,6 +146,11 @@ struct TitleTerminateNotificationEntry {
   std::uint32_t priority = 0U;
 };
 
+struct ThreadNotificationEntry {
+  std::uint32_t registration_ptr = 0U;
+  std::uint32_t routine = 0U;
+};
+
 // Per-KernelState xboxkrnl HLE runtime state. Holds strictly lightweight plain-data records
 // (never retains ObjectRef<XObject> or owns threads) so repeated Initialize/Shutdown cycles leak
 // zero objects and zero handles.
@@ -239,7 +244,8 @@ struct XboxkrnlState {
   std::unordered_map<std::uint32_t, std::vector<std::uint8_t>> xconfig_settings;
   std::vector<TitleTerminateNotificationEntry> title_terminate_notifs;
   bool title_terminate_invoked = false;
-  std::vector<std::uint32_t> thread_notifs;
+  std::vector<ThreadNotificationEntry> thread_notifs;
+  std::uint32_t next_etx_reg_handle = 0x45545801U;
   std::unordered_map<std::uint32_t, std::string> module_handle_to_name;
   std::unordered_map<std::string, std::uint32_t> module_name_to_handle;
   std::unordered_map<std::string, std::uint16_t> module_tls_indices;
@@ -275,6 +281,15 @@ void WriteGuestIoStatus(memory::Memory& mem, std::uint32_t io_status_ptr, std::u
                         std::uint32_t information);
 void UnregisterFallbackXenosMmio(KernelState& ks, const std::shared_ptr<XboxkrnlState>& state);
 void UnregisterFallbackXmaMmio(KernelState& ks, const std::shared_ptr<XboxkrnlState>& state);
+
+// LDI (LZX Decompression Interface) & camera device request handlers (xboxkrnl_ldi.cc).
+void LDIResetDecompression(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void LDICreateDecompression(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void LDIDecompress(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void LDIDestroyDecompression(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void PsCamDeviceRequest(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void ResetXboxkrnlLdiState(KernelState& ks);
+void ShutdownXboxkrnlLdiState(KernelState& ks);
 
 [[nodiscard]] inline bool IsGuestRangeMapped(const memory::Memory& mem, std::uint32_t guest_addr,
                                              std::uint32_t size) noexcept {
