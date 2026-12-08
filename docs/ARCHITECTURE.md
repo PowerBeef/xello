@@ -8,10 +8,10 @@
 > **Companion Documents & Verified Clean-Room Ground Truth**  
 > Every hardware invariant, macOS 27 / Metal 4.1 symbol, Xbox 360 subsystem detail, and toolchain rule in this specification is grounded in the verified 8-dossier research corpus ([docs/research/README.md](research/README.md)) and synchronized with the operational handbook, engineering reference, and phased execution plan:
 > - [AGENTS.md](../AGENTS.md) — Canonical agent operational handbook, locked-in ADRs, MCP/sandbox routing matrix, coding standards, and DoD/Git/Swarm rules.
-> - [REFERENCE_HANDBOOK.md](REFERENCE_HANDBOOK.md) — Permanent master engineering handbook, 43 verified Apple M6 / macOS 27.2.1 / Metal 4.1 / Xenon / Xenos field notes, `P0`/`P1`/`P2` + `D3D9-GAP` + `CPU-OPT` status, and playtest workflow.
+> - [REFERENCE_HANDBOOK.md](REFERENCE_HANDBOOK.md) — Permanent master engineering handbook, 49 verified Apple M6 / macOS 27.2.1 / Metal 4.1 / Xenon / Xenos field notes, `P0`/`P1`/`P2` + `D3D9-GAP` + `CPU-OPT` status, and playtest workflow.
 > - [docs/research/README.md](research/README.md) — Master index to all **8 clean-room research dossiers** ([xenia-canary.md](research/xenia-canary.md) · [rexglue-sdk.md](research/rexglue-sdk.md) · [apple-macos27-metal41.md](research/apple-macos27-metal41.md) · [antigravity-apple-tooling.md](research/antigravity-apple-tooling.md) · [xbox360-ecosystem-survey.md](research/xbox360-ecosystem-survey.md) · [xbox360-hardware-and-dev-docs.md](research/xbox360-hardware-and-dev-docs.md) · [ppc-to-arm64-translation.md](research/ppc-to-arm64-translation.md) · [xbox360-d3d9-to-metal41.md](research/xbox360-d3d9-to-metal41.md)).
-> - [IMPLEMENTATION_PLAN.md](../IMPLEMENTATION_PLAN.md) — End-to-end roadmap (Phases 0–9, Sprints #1–#12 hardware/UX waves complete, and Sprint #13 Hardening & Phase II ≥ 80% Playable Commercial Library → v1.0 Public Release) aligned 1:1 with this architecture.
-> - [audits/README.md](audits/README.md) — Index of all **12 engineering & sprint verification audits** (latest: [audit-sprint12-c1a7bbd.md](audits/audit-sprint12-c1a7bbd.md)).
+> - [IMPLEMENTATION_PLAN.md](../IMPLEMENTATION_PLAN.md) — End-to-end roadmap (Phases 0–9 and Sprints #1–#16 complete, Sprint #17 audit closure & Phase II ≥ 80% Playable Commercial Library → v1.0 Public Release) aligned 1:1 with this architecture.
+> - [audits/README.md](audits/README.md) — Index of all **17 engineering & sprint verification audits** (latest: [audit-post-sprint16-408122e.md](audits/audit-post-sprint16-408122e.md)).
 
 ---
 

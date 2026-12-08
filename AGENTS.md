@@ -12,7 +12,7 @@ Manual for Antigravity & `/swarm` building **Xello** (`com.xello.emulator`, **BS
 
 **Specs & Handbooks:** [REFERENCE_HANDBOOK.md](docs/REFERENCE_HANDBOOK.md) · [ARCHITECTURE.md](docs/ARCHITECTURE.md) · [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) · [PRODUCT.md](docs/PRODUCT.md) · [DESIGN.md](docs/DESIGN.md) · [THIRD_PARTY_LICENSES.md](packaging/THIRD_PARTY_LICENSES.md) · [playtest](tests/playtest/README.md) · [reference_specs](tests/playtest/reference_specs/README.md) · [hw_fixtures](tests/hw_fixtures/README.md)
 **8 Research Dossiers ([research/README.md](docs/research/README.md)):** [1:xenia-canary](docs/research/xenia-canary.md) · [2:rexglue-sdk](docs/research/rexglue-sdk.md) · [3:apple-macos27-metal41](docs/research/apple-macos27-metal41.md) · [4:antigravity-apple-tooling](docs/research/antigravity-apple-tooling.md) · [5:xbox360-ecosystem-survey](docs/research/xbox360-ecosystem-survey.md) · [6:xbox360-hardware-and-dev-docs](docs/research/xbox360-hardware-and-dev-docs.md) · [7:ppc-to-arm64-translation](docs/research/ppc-to-arm64-translation.md) · [8:xbox360-d3d9-to-metal41](docs/research/xbox360-d3d9-to-metal41.md)
-**Audits ([audits/README.md](docs/audits/README.md)):** [sprint16-815a39d](docs/audits/audit-sprint16-815a39d.md) (latest; 16 audits indexed)
+**Audits ([audits/README.md](docs/audits/README.md)):** [post-sprint16-408122e](docs/audits/audit-post-sprint16-408122e.md) (latest; 17 audits indexed)
 **SDK:** `MacOSX.sdk/.../Frameworks/` (`MTL4*.h`, `MTL4FX*.h`, `GameController/`, `AudioWorkInterval.h`) & `AdditionalDocumentation/`.
 
 ## 2. Locked-In ADRs (1–5), Hardware Tiers & Module DAG
