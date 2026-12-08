@@ -3048,3 +3048,250 @@ edram_mode = "tier_a"
 
   xello_engine_destroy(engine);
 }
+
+TEST_CASE(
+    "Sprint 16 [P2-QA-03]: Exhaustive coverage of all 18 xello_engine_set_*_with_source C99 APIs "
+    "(null/bounds guards, global vs runtime-override CVar layer isolation & teardown)",
+    "[runtime][bridge][p2-qa-03][sprint16]") {
+  auto& cvars = xello::base::CVarRegistry::Instance();
+  struct CVarCleanupGuard {
+    xello::base::CVarRegistry& reg;
+    ~CVarCleanupGuard() {
+      (void)reg.ClearLayer(xello::base::CVarSource::kRuntimeOverride);
+      (void)reg.ClearLayer(xello::base::CVarSource::kProfileToml);
+      (void)reg.ClearLayer(xello::base::CVarSource::kGlobalToml);
+    }
+  } cleanup{cvars};
+  (void)cvars.ClearLayer(xello::base::CVarSource::kRuntimeOverride);
+  (void)cvars.ClearLayer(xello::base::CVarSource::kProfileToml);
+  (void)cvars.ClearLayer(xello::base::CVarSource::kGlobalToml);
+
+  // 1. Null-engine guards for ALL 18 xello_engine_set_*_with_source C99 APIs across both sources.
+  for (const XelloCVarSource src :
+       {XELLO_CVAR_SOURCE_GLOBAL_CONFIG, XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE}) {
+    CHECK(xello_engine_set_audio_muted_with_source(nullptr, 1U, src) != 0);
+    CHECK(xello_engine_set_audio_force_stereo_with_source(nullptr, 1U, src) != 0);
+    CHECK(xello_engine_set_upscaler_mode_with_source(nullptr, XELLO_UPSCALER_MODE_SPATIAL, src) !=
+          0);
+    CHECK(xello_engine_set_frame_interpolation_with_source(nullptr, 1U, src) != 0);
+    CHECK(xello_engine_set_neural_optical_flow_with_source(nullptr, 1U, src) != 0);
+    CHECK(xello_engine_set_hdr_edr_with_source(nullptr, 1U, src) != 0);
+    CHECK(xello_engine_set_target_fps_with_source(nullptr, 60U, src) != 0);
+    CHECK(xello_engine_set_resolution_scale_with_source(nullptr, 2U, src) != 0);
+    CHECK(xello_engine_set_rumble_enabled_with_source(nullptr, 1U, src) != 0);
+    CHECK(xello_engine_set_left_deadzone_with_source(nullptr, 1000U, src) != 0);
+    CHECK(xello_engine_set_right_deadzone_with_source(nullptr, 1000U, src) != 0);
+    CHECK(xello_engine_set_trigger_threshold_with_source(nullptr, 10U, src) != 0);
+    CHECK(xello_engine_set_aot_cache_enabled_with_source(nullptr, 1U, src) != 0);
+    CHECK(xello_engine_set_shader_cache_enabled_with_source(nullptr, 1U, src) != 0);
+    CHECK(xello_engine_set_edram_mode_with_source(nullptr, XELLO_EDRAM_MODE_AUTO, src) != 0);
+    CHECK(xello_engine_set_readback_mode_with_source(nullptr, XELLO_READBACK_MODE_AUTO, src) != 0);
+    CHECK(xello_engine_set_license_mask_with_source(nullptr, 0U, src) != 0);
+    CHECK(xello_engine_set_network_mode_with_source(nullptr, XELLO_NETWORK_MODE_OFFLINE, src) != 0);
+  }
+
+  XelloEngine* engine = xello_engine_create();
+  REQUIRE(engine != nullptr);
+
+  // 2. Invalid enum & out-of-range guards directly through *_with_source.
+  for (const XelloCVarSource src :
+       {XELLO_CVAR_SOURCE_GLOBAL_CONFIG, XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE}) {
+    CHECK(xello_engine_set_upscaler_mode_with_source(engine, static_cast<XelloUpscalerMode>(99U),
+                                                     src) != 0);
+    CHECK(xello_engine_set_target_fps_with_source(engine, 241U, src) != 0);
+    CHECK(xello_engine_set_resolution_scale_with_source(engine, 0U, src) != 0);
+    CHECK(xello_engine_set_resolution_scale_with_source(engine, 4U, src) != 0);
+    CHECK(xello_engine_set_left_deadzone_with_source(engine, 32767U, src) != 0);
+    CHECK(xello_engine_set_right_deadzone_with_source(engine, 32767U, src) != 0);
+    CHECK(xello_engine_set_trigger_threshold_with_source(engine, 256U, src) != 0);
+    CHECK(xello_engine_set_edram_mode_with_source(engine, static_cast<XelloEdramMode>(99U), src) !=
+          0);
+    CHECK(xello_engine_set_readback_mode_with_source(engine, static_cast<XelloReadbackMode>(99U),
+                                                     src) != 0);
+    CHECK(xello_engine_set_network_mode_with_source(engine, static_cast<XelloNetworkMode>(99U),
+                                                    src) != 0);
+  }
+
+  auto check_source = [&](std::string_view key, xello::base::CVarSource expected_src) {
+    const auto entry = cvars.Find(key);
+    REQUIRE(entry.has_value());
+    CHECK(entry->source == expected_src);
+  };
+
+  // 3. Configure ALL 18 settings at XELLO_CVAR_SOURCE_GLOBAL_CONFIG while idle.
+  REQUIRE(xello_engine_set_audio_muted_with_source(engine, 0U, XELLO_CVAR_SOURCE_GLOBAL_CONFIG) ==
+          0);
+  REQUIRE(xello_engine_set_audio_force_stereo_with_source(engine, 1U,
+                                                          XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+  REQUIRE(xello_engine_set_upscaler_mode_with_source(engine, XELLO_UPSCALER_MODE_NONE,
+                                                     XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+  REQUIRE(xello_engine_set_frame_interpolation_with_source(engine, 0U,
+                                                           XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+  REQUIRE(xello_engine_set_neural_optical_flow_with_source(engine, 0U,
+                                                           XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+  REQUIRE(xello_engine_set_hdr_edr_with_source(engine, 0U, XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+  REQUIRE(xello_engine_set_target_fps_with_source(engine, 60U, XELLO_CVAR_SOURCE_GLOBAL_CONFIG) ==
+          0);
+  REQUIRE(xello_engine_set_resolution_scale_with_source(engine, 1U,
+                                                        XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+  REQUIRE(xello_engine_set_rumble_enabled_with_source(engine, 0U,
+                                                      XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+  REQUIRE(xello_engine_set_left_deadzone_with_source(engine, 2500U,
+                                                     XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+  REQUIRE(xello_engine_set_right_deadzone_with_source(engine, 3500U,
+                                                      XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+  REQUIRE(xello_engine_set_trigger_threshold_with_source(engine, 30U,
+                                                         XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+  REQUIRE(xello_engine_set_aot_cache_enabled_with_source(engine, 0U,
+                                                         XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+  REQUIRE(xello_engine_set_shader_cache_enabled_with_source(engine, 0U,
+                                                            XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+  REQUIRE(xello_engine_set_edram_mode_with_source(engine, XELLO_EDRAM_MODE_TIER_A,
+                                                  XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+  REQUIRE(xello_engine_set_readback_mode_with_source(engine, XELLO_READBACK_MODE_FAST,
+                                                     XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+  REQUIRE(xello_engine_set_license_mask_with_source(engine, 0x00000001U,
+                                                    XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+  REQUIRE(xello_engine_set_network_mode_with_source(engine, XELLO_NETWORK_MODE_OFFLINE,
+                                                    XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+
+  constexpr std::array<std::string_view, 18> k_all_18_keys = {
+      "apu.mute",
+      "apu.force_stereo",
+      "gpu.upscaler",
+      "gpu.frame_interpolation",
+      "gpu.neural_optical_flow",
+      "gpu.hdr_edr",
+      "gpu.target_fps",
+      "gpu.resolution_scale",
+      "hid.rumble",
+      "hid.left_deadzone",
+      "hid.right_deadzone",
+      "hid.trigger_threshold",
+      "cpu.aot_enabled",
+      "gpu.shader_cache_enabled",
+      "gpu.edram_mode",
+      "gpu.readback_mode",
+      "xam.license_mask",
+      "net.mode",
+  };
+  for (const std::string_view key : k_all_18_keys) {
+    check_source(key, xello::base::CVarSource::kGlobalToml);
+  }
+
+  // 4. Launch active session and override ALL 18 settings via XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE.
+  ScopedTempDir tmp("p2_qa03_with_source");
+  const fs::path loop_xex = tmp.path() / "loop_qa03.xex";
+  WriteBinaryFile(loop_xex, BuildSyntheticPhase9Xex(/*loop_forever=*/true, 0x584D00F3U));
+  REQUIRE(xello_engine_launch_title_async(engine, loop_xex.c_str(), nullptr, nullptr) == 0);
+  REQUIRE(WaitForState(engine, XELLO_SESSION_RUNNING, std::chrono::milliseconds(5000)));
+
+  REQUIRE(xello_engine_set_audio_muted_with_source(engine, 1U,
+                                                   XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_audio_force_stereo_with_source(engine, 0U,
+                                                          XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_upscaler_mode_with_source(engine, XELLO_UPSCALER_MODE_TEMPORAL,
+                                                     XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_frame_interpolation_with_source(
+              engine, 1U, XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_neural_optical_flow_with_source(
+              engine, 1U, XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_hdr_edr_with_source(engine, 1U, XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) ==
+          0);
+  REQUIRE(xello_engine_set_target_fps_with_source(engine, 120U,
+                                                  XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_resolution_scale_with_source(engine, 3U,
+                                                        XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_rumble_enabled_with_source(engine, 1U,
+                                                      XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_left_deadzone_with_source(engine, 9000U,
+                                                     XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_right_deadzone_with_source(engine, 10000U,
+                                                      XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_trigger_threshold_with_source(engine, 80U,
+                                                         XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_aot_cache_enabled_with_source(engine, 1U,
+                                                         XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_shader_cache_enabled_with_source(
+              engine, 1U, XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_edram_mode_with_source(engine, XELLO_EDRAM_MODE_TIER_B,
+                                                  XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_readback_mode_with_source(engine, XELLO_READBACK_MODE_NONE,
+                                                     XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_license_mask_with_source(engine, 0U,
+                                                    XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_network_mode_with_source(engine, XELLO_NETWORK_MODE_SYSTEM_LINK,
+                                                    XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+
+  for (const std::string_view key : k_all_18_keys) {
+    check_source(key, xello::base::CVarSource::kRuntimeOverride);
+  }
+  CHECK(cvars.Get<bool>("apu.mute") == true);
+  CHECK(cvars.Get<bool>("apu.force_stereo") == false);
+  CHECK(cvars.Get<std::string>("gpu.upscaler") == "temporal");
+  CHECK(cvars.Get<bool>("gpu.frame_interpolation") == true);
+  CHECK(xello_engine_get_neural_optical_flow(engine) == 1U);
+  CHECK(cvars.Get<bool>("gpu.hdr_edr") == true);
+  CHECK(cvars.Get<std::int64_t>("gpu.target_fps") == 120);
+  CHECK(xello_engine_get_resolution_scale(engine) == 3U);
+  CHECK(xello_engine_get_rumble_enabled(engine) == 1U);
+  CHECK(xello_engine_get_left_deadzone(engine) == 9000U);
+  CHECK(xello_engine_get_right_deadzone(engine) == 10000U);
+  CHECK(xello_engine_get_trigger_threshold(engine) == 80U);
+  CHECK(xello_engine_get_aot_cache_enabled(engine) == 1U);
+  CHECK(xello_engine_get_shader_cache_enabled(engine) == 1U);
+  CHECK(xello_engine_get_edram_mode(engine) == XELLO_EDRAM_MODE_TIER_B);
+  CHECK(xello_engine_get_readback_mode(engine) == XELLO_READBACK_MODE_NONE);
+  CHECK(xello_engine_get_license_mask(engine) == 0U);
+  CHECK(xello_engine_get_network_mode(engine) == XELLO_NETWORK_MODE_SYSTEM_LINK);
+
+  // 5. Stop clears kRuntimeOverride across ALL 18 settings and restores exact kGlobalToml values!
+  REQUIRE(xello_engine_stop(engine) == 0);
+  for (const std::string_view key : k_all_18_keys) {
+    check_source(key, xello::base::CVarSource::kGlobalToml);
+  }
+  CHECK(cvars.Get<bool>("apu.mute") == false);
+  CHECK(cvars.Get<bool>("apu.force_stereo") == true);
+  CHECK(cvars.Get<std::string>("gpu.upscaler") == "none");
+  CHECK(cvars.Get<bool>("gpu.frame_interpolation") == false);
+  CHECK(xello_engine_get_neural_optical_flow(engine) == 0U);
+  CHECK(cvars.Get<bool>("gpu.hdr_edr") == false);
+  CHECK(cvars.Get<std::int64_t>("gpu.target_fps") == 60);
+  CHECK(xello_engine_get_resolution_scale(engine) == 1U);
+  CHECK(xello_engine_get_rumble_enabled(engine) == 0U);
+  CHECK(xello_engine_get_left_deadzone(engine) == 2500U);
+  CHECK(xello_engine_get_right_deadzone(engine) == 3500U);
+  CHECK(xello_engine_get_trigger_threshold(engine) == 30U);
+  CHECK(xello_engine_get_aot_cache_enabled(engine) == 0U);
+  CHECK(xello_engine_get_shader_cache_enabled(engine) == 0U);
+  CHECK(xello_engine_get_edram_mode(engine) == XELLO_EDRAM_MODE_TIER_A);
+  CHECK(xello_engine_get_readback_mode(engine) == XELLO_READBACK_MODE_FAST);
+  CHECK(xello_engine_get_license_mask(engine) == 0x00000001U);
+  CHECK(xello_engine_get_network_mode(engine) == XELLO_NETWORK_MODE_OFFLINE);
+
+  // 6. Direct teardown (xello_engine_destroy while RUNNING with active runtime overrides) completes
+  //    safely without hanging/leaking, and launching a fresh XelloEngine session clears any stale
+  //    kRuntimeOverride layers cleanly before the new title starts.
+  REQUIRE(xello_engine_launch_title_async(engine, loop_xex.c_str(), nullptr, nullptr) == 0);
+  REQUIRE(WaitForState(engine, XELLO_SESSION_RUNNING, std::chrono::milliseconds(5000)));
+  REQUIRE(xello_engine_set_network_mode_with_source(engine, XELLO_NETWORK_MODE_SYSTEM_LINK,
+                                                    XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_readback_mode_with_source(engine, XELLO_READBACK_MODE_FULL,
+                                                     XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  xello_engine_destroy(engine);
+
+  XelloEngine* engine2 = xello_engine_create();
+  REQUIRE(engine2 != nullptr);
+  REQUIRE(xello_engine_set_network_mode_with_source(engine2, XELLO_NETWORK_MODE_OFFLINE,
+                                                    XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+  REQUIRE(xello_engine_set_readback_mode_with_source(engine2, XELLO_READBACK_MODE_FAST,
+                                                     XELLO_CVAR_SOURCE_GLOBAL_CONFIG) == 0);
+  REQUIRE(xello_engine_launch_title_async(engine2, loop_xex.c_str(), nullptr, nullptr) == 0);
+  REQUIRE(WaitForState(engine2, XELLO_SESSION_RUNNING, std::chrono::milliseconds(5000)));
+  check_source("net.mode", xello::base::CVarSource::kGlobalToml);
+  check_source("gpu.readback_mode", xello::base::CVarSource::kGlobalToml);
+  CHECK(cvars.Get<std::string>("net.mode") == "offline");
+  CHECK(cvars.Get<std::string>("gpu.readback_mode") == "fast");
+  REQUIRE(xello_engine_stop(engine2) == 0);
+  xello_engine_destroy(engine2);
+}

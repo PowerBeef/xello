@@ -21,12 +21,15 @@
 #include "../equivalence_classes.h"
 
 #include <array>
+#include <atomic>
 #include <bit>
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
 #include <csetjmp>
 #include <cstdint>
 #include <cstring>
+#include <dlfcn.h>
+#include <execinfo.h>
 #include <libkern/OSCacheControl.h>
 #include <limits>
 #include <mutex>
@@ -3884,4 +3887,394 @@ TEST_CASE("P2-CPU-10: LTCG outlined pre-entry blocks preserve symbol span and SE
   //    the LTCG symbol!
   (void)fx.backend.InvalidateGuestRange(k_ltcg_span_start, 0x40U);
   CHECK_FALSE(fx.backend.symbol_table().LookupHostPc(ltcg_host_pc + 4U).has_value());
+}
+
+// ============================================================================
+// Sprint #16 Wave 1 Track 4: FPSR/FPCR Fast-Path Parity & [P1-CPU-05] SMC Hardening
+// ============================================================================
+
+TEST_CASE("Sprint 16: Inline GuestToHost/Resolve/Execute FPSR & FPCR fast paths preserve parity",
+          "[cpu][a64][ppc][hardening][sprint16]") {
+  HardeningFixture fx;
+
+  auto read_fpsr = []() noexcept -> std::uint64_t {
+    std::uint64_t v = 0ULL;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    asm volatile("mrs %0, fpsr" : "=r"(v));
+#endif
+    return v;
+  };
+  auto write_fpsr = [](std::uint64_t v) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    asm volatile("msr fpsr, %0" : : "r"(v));
+#else
+    (void)v;
+#endif
+  };
+
+  // 1. GuestToHostThunk FPCR transitions:
+  //    - Host always observes clean IEEE FPCR (managed bits 0x03C09F07 == 0).
+  //    - Guest default IEEE (RN=0, NI=0) restores DN=1 inline even if host dirtied FPCR.
+  //    - HLE modifying ctx->fpscr (0 -> RM|NI or RM|NI -> 0, like KeEnterUserMode / SetContext)
+  //      immediately takes effect on guest return!
+  {
+    constexpr std::uint64_t k_ext_check_clean = 0x1601ULL;
+    constexpr std::uint64_t k_ext_dirty_fpcr = 0x1602ULL;
+    constexpr std::uint64_t k_ext_set_rm_ni = 0x1603ULL;
+    constexpr std::uint64_t k_ext_reset_default_fpscr = 0x1604ULL;
+    constexpr std::uint64_t k_ext_clear_vscr_and_set_qc = 0x1605ULL;
+
+    std::uint64_t host_fpcr_observed = ~0ULL;
+    fx.backend.SetExternCallHandler([&](PPCContext* c, std::uint64_t id) {
+      const std::uint64_t live_fpcr = PPCFPSCR::ReadHostFpcr();
+      host_fpcr_observed = live_fpcr;
+      if (id == k_ext_dirty_fpcr) {
+        // Dirty RMode=RM, FZ=1, DN=0 to prove inline fast path repairs all managed bits.
+        PPCFPSCR::WriteHostFpcr((live_fpcr & ~0x03C09F03ULL) | arm64_fpcr_rmode_rm |
+                                arm64_fpcr_fz_bit);
+      } else if (id == k_ext_set_rm_ni) {
+        c->fpscr = static_cast<std::uint32_t>(PpcRoundingMode::kTowardNegInf) | fpscr_ni_mask;
+      } else if (id == k_ext_reset_default_fpscr) {
+        c->fpscr = 0U;
+      } else if (id == k_ext_clear_vscr_and_set_qc) {
+        // Simulate SetContext / KeEnterUserMode clearing VSCR.SAT=0 while host sets FPSR.QC=1!
+        c->vscr = vscr_non_java_mask;
+        write_fpsr(read_fpsr() | (1ULL << 27U));
+      }
+    });
+
+    // Build HIR: CallExtern(id) -> round(-1.2) using current FPCR.RMode (fcvtas/frinti) ->
+    // multiply DBL_MIN * 0.5 (tests FZ=NI) -> Return.
+    auto build_fpcr_probe = [&](std::uint64_t ext_id, std::uint32_t pc) {
+      HIRBuilder b;
+      b.CallExtern(ext_id, CallFlags::kNone);
+      auto* f1 = b.LoadContext(static_cast<std::uint32_t>(OffsetOfFpr(1U)), TypeName::kFloat64);
+      auto* rounded = b.Round(f1, RoundingMode::kDynamic);
+      b.StoreContext(static_cast<std::uint32_t>(OffsetOfFpr(2U)), rounded);
+      auto* f3 = b.LoadContext(static_cast<std::uint32_t>(OffsetOfFpr(3U)), TypeName::kFloat64);
+      auto* f4 = b.LoadContext(static_cast<std::uint32_t>(OffsetOfFpr(4U)), TypeName::kFloat64);
+      b.StoreContext(static_cast<std::uint32_t>(OffsetOfFpr(5U)), b.FpMul(f3, f4));
+      b.Return();
+      b.Finalize();
+      REQUIRE(fx.backend.CompileHIR(b.Module(), pc, "s16_fpcr_probe").ok);
+    };
+
+    constexpr std::uint32_t k_pc_clean = 0x821F7000U;
+    constexpr std::uint32_t k_pc_dirty = 0x821F7040U;
+    constexpr std::uint32_t k_pc_set_rm = 0x821F7080U;
+    constexpr std::uint32_t k_pc_reset_def = 0x821F70C0U;
+    build_fpcr_probe(k_ext_check_clean, k_pc_clean);
+    build_fpcr_probe(k_ext_dirty_fpcr, k_pc_dirty);
+    build_fpcr_probe(k_ext_set_rm_ni, k_pc_set_rm);
+    build_fpcr_probe(k_ext_reset_default_fpscr, k_pc_reset_def);
+
+    const auto expected_subnorm =
+        std::bit_cast<std::uint64_t>(std::numeric_limits<double>::min() * 0.5);
+    REQUIRE(expected_subnorm != 0ULL);
+
+    // 1a. Default IEEE scalar + clean HLE -> host sees managed bits == 0; guest rounds to nearest
+    //     (-1.2 -> -1.0) and preserves subnormal.
+    {
+      PPCContext ctx = fx.MakeCtx();
+      ctx.fpscr = 0U;
+      ctx.f[1] = -1.2;
+      ctx.f[3] = std::numeric_limits<double>::min();
+      ctx.f[4] = 0.5;
+      REQUIRE(fx.backend.Execute(&ctx, k_pc_clean));
+      CHECK((host_fpcr_observed & 0x03C09F07ULL) == 0ULL);
+      CHECK(ctx.f[2] == -1.0);
+      CHECK(std::bit_cast<std::uint64_t>(ctx.f[5]) == expected_subnorm);
+    }
+
+    // 1b. Host HLE dirties FPCR (RM + FZ) -> inline fast path restores RN + NI=0 + DN=1!
+    {
+      PPCContext ctx = fx.MakeCtx();
+      ctx.fpscr = 0U;
+      ctx.f[1] = -1.2;
+      ctx.f[3] = std::numeric_limits<double>::min();
+      ctx.f[4] = 0.5;
+      REQUIRE(fx.backend.Execute(&ctx, k_pc_dirty));
+      CHECK(ctx.f[2] == -1.0);
+      CHECK(std::bit_cast<std::uint64_t>(ctx.f[5]) == expected_subnorm);
+    }
+
+    // 1c. HLE mutates ctx->fpscr from 0 -> RM | NI -> slow path fires: -1.2 -> -2.0 & subnormal->0!
+    {
+      PPCContext ctx = fx.MakeCtx();
+      ctx.fpscr = 0U;
+      ctx.f[1] = -1.2;
+      ctx.f[3] = std::numeric_limits<double>::min();
+      ctx.f[4] = 0.5;
+      REQUIRE(fx.backend.Execute(&ctx, k_pc_set_rm));
+      CHECK(ctx.f[2] == -2.0);
+      CHECK(std::bit_cast<std::uint64_t>(ctx.f[5]) == 0ULL);
+    }
+
+    // 1d. Guest enters with RM | NI, HLE resets ctx->fpscr -> 0 -> inline path restores RN + NI=0!
+    {
+      PPCContext ctx = fx.MakeCtx();
+      ctx.fpscr = static_cast<std::uint32_t>(PpcRoundingMode::kTowardNegInf) | fpscr_ni_mask;
+      ctx.f[1] = -1.2;
+      ctx.f[3] = std::numeric_limits<double>::min();
+      ctx.f[4] = 0.5;
+      REQUIRE(fx.backend.Execute(&ctx, k_pc_reset_def));
+      CHECK((host_fpcr_observed & 0x03C09F07ULL) == 0ULL);
+      CHECK(ctx.f[2] == -1.0);
+      CHECK(std::bit_cast<std::uint64_t>(ctx.f[5]) == expected_subnorm);
+    }
+
+    // 1e. Sticky VSCR.SAT==1 fast-path, PLUS HLE resetting ctx->vscr.SAT=0 while setting FPSR.QC=1:
+    //     post-HLE guard MUST observe SAT==0 and clear FPSR.QC so guest mfvscr sees SAT==0!
+    {
+      constexpr std::uint32_t k_pc_sat_reset = 0x821F7100U;
+      HIRBuilder b;
+      b.CallExtern(k_ext_clear_vscr_and_set_qc, CallFlags::kNone);
+      b.CallExtern(ppc_internal_fold_vscr_sat_extern_id, CallFlags::kNone);
+      auto* vscr_now = b.LoadContext(static_cast<std::uint32_t>(OffsetOfVscr()), TypeName::kInt32);
+      b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)),
+                     b.ZeroExtend(vscr_now, TypeName::kInt64));
+      b.Return();
+      b.Finalize();
+      REQUIRE(fx.backend.CompileHIR(b.Module(), k_pc_sat_reset, "s16_sat_reset").ok);
+
+      PPCContext ctx = fx.MakeCtx();
+      ctx.vscr = vscr_non_java_mask | vscr_sat_mask;  // Starts with sticky SAT=1!
+      REQUIRE(fx.backend.Execute(&ctx, k_pc_sat_reset));
+      CHECK(ctx.r[3] == vscr_non_java_mask);  // SAT cleared to 0 and host QC did NOT leak!
+    }
+
+    fx.backend.SetExternCallHandler({});
+  }
+
+  // 2. Execute / ExecuteHostCode / ExecuteGuarded preserve pre-existing host FPSR (both QC=0 and
+  //    QC=1) without leaking host QC into guest VSCR.SAT!
+  {
+    constexpr std::uint32_t k_pc_nop = 0x821F7140U;
+    HIRBuilder b;
+    b.CallExtern(ppc_internal_fold_vscr_sat_extern_id, CallFlags::kNone);
+    auto* vscr_now = b.LoadContext(static_cast<std::uint32_t>(OffsetOfVscr()), TypeName::kInt32);
+    b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)),
+                   b.ZeroExtend(vscr_now, TypeName::kInt64));
+    b.Return();
+    b.Finalize();
+    const A64CompileResult cr = fx.backend.CompileHIR(b.Module(), k_pc_nop, "s16_host_fpsr_keep");
+    REQUIRE(cr.ok);
+    REQUIRE(cr.host_code != nullptr);
+
+    const std::uint64_t orig_fpsr = read_fpsr();
+    struct RestoreFpsrGuard {
+      std::uint64_t saved;
+      decltype(write_fpsr)& writer;
+      ~RestoreFpsrGuard() { writer(saved); }
+    } fpsr_guard{.saved = orig_fpsr, .writer = write_fpsr};
+
+    // Pre-set host FPSR.QC = 1 before Execute, ExecuteHostCode, and ExecuteGuarded.
+    const std::uint64_t dirty_host_fpsr = orig_fpsr | (1ULL << 27U);
+    write_fpsr(dirty_host_fpsr);
+    {
+      PPCContext ctx = fx.MakeCtx();
+      ctx.vscr = vscr_non_java_mask;
+      REQUIRE(fx.backend.Execute(&ctx, k_pc_nop));
+      CHECK(ctx.r[3] == vscr_non_java_mask);
+      CHECK(ctx.vscr == vscr_non_java_mask);
+      CHECK(read_fpsr() == dirty_host_fpsr);
+    }
+    {
+      PPCContext ctx = fx.MakeCtx();
+      ctx.vscr = vscr_non_java_mask;
+      REQUIRE(fx.backend.ExecuteHostCode(&ctx, cr.host_code));
+      CHECK(ctx.r[3] == vscr_non_java_mask);
+      CHECK(read_fpsr() == dirty_host_fpsr);
+    }
+    {
+      PPCContext ctx = fx.MakeCtx();
+      ctx.vscr = vscr_non_java_mask;
+      GuestFaultRecord fault{};
+      REQUIRE(fx.backend.ExecuteGuarded(&ctx, k_pc_nop, &fault));
+      CHECK(ctx.r[3] == vscr_non_java_mask);
+      CHECK(read_fpsr() == dirty_host_fpsr);
+    }
+  }
+
+  // 3. Lazy ResolveFunctionThunk preserves guest FPSR.QC, blocks host QC leakage during lazy
+  //    compilation, and restores both default & non-default scalar FPCR without clobbering x0!
+  {
+    constexpr std::uint32_t k_pc_caller = 0x821F7200U;
+    constexpr std::uint32_t k_pc_lazy_callee = 0x821F7240U;
+    std::uint32_t resolve_calls = 0U;
+    std::uint64_t resolve_host_fpcr = ~0ULL;
+
+    fx.backend.SetResolveCallback([&](std::uint32_t addr) -> void* {
+      if (addr != k_pc_lazy_callee) {
+        return nullptr;
+      }
+      ++resolve_calls;
+      resolve_host_fpcr = PPCFPSCR::ReadHostFpcr();
+      // Inject host FPSR.QC=1 during compilation to prove ResolveFunctionThunk clears it when
+      // guest SAT==0!
+      write_fpsr(read_fpsr() | (1ULL << 27U));
+      HIRBuilder cb;
+      cb.CallExtern(ppc_internal_fold_vscr_sat_extern_id, CallFlags::kNone);
+      auto* vscr_v = cb.LoadContext(static_cast<std::uint32_t>(OffsetOfVscr()), TypeName::kInt32);
+      cb.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)),
+                      cb.ZeroExtend(vscr_v, TypeName::kInt64));
+      auto* f1 = cb.LoadContext(static_cast<std::uint32_t>(OffsetOfFpr(1U)), TypeName::kFloat64);
+      cb.StoreContext(static_cast<std::uint32_t>(OffsetOfFpr(2U)),
+                      cb.Round(f1, RoundingMode::kDynamic));
+      cb.Return();
+      cb.Finalize();
+      return fx.backend.CompileHIR(cb.Module(), k_pc_lazy_callee, "s16_lazy_callee").host_code;
+    });
+
+    HIRBuilder caller;
+    caller.Call(k_pc_lazy_callee, CallFlags::kNone);
+    caller.Return();
+    caller.Finalize();
+    REQUIRE(fx.backend.CompileHIR(caller.Module(), k_pc_caller, "s16_lazy_caller").ok);
+
+    PPCContext ctx = fx.MakeCtx();
+    ctx.fpscr = static_cast<std::uint32_t>(PpcRoundingMode::kTowardNegInf);  // non-default RN=RM!
+    ctx.vscr = vscr_non_java_mask;
+    ctx.f[1] = -1.2;
+    REQUIRE(fx.backend.Execute(&ctx, k_pc_caller));
+    CHECK(resolve_calls == 1U);
+    CHECK((resolve_host_fpcr & 0x03C09F07ULL) == 0ULL);
+    CHECK(ctx.r[3] == vscr_non_java_mask);  // Host QC did NOT leak across ResolveFunctionThunk!
+    CHECK(ctx.f[2] == -2.0);                // Non-default RM preserved across ResolveFunctionThunk!
+
+    fx.backend.SetResolveCallback({});
+  }
+
+  const CodeAuditReport audit = fx.backend.code_cache().AuditAllCommittedCode();
+  CHECK(audit.IsClean());
+  CHECK(audit.x18_access_count == 0U);
+  CHECK(audit.sme_instruction_count == 0U);
+}
+
+TEST_CASE("Sprint 16 [P1-CPU-05]: Off-signal SMC write dispatch (handled, rejected & LSE rollback)",
+          "[cpu][a64][hardening][smc][p1-cpu-05][sprint16]") {
+  HardeningFixture fx;
+  constexpr std::uint32_t k_code_page = 0x82040000U;
+  REQUIRE(fx.mem.AllocateAt(0x82040000U, 0x00020000U, PageAccess::kExecuteReadWrite));
+
+  // Compile dummy victim at k_code_page so ShadowPageTable marks HasTranslatedCode().
+  {
+    HIRBuilder b;
+    b.SetGuestRange(k_code_page, k_code_page + 16U);
+    b.Return();
+    b.Finalize();
+    REQUIRE(fx.backend.CompileHIR(b.Module(), k_code_page, "s16_smc_victim").ok);
+  }
+  REQUIRE(fx.mem.shadow_page_table().LoadAddress(k_code_page).HasTranslatedCode());
+  REQUIRE(fx.mem.Protect(k_code_page, 0x4000U, PageAccess::kReadOnly));
+
+  // Compile writer function at 0x82044000 (regular store) and LSE atomic writer at 0x82044040.
+  constexpr std::uint32_t k_writer_pc = 0x82044000U;
+  constexpr std::uint32_t k_lse_writer_pc = 0x82044040U;
+  {
+    HIRBuilder b;
+    b.SetGuestRange(k_writer_pc, k_writer_pc + 16U);
+    auto* ea = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), TypeName::kInt32);
+    auto* val = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(4U)), TypeName::kInt32);
+    b.Store(ea, val, MemFlags::kBigEndian);
+    b.Return();
+    b.Finalize();
+    REQUIRE(fx.backend.CompileHIR(b.Module(), k_writer_pc, "s16_smc_writer").ok);
+  }
+  {
+    HIRBuilder b;
+    b.SetGuestRange(k_lse_writer_pc, k_lse_writer_pc + 16U);
+    auto* ea = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), TypeName::kInt32);
+    (void)b.AtomicAdd(ea, b.LoadConstantUint32(1U), MemFlags::kNone);
+    b.Return();
+    b.Finalize();
+    REQUIRE(fx.backend.CompileHIR(b.Module(), k_lse_writer_pc, "s16_smc_lse_writer").ok);
+  }
+
+  struct SmcProbe {
+    Memory* mem = nullptr;
+    A64Backend* backend = nullptr;
+    std::mutex mu;
+    std::atomic<bool> allow_handle{false};
+    std::atomic<std::uint32_t> calls{0U};
+    std::atomic<bool> saw_signal_frame{false};
+    std::atomic<bool> saw_trampoline{false};
+  } probe;
+  probe.mem = &fx.mem;
+  probe.backend = &fx.backend;
+
+  A64ExceptionHandler::SetSmcFaultHandler(
+      [](std::uint32_t guest_addr, void* ud) noexcept -> bool {
+        auto* p = static_cast<SmcProbe*>(ud);
+        // Safe ONLY in normal thread context (never async-signal context!).
+        try {
+          std::scoped_lock lock(p->mu);
+          std::vector<std::uint8_t> alloc_probe(128U, 0xA5U);
+          (void)alloc_probe;
+
+          std::array<void*, 32U> frames{};
+          const int depth = ::backtrace(frames.data(), static_cast<int>(frames.size()));
+          for (int i = 0; i < depth; ++i) {
+            Dl_info info{};
+            if (::dladdr(frames[static_cast<std::size_t>(i)], &info) != 0 &&
+                info.dli_sname != nullptr) {
+              if (std::strstr(info.dli_sname, "sigtramp") != nullptr ||
+                  std::strstr(info.dli_sname, "SignalHandler") != nullptr) {
+                p->saw_signal_frame.store(true, std::memory_order_release);
+              }
+              if (std::strstr(info.dli_sname, "XelloExecuteFastmemMmioTrap") != nullptr) {
+                p->saw_trampoline.store(true, std::memory_order_release);
+              }
+            }
+          }
+          p->calls.fetch_add(1U, std::memory_order_acq_rel);
+          if (!p->allow_handle.load(std::memory_order_acquire)) {
+            return false;
+          }
+          const std::uint32_t page = guest_addr & ~0x3FFFU;
+          (void)p->backend->InvalidateGuestRange(page, 0x4000U);
+          return p->mem->Protect(page, 0x4000U, PageAccess::kReadWrite);
+        } catch (...) {
+          return false;
+        }
+      },
+      &probe);
+
+  struct ClearSmcGuard {
+    ~ClearSmcGuard() { A64ExceptionHandler::SetSmcFaultHandler(nullptr, nullptr); }
+  } clear_smc_guard;
+
+  // 1. Unhandled off-signal SMC write on inline FEAT_LSE atomic RMW: recovers via siglongjmp with
+  //    kGuestSmcWrite, preserves host FPCR, and rolls back ReservationGranule::lse_in_flight == 0!
+  {
+    probe.allow_handle.store(false, std::memory_order_release);
+    const std::uint64_t fpcr_before = PPCFPSCR::ReadHostFpcr();
+    PPCContext ctx = fx.MakeCtx();
+    ctx.r[3] = k_code_page + 0x20U;
+    GuestFaultRecord fault{};
+    CHECK_FALSE(fx.backend.ExecuteGuarded(&ctx, k_lse_writer_pc, &fault));
+    CHECK(probe.calls.load() == 1U);
+    CHECK_FALSE(probe.saw_signal_frame.load());
+    CHECK(probe.saw_trampoline.load());
+    CHECK(fault.kind == GuestFaultKind::kGuestSmcWrite);
+    CHECK(fault.handled);
+    CHECK(fault.nt_status == k_status_access_violation);
+    CHECK(PPCFPSCR::ReadHostFpcr() == fpcr_before);
+    CHECK(fx.backend.reservation_table().GranuleFor(k_code_page + 0x20U).lse_in_flight.load() ==
+          0U);
+  }
+
+  // 2. Handled off-signal SMC write: invalidates + unprotects off-signal and re-executes store!
+  {
+    probe.allow_handle.store(true, std::memory_order_release);
+    PPCContext ctx = fx.MakeCtx();
+    ctx.r[3] = k_code_page + 0x24U;
+    ctx.r[4] = 0xCAFEBABEULL;
+    GuestFaultRecord fault{};
+    REQUIRE(fx.backend.ExecuteGuarded(&ctx, k_writer_pc, &fault));
+    CHECK(probe.calls.load() == 2U);
+    CHECK_FALSE(probe.saw_signal_frame.load());
+    CHECK(probe.saw_trampoline.load());
+    CHECK(fx.mem.Read<std::uint32_t>(k_code_page + 0x24U) == 0xCAFEBABEU);
+  }
 }

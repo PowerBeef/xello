@@ -92,9 +92,10 @@ nonisolated final class Sprint12UxBridgeTests: XCTestCase {
     XCTAssertTrue(diablo.status.showsOnLibraryGrid)
 
     let fez = try XCTUnwrap(snapshot.entry(forTitleIDHex: "584109C0"))
-    XCTAssertEqual(fez.status, .booting)
+    XCTAssertEqual(fez.status, .inGame)
     XCTAssertTrue(fez.status.showsOnLibraryGrid)
     XCTAssertEqual(snapshot.entry(forTitleIDHex: "4D5307F1")?.status, .inGame)
+    XCTAssertEqual(snapshot.entry(forTitleIDHex: "545407F8")?.status, .inGame)
     XCTAssertEqual(snapshot.entry(forTitleIDHex: "4D53085F")?.status, .menus)
     XCTAssertEqual(snapshot.entry(forTitleIDHex: "5841144C")?.titleIDHex, "43430840")
 

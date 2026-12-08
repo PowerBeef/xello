@@ -137,20 +137,13 @@ inline void WriteHostFpsr(std::uint64_t fpsr) noexcept {
 #endif
 }
 
-inline void ClearHostFpsrQc() noexcept {
-  const std::uint64_t fpsr = ReadHostFpsr();
-  if ((fpsr & k_arm64_fpsr_qc_bit) != 0ULL) {
-    WriteHostFpsr(fpsr & ~k_arm64_fpsr_qc_bit);
+inline void RestoreHostFpsrAndFoldQc(ppc::PPCContext* ctx, std::uint64_t saved_host_fpsr) noexcept {
+  const std::uint64_t post_fpsr = ReadHostFpsr();
+  if ((post_fpsr & k_arm64_fpsr_qc_bit) != 0ULL && ctx != nullptr) {
+    ctx->vscr |= ppc::vscr_sat_mask;
   }
-}
-
-inline void FoldHostFpsrQcIntoVscr(ppc::PPCContext* ctx) noexcept {
-  const std::uint64_t fpsr = ReadHostFpsr();
-  if ((fpsr & k_arm64_fpsr_qc_bit) != 0ULL) {
-    if (ctx != nullptr) {
-      ctx->vscr |= ppc::vscr_sat_mask;
-    }
-    WriteHostFpsr(fpsr & ~k_arm64_fpsr_qc_bit);
+  if (post_fpsr != saved_host_fpsr) {
+    WriteHostFpsr(saved_host_fpsr);
   }
 }
 
@@ -697,11 +690,12 @@ bool A64Backend::Execute(ppc::PPCContext* ctx, std::uint32_t guest_addr) {
                                  &A64Backend::MmioRead32Trampoline,
                                  &A64Backend::MmioWrite32Trampoline);
   const std::uint64_t saved_host_fpsr = ReadHostFpsr();
-  ClearHostFpsrQc();
+  if ((saved_host_fpsr & k_arm64_fpsr_qc_bit) != 0ULL) {
+    WriteHostFpsr(saved_host_fpsr & ~k_arm64_fpsr_qc_bit);
+  }
   auto entry = reinterpret_cast<HostToGuestFn>(host_to_guest_thunk_);
   entry(ctx, host_code);
-  FoldHostFpsrQcIntoVscr(ctx);
-  WriteHostFpsr(saved_host_fpsr);
+  RestoreHostFpsrAndFoldQc(ctx, saved_host_fpsr);
   return true;
 }
 
@@ -719,11 +713,12 @@ bool A64Backend::ExecuteHostCode(ppc::PPCContext* ctx, void* host_code) {
                                  &A64Backend::MmioRead32Trampoline,
                                  &A64Backend::MmioWrite32Trampoline);
   const std::uint64_t saved_host_fpsr = ReadHostFpsr();
-  ClearHostFpsrQc();
+  if ((saved_host_fpsr & k_arm64_fpsr_qc_bit) != 0ULL) {
+    WriteHostFpsr(saved_host_fpsr & ~k_arm64_fpsr_qc_bit);
+  }
   auto entry = reinterpret_cast<HostToGuestFn>(host_to_guest_thunk_);
   entry(ctx, host_code);
-  FoldHostFpsrQcIntoVscr(ctx);
-  WriteHostFpsr(saved_host_fpsr);
+  RestoreHostFpsrAndFoldQc(ctx, saved_host_fpsr);
   return true;
 }
 
@@ -758,11 +753,13 @@ bool A64Backend::ExecuteGuarded(ppc::PPCContext* ctx, std::uint32_t guest_addr,
     }
   }
   if (::sigsetjmp(recovery_env, 1) == 0) {
-    ClearHostFpsrQc();
+    const std::uint64_t saved_fpsr = saved_host_fpsr;
+    if ((saved_fpsr & k_arm64_fpsr_qc_bit) != 0ULL) {
+      WriteHostFpsr(saved_fpsr & ~k_arm64_fpsr_qc_bit);
+    }
     auto entry = reinterpret_cast<HostToGuestFn>(host_to_guest_thunk_);
     entry(ctx, host_code);
-    FoldHostFpsrQcIntoVscr(ctx);
-    WriteHostFpsr(saved_host_fpsr);
+    RestoreHostFpsrAndFoldQc(ctx, saved_fpsr);
     LeaveGuestExecution();
     if (out_fault != nullptr) {
       *out_fault = guard.LastFault();
@@ -770,10 +767,13 @@ bool A64Backend::ExecuteGuarded(ppc::PPCContext* ctx, std::uint32_t guest_addr,
     return true;
   }
 
-  FoldHostFpsrQcIntoVscr(ctx);
+  const std::uint64_t saved_fpcr = saved_host_fpcr;
+  const std::uint64_t saved_fpsr = saved_host_fpsr;
+  RestoreHostFpsrAndFoldQc(ctx, saved_fpsr);
   LeaveGuestExecution();
-  ppc::PPCFPSCR::WriteHostFpcr(saved_host_fpcr);
-  WriteHostFpsr(saved_host_fpsr);
+  if (ppc::PPCFPSCR::ReadHostFpcr() != saved_fpcr) {
+    ppc::PPCFPSCR::WriteHostFpcr(saved_fpcr);
+  }
   ctx->host_return_lr = saved_host_return_lr;
   if (out_fault != nullptr) {
     *out_fault = guard.LastFault();
@@ -886,13 +886,9 @@ void A64Backend::InitHostFpcrTrampoline(std::uint32_t ppc_fpscr) noexcept {
 
 void A64Backend::DispatchExternTrampoline(void* backend_ptr, ppc::PPCContext* ctx,
                                           std::uint64_t extern_symbol_id) noexcept {
-  // [P2-PPC-09]: Fold any live guest ARM64 FPSR.QC saturation into PPCContext::vscr before host
-  // C++ / HLE code runs, and clear FPSR.QC on return so host NEON never leaks into guest VSCR.SAT.
-  FoldHostFpsrQcIntoVscr(ctx);
-  struct ScopedClearQcOnGuestReturn {
-    ~ScopedClearQcOnGuestReturn() noexcept { ClearHostFpsrQc(); }
-  } clear_qc_guard;
-
+  // [P2-PPC-09] Guest FPSR.QC folding (pre-call) and host FPSR.QC clearing (post-call) are handled
+  // inline inside EmitGuestToHostThunk around FPCR transitions (skipping MRS FPSR completely when
+  // sticky ctx->vscr.SAT is already 1).
   auto* backend = static_cast<A64Backend*>(backend_ptr);
   if (backend == nullptr) {
     return;
@@ -948,15 +944,10 @@ void A64Backend::DispatchExternTrampoline(void* backend_ptr, ppc::PPCContext* ct
   A64ExceptionHandler::CheckCooperativeTerminationUnwind();
 }
 
-void* A64Backend::ResolveFunctionTrampoline(void* backend_ptr, ppc::PPCContext* ctx,
+void* A64Backend::ResolveFunctionTrampoline(void* backend_ptr, ppc::PPCContext* /*ctx*/,
                                             std::uint32_t guest_addr) noexcept {
-  // [P2-PPC-09]: Preserve guest FPSR.QC across lazy JIT compilation and clear before re-entering
-  // guest code so host compiler activity cannot clobber or fabricate VSCR.SAT.
-  FoldHostFpsrQcIntoVscr(ctx);
-  struct ScopedClearQcOnGuestReturn {
-    ~ScopedClearQcOnGuestReturn() noexcept { ClearHostFpsrQc(); }
-  } clear_qc_guard;
-
+  // [P2-PPC-09] Guest FPSR.QC folding (pre-call) and host FPSR.QC clearing (post-call) are handled
+  // inline inside EmitResolveFunctionThunk around FPCR transitions.
   auto* backend = static_cast<A64Backend*>(backend_ptr);
   if (backend == nullptr) {
     return nullptr;

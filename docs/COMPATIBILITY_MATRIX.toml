@@ -24,16 +24,18 @@ target_playable_count = 40
 total_titles = 50
 target_playable_ratio = 0.80
 v1_release_gate_active = true
-# Sprint #15 Wave 0–2 decomposed pipeline_cache.mm (5,943 -> 886 LOC) + edram_tier_sync.metal, landed
-# [P2-PPC-08/09], [P2-CPU-10], [P3-ARCH-12] O(1) TLSF, [P1-LDR-02] multi-DLL PE base relocation & static TLS,
-# attachmentless ROV pass continuation + MSAA kAuto retention + 16k DMA index & TextureCache intrusive LRUs +
-# MEMEXPORT tess barrier, XamCache* (@692/693/695), Forza 4 predicated kCopy rect clipping & getGradients,
-# Viva Pinata 4-part HW tessellation (VGT_HOS_* 0x2284..0x2288, kImplicit 0x10..0x12, QuadPatch domain ABI),
-# and Fez UserMode/KernelMode FPR/VR preservation + XamWriteGamerTile (promoting Fez booting -> in_game):
-# 5 in_game (Diablo III, Fable II, RE5, RE:Rev2 [alias 5841144C], Fez);
-# 5 menus (Halo 4, Forza 4, Gears 2, MCLA, Viva Pinata: TiP); 0 booting; 40 untested.
+# Sprint #16 Wave 0-2 decomposed edram_manager.mm (4,300 -> 844 LOC) into 4 focused TUs, landed
+# Pitfall #49 (ATI Xenos EdramMode::kDepthOnly alpha-test bypass, fixing Forza 4 x=239 UI clip to
+# console-perfect Ferrari 458 Italia title visuals), dirty-tracked O(1) LRU rgbVFetchCache,
+# 2048-bit EdramTileBitmask, split 4 KiB VS/PS constants, Fable II 7.5% ReadHostFpsr/InitHost fast
+# paths, [P1-VFS-03] STFS 64-bit saturating bounds, [P1-CPU-05] SMC tests, 18-API [P2-QA-03] C99
+# bridge tests, wait_visual_change, and 6 external BSD-3-Clause QA scenarios; promoted
+# Midnight Club: Los Angeles (545407F8) menus -> in_game (7.18M draws, Lamborghini Miura Wilshire,
+# Vehicle Select, live 3D Sunset Strip Booker opening):
+# 6 in_game (Diablo III, Fable II, RE5, RE:Rev2 [alias 5841144C], Fez, Midnight Club: LA);
+# 4 menus (Halo 4, Forza 4, Gears 2, Viva Pinata: TiP); 0 booting; 40 untested.
 # Zero titles are promoted to `playable` without staged real-Xbox-360 reference PNGs & 15-min soak certificates.
-last_updated_sprint = 15
+last_updated_sprint = 16
 
 # ----------------------------------------------------------------------------
 # Family 1: Blam! Engine (Bungie / 343 Industries — 4 titles)
@@ -179,7 +181,7 @@ name = "Midnight Club: Los Angeles"
 engine = "RAGE"
 genre = "racer"
 local_anchor = true
-status = "menus"
+status = "in_game"
 stressors = ["open_world_streaming", "256b_linear_bink", "depth_as_color_rov", "dynamic_cubemaps", "memexport_decals"]
 
 [[titles]]

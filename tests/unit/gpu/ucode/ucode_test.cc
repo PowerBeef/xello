@@ -8217,6 +8217,58 @@ TEST_CASE(
     CHECK(ps.msl_source.find("r[0].x = tf_3.x;") != std::string::npos);
     CHECK(ps.msl_source.find("r[0].w = tf_3.y;") != std::string::npos);
   }
+
+  SECTION(
+      "Sprint 16: PackD3D9StateFlags suppresses stale RB_COLORCONTROL::alpha_test_enable under "
+      "EdramMode::kDepthOnly and compiles retail XDK D3DDevice::Clear shaders cleanly") {
+    RegisterFile regs;
+    // Exact Forza 4 / XDK D3DDevice::Clear(Z|S) stale color-control word: alpha_test_enable=1,
+    // alpha_func=kGreater (4).
+    regs.Write(Register::kRbColorControl, 0x8700000CU);
+
+    // Under EdramMode::kColorDepth (including cmask=0 alpha-tested depth pre-passes), alpha test
+    // MUST remain active.
+    RbModeControl mc{};
+    mc.set_edram_mode(EdramMode::kColorDepth);
+    regs.Write(Register::kRbModeControl, mc.raw);
+    regs.Write(Register::kRbColorMask, 0x00000000U);
+    const std::uint32_t flags_color_depth =
+        PackD3D9StateFlags(regs, /*half_pixel_offset_enable=*/true);
+    CHECK((flags_color_depth & d3d9_flag_alpha_test_enable) != 0U);
+
+    // Under EdramMode::kDepthOnly (5), ATI Xenos hardware bypasses the color ROP & fixed-function
+    // alpha test so D3DDevice::Clear(Z|S) with zero-alpha passthrough PS is never discarded.
+    mc.set_edram_mode(EdramMode::kDepthOnly);
+    regs.Write(Register::kRbModeControl, mc.raw);
+    const std::uint32_t flags_depth_only =
+        PackD3D9StateFlags(regs, /*half_pixel_offset_enable=*/true);
+    CHECK((flags_depth_only & d3d9_flag_alpha_test_enable) == 0U);
+
+    // Raw XDK D3DDevice::Clear VS (0xDCB0A10386B81456) + PS (0x8391FFB8F4EA66F3) compile cleanly.
+    constexpr std::array<std::uint32_t, 27U> k_xdk_clear_vs = {{
+        0x30052003U, 0x00001200U, 0xC4000000U, 0x00001005U, 0x00001200U, 0xC2000000U, 0x00001006U,
+        0x10071200U, 0x22000000U, 0x30081000U, 0x00393A88U, 0x00000007U, 0x00080000U, 0x40263688U,
+        0x00000300U, 0xC80F8000U, 0x00000000U, 0xE2000000U, 0xC80F803EU, 0x00000000U, 0xE2010100U,
+        0xC8000000U, 0x00000000U, 0xE2000000U, 0x00000000U, 0x00000000U, 0x00000000U,
+    }};
+    constexpr std::array<std::uint32_t, 9U> k_xdk_clear_ps = {{
+        0x00000000U,
+        0x1001C400U,
+        0x22000000U,
+        0xC80F8000U,
+        0x00000000U,
+        0xE2000000U,
+        0x00000000U,
+        0x00000000U,
+        0x00000000U,
+    }};
+    const CompiledShader vs = CompileUcodeToMsl4(k_xdk_clear_vs, ShaderType::kVertex);
+    const CompiledShader ps = CompileUcodeToMsl4(k_xdk_clear_ps, ShaderType::kPixel);
+    REQUIRE(vs.ok);
+    REQUIRE(ps.ok);
+    CHECK(vs.warnings.empty());
+    CHECK(ps.warnings.empty());
+  }
 }
 
 }  // namespace xello::gpu::ucode

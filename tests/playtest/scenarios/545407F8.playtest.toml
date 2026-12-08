@@ -1,0 +1,261 @@
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# External QA Playtest Scenario: Midnight Club: Los Angeles (TitleID 545407F8, RAGE Engine, 30 FPS)
+# Drives Rockstar logos -> 3D Hollywood skyline flyover PRESS START -> LA overhead ALERT
+# "CREATE A NEW SAVE GAME" confirm (A) -> starter garage/opening -> Sunset Strip street driving.
+
+name = "scenario_545407F8_midnight_club_la"
+description = "External QA scenario for Midnight Club: Los Angeles (30 FPS): Hollywood flyover -> CREATE A NEW SAVE GAME confirm -> active street driving with wait_visual_change transitions."
+default_max_ms = 160000
+sample_interval_ms = 4
+warmup_ms = 30000
+
+# Stage 1: Ride Rockstar Games / Rockstar San Diego logos into the 3D Hollywood flyover title screen
+[[steps]]
+action = "wait"
+label = "wait_rockstar_logos_to_flyover"
+duration_ms = 28000
+wait_swaps = 620
+
+[[steps]]
+action = "wait_visual_change"
+label = "wait_hollywood_flyover_title"
+min_luma_delta = 0.04
+min_hash_hamming = 6
+min_non_black_ratio = 0.40
+max_wait_swaps = 300
+duration_ms = 16000
+
+[[steps]]
+action = "capture"
+label = "title_screen"
+settle_non_black_swaps = 20
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_title_screen_clean"
+max_tile_seam_score = 1.20
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+# Stage 2: Press START on Hollywood flyover -> ride LA satellite zoom-out bar ->
+# confirm ALERT "CREATE A NEW SAVE GAME" (A) -> confirm WARNING "auto save" (A) -> main_menu
+[[steps]]
+action = "press"
+label = "press_start_hollywood_flyover"
+button = "START"
+user_index = 0
+duration_ms = 220
+release_after_ms = 400
+
+[[steps]]
+action = "wait"
+label = "wait_la_satellite_zoom_and_save_alert"
+duration_ms = 30000
+wait_swaps = 420
+
+[[steps]]
+action = "press"
+label = "confirm_create_new_save_game_a"
+button = "A"
+user_index = 0
+duration_ms = 220
+release_after_ms = 450
+
+[[steps]]
+action = "wait"
+label = "wait_autosave_warning_dialog"
+duration_ms = 8000
+wait_swaps = 100
+
+[[steps]]
+action = "press"
+label = "confirm_autosave_continue_a"
+button = "A"
+user_index = 0
+duration_ms = 220
+release_after_ms = 450
+
+[[steps]]
+action = "wait"
+label = "wait_starter_car_garage_or_intro"
+duration_ms = 22000
+wait_swaps = 300
+
+[[steps]]
+action = "capture"
+label = "main_menu"
+settle_non_black_swaps = 20
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_main_menu_clean"
+max_tile_seam_score = 1.20
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+# Stage 3: Select starter vehicle -> Booke Standard Hotel intro -> Sunset Boulevard open world
+[[steps]]
+action = "press"
+label = "confirm_starter_car_a"
+button = "A"
+user_index = 0
+duration_ms = 200
+release_after_ms = 400
+
+[[steps]]
+action = "wait_visual_change"
+label = "wait_sunset_blvd_intro"
+min_luma_delta = 0.04
+min_hash_hamming = 8
+min_non_black_ratio = 0.35
+max_wait_swaps = 360
+duration_ms = 22000
+
+[[steps]]
+action = "capture"
+label = "opening_scene"
+settle_non_black_swaps = 20
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_opening_scene_clean"
+max_tile_seam_score = 1.20
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+# Stage 4: Skip intro cutscene -> active Sunset Strip street driving -> early_gameplay
+[[steps]]
+action = "press"
+label = "skip_booke_cutscene_a"
+button = "A"
+user_index = 0
+duration_ms = 180
+release_after_ms = 350
+
+[[steps]]
+action = "press"
+label = "skip_booke_cutscene_start"
+button = "START"
+user_index = 0
+duration_ms = 180
+release_after_ms = 350
+
+[[steps]]
+action = "wait_visual_change"
+label = "wait_street_free_roam"
+min_luma_delta = 0.04
+min_hash_hamming = 6
+min_non_black_ratio = 0.40
+max_wait_swaps = 240
+duration_ms = 15000
+
+[[steps]]
+action = "analog"
+label = "drive_wave_1_accelerate_sunset"
+user_index = 0
+lx = 0.12
+ly = 0.0
+rx = 0.0
+ry = 0.0
+rt = 0.95
+ramp_ms = 180
+duration_ms = 2500
+
+[[steps]]
+action = "analog"
+label = "drive_wave_2_weave_and_pan"
+user_index = 0
+lx = -0.22
+ly = 0.0
+rx = 0.30
+ry = 0.0
+rt = 0.90
+ramp_ms = 150
+duration_ms = 1800
+
+[[steps]]
+action = "wait"
+label = "settle_early_gameplay"
+duration_ms = 2500
+wait_swaps = 45
+
+[[steps]]
+action = "capture"
+label = "early_gameplay"
+settle_non_black_swaps = 20
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_early_gameplay_clean"
+max_tile_seam_score = 1.20
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+# Stage 5: Nitrous burst, brake/drift & dynamic traffic/cube-map reflection pan -> heavy_lighting_stress
+[[steps]]
+action = "press"
+label = "trigger_nitrous_x"
+button = "X"
+user_index = 0
+duration_ms = 180
+release_after_ms = 250
+
+[[steps]]
+action = "analog"
+label = "drive_wave_3_drift_and_orbit"
+user_index = 0
+lx = 0.28
+ly = 0.0
+rx = -0.40
+ry = 0.0
+lt = 0.45
+rt = 0.85
+ramp_ms = 150
+duration_ms = 1800
+
+[[steps]]
+action = "release"
+label = "neutralize_vehicle_inputs"
+user_index = 0
+duration_ms = 150
+
+[[steps]]
+action = "wait"
+label = "settle_heavy_lighting_stress"
+duration_ms = 3000
+wait_swaps = 60
+
+[[steps]]
+action = "capture"
+label = "heavy_lighting_stress"
+settle_non_black_swaps = 20
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_heavy_lighting_clean"
+max_tile_seam_score = 1.20
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_perf"
+label = "verify_mcla_perf"
+max_rss_mib = 3584.0
+max_audio_underruns = 0

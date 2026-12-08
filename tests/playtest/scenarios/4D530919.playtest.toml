@@ -1,0 +1,272 @@
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# External QA Playtest Scenario: Halo 4 (TitleID 4D530919, Blam! Engine, 30 FPS)
+# Drives 343i/MGS intro logos -> Requiem Press START -> Main Menu -> Campaign Lobby ->
+# Mission 1: Dawn (bypassing/skipping Prologue Bink) -> cryo-bay opening & 3D gameplay.
+
+name = "scenario_4D530919_halo_4"
+description = "External QA scenario for Halo 4 (30 FPS): Requiem Press START -> Campaign -> Mission 1 Dawn past Prologue with wait_visual_change transitions."
+default_max_ms = 160000
+sample_interval_ms = 4
+warmup_ms = 25000
+
+# Stage 1: Boot logos (343i / MGS) -> Requiem Press START title screen
+[[steps]]
+action = "wait"
+label = "wait_343_mgs_logos"
+duration_ms = 32000
+wait_swaps = 740
+
+[[steps]]
+action = "capture"
+label = "title_screen"
+settle_non_black_swaps = 20
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_title_screen_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+# Stage 2: Press START -> UNSC Infinity orbital Main Menu (CAMPAIGN highlighted by default)
+[[steps]]
+action = "press"
+label = "press_start_requiem_title"
+button = "START"
+user_index = 0
+duration_ms = 220
+release_after_ms = 450
+
+[[steps]]
+action = "wait"
+label = "wait_infinity_main_menu"
+duration_ms = 8000
+wait_swaps = 120
+
+[[steps]]
+action = "capture"
+label = "main_menu"
+settle_non_black_swaps = 20
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_main_menu_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+# Stage 3: Main Menu (Campaign selected by default) -> DPAD_UP to "Start Campaign" -> A ->
+# Mission 1: Dawn past Prologue (with cutscene skip)
+[[steps]]
+action = "press"
+label = "highlight_start_campaign_up"
+button = "DPAD_UP"
+user_index = 0
+duration_ms = 180
+release_after_ms = 350
+
+[[steps]]
+action = "wait"
+label = "wait_start_campaign_focus"
+duration_ms = 1200
+wait_swaps = 25
+
+[[steps]]
+action = "press"
+label = "select_start_campaign_a"
+button = "A"
+user_index = 0
+duration_ms = 220
+release_after_ms = 450
+
+[[steps]]
+action = "wait"
+label = "wait_difficulty_or_start_prompt"
+duration_ms = 5000
+wait_swaps = 90
+
+[[steps]]
+action = "press"
+label = "confirm_difficulty_normal_a"
+button = "A"
+user_index = 0
+duration_ms = 220
+release_after_ms = 450
+
+[[steps]]
+action = "wait"
+label = "wait_mission_1_initial_load"
+duration_ms = 18000
+wait_swaps = 300
+
+[[steps]]
+action = "press"
+label = "show_prologue_skip_prompt_y"
+button = "Y"
+user_index = 0
+duration_ms = 220
+release_after_ms = 500
+
+[[steps]]
+action = "wait"
+label = "wait_prologue_skip_prompt"
+duration_ms = 1000
+wait_swaps = 20
+
+[[steps]]
+action = "press"
+label = "confirm_skip_prologue_y"
+button = "Y"
+user_index = 0
+duration_ms = 1200
+release_after_ms = 400
+
+[[steps]]
+action = "wait"
+label = "wait_dawn_mission_load"
+duration_ms = 22000
+wait_swaps = 450
+
+[[steps]]
+action = "press"
+label = "skip_dawn_intro_y_1"
+button = "Y"
+user_index = 0
+duration_ms = 1200
+release_after_ms = 400
+
+[[steps]]
+action = "wait_visual_change"
+label = "wait_dawn_cryo_bay_3d"
+min_luma_delta = 0.04
+min_hash_hamming = 6
+min_non_black_ratio = 0.25
+max_wait_swaps = 240
+duration_ms = 10000
+
+[[steps]]
+action = "capture"
+label = "opening_scene"
+settle_non_black_swaps = 25
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_opening_scene_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+
+# Stage 4: Cryo exit prompt (X/A) & Forward Unto Dawn corridor traversal -> early_gameplay
+[[steps]]
+action = "press"
+label = "cryo_exit_interact_x"
+button = "X"
+user_index = 0
+duration_ms = 180
+release_after_ms = 300
+
+[[steps]]
+action = "press"
+label = "cryo_exit_confirm_a"
+button = "A"
+user_index = 0
+duration_ms = 180
+release_after_ms = 300
+
+[[steps]]
+action = "analog"
+label = "dawn_corridor_walk_and_look"
+user_index = 0
+lx = 0.0
+ly = 0.90
+rx = 0.35
+ry = 0.0
+ramp_ms = 150
+duration_ms = 1800
+
+[[steps]]
+action = "wait_visual_change"
+label = "wait_dawn_corridor_settle"
+min_luma_delta = 0.03
+min_hash_hamming = 5
+min_non_black_ratio = 0.30
+max_wait_swaps = 240
+duration_ms = 10000
+
+[[steps]]
+action = "capture"
+label = "early_gameplay"
+settle_non_black_swaps = 25
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_early_gameplay_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+# Stage 5: Forward Unto Dawn combat / HDR bloom pan -> heavy_lighting_stress
+[[steps]]
+action = "analog"
+label = "dawn_strafe_fire_and_pan"
+user_index = 0
+lx = -0.35
+ly = 0.85
+rx = -0.55
+ry = 0.15
+rt = 0.85
+ramp_ms = 150
+duration_ms = 1600
+
+[[steps]]
+action = "press"
+label = "dawn_melee_or_action_rb"
+button = "RB"
+user_index = 0
+duration_ms = 160
+release_after_ms = 250
+
+[[steps]]
+action = "release"
+label = "neutralize_spartan_inputs"
+user_index = 0
+duration_ms = 150
+
+[[steps]]
+action = "wait"
+label = "settle_heavy_lighting_stress"
+duration_ms = 2500
+wait_swaps = 60
+
+[[steps]]
+action = "capture"
+label = "heavy_lighting_stress"
+settle_non_black_swaps = 25
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_heavy_lighting_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_perf"
+label = "verify_halo4_perf"
+max_rss_mib = 3584.0
+max_audio_underruns = 0

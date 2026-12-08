@@ -2782,4 +2782,146 @@ TEST_CASE(
   }
 }
 
+TEST_CASE(
+    "Sprint 16 [P1-VFS-03]: STFS ReadL0Entry hash_levels_ resists unallocated & 170-block EOF",
+    "[vfs][stfs][p1-vfs-03][sprint16]") {
+  ScopedTempDir tmp;
+  const auto write_bin_file = [](const std::filesystem::path& path,
+                                 const std::vector<std::uint8_t>& bytes) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    REQUIRE(out.is_open());
+    out.write(reinterpret_cast<const char*>(bytes.data()),
+              static_cast<std::streamsize>(bytes.size()));
+    REQUIRE(out.good());
+  };
+
+  auto build_noncontig_con = [](std::uint32_t total_allocated, std::uint32_t total_unallocated,
+                                std::uint32_t backing_blocks, std::uint32_t second_data_block,
+                                std::string_view part1, std::string_view part2) {
+    constexpr std::uint64_t k_base_off = 0xA000ULL;
+    std::vector<std::uint8_t> pkg(k_base_off + (static_cast<std::size_t>(backing_blocks) * 0x1000U),
+                                  0U);
+    WriteBE32(pkg.data() + 0x000U, 0x434F4E20U);  // "CON "
+    WriteBE32(pkg.data() + 0x340U, 0xA000U);
+    WriteBE32(pkg.data() + 0x344U, 0x00000001U);
+    WriteBE32(pkg.data() + 0x3A9U, 0U);       // STFS volume_type = 0
+    pkg[0x379U + 0U] = 0x24U;                 // descriptor_size
+    pkg[0x379U + 2U] = 0x02U;                 // read_only=0 (shift=1), root_active_index=1
+    WriteLE16(pkg.data() + 0x379U + 3U, 1U);  // file_table_block_count = 1
+    pkg[0x379U + 5U] = 0U;                    // file_table_block_number = 0
+    WriteBE32(pkg.data() + 0x379U + 28U, total_allocated);
+    WriteBE32(pkg.data() + 0x379U + 32U, total_unallocated);
+
+    // Poison inactive L0 hash table (backing block 0) with self-cycle to prove active slot 1 is
+    // strictly honored under hash_levels_ == 1!
+    const std::size_t l0_inactive_off = k_base_off;
+    pkg[l0_inactive_off + (1U * 24U) + 20U] = 0x80U;
+    pkg[l0_inactive_off + (1U * 24U) + 21U] = 0x00U;
+    pkg[l0_inactive_off + (1U * 24U) + 22U] = 0x00U;
+    pkg[l0_inactive_off + (1U * 24U) + 23U] = 0x01U;  // cycle if misread!
+
+    // Active L0 hash table (backing block 1): data block 1 -> second_data_block -> EOF (0xFFFFFF).
+    const std::size_t l0_active_off = k_base_off + 0x1000U;
+    pkg[l0_active_off + (0U * 24U) + 20U] = 0x80U;
+    pkg[l0_active_off + (0U * 24U) + 21U] = 0xFFU;
+    pkg[l0_active_off + (0U * 24U) + 22U] = 0xFFU;
+    pkg[l0_active_off + (0U * 24U) + 23U] = 0xFFU;
+    pkg[l0_active_off + (1U * 24U) + 20U] = 0x80U;
+    pkg[l0_active_off + (1U * 24U) + 21U] =
+        static_cast<std::uint8_t>((second_data_block >> 16U) & 0xFFU);
+    pkg[l0_active_off + (1U * 24U) + 22U] =
+        static_cast<std::uint8_t>((second_data_block >> 8U) & 0xFFU);
+    pkg[l0_active_off + (1U * 24U) + 23U] = static_cast<std::uint8_t>(second_data_block & 0xFFU);
+    pkg[l0_active_off + (static_cast<std::size_t>(second_data_block) * 24U) + 20U] = 0x80U;
+    pkg[l0_active_off + (static_cast<std::size_t>(second_data_block) * 24U) + 21U] = 0xFFU;
+    pkg[l0_active_off + (static_cast<std::size_t>(second_data_block) * 24U) + 22U] = 0xFFU;
+    pkg[l0_active_off + (static_cast<std::size_t>(second_data_block) * 24U) + 23U] = 0xFFU;
+
+    // File table at data block 0 (backing block 2 = k_base_off + 0x2000): 2-block non-contiguous
+    // file (flags bit 6 = 0) so Mount() MUST call hash_cache.ReadL0Entry(1)!
+    const std::size_t ft_off = k_base_off + 0x2000U;
+    constexpr std::string_view k_name = "chained.sav";
+    std::memcpy(pkg.data() + ft_off, k_name.data(), k_name.size());
+    pkg[ft_off + 0x28U] = static_cast<std::uint8_t>(k_name.size());  // non-contiguous!
+    pkg[ft_off + 0x29U] = 2U;                                        // allocated_blocks = 2
+    pkg[ft_off + 0x2CU] = 2U;
+    pkg[ft_off + 0x2FU] = 1U;  // start_block = 1
+    WriteBE16(pkg.data() + ft_off + 0x32U, 0xFFFFU);
+    WriteBE32(pkg.data() + ft_off + 0x34U, static_cast<std::uint32_t>(4096U + part2.size()));
+
+    // Payload in data block 1 (backing block 3) and second_data_block (backing block 2 + idx).
+    std::memcpy(pkg.data() + k_base_off + (3U * 0x1000U), part1.data(), part1.size());
+    std::memcpy(
+        pkg.data() + k_base_off + ((2U + static_cast<std::size_t>(second_data_block)) * 0x1000U),
+        part2.data(), part2.size());
+    return pkg;
+  };
+
+  // 1. total_allocated_blocks=10 (<=170) + total_unallocated_blocks=500 (sum=510 > 170) with a
+  //    2-block non-contiguous file actively invoking ReadL0Entry().
+  {
+    const std::filesystem::path p = tmp.path() / "p1_vfs03_unalloc_chain.con";
+    const auto pkg = build_noncontig_con(/*total_allocated=*/10U, /*total_unallocated=*/500U,
+                                         /*backing_blocks=*/6U, /*second_data_block=*/3U,
+                                         "BLOCK_ONE_HEAD", "BLOCK_TWO_TAIL_UNALLOC");
+    write_bin_file(p, pkg);
+
+    StfsContainerDevice dev("stfs_chain1:", p);
+    REQUIRE(dev.Mount() == VfsStatus::kSuccess);
+    CHECK(dev.total_allocation_units() == 510U);
+    VfsEntry* ent = dev.ResolvePath("chained.sav");
+    REQUIRE(ent != nullptr);
+    std::vector<std::byte> out;
+    REQUIRE(ent->ReadAll(&out) == VfsStatus::kSuccess);
+    REQUIRE(out.size() == 4096U + std::strlen("BLOCK_TWO_TAIL_UNALLOC"));
+    CHECK(std::string_view(reinterpret_cast<const char*>(out.data()), 14U) == "BLOCK_ONE_HEAD");
+    CHECK(std::string_view(reinterpret_cast<const char*>(out.data() + 4096U),
+                           std::strlen("BLOCK_TWO_TAIL_UNALLOC")) == "BLOCK_TWO_TAIL_UNALLOC");
+  }
+
+  // 2. Full 170-data-block RW container (172 backing blocks!) with total_allocated_blocks == 0
+  //    (omitted count): subtracting the 2 L0 hash table blocks keeps hash_levels_ == 1U instead
+  //    of inflating 172 > 170 -> hash_levels_ == 2U and reading L1 past EOF!
+  {
+    const std::filesystem::path p = tmp.path() / "p1_vfs03_170blocks_zero_hdr.con";
+    const auto pkg = build_noncontig_con(/*total_allocated=*/0U, /*total_unallocated=*/0U,
+                                         /*backing_blocks=*/172U, /*second_data_block=*/169U,
+                                         "FULL170_FIRST", "FULL170_LAST_BLOCK");
+    write_bin_file(p, pkg);
+
+    StfsContainerDevice dev("stfs_170:", p);
+    REQUIRE(dev.Mount() == VfsStatus::kSuccess);
+    VfsEntry* ent = dev.ResolvePath("chained.sav");
+    REQUIRE(ent != nullptr);
+    std::vector<std::byte> out;
+    REQUIRE(ent->ReadAll(&out) == VfsStatus::kSuccess);
+    REQUIRE(out.size() == 4096U + std::strlen("FULL170_LAST_BLOCK"));
+    CHECK(std::string_view(reinterpret_cast<const char*>(out.data()), 13U) == "FULL170_FIRST");
+    CHECK(std::string_view(reinterpret_cast<const char*>(out.data() + 4096U),
+                           std::strlen("FULL170_LAST_BLOCK")) == "FULL170_LAST_BLOCK");
+  }
+
+  // 3. total_allocated_blocks=170 + huge total_unallocated_blocks=0xFFFFFFF0U: hash_levels_
+  //    remains 1U AND total_allocation_units() saturates to UINT32_MAX without 32-bit wraparound!
+  {
+    const std::filesystem::path p = tmp.path() / "p1_vfs03_u32_saturate.con";
+    const auto pkg = build_noncontig_con(/*total_allocated=*/170U,
+                                         /*total_unallocated=*/0xFFFFFFF0U,
+                                         /*backing_blocks=*/6U, /*second_data_block=*/2U,
+                                         "SAT_HEAD", "SAT_TAIL");
+    write_bin_file(p, pkg);
+
+    StfsContainerDevice dev("stfs_sat:", p);
+    REQUIRE(dev.Mount() == VfsStatus::kSuccess);
+    CHECK(dev.total_allocation_units() == 0xFFFFFFFFU);
+    VfsEntry* ent = dev.ResolvePath("chained.sav");
+    REQUIRE(ent != nullptr);
+    std::vector<std::byte> out;
+    REQUIRE(ent->ReadAll(&out) == VfsStatus::kSuccess);
+    REQUIRE(out.size() == 4096U + std::strlen("SAT_TAIL"));
+    CHECK(std::string_view(reinterpret_cast<const char*>(out.data()), 8U) == "SAT_HEAD");
+    CHECK(std::string_view(reinterpret_cast<const char*>(out.data() + 4096U), 8U) == "SAT_TAIL");
+  }
+}
+
 }  // namespace xello::vfs::testing

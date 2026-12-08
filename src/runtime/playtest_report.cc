@@ -121,7 +121,34 @@ using detail::JsonEscape;
 
 }  // namespace
 
+std::string_view ClassifyShaderArchiveState(const PlaytestGpuSummary& gpu) noexcept {
+  if (gpu.draws_executed == 0U) {
+    return "n/a";
+  }
+  if (!gpu.shader_archive_loaded) {
+    return "cold";
+  }
+  if (gpu.pipeline_hitches_gt_100ms >= 5U) {
+    return "cold";
+  }
+  const auto cold_hit_floor =
+      static_cast<std::uint64_t>(static_cast<double>(gpu.pipeline_compiles) * 0.30);
+  if (gpu.pipeline_compiles > 8U && gpu.shader_archive_binary_hits < cold_hit_floor) {
+    return "cold";
+  }
+  const auto warm_hit_floor =
+      static_cast<std::uint64_t>(static_cast<double>(gpu.pipeline_compiles) * 0.70);
+  if (gpu.pipeline_hitches_gt_100ms <= 2U &&
+      (gpu.pipeline_compiles <= 8U || gpu.shader_archive_binary_hits >= warm_hit_floor)) {
+    return "warm";
+  }
+  return "partial";
+}
+
 std::string PlaytestHarness::SerializeReportJson(const PlaytestReport& report) {
+  const std::string_view archive_state = report.gpu.archive_state.empty()
+                                             ? ClassifyShaderArchiveState(report.gpu)
+                                             : std::string_view(report.gpu.archive_state);
   std::ostringstream os;
   os << std::fixed << std::setprecision(4);
   os << "{\n"
@@ -189,6 +216,7 @@ std::string PlaytestHarness::SerializeReportJson(const PlaytestReport& report) {
      << R"(    "edram_staging_trims": )" << report.gpu.edram_staging_trims << ",\n"
      << R"(    "shader_archive_loaded": )" << (report.gpu.shader_archive_loaded ? "true" : "false")
      << ",\n"
+     << R"(    "archive_state": ")" << JsonEscape(archive_state) << "\",\n"
      << R"(    "shader_archive_binary_hits": )" << report.gpu.shader_archive_binary_hits << ",\n"
      << R"(    "pipeline_hitches_gt_100ms": )" << report.gpu.pipeline_hitches_gt_100ms << ",\n"
      << R"(    "pipeline_max_get_or_create_ms": )" << std::setprecision(3)

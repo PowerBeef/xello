@@ -7,6 +7,7 @@
 #include "xello/base/clock.h"
 #include "xello/base/logging.h"
 #include "xello/cpu/a64/a64_exception_handler.h"
+#include "xello/cpu/ppc/ppc_fpscr.h"
 
 #include <algorithm>
 #include <bit>
@@ -2857,10 +2858,38 @@ void* A64Emitter::EmitHostToGuestThunk(A64CodeCache& cache) {
   cg_->ldr(cg_->x22, ptr(cg_->x19, static_cast<std::uint32_t>(ppc::OffsetOfDirtyTableBase())));
   EmitLoadImm64(cg_->x23, reinterpret_cast<std::uintptr_t>(cache.indirection_table_raw()));
 
+  // Managed host FPCR masks verified at compile time against PPCFPSCR::ComputeHostScalarFpcr.
+  constexpr std::uint64_t k_scalar_restore_fpcr_mask =
+      ppc::arm64_fpcr_rmode_mask | ppc::arm64_fpcr_fz_bit | ppc::arm64_fpcr_dn_bit |
+      ppc::arm64_fpcr_trap_mask | ppc::arm64_fpcr_ah_bit | ppc::arm64_fpcr_fiz_bit;
+  static_assert(k_scalar_restore_fpcr_mask == 0x03C09F03ULL);
+  static_assert(ppc::PPCFPSCR::ComputeHostScalarFpcr(0U, 0ULL) == ppc::arm64_fpcr_dn_bit);
+  static_assert(ppc::PPCFPSCR::ComputeHostScalarFpcr(0U, k_scalar_restore_fpcr_mask) ==
+                ppc::arm64_fpcr_dn_bit);
+  static_assert((ppc::fpscr_rn_mask | ppc::fpscr_ni_mask) == 7U);
+
   if (env.init_host_fpcr_fn != nullptr) {
+    // Fast-path inline equivalent of PPCFPSCR::InitHost(ctx->fpscr) for default IEEE scalar mode
+    // (RN=0, NI=0): skips BLR InitHostFpcrTrampoline and skips MSR FPCR if already equal.
+    Label slow_init_fpcr;
+    Label done_init_fpcr;
     cg_->ldr(cg_->w0, ptr(cg_->x19, static_cast<std::uint32_t>(ppc::OffsetOfFpscr())));
+    EmitTstImmSafe(cg_->w0, ppc::fpscr_rn_mask | ppc::fpscr_ni_mask);
+    cg_->b(NE, slow_init_fpcr);
+    EmitMrsFpcr(cg_->x16);
+    cg_->movz(cg_->x17, static_cast<std::uint32_t>(k_scalar_restore_fpcr_mask & 0xFFFFULL), 0U);
+    cg_->movk(cg_->x17, static_cast<std::uint32_t>((k_scalar_restore_fpcr_mask >> 16U) & 0xFFFFULL),
+              16U);
+    cg_->bic(cg_->x17, cg_->x16, cg_->x17);
+    EmitOrrImmSafe(cg_->x17, cg_->x17, ppc::arm64_fpcr_dn_bit);
+    cg_->cmp(cg_->x16, cg_->x17);
+    cg_->b(EQ, done_init_fpcr);
+    EmitMsrFpcr(cg_->x17);
+    cg_->b(done_init_fpcr);
+    cg_->L(slow_init_fpcr);
     EmitLoadImm64(cg_->x16, reinterpret_cast<std::uintptr_t>(env.init_host_fpcr_fn));
     cg_->blr(cg_->x16);
+    cg_->L(done_init_fpcr);
   }
 
   cg_->ldr(cg_->x25, ptr(cg_->x19, static_cast<std::uint32_t>(ppc::OffsetOfHostReturnLr())));
@@ -2910,8 +2939,15 @@ void* A64Emitter::EmitHostToGuestThunk(A64CodeCache& cache) {
   cg_->str(cg_->x25, ptr(cg_->x19, static_cast<std::uint32_t>(ppc::OffsetOfHostReturnLr())));
   cg_->str(cg_->w26, ptr(cg_->x19, static_cast<std::uint32_t>(ppc::OffsetOfDynamicBlrTargetPc())));
 
-  cg_->ldr(cg_->x16, ptr(cg_->sp, 160));
-  EmitMsrFpcr(cg_->x16);
+  {
+    Label skip_restore_fpcr;
+    cg_->ldr(cg_->x16, ptr(cg_->sp, 160));
+    EmitMrsFpcr(cg_->x17);
+    cg_->cmp(cg_->x16, cg_->x17);
+    cg_->b(EQ, skip_restore_fpcr);
+    EmitMsrFpcr(cg_->x16);
+    cg_->L(skip_restore_fpcr);
+  }
   cg_->ldp(cg_->d14, cg_->d15, ptr(cg_->sp, 144));
   cg_->ldp(cg_->d12, cg_->d13, ptr(cg_->sp, 128));
   cg_->ldp(cg_->d10, cg_->d11, ptr(cg_->sp, 112));
@@ -2938,10 +2974,44 @@ void* A64Emitter::EmitGuestToHostThunk(A64CodeCache& cache) {
   cg_->stp(cg_->x29, cg_->x30, pre_ptr(cg_->sp, -16));
   cg_->mov(cg_->x29, cg_->sp);
 
-  constexpr std::uint64_t k_managed_fpcr_mask = 0x03C09F07ULL;
-  EmitMrsFpcr(cg_->x16);
-  EmitAndImmSafe(cg_->x16, cg_->x16, ~k_managed_fpcr_mask);
-  EmitMsrFpcr(cg_->x16);
+  constexpr std::uint64_t k_host_clear_fpcr_mask =
+      ppc::arm64_fpcr_rmode_mask | ppc::arm64_fpcr_fz_bit | ppc::arm64_fpcr_dn_bit |
+      ppc::arm64_fpcr_trap_mask | ppc::arm64_fpcr_nep_bit | ppc::arm64_fpcr_ah_bit |
+      ppc::arm64_fpcr_fiz_bit;
+  constexpr std::uint64_t k_scalar_restore_fpcr_mask =
+      ppc::arm64_fpcr_rmode_mask | ppc::arm64_fpcr_fz_bit | ppc::arm64_fpcr_dn_bit |
+      ppc::arm64_fpcr_trap_mask | ppc::arm64_fpcr_ah_bit | ppc::arm64_fpcr_fiz_bit;
+  static_assert(k_host_clear_fpcr_mask == 0x03C09F07ULL);
+  static_assert(k_scalar_restore_fpcr_mask == 0x03C09F03ULL);
+
+  // [P2-PPC-09] Fold guest ARM64 FPSR.QC into PPCContext::vscr.SAT BEFORE clearing FPCR so MRS
+  // FPSR never stalls behind a serializing MSR FPCR, and skip MRS FPSR completely once sticky
+  // VSCR.SAT (bit 0) is already latched!
+  {
+    Label skip_qc_fold;
+    cg_->ldr(cg_->w16, ptr(cg_->x19, static_cast<std::uint32_t>(ppc::OffsetOfVscr())));
+    cg_->tbnz(cg_->w16, 0U, skip_qc_fold);
+    EmitMrsFpsr(cg_->x17);
+    cg_->tbz(cg_->w17, 27U, skip_qc_fold);
+    EmitOrrImmSafe(cg_->w16, cg_->w16, ppc::vscr_sat_mask);
+    cg_->str(cg_->w16, ptr(cg_->x19, static_cast<std::uint32_t>(ppc::OffsetOfVscr())));
+    cg_->L(skip_qc_fold);
+  }
+
+  // Clear guest managed FPCR bits before entering C++ HLE (H-2 invariant), skipping serializing
+  // MSR FPCR when no managed bit is set.
+  {
+    Label skip_fpcr_clear;
+    EmitMrsFpcr(cg_->x16);
+    cg_->movz(cg_->x17, static_cast<std::uint32_t>(k_host_clear_fpcr_mask & 0xFFFFULL), 0U);
+    cg_->movk(cg_->x17, static_cast<std::uint32_t>((k_host_clear_fpcr_mask >> 16U) & 0xFFFFULL),
+              16U);
+    cg_->tst(cg_->x16, cg_->x17);
+    cg_->b(EQ, skip_fpcr_clear);
+    cg_->bic(cg_->x16, cg_->x16, cg_->x17);
+    EmitMsrFpcr(cg_->x16);
+    cg_->L(skip_fpcr_clear);
+  }
 
   if (env.dispatch_extern_fn != nullptr) {
     cg_->mov(cg_->x2, cg_->x0);
@@ -2951,10 +3021,45 @@ void* A64Emitter::EmitGuestToHostThunk(A64CodeCache& cache) {
     cg_->blr(cg_->x16);
   }
 
+  // [P2-PPC-09] Prevent host NEON FPSR.QC from leaking into guest VSCR.SAT on return. Executed
+  // BEFORE restoring guest FPCR and skipped completely when sticky ctx->vscr.SAT is already 1.
+  // If HLE reset ctx->vscr.SAT to 0 (SetContext / KeEnterUserMode / recursive mtvscr), bit 0 is 0
+  // so host FPSR.QC is checked and cleared cleanly.
+  {
+    Label skip_qc_clear;
+    cg_->ldr(cg_->w16, ptr(cg_->x19, static_cast<std::uint32_t>(ppc::OffsetOfVscr())));
+    cg_->tbnz(cg_->w16, 0U, skip_qc_clear);
+    EmitMrsFpsr(cg_->x16);
+    cg_->tbz(cg_->w16, 27U, skip_qc_clear);
+    EmitAndImmSafe(cg_->x16, cg_->x16, ~(1ULL << 27U));
+    EmitMsrFpsr(cg_->x16);
+    cg_->L(skip_qc_clear);
+  }
+
   if (env.init_host_fpcr_fn != nullptr) {
+    // Fast-path inline equivalent of PPCFPSCR::InitHost(ctx->fpscr) for default IEEE scalar mode
+    // (RN=0, NI=0): avoids BLR InitHostFpcrTrampoline -> PPCFPSCR::InitHost and skips MSR FPCR if
+    // current FPCR already matches ComputeHostScalarFpcr(0, current). Falls back to
+    // env.init_host_fpcr_fn for any non-default RN/NI (incl. HLE-modified ctx->fpscr).
+    Label slow_init_fpcr;
+    Label done_init_fpcr;
     cg_->ldr(cg_->w0, ptr(cg_->x19, static_cast<std::uint32_t>(ppc::OffsetOfFpscr())));
+    EmitTstImmSafe(cg_->w0, ppc::fpscr_rn_mask | ppc::fpscr_ni_mask);
+    cg_->b(NE, slow_init_fpcr);
+    EmitMrsFpcr(cg_->x16);
+    cg_->movz(cg_->x17, static_cast<std::uint32_t>(k_scalar_restore_fpcr_mask & 0xFFFFULL), 0U);
+    cg_->movk(cg_->x17, static_cast<std::uint32_t>((k_scalar_restore_fpcr_mask >> 16U) & 0xFFFFULL),
+              16U);
+    cg_->bic(cg_->x17, cg_->x16, cg_->x17);
+    EmitOrrImmSafe(cg_->x17, cg_->x17, ppc::arm64_fpcr_dn_bit);
+    cg_->cmp(cg_->x16, cg_->x17);
+    cg_->b(EQ, done_init_fpcr);
+    EmitMsrFpcr(cg_->x17);
+    cg_->b(done_init_fpcr);
+    cg_->L(slow_init_fpcr);
     EmitLoadImm64(cg_->x16, reinterpret_cast<std::uintptr_t>(env.init_host_fpcr_fn));
     cg_->blr(cg_->x16);
+    cg_->L(done_init_fpcr);
   }
 
   cg_->ldp(cg_->x29, cg_->x30, post_ptr(cg_->sp, 16));
@@ -2974,28 +3079,87 @@ void* A64Emitter::EmitResolveFunctionThunk(A64CodeCache& cache) {
   cg_->stp(cg_->x29, cg_->x30, pre_ptr(cg_->sp, -32));
   cg_->mov(cg_->x29, cg_->sp);
 
+  constexpr std::uint64_t k_host_clear_fpcr_mask =
+      ppc::arm64_fpcr_rmode_mask | ppc::arm64_fpcr_fz_bit | ppc::arm64_fpcr_dn_bit |
+      ppc::arm64_fpcr_trap_mask | ppc::arm64_fpcr_nep_bit | ppc::arm64_fpcr_ah_bit |
+      ppc::arm64_fpcr_fiz_bit;
+  constexpr std::uint64_t k_scalar_restore_fpcr_mask =
+      ppc::arm64_fpcr_rmode_mask | ppc::arm64_fpcr_fz_bit | ppc::arm64_fpcr_dn_bit |
+      ppc::arm64_fpcr_trap_mask | ppc::arm64_fpcr_ah_bit | ppc::arm64_fpcr_fiz_bit;
+
   if (env.resolve_function_fn != nullptr) {
     cg_->mov(cg_->w2, cg_->w16);
     cg_->mov(cg_->x1, cg_->x19);
     EmitLoadImm64(cg_->x0, reinterpret_cast<std::uintptr_t>(env.backend_ptr));
 
-    constexpr std::uint64_t k_managed_fpcr_mask = 0x03C09F07ULL;
-    EmitMrsFpcr(cg_->x16);
-    EmitAndImmSafe(cg_->x16, cg_->x16, ~k_managed_fpcr_mask);
-    EmitMsrFpcr(cg_->x16);
+    // [P2-PPC-09] Fold guest FPSR.QC into ctx->vscr.SAT before clearing FPCR (0 MRS if SAT==1).
+    {
+      Label skip_qc_fold;
+      cg_->ldr(cg_->w16, ptr(cg_->x19, static_cast<std::uint32_t>(ppc::OffsetOfVscr())));
+      cg_->tbnz(cg_->w16, 0U, skip_qc_fold);
+      EmitMrsFpsr(cg_->x17);
+      cg_->tbz(cg_->w17, 27U, skip_qc_fold);
+      EmitOrrImmSafe(cg_->w16, cg_->w16, ppc::vscr_sat_mask);
+      cg_->str(cg_->w16, ptr(cg_->x19, static_cast<std::uint32_t>(ppc::OffsetOfVscr())));
+      cg_->L(skip_qc_fold);
+    }
+
+    // Clear managed FPCR bits before entering C++ JIT compiler, skipping MSR if already clean.
+    {
+      Label skip_fpcr_clear;
+      EmitMrsFpcr(cg_->x16);
+      cg_->movz(cg_->x17, static_cast<std::uint32_t>(k_host_clear_fpcr_mask & 0xFFFFULL), 0U);
+      cg_->movk(cg_->x17, static_cast<std::uint32_t>((k_host_clear_fpcr_mask >> 16U) & 0xFFFFULL),
+                16U);
+      cg_->tst(cg_->x16, cg_->x17);
+      cg_->b(EQ, skip_fpcr_clear);
+      cg_->bic(cg_->x16, cg_->x16, cg_->x17);
+      EmitMsrFpcr(cg_->x16);
+      cg_->L(skip_fpcr_clear);
+    }
 
     EmitLoadImm64(cg_->x17, reinterpret_cast<std::uintptr_t>(env.resolve_function_fn));
     cg_->blr(cg_->x17);
+
+    // [P2-PPC-09] Clear host FPSR.QC before re-entering guest if sticky SAT is 0 (preserves x0).
+    {
+      Label skip_qc_clear;
+      cg_->ldr(cg_->w16, ptr(cg_->x19, static_cast<std::uint32_t>(ppc::OffsetOfVscr())));
+      cg_->tbnz(cg_->w16, 0U, skip_qc_clear);
+      EmitMrsFpsr(cg_->x16);
+      cg_->tbz(cg_->w16, 27U, skip_qc_clear);
+      EmitAndImmSafe(cg_->x16, cg_->x16, ~(1ULL << 27U));
+      EmitMsrFpsr(cg_->x16);
+      cg_->L(skip_qc_clear);
+    }
   } else {
     cg_->movz(cg_->x0, 0U);
   }
 
   if (env.init_host_fpcr_fn != nullptr) {
+    // Fast-path inline scalar FPCR restore preserving x0 without spilling on default IEEE mode.
+    Label slow_init_fpcr;
+    Label done_init_fpcr;
+    cg_->ldr(cg_->w1, ptr(cg_->x19, static_cast<std::uint32_t>(ppc::OffsetOfFpscr())));
+    EmitTstImmSafe(cg_->w1, ppc::fpscr_rn_mask | ppc::fpscr_ni_mask);
+    cg_->b(NE, slow_init_fpcr);
+    EmitMrsFpcr(cg_->x16);
+    cg_->movz(cg_->x17, static_cast<std::uint32_t>(k_scalar_restore_fpcr_mask & 0xFFFFULL), 0U);
+    cg_->movk(cg_->x17, static_cast<std::uint32_t>((k_scalar_restore_fpcr_mask >> 16U) & 0xFFFFULL),
+              16U);
+    cg_->bic(cg_->x17, cg_->x16, cg_->x17);
+    EmitOrrImmSafe(cg_->x17, cg_->x17, ppc::arm64_fpcr_dn_bit);
+    cg_->cmp(cg_->x16, cg_->x17);
+    cg_->b(EQ, done_init_fpcr);
+    EmitMsrFpcr(cg_->x17);
+    cg_->b(done_init_fpcr);
+    cg_->L(slow_init_fpcr);
     cg_->str(cg_->x0, ptr(cg_->sp, 16));
-    cg_->ldr(cg_->w0, ptr(cg_->x19, static_cast<std::uint32_t>(ppc::OffsetOfFpscr())));
+    cg_->mov(cg_->w0, cg_->w1);
     EmitLoadImm64(cg_->x16, reinterpret_cast<std::uintptr_t>(env.init_host_fpcr_fn));
     cg_->blr(cg_->x16);
     cg_->ldr(cg_->x0, ptr(cg_->sp, 16));
+    cg_->L(done_init_fpcr);
   }
 
   cg_->ldp(cg_->x29, cg_->x30, post_ptr(cg_->sp, 32));

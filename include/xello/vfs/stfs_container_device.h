@@ -116,7 +116,9 @@ class StfsContainerDevice final : public VfsDevice {
   [[nodiscard]] std::uint32_t DataBlockToBackingBlock(std::uint32_t data_block) const noexcept;
 
   [[nodiscard]] std::uint32_t total_allocation_units() const noexcept override {
-    return header_info_.total_allocated_blocks + header_info_.total_unallocated_blocks;
+    const std::uint64_t total = static_cast<std::uint64_t>(header_info_.total_allocated_blocks) +
+                                static_cast<std::uint64_t>(header_info_.total_unallocated_blocks);
+    return (total > 0xFFFFFFFFULL) ? 0xFFFFFFFFU : static_cast<std::uint32_t>(total);
   }
   [[nodiscard]] std::uint32_t available_allocation_units() const noexcept override { return 0U; }
   [[nodiscard]] std::uint32_t bytes_per_sector() const noexcept override { return 4096U; }

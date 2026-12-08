@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -59,9 +60,108 @@ using detail::ComputeNonBlackRatio;
 using detail::EqualsIgnoreCaseAscii;
 using detail::FindMatchingReferenceCheckpoint;
 using detail::MakeIssue;
+using detail::PixelLuma01;
 using detail::ResizeRgbaBilinear;
 using detail::SanitizeFilenameToken;
 using detail::TrimAscii;
+
+struct FrameFingerprint {
+  static constexpr std::uint32_t k_grid_w = 32U;
+  static constexpr std::uint32_t k_grid_h = 18U;
+  static constexpr std::size_t k_grid_size =
+      static_cast<std::size_t>(k_grid_w) * static_cast<std::size_t>(k_grid_h);
+
+  bool valid = false;
+  double mean_luma = 0.0;
+  double non_black_ratio = 0.0;
+  std::uint64_t dhash64 = 0U;
+  std::array<float, k_grid_size> luma_grid{};
+};
+
+[[nodiscard]] FrameFingerprint ComputeFrameFingerprint(const RgbaImage& image) noexcept {
+  FrameFingerprint fp{};
+  if (image.empty()) {
+    return fp;
+  }
+
+  constexpr double k_black_luma_thresh = 4.0 / 255.0;
+  const std::uint64_t w = image.width;
+  const std::uint64_t h = image.height;
+  const auto sample_luma = [&](std::uint32_t x, std::uint32_t y) noexcept -> double {
+    const std::size_t off =
+        (static_cast<std::size_t>(y) * static_cast<std::size_t>(image.width) + x) * 4U;
+    return PixelLuma01(image.rgba[off + 0U], image.rgba[off + 1U], image.rgba[off + 2U]);
+  };
+
+  double luma_sum = 0.0;
+  std::uint32_t non_black = 0U;
+  for (std::uint32_t gy = 0U; gy < FrameFingerprint::k_grid_h; ++gy) {
+    const auto sy = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+        h - 1U, ((static_cast<std::uint64_t>(gy) * 2U + 1U) * h) /
+                    (static_cast<std::uint64_t>(FrameFingerprint::k_grid_h) * 2U)));
+    for (std::uint32_t gx = 0U; gx < FrameFingerprint::k_grid_w; ++gx) {
+      const auto sx = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+          w - 1U, ((static_cast<std::uint64_t>(gx) * 2U + 1U) * w) /
+                      (static_cast<std::uint64_t>(FrameFingerprint::k_grid_w) * 2U)));
+      const double luma = sample_luma(sx, sy);
+      const std::size_t idx =
+          static_cast<std::size_t>(gy) * FrameFingerprint::k_grid_w + static_cast<std::size_t>(gx);
+      fp.luma_grid[idx] = static_cast<float>(luma);
+      luma_sum += luma;
+      if (luma > k_black_luma_thresh) {
+        ++non_black;
+      }
+    }
+  }
+  fp.mean_luma = luma_sum / static_cast<double>(FrameFingerprint::k_grid_size);
+  fp.non_black_ratio =
+      static_cast<double>(non_black) / static_cast<double>(FrameFingerprint::k_grid_size);
+
+  // 9x8 anti-aliased luma grid -> 64-bit horizontal difference hash (dHash).
+  constexpr std::uint32_t k_hash_cols = 9U;
+  constexpr std::uint32_t k_hash_rows = 8U;
+  std::array<std::array<double, k_hash_cols>, k_hash_rows> tiles{};
+  for (std::uint32_t ty = 0U; ty < k_hash_rows; ++ty) {
+    const auto sy0 = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+        h - 1U, ((static_cast<std::uint64_t>(ty) * 4U + 1U) * h) / (k_hash_rows * 4U)));
+    const auto sy1 = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+        h - 1U, ((static_cast<std::uint64_t>(ty) * 4U + 3U) * h) / (k_hash_rows * 4U)));
+    for (std::uint32_t tx = 0U; tx < k_hash_cols; ++tx) {
+      const auto sx0 = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+          w - 1U, ((static_cast<std::uint64_t>(tx) * 4U + 1U) * w) / (k_hash_cols * 4U)));
+      const auto sx1 = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+          w - 1U, ((static_cast<std::uint64_t>(tx) * 4U + 3U) * w) / (k_hash_cols * 4U)));
+      tiles[ty][tx] = 0.25 * (sample_luma(sx0, sy0) + sample_luma(sx1, sy0) +
+                              sample_luma(sx0, sy1) + sample_luma(sx1, sy1));
+    }
+  }
+
+  std::uint64_t dhash = 0U;
+  for (std::uint32_t ty = 0U; ty < k_hash_rows; ++ty) {
+    for (std::uint32_t tx = 0U; tx < 8U; ++tx) {
+      if (tiles[ty][tx] > tiles[ty][tx + 1U] + 1e-4) {
+        dhash |= (std::uint64_t{1U} << ((ty * 8U) + tx));
+      }
+    }
+  }
+  fp.dhash64 = dhash;
+  fp.valid = true;
+  return fp;
+}
+
+[[nodiscard]] double ComputeFingerprintLumaDelta(const FrameFingerprint& a,
+                                                 const FrameFingerprint& b) noexcept {
+  double abs_sum = 0.0;
+  for (std::size_t i = 0U; i < FrameFingerprint::k_grid_size; ++i) {
+    abs_sum += std::fabs(static_cast<double>(a.luma_grid[i]) - static_cast<double>(b.luma_grid[i]));
+  }
+  return abs_sum / static_cast<double>(FrameFingerprint::k_grid_size);
+}
+
+[[nodiscard]] std::uint32_t ComputeFingerprintHammingDistance(const FrameFingerprint& a,
+                                                              const FrameFingerprint& b) noexcept {
+  return static_cast<std::uint32_t>(std::popcount(a.dhash64 ^ b.dhash64));
+}
 
 [[nodiscard]] double QueryResidentMemoryMiB() noexcept {
   task_vm_info_data_t vm_info{};
@@ -1350,6 +1450,144 @@ struct PlaytestLaunchTarget {
         break;
       }
 
+      case PlaytestAction::kWaitVisualChange: {
+        RgbaImage base_img{};
+        std::string last_source;
+        FrameFingerprint baseline_fp{};
+        if (CaptureFrameFromEmulator(emulator, &base_img, &last_source) && !base_img.empty()) {
+          baseline_fp = ComputeFrameFingerprint(base_img);
+        }
+
+        const std::uint32_t max_swaps =
+            (step.max_wait_swaps > 0U) ? step.max_wait_swaps : step.wait_swaps;
+        const std::uint32_t max_ms_step =
+            (step.duration_ms > 0U) ? step.duration_ms : ((max_swaps == 0U) ? 10000U : 0U);
+        const auto step_t0 = std::chrono::steady_clock::now();
+        const auto step_deadline =
+            (max_ms_step > 0U)
+                ? std::min(session_deadline, step_t0 + std::chrono::milliseconds(max_ms_step))
+                : session_deadline;
+        const bool use_default_luma =
+            !step.min_luma_delta.has_value() && !step.min_hash_hamming.has_value();
+        constexpr double k_default_min_luma_delta = 0.02;
+
+        std::uint64_t last_swap = observed_swap_count();
+        std::uint64_t swaps_waited = 0U;
+        std::uint64_t swaps_since_poll = 0U;
+        bool change_detected = false;
+        double last_luma_delta = 0.0;
+        double max_luma_delta = 0.0;
+        double last_mean_luma_delta = 0.0;
+        double last_non_black = baseline_fp.valid ? baseline_fp.non_black_ratio : 0.0;
+        std::uint32_t last_hamming = 0U;
+        std::uint32_t max_hamming = 0U;
+
+        while (!launch_finished.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < step_deadline &&
+               std::chrono::steady_clock::now() < session_deadline) {
+          frame_callback_guard.RebindIfNeeded();
+          tracker->SampleFromEmulator(emulator);
+
+          const std::uint64_t cur_swap = observed_swap_count();
+          if (cur_swap != last_swap) {
+            const std::uint64_t advance = (cur_swap > last_swap) ? (cur_swap - last_swap) : 1U;
+            swaps_waited += advance;
+            swaps_since_poll += advance;
+            last_swap = cur_swap;
+
+            const std::uint32_t poll_stride =
+                (step.poll_interval_swaps > 0U)
+                    ? step.poll_interval_swaps
+                    : ((max_swaps > 0U && max_swaps <= 30U)
+                           ? 1U
+                           : ((last_source == "metal4_readback") ? 4U : 1U));
+            const bool hit_swap_cap = (max_swaps > 0U) && (swaps_waited >= max_swaps);
+
+            if (swaps_since_poll >= poll_stride || hit_swap_cap) {
+              swaps_since_poll = 0U;
+              RgbaImage cur_img{};
+              std::string cur_src;
+              if (CaptureFrameFromEmulator(emulator, &cur_img, &cur_src) && !cur_img.empty()) {
+                last_source = std::move(cur_src);
+                const FrameFingerprint cur_fp = ComputeFrameFingerprint(cur_img);
+                if (cur_fp.valid) {
+                  last_luma_delta = ComputeFingerprintLumaDelta(baseline_fp, cur_fp);
+                  max_luma_delta = std::max(max_luma_delta, last_luma_delta);
+                  last_mean_luma_delta = std::fabs(cur_fp.mean_luma - baseline_fp.mean_luma);
+                  last_hamming = ComputeFingerprintHammingDistance(baseline_fp, cur_fp);
+                  max_hamming = std::max(max_hamming, last_hamming);
+                  last_non_black = cur_fp.non_black_ratio;
+
+                  const bool luma_ok =
+                      step.min_luma_delta.has_value()
+                          ? (last_luma_delta >= *step.min_luma_delta)
+                          : (use_default_luma && last_luma_delta >= k_default_min_luma_delta);
+                  const bool hash_ok =
+                      step.min_hash_hamming.has_value() && (last_hamming >= *step.min_hash_hamming);
+                  const bool delta_ok = luma_ok || hash_ok;
+
+                  bool non_black_ok = true;
+                  if (step.min_non_black_ratio.has_value()) {
+                    if (delta_ok && (last_non_black + 0.02 >= *step.min_non_black_ratio)) {
+                      last_non_black = ComputeNonBlackRatio(cur_img);
+                    }
+                    non_black_ok = (last_non_black >= *step.min_non_black_ratio);
+                  }
+
+                  if (delta_ok && non_black_ok) {
+                    change_detected = true;
+                    break;
+                  }
+                }
+              }
+            }
+            if (hit_swap_cap) {
+              break;
+            }
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(sample_ms));
+        }
+
+        const bool cut_short_by_cap = !change_detected &&
+                                      !launch_finished.load(std::memory_order_acquire) &&
+                                      std::chrono::steady_clock::now() >= session_deadline;
+        if (cut_short_by_cap) {
+          report.terminated_by_max_ms_cap = true;
+        }
+
+        rec.has_visual_delta_probe = true;
+        rec.pre_post_frame_mad = change_detected ? last_luma_delta : max_luma_delta;
+        rec.pre_post_luma_delta = last_mean_luma_delta;
+
+        std::ostringstream det;
+        det << std::fixed << std::setprecision(4);
+        if (change_detected) {
+          det << "visual change detected after " << swaps_waited
+              << " swaps (luma_delta=" << last_luma_delta << ", hamming=" << last_hamming
+              << ", non_black=" << last_non_black << ")";
+        } else {
+          det << "visual change timed out after " << swaps_waited
+              << " swaps (max_luma_delta=" << max_luma_delta << ", max_hamming=" << max_hamming
+              << ", non_black=" << last_non_black
+              << (cut_short_by_cap ? ", truncated_by_max_ms_cap" : "") << ")";
+          if (step.fail_on_timeout && !cut_short_by_cap) {
+            rec.passed = false;
+            schedule_gputrace_if_requested();
+            const double reported_thr =
+                step.min_luma_delta.value_or(use_default_luma ? k_default_min_luma_delta : 0.0);
+            report.issues.push_back(
+                MakeIssue(IssueSeverity::kError, IssueCategory::kAssertionFailed, step_idx,
+                          report.frames.empty() ? 0U : report.frames.back().capture_index,
+                          "wait_visual_change timed out without observing required visual delta: " +
+                              det.str(),
+                          "xello-hid / xello-gpu-metal4 (scene transition or input response)", {},
+                          {}, max_luma_delta, reported_thr));
+          }
+        }
+        rec.detail = det.str();
+        break;
+      }
+
       case PlaytestAction::kCapture: {
         std::uint64_t settled_swaps = 0U;
         bool settle_cut_short = false;
@@ -1745,7 +1983,9 @@ struct PlaytestLaunchTarget {
           rec.pre_post_luma_delta = std::fabs(ComputeMeanLuma(post_img) - step_pre_luma);
         }
       }
-    } else if (step.action == PlaytestAction::kWait && pending_input_step_idx.has_value() &&
+    } else if ((step.action == PlaytestAction::kWait ||
+                step.action == PlaytestAction::kWaitVisualChange) &&
+               pending_input_step_idx.has_value() &&
                *pending_input_step_idx < report.steps.size()) {
       PlaytestStepRecord& prev_input = report.steps[*pending_input_step_idx];
       if (const auto post_dps = current_timeline_dps();
@@ -1937,6 +2177,7 @@ struct PlaytestLaunchTarget {
         report.gpu.pipeline_max_get_or_create_ms = st.pipelines.max_get_or_create_ms;
         report.gpu.async_specializations_completed = st.pipelines.async_specializations_completed;
       }
+      report.gpu.archive_state = std::string(ClassifyShaderArchiveState(report.gpu));
     }
   }
 

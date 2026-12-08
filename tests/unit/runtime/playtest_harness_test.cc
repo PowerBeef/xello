@@ -6745,3 +6745,524 @@ TEST_CASE(
     fs::remove_all(cert_dir, ec);
   }
 }
+
+// ============================================================================
+// 11. Sprint 16: PlaytestAction::kWaitVisualChange, archive_state & Scenarios
+// ============================================================================
+
+TEST_CASE("PlaytestAction::kWaitVisualChange TOML parsing and validation",
+          "[runtime][playtest][toml][sprint16]") {
+  CHECK(static_cast<std::uint8_t>(PlaytestAction::kWaitVisualChange) == 9U);
+  CHECK(ToString(PlaytestAction::kWaitVisualChange) == "wait_visual_change");
+  CHECK(ParsePlaytestAction("wait_visual_change") == PlaytestAction::kWaitVisualChange);
+  CHECK(ParsePlaytestAction("WAIT_VISUAL_CHANGE") == PlaytestAction::kWaitVisualChange);
+
+  constexpr std::string_view k_valid_script = R"(
+name = "wait_visual_change_parse"
+default_max_ms = 12000
+sample_interval_ms = 4
+
+[[steps]]
+action = "wait_visual_change"
+label = "wait_menu_transition"
+min_luma_delta = 0.035
+min_hash_hamming = 8
+min_non_black_ratio = 0.15
+max_wait_swaps = 240
+poll_interval_swaps = 2
+duration_ms = 8000
+fail_on_timeout = true
+
+[[steps]]
+action = "wait_visual_change"
+label = "wait_defaults"
+duration_ms = 2000
+)";
+
+  const auto loaded = PlaytestScript::LoadFromString(k_valid_script);
+  INFO("err=" << loaded.error_message);
+  REQUIRE(loaded.ok);
+  REQUIRE(loaded.script != nullptr);
+  REQUIRE(loaded.script->steps.size() == 2U);
+
+  const PlaytestStep& s0 = loaded.script->steps[0];
+  CHECK(s0.action == PlaytestAction::kWaitVisualChange);
+  CHECK(s0.label == "wait_menu_transition");
+  CHECK(s0.min_luma_delta.value_or(0.0) == Catch::Approx(0.035));
+  CHECK(s0.min_hash_hamming.value_or(0U) == 8U);
+  CHECK(s0.min_non_black_ratio.value_or(0.0) == Catch::Approx(0.15));
+  CHECK(s0.max_wait_swaps == 240U);
+  CHECK(s0.poll_interval_swaps == 2U);
+  CHECK(s0.duration_ms == 8000U);
+  CHECK(s0.fail_on_timeout);
+
+  const PlaytestStep& s1 = loaded.script->steps[1];
+  CHECK(s1.action == PlaytestAction::kWaitVisualChange);
+  CHECK_FALSE(s1.min_luma_delta.has_value());
+  CHECK_FALSE(s1.min_hash_hamming.has_value());
+  CHECK_FALSE(s1.min_non_black_ratio.has_value());
+  CHECK(s1.max_wait_swaps == 0U);
+  CHECK(s1.poll_interval_swaps == 0U);
+  CHECK_FALSE(s1.fail_on_timeout);
+
+  // Validation rejections for out-of-range fields.
+  CHECK_FALSE(PlaytestScript::LoadFromString(R"(
+[[steps]]
+action = "wait_visual_change"
+min_luma_delta = 1.5
+)")
+                  .ok);
+  CHECK_FALSE(PlaytestScript::LoadFromString(R"(
+[[steps]]
+action = "wait_visual_change"
+min_luma_delta = -0.05
+)")
+                  .ok);
+  CHECK_FALSE(PlaytestScript::LoadFromString(R"(
+[[steps]]
+action = "wait_visual_change"
+min_hash_hamming = 0
+)")
+                  .ok);
+  CHECK_FALSE(PlaytestScript::LoadFromString(R"(
+[[steps]]
+action = "wait_visual_change"
+min_hash_hamming = 65
+)")
+                  .ok);
+  CHECK_FALSE(PlaytestScript::LoadFromString(R"(
+[[steps]]
+action = "wait_visual_change"
+max_wait_swaps = -1
+)")
+                  .ok);
+  CHECK_FALSE(PlaytestScript::LoadFromString(R"(
+[[steps]]
+action = "wait_visual_change"
+fail_on_timeout = "yes"
+)")
+                  .ok);
+}
+
+TEST_CASE("PlaytestAction::kWaitVisualChange detects transitions and handles timeouts cleanly",
+          "[runtime][playtest][e2e][sprint16]") {
+  const fs::path scratch_root = fs::temp_directory_path() / "xello_s16_wait_visual_change_test";
+  std::error_code ec;
+  fs::remove_all(scratch_root, ec);
+
+  EmulatorConfig emu_cfg{};
+  emu_cfg.gpu_backend = GpuBackendKind::kNull;
+  emu_cfg.audio_backend = AudioBackendKind::kNull;
+  emu_cfg.enable_vblank_thread = true;
+
+  // Case A: Guest presents black frames on swaps 1..6 and bright multi-color scene on swap 7+.
+  // wait_visual_change with min_luma_delta + min_non_black_ratio rides out the fade and exits
+  // immediately upon the scene transition so the subsequent capture sees zero black-screen errors.
+  {
+    const std::vector<std::byte> fade_xex =
+        BuildFadeOrWedgePlaytestGuestXex2(/*black_until_swap=*/6);
+    const auto script = PlaytestScript::LoadFromString(R"(
+name = "wait_visual_change_luma_transition"
+default_max_ms = 5000
+sample_interval_ms = 2
+
+[[steps]]
+action = "wait"
+label = "enter_black_fade"
+duration_ms = 1000
+wait_swaps = 2
+
+[[steps]]
+action = "wait_visual_change"
+label = "wait_scene_fade_in"
+min_luma_delta = 0.05
+min_non_black_ratio = 0.50
+max_wait_swaps = 30
+duration_ms = 3000
+
+[[steps]]
+action = "capture"
+label = "post_fade_scene"
+)");
+    REQUIRE(script.ok);
+
+    PlaytestRunConfig run_cfg{};
+    run_cfg.output_dir = scratch_root / "luma_transition";
+    run_cfg.max_ms = 5000U;
+    run_cfg.emit_auto_issues = true;
+
+    const PlaytestReport rep =
+        PlaytestHarness::RunXexBuffer("fade_wvc.xex", fade_xex, emu_cfg, *script.script, run_cfg);
+    INFO("summary=" << rep.summary
+                    << " detail1=" << (rep.steps.size() > 1U ? rep.steps[1].detail : ""));
+    REQUIRE(rep.boot.ok);
+    CHECK(rep.passed);
+    CHECK(rep.error_count == 0U);
+    CHECK_FALSE(HasIssueCategory(rep.issues, IssueCategory::kBlackScreen));
+    REQUIRE(rep.steps.size() == 3U);
+    CHECK(rep.steps[1].action == PlaytestAction::kWaitVisualChange);
+    CHECK(rep.steps[1].passed);
+    CHECK(rep.steps[1].has_visual_delta_probe);
+    CHECK(rep.steps[1].pre_post_frame_mad >= 0.05);
+    CHECK(rep.steps[1].detail.find("visual change detected") != std::string::npos);
+    CHECK(rep.steps[1].swaps_at_end >= 7U);
+    CHECK(rep.steps[1].swaps_at_end < rep.steps[1].swaps_at_start + 30U);
+    REQUIRE(rep.frames.size() == 1U);
+    CHECK(rep.frames[0].metrics.non_black_ratio > 0.90);
+
+    const std::string json = PlaytestHarness::SerializeReportJson(rep);
+    CHECK(json.find(R"("action": "wait_visual_change")") != std::string::npos);
+  }
+
+  // Case B: Transition detected via min_hash_hamming alone (64-bit dHash Hamming distance).
+  {
+    const std::vector<std::byte> fade_xex =
+        BuildFadeOrWedgePlaytestGuestXex2(/*black_until_swap=*/6);
+    const auto script = PlaytestScript::LoadFromString(R"(
+name = "wait_visual_change_hash_transition"
+default_max_ms = 5000
+sample_interval_ms = 2
+
+[[steps]]
+action = "wait"
+label = "enter_black_fade"
+duration_ms = 1000
+wait_swaps = 2
+
+[[steps]]
+action = "wait_visual_change"
+label = "wait_hash_change"
+min_hash_hamming = 4
+min_non_black_ratio = 0.25
+max_wait_swaps = 30
+duration_ms = 3000
+)");
+    REQUIRE(script.ok);
+
+    PlaytestRunConfig run_cfg{};
+    run_cfg.output_dir = scratch_root / "hash_transition";
+    run_cfg.max_ms = 5000U;
+    run_cfg.emit_auto_issues = false;
+
+    const PlaytestReport rep =
+        PlaytestHarness::RunXexBuffer("hash_wvc.xex", fade_xex, emu_cfg, *script.script, run_cfg);
+    INFO("summary=" << rep.summary
+                    << " detail1=" << (rep.steps.size() > 1U ? rep.steps[1].detail : ""));
+    REQUIRE(rep.boot.ok);
+    CHECK(rep.passed);
+    REQUIRE(rep.steps.size() == 2U);
+    CHECK(rep.steps[1].detail.find("visual change detected") != std::string::npos);
+    CHECK(rep.steps[1].swaps_at_end >= 7U);
+  }
+
+  // Case C: Static unchanged frames exhaust max_wait_swaps cleanly (fail_on_timeout = false)
+  // AND fail cleanly with an AssertionFailed issue when fail_on_timeout = true.
+  {
+    const std::vector<std::byte> static_black_xex =
+        BuildFadeOrWedgePlaytestGuestXex2(/*black_until_swap=*/500);
+    const auto soft_script = PlaytestScript::LoadFromString(R"(
+name = "wait_visual_change_soft_timeout"
+default_max_ms = 4000
+sample_interval_ms = 2
+
+[[steps]]
+action = "wait"
+label = "settle_static"
+duration_ms = 800
+wait_swaps = 2
+
+[[steps]]
+action = "wait_visual_change"
+label = "wait_timeout_soft"
+min_luma_delta = 0.05
+max_wait_swaps = 4
+duration_ms = 2000
+)");
+    REQUIRE(soft_script.ok);
+
+    PlaytestRunConfig soft_cfg{};
+    soft_cfg.output_dir = scratch_root / "soft_timeout";
+    soft_cfg.max_ms = 4000U;
+    soft_cfg.emit_auto_issues = false;
+
+    const PlaytestReport soft_rep = PlaytestHarness::RunXexBuffer(
+        "static_soft.xex", static_black_xex, emu_cfg, *soft_script.script, soft_cfg);
+    INFO("soft_detail=" << (soft_rep.steps.size() > 1U ? soft_rep.steps[1].detail : ""));
+    REQUIRE(soft_rep.boot.ok);
+    CHECK(soft_rep.passed);
+    REQUIRE(soft_rep.steps.size() == 2U);
+    CHECK(soft_rep.steps[1].passed);
+    CHECK(soft_rep.steps[1].detail.find("visual change timed out") != std::string::npos);
+    CHECK(soft_rep.steps[1].swaps_at_end >= soft_rep.steps[1].swaps_at_start + 4U);
+    CHECK(soft_rep.steps[1].pre_post_frame_mad < 0.01);
+
+    const auto strict_script = PlaytestScript::LoadFromString(R"(
+name = "wait_visual_change_strict_timeout"
+default_max_ms = 4000
+sample_interval_ms = 2
+
+[[steps]]
+action = "wait"
+label = "settle_static"
+duration_ms = 800
+wait_swaps = 2
+
+[[steps]]
+action = "wait_visual_change"
+label = "wait_timeout_strict"
+min_luma_delta = 0.05
+max_wait_swaps = 4
+duration_ms = 2000
+fail_on_timeout = true
+)");
+    REQUIRE(strict_script.ok);
+
+    PlaytestRunConfig strict_cfg{};
+    strict_cfg.output_dir = scratch_root / "strict_timeout";
+    strict_cfg.max_ms = 4000U;
+    strict_cfg.emit_auto_issues = false;
+
+    const PlaytestReport strict_rep = PlaytestHarness::RunXexBuffer(
+        "static_strict.xex", static_black_xex, emu_cfg, *strict_script.script, strict_cfg);
+    INFO("strict_detail=" << (strict_rep.steps.size() > 1U ? strict_rep.steps[1].detail : ""));
+    REQUIRE(strict_rep.boot.ok);
+    CHECK_FALSE(strict_rep.passed);
+    REQUIRE(strict_rep.steps.size() == 2U);
+    CHECK_FALSE(strict_rep.steps[1].passed);
+    CHECK(strict_rep.steps[1].detail.find("visual change timed out") != std::string::npos);
+    CHECK(HasIssueCategory(strict_rep.issues, IssueCategory::kAssertionFailed));
+
+    // Duration timeout (duration_ms expires well before max_wait_swaps = 500).
+    const auto dur_script = PlaytestScript::LoadFromString(R"(
+name = "wait_visual_change_duration_timeout"
+default_max_ms = 4000
+sample_interval_ms = 2
+
+[[steps]]
+action = "wait"
+label = "settle_static"
+duration_ms = 800
+wait_swaps = 2
+
+[[steps]]
+action = "wait_visual_change"
+label = "wait_timeout_duration"
+min_luma_delta = 0.05
+max_wait_swaps = 500
+duration_ms = 80
+)");
+    REQUIRE(dur_script.ok);
+
+    PlaytestRunConfig dur_cfg{};
+    dur_cfg.output_dir = scratch_root / "duration_timeout";
+    dur_cfg.max_ms = 4000U;
+    dur_cfg.emit_auto_issues = false;
+
+    const PlaytestReport dur_rep = PlaytestHarness::RunXexBuffer(
+        "static_dur.xex", static_black_xex, emu_cfg, *dur_script.script, dur_cfg);
+    REQUIRE(dur_rep.boot.ok);
+    CHECK(dur_rep.passed);
+    REQUIRE(dur_rep.steps.size() == 2U);
+    CHECK(dur_rep.steps[1].passed);
+    CHECK(dur_rep.steps[1].detail.find("visual change timed out") != std::string::npos);
+    CHECK(dur_rep.steps[1].swaps_at_end < dur_rep.steps[1].swaps_at_start + 500U);
+  }
+
+  fs::remove_all(scratch_root, ec);
+}
+
+TEST_CASE("ClassifyShaderArchiveState and playtest_report.json archive_state parity",
+          "[runtime][playtest][archive_state][sprint16]") {
+  // Matches scripts/diff_playtest.py::classify_archive_state() across every branch.
+  {
+    PlaytestGpuSummary gpu{};
+    gpu.draws_executed = 0U;
+    gpu.shader_archive_loaded = true;
+    CHECK(ClassifyShaderArchiveState(gpu) == "n/a");
+
+    PlaytestReport rep{};
+    rep.gpu = gpu;
+    const std::string json = PlaytestHarness::SerializeReportJson(rep);
+    CHECK(json.find(R"("archive_state": "n/a")") != std::string::npos);
+  }
+
+  {
+    PlaytestGpuSummary gpu{};
+    gpu.draws_executed = 1000U;
+    gpu.shader_archive_loaded = false;
+    gpu.pipeline_compiles = 50U;
+    gpu.shader_archive_binary_hits = 50U;
+    gpu.pipeline_hitches_gt_100ms = 0U;
+    CHECK(ClassifyShaderArchiveState(gpu) == "cold");
+
+    PlaytestReport rep{};
+    rep.gpu = gpu;
+    const std::string json = PlaytestHarness::SerializeReportJson(rep);
+    CHECK(json.find(R"("archive_state": "cold")") != std::string::npos);
+  }
+
+  {
+    // Loaded archive with >= 5 PSO hitches is classified "cold".
+    PlaytestGpuSummary gpu{};
+    gpu.draws_executed = 5000U;
+    gpu.shader_archive_loaded = true;
+    gpu.pipeline_compiles = 100U;
+    gpu.shader_archive_binary_hits = 95U;
+    gpu.pipeline_hitches_gt_100ms = 5U;
+    CHECK(ClassifyShaderArchiveState(gpu) == "cold");
+  }
+
+  {
+    // Loaded archive with compiles > 8 and hit ratio < 30% is classified "cold".
+    PlaytestGpuSummary gpu{};
+    gpu.draws_executed = 5000U;
+    gpu.shader_archive_loaded = true;
+    gpu.pipeline_compiles = 100U;
+    gpu.shader_archive_binary_hits = 29U;
+    gpu.pipeline_hitches_gt_100ms = 0U;
+    CHECK(ClassifyShaderArchiveState(gpu) == "cold");
+  }
+
+  {
+    // Loaded archive with 30% <= hit ratio < 70% is classified "partial".
+    PlaytestGpuSummary gpu{};
+    gpu.draws_executed = 5000U;
+    gpu.shader_archive_loaded = true;
+    gpu.pipeline_compiles = 100U;
+    gpu.shader_archive_binary_hits = 69U;
+    gpu.pipeline_hitches_gt_100ms = 0U;
+    CHECK(ClassifyShaderArchiveState(gpu) == "partial");
+
+    PlaytestReport rep{};
+    rep.gpu = gpu;
+    const std::string json = PlaytestHarness::SerializeReportJson(rep);
+    CHECK(json.find(R"("archive_state": "partial")") != std::string::npos);
+  }
+
+  {
+    // Loaded archive with high hit ratio but 3..4 PSO hitches is classified "partial".
+    PlaytestGpuSummary gpu{};
+    gpu.draws_executed = 5000U;
+    gpu.shader_archive_loaded = true;
+    gpu.pipeline_compiles = 100U;
+    gpu.shader_archive_binary_hits = 90U;
+    gpu.pipeline_hitches_gt_100ms = 3U;
+    CHECK(ClassifyShaderArchiveState(gpu) == "partial");
+  }
+
+  {
+    // Loaded archive with compiles <= 8 and PSO hitches <= 2 is classified "warm".
+    PlaytestGpuSummary gpu{};
+    gpu.draws_executed = 500U;
+    gpu.shader_archive_loaded = true;
+    gpu.pipeline_compiles = 8U;
+    gpu.shader_archive_binary_hits = 0U;
+    gpu.pipeline_hitches_gt_100ms = 2U;
+    CHECK(ClassifyShaderArchiveState(gpu) == "warm");
+  }
+
+  {
+    // Loaded archive with hits >= 70% of compiles and PSO hitches <= 2 is classified "warm".
+    PlaytestGpuSummary gpu{};
+    gpu.draws_executed = 50000U;
+    gpu.shader_archive_loaded = true;
+    gpu.pipeline_compiles = 100U;
+    gpu.shader_archive_binary_hits = 70U;
+    gpu.pipeline_hitches_gt_100ms = 2U;
+    CHECK(ClassifyShaderArchiveState(gpu) == "warm");
+
+    PlaytestReport rep{};
+    rep.gpu = gpu;
+    rep.gpu.archive_state = std::string(ClassifyShaderArchiveState(gpu));
+    const std::string json = PlaytestHarness::SerializeReportJson(rep);
+    CHECK(json.find(R"("archive_state": "warm")") != std::string::npos);
+  }
+}
+
+TEST_CASE("All 6 external QA scenarios parse cleanly and align with reference_specs checkpoints",
+          "[runtime][playtest][scenarios][sprint16]") {
+  const fs::path playtest_dir =
+      fs::path(__FILE__).parent_path().parent_path().parent_path() / "playtest";
+  const fs::path scenarios_dir = playtest_dir / "scenarios";
+  const fs::path ref_dir = playtest_dir / "reference_specs";
+  REQUIRE(fs::is_directory(scenarios_dir));
+
+  constexpr std::array<std::string_view, 6U> k_scenario_tids = {
+      "4D530910",  // Forza Motorsport 4
+      "4D53085F",  // Viva Pinata: Trouble in Paradise
+      "4D53082D",  // Gears of War 2
+      "4D530919",  // Halo 4
+      "545407F8",  // Midnight Club: Los Angeles
+      "584109C0",  // Fez
+  };
+  constexpr std::array<std::string_view, 5U> k_canonical_checkpoints = {
+      "title_screen", "main_menu", "opening_scene", "early_gameplay", "heavy_lighting_stress",
+  };
+
+  for (const std::string_view tid : k_scenario_tids) {
+    const fs::path scen_path = scenarios_dir / (std::string(tid) + ".playtest.toml");
+    INFO("scenario=" << scen_path.string());
+    REQUIRE(fs::is_regular_file(scen_path));
+
+    const auto loaded = PlaytestScript::LoadFromFile(scen_path);
+    INFO("err=" << loaded.error_message);
+    REQUIRE(loaded.ok);
+    REQUIRE(loaded.script != nullptr);
+
+    const PlaytestScript& script = *loaded.script;
+    CHECK_FALSE(script.name.empty());
+    CHECK(script.default_max_ms >= 90000U);
+    CHECK(script.warmup_ms >= 20000U);
+
+    // Cross-check against the corresponding real-hardware ReferenceSpec.
+    const fs::path ref_path = ref_dir / (std::string(tid) + ".reference.toml");
+    REQUIRE(fs::is_regular_file(ref_path));
+    const auto loaded_ref = LoadReferenceSpecFromFile(ref_path);
+    REQUIRE(loaded_ref.ok);
+
+    std::size_t wait_visual_change_count = 0U;
+    std::size_t input_step_count = 0U;
+    std::size_t analog_step_count = 0U;
+    bool has_perf_gate = false;
+    bool fez_has_fade_guard = false;
+    std::array<bool, 5U> seen_checkpoints{};
+
+    for (const PlaytestStep& st : script.steps) {
+      if (st.action == PlaytestAction::kWaitVisualChange) {
+        ++wait_visual_change_count;
+        if (tid == "584109C0" && st.min_non_black_ratio.value_or(0.0) >= 0.15) {
+          fez_has_fade_guard = true;
+        }
+      } else if (st.action == PlaytestAction::kPress || st.action == PlaytestAction::kHold) {
+        ++input_step_count;
+      } else if (st.action == PlaytestAction::kAnalog) {
+        ++input_step_count;
+        ++analog_step_count;
+      } else if (st.action == PlaytestAction::kCapture) {
+        CHECK(st.settle_non_black_swaps >= 20U);
+        for (std::size_t c = 0U; c < k_canonical_checkpoints.size(); ++c) {
+          if (st.label == k_canonical_checkpoints[c]) {
+            seen_checkpoints[c] = true;
+            CHECK(loaded_ref.spec.FindCheckpoint(st.label) != nullptr);
+          }
+        }
+      } else if (st.action == PlaytestAction::kAssertPerf) {
+        has_perf_gate = true;
+        CHECK(st.max_rss_mib.value_or(0.0) == Catch::Approx(3584.0));
+        CHECK(st.max_audio_underruns.value_or(99U) == 0U);
+      }
+    }
+
+    CHECK(wait_visual_change_count >= 2U);
+    CHECK(input_step_count >= 4U);
+    CHECK(analog_step_count >= 1U);
+    CHECK(has_perf_gate);
+    for (std::size_t c = 0U; c < k_canonical_checkpoints.size(); ++c) {
+      INFO("tid=" << tid << " checkpoint=" << k_canonical_checkpoints[c]);
+      CHECK(seen_checkpoints[c]);
+    }
+    if (tid == "584109C0") {
+      CHECK(fez_has_fade_guard);
+    }
+  }
+}

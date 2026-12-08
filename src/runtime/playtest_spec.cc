@@ -287,6 +287,8 @@ std::string_view ToString(PlaytestAction action) noexcept {
       return "assert_perf";
     case PlaytestAction::kSwapDisc:
       return "swap_disc";
+    case PlaytestAction::kWaitVisualChange:
+      return "wait_visual_change";
   }
   return "unknown";
 }
@@ -318,6 +320,9 @@ std::optional<PlaytestAction> ParsePlaytestAction(std::string_view name) noexcep
   }
   if (EqualsIgnoreCaseAscii(name, "swap_disc")) {
     return PlaytestAction::kSwapDisc;
+  }
+  if (EqualsIgnoreCaseAscii(name, "wait_visual_change")) {
+    return PlaytestAction::kWaitVisualChange;
   }
   return std::nullopt;
 }
@@ -637,6 +642,20 @@ PlaytestScriptLoadResult PlaytestScript::LoadFromString(std::string_view toml_te
         return result;
       }
     }
+    if (const auto* mws = tbl->get("max_wait_swaps")) {
+      if (!ReadTomlUint32(mws, &step.max_wait_swaps)) {
+        result.error_message =
+            "Step #" + std::to_string(idx) + " 'max_wait_swaps' must be a non-negative integer";
+        return result;
+      }
+    }
+    if (const auto* pis = tbl->get("poll_interval_swaps")) {
+      if (!ReadTomlUint32(pis, &step.poll_interval_swaps)) {
+        result.error_message = "Step #" + std::to_string(idx) +
+                               " 'poll_interval_swaps' must be a non-negative integer";
+        return result;
+      }
+    }
     if (const auto* sns = tbl->get("settle_non_black_swaps")) {
       if (!ReadTomlUint32(sns, &step.settle_non_black_swaps)) {
         result.error_message = "Step #" + std::to_string(idx) +
@@ -652,6 +671,33 @@ PlaytestScriptLoadResult PlaytestScript::LoadFromString(std::string_view toml_te
         return result;
       }
       step.settle_min_non_black_ratio = v;
+    }
+    if (const auto* mld = tbl->get("min_luma_delta")) {
+      double v = 0.0;
+      if (!ReadTomlDouble(mld, &v) || !std::isfinite(v) || v < 0.0 || v > 1.0) {
+        result.error_message =
+            "Step #" + std::to_string(idx) + " 'min_luma_delta' must be a number in [0.0, 1.0]";
+        return result;
+      }
+      step.min_luma_delta = v;
+    }
+    if (const auto* mhh = tbl->get("min_hash_hamming")) {
+      std::uint32_t v = 0U;
+      if (!ReadTomlUint32(mhh, &v) || v == 0U || v > 64U) {
+        result.error_message =
+            "Step #" + std::to_string(idx) + " 'min_hash_hamming' must be an integer in 1..64";
+        return result;
+      }
+      step.min_hash_hamming = v;
+    }
+    if (const auto* fot = tbl->get("fail_on_timeout")) {
+      const auto* b = fot->as_boolean();
+      if (b == nullptr) {
+        result.error_message =
+            "Step #" + std::to_string(idx) + " 'fail_on_timeout' must be a boolean";
+        return result;
+      }
+      step.fail_on_timeout = b->get();
     }
 
     if (const auto* dp = tbl->get("disc_path")) {

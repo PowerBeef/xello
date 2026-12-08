@@ -700,13 +700,15 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
 
 std::uint32_t PackD3D9StateFlags(const RegisterFile& regs, bool half_pixel_offset_enable) noexcept {
   const RbColorControl color_control = regs.rb_color_control();
+  const bool depth_only = (regs.rb_mode_control().edram_mode() == EdramMode::kDepthOnly);
   const PaClVteCntl vte = regs.pa_cl_vte_cntl();
   const InterpolatorQualifierMasks interp_q = ComputeInterpolatorQualifierMasks(regs);
-  return PackD3D9StateFlags(
-      color_control.alpha_test_enable(), static_cast<std::uint32_t>(color_control.alpha_func()),
-      regs.pa_su_vtx_cntl().pix_center(), vte.vtx_xy_fmt(), vte.vtx_z_fmt(), vte.vtx_w0_fmt(),
-      regs.pa_cl_clip_cntl().dx_clip_space_def(), half_pixel_offset_enable,
-      regs.pa_su_sc_mode_cntl().provoking_vtx_last(), interp_q.flat_mask);
+  return PackD3D9StateFlags(!depth_only && color_control.alpha_test_enable(),
+                            static_cast<std::uint32_t>(color_control.alpha_func()),
+                            regs.pa_su_vtx_cntl().pix_center(), vte.vtx_xy_fmt(), vte.vtx_z_fmt(),
+                            vte.vtx_w0_fmt(), regs.pa_cl_clip_cntl().dx_clip_space_def(),
+                            half_pixel_offset_enable,
+                            regs.pa_su_sc_mode_cntl().provoking_vtx_last(), interp_q.flat_mask);
 }
 
 void PopulateUserClipPlanes(const RegisterFile& regs, XelloSystemConstantsLayout* out) noexcept {

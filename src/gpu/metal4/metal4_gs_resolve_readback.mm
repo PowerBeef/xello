@@ -1607,7 +1607,8 @@ namespace {
 
   const RbColorControl cc = regs.rb_color_control();
   const PaSuScModeCntl su_mode = regs.pa_su_sc_mode_cntl();
-  if (cc.alpha_test_enable() || cc.alpha_to_mask_enable() ||
+  if ((edram_mode != EdramMode::kDepthOnly &&
+       (cc.alpha_test_enable() || cc.alpha_to_mask_enable())) ||
       su_mode.cull_mode() == CullMode::kFrontAndBack) {
     return FullSurfaceOverwriteKind::kNone;
   }
@@ -1867,7 +1868,8 @@ void Metal4GraphicsSystem::OnResolve(const ResolveInfo& info) {
     if (!active_enc_owns_src && impl_->active_render_encoder != nil && impl_->active_pass_is_rov) {
       const std::uint32_t masked_src_base = src_base & (edram_tile_count - 1U);
       for (const RovInPassSurfaceSpan& sp : impl_->active_rov_written_spans) {
-        if (sp.is_depth == info.is_depth_source() && sp.edram_base == masked_src_base) {
+        if (sp.edram_base == masked_src_base ||
+            (((masked_src_base - sp.edram_base) & (edram_tile_count - 1U)) < sp.tile_count)) {
           active_enc_owns_src = true;
           break;
         }
@@ -1953,6 +1955,58 @@ void Metal4GraphicsSystem::OnResolve(const ResolveInfo& info) {
       };
     };
 
+    auto is_full_color_rect = [&](std::uint32_t rx, std::uint32_t ry, std::uint32_t rw,
+                                  std::uint32_t rh,
+                                  std::uint8_t clear_write_mask) noexcept -> bool {
+      if (rx != 0U || ry != 0U || rw == 0U || rh == 0U || (clear_write_mask & 0xFU) != 0xFU) {
+        return false;
+      }
+      const std::uint32_t color_base = info.source_color_info.color_base();
+      const bool is_64bpp = IsColorRenderTargetFormat64Bpp(info.source_color_info.color_format());
+      const std::uint32_t tile_w_px = EdramTileDimensions(src_msaa, is_64bpp).width_px;
+      const bool width_covers = (src_pitch <= impl_->edram_rt_width)
+                                    ? (xello::base::AlignUp(rw, tile_w_px) >= src_pitch)
+                                    : (rw >= impl_->edram_rt_width);
+      if (!width_covers) {
+        return false;
+      }
+      const std::uint32_t live_h = impl_->edram_manager.LiveTierASurfaceHeight(
+          color_base, /*is_depth=*/false, src_pitch, src_msaa);
+      if (live_h != 0U) {
+        return rh >= live_h;
+      }
+      const EdramTileTracker& tracker = impl_->edram_manager.tier_policy().tile_tracker();
+      const std::uint32_t base_idx = color_base & (edram_tile_count - 1U);
+      const TileOwnership& base_tile = tracker.tile(base_idx);
+      if (base_tile.role == TileRole::kColor32 || base_tile.role == TileRole::kColor64) {
+        std::uint32_t tracked_tiles = 0U;
+        for (std::uint32_t i = 0U; i < edram_tile_count; ++i) {
+          const TileOwnership& t = tracker.tile((base_idx + i) & (edram_tile_count - 1U));
+          if (t.role != base_tile.role || t.owner_surface_hash != base_tile.owner_surface_hash) {
+            break;
+          }
+          ++tracked_tiles;
+        }
+        const std::uint32_t clear_tiles = EdramSurfacePitchTiles(src_pitch, src_msaa, is_64bpp) *
+                                          EdramSurfaceHeightTiles(rh, src_msaa, is_64bpp);
+        return clear_tiles >= tracked_tiles;
+      }
+      if (base_tile.role == TileRole::kFree) {
+        return true;
+      }
+      const std::uint32_t target_h =
+          (((impl_->active_edram_pass.color_target_mask & (1U << resolve_rt_idx)) != 0U) &&
+           impl_->active_pass_color_bases[resolve_rt_idx] == color_base &&
+           impl_->active_pass_edram_height != 0U)
+              ? impl_->active_pass_edram_height
+              : std::min(impl_->rt_height, impl_->edram_rt_height);
+      return rh >= target_h;
+    };
+
+    const std::uint32_t raw_clear_mask = info.copy_control.clear_mask();
+    const std::uint8_t resolve_clear_write_mask =
+        (raw_clear_mask != 0U) ? static_cast<std::uint8_t>(raw_clear_mask) : 0xFU;
+
     auto is_full_depth_rect = [&](std::uint32_t rx, std::uint32_t ry, std::uint32_t rw,
                                   std::uint32_t rh) noexcept -> bool {
       if (rx != 0U || ry != 0U || rw == 0U || rh == 0U) {
@@ -1962,8 +2016,10 @@ void Metal4GraphicsSystem::OnResolve(const ResolveInfo& info) {
       // Xenos aligns surface_pitch up to tile-width multiples (80 px @ 1x/2x, 40 px @ 4x), so
       // 256/512/768/1024-wide depth targets cover their full tile width when aligned up.
       const std::uint32_t tile_w_px = (src_msaa == MsaaSamples::k4X) ? 40U : 80U;
-      const std::uint32_t target_w = std::min(src_pitch, impl_->edram_rt_width);
-      if (xello::base::AlignUp(rw, tile_w_px) < target_w) {
+      const bool width_covers = (src_pitch <= impl_->edram_rt_width)
+                                    ? (xello::base::AlignUp(rw, tile_w_px) >= src_pitch)
+                                    : (rw >= impl_->edram_rt_width);
+      if (!width_covers) {
         return false;
       }
       const std::uint32_t live_h = impl_->edram_manager.LiveTierASurfaceHeight(
@@ -2030,6 +2086,7 @@ void Metal4GraphicsSystem::OnResolve(const ResolveInfo& info) {
         clr.color_format = info.source_color_info.color_format();
         clr.color_pitch_tiles = EdramSurfacePitchTiles(
             src_pitch, src_msaa, IsColorRenderTargetFormat64Bpp(clr.color_format));
+        clr.color_write_mask = resolve_clear_write_mask;
         clr.clear_color_value =
             UnpackClearColorArray(clr.color_format, info.clear_color, info.clear_color_hi);
         clr.use_raw_color_words = true;
@@ -2050,6 +2107,22 @@ void Metal4GraphicsSystem::OnResolve(const ResolveInfo& info) {
       (void)impl_->edram_rov_engine.EncodeRovClear(clr);
     };
 
+    auto encode_tier_a_subrect_color_clear = [&](std::uint32_t rx, std::uint32_t ry,
+                                                 std::uint32_t rw, std::uint32_t rh) {
+      if (impl_->edram_rov_engine.IsInitialized() && impl_->EnsureFrameActiveLocked()) {
+        (void)impl_->edram_manager.MaterializeLiveTierAToRovForResolve();
+        encode_rov_clear_rect(/*clear_c=*/true, /*clear_d=*/false, rx, ry, rw, rh);
+        const std::uint32_t base_idx =
+            info.source_color_info.color_base() & (edram_tile_count - 1U);
+        if (impl_->edram_manager.tier_policy().tile_tracker().tile(base_idx).resident_tier !=
+            EdramTier::kTierB_BitExactROV) {
+          EdramPassDesc p{};
+          p.color_targets[0] = make_color_surf(std::max(1U, ry + rh));
+          impl_->edram_manager.RecordInPassRovSurfaceUsage(p);
+        }
+      }
+    };
+
     // P0-6 mode `none`: skip CPU-visible guest RAM resolve copy while honoring requested eDRAM
     // clears.
     if (has_copy && eff_mode == ReadbackMode::kNone) {
@@ -2067,9 +2140,15 @@ void Metal4GraphicsSystem::OnResolve(const ResolveInfo& info) {
       }
 
       if (do_color_clear) {
-        notify_clear_surface(make_color_surf(eff_h));
-        queue_color_clear(/*already_in_rov=*/was_rov && impl_->edram_rov_engine.IsInitialized(),
-                          eff_h);
+        if (is_full_color_rect(creq.rect_x, creq.rect_y, creq.rect_width, creq.rect_height,
+                               creq.clear_write_mask)) {
+          notify_clear_surface(make_color_surf(eff_h));
+          queue_color_clear(/*already_in_rov=*/was_rov && impl_->edram_rov_engine.IsInitialized(),
+                            eff_h);
+        } else if (!was_rov) {
+          encode_tier_a_subrect_color_clear(creq.rect_x, creq.rect_y, creq.rect_width,
+                                            creq.rect_height);
+        }
       }
       if (do_depth_clear) {
         if (is_full_depth_rect(creq.rect_x, creq.rect_y, creq.rect_width, creq.rect_height)) {
@@ -2178,8 +2257,9 @@ void Metal4GraphicsSystem::OnResolve(const ResolveInfo& info) {
           if (do_color_clear) {
             encode_rov_clear_rect(/*clear_c=*/true, /*clear_d=*/false, dreq.rect_x, dreq.rect_y,
                                   dreq.rect_width, dreq.rect_height);
-            notify_clear_surface(make_color_surf(eff_h));
-            if (dreq.rect_x == 0U && dreq.rect_y == 0U) {
+            if (is_full_color_rect(dreq.rect_x, dreq.rect_y, dreq.rect_width, dreq.rect_height,
+                                   resolve_clear_write_mask)) {
+              notify_clear_surface(make_color_surf(eff_h));
               queue_color_clear(/*already_in_rov=*/true, eff_h);
             }
           }
@@ -2246,8 +2326,9 @@ void Metal4GraphicsSystem::OnResolve(const ResolveInfo& info) {
             impl_->last_resolved_color_phys = creq.dest_base_bytes;
           }
           if (creq.clear_edram_after_resolve) {
-            notify_clear_surface(make_color_surf(eff_h));
-            if (creq.rect_x == 0U && creq.rect_y == 0U && (creq.clear_write_mask & 0xFU) == 0xFU) {
+            if (is_full_color_rect(creq.rect_x, creq.rect_y, creq.rect_width, creq.rect_height,
+                                   creq.clear_write_mask)) {
+              notify_clear_surface(make_color_surf(eff_h));
               queue_color_clear(/*already_in_rov=*/dispatched, eff_h);
             }
           }
@@ -2268,8 +2349,9 @@ void Metal4GraphicsSystem::OnResolve(const ResolveInfo& info) {
         encode_rov_clear_rect(do_color_clear, do_depth_clear, creq.rect_x, creq.rect_y,
                               creq.rect_width, creq.rect_height);
         if (do_color_clear) {
-          notify_clear_surface(make_color_surf(eff_h));
-          if (creq.rect_x == 0U && creq.rect_y == 0U && (creq.clear_write_mask & 0xFU) == 0xFU) {
+          if (is_full_color_rect(creq.rect_x, creq.rect_y, creq.rect_width, creq.rect_height,
+                                 creq.clear_write_mask)) {
+            notify_clear_surface(make_color_surf(eff_h));
             queue_color_clear(/*already_in_rov=*/true, eff_h);
           }
         }
@@ -2364,8 +2446,14 @@ void Metal4GraphicsSystem::OnResolve(const ResolveInfo& info) {
         }
       }
       if (do_color_clear) {
-        notify_clear_surface(make_color_surf(eff_h));
-        queue_color_clear(/*already_in_rov=*/false, eff_h);
+        if (is_full_color_rect(dreq.rect_x, dreq.rect_y, dreq.rect_width, dreq.rect_height,
+                               resolve_clear_write_mask)) {
+          notify_clear_surface(make_color_surf(eff_h));
+          queue_color_clear(/*already_in_rov=*/false, eff_h);
+        } else {
+          encode_tier_a_subrect_color_clear(dreq.rect_x, dreq.rect_y, dreq.rect_width,
+                                            dreq.rect_height);
+        }
       }
       finalize_readback_sync(dispatched, dreq.rect_width, dreq.rect_height, dreq.guest_base_bytes,
                              info.copy_dest_info.copy_dest_format());
@@ -2431,10 +2519,15 @@ void Metal4GraphicsSystem::OnResolve(const ResolveInfo& info) {
       // End any open Tier-A encoder so the next draw opens a fresh pass through PrepareRenderPass,
       // keeping EdramTileTracker, live_tier_a_surfaces, and Tier-B ROV clears coherent.
       impl_->EndRenderEncoderLocked();
-      notify_clear_surface(make_color_surf(eff_h));
-      if (!resolved_in_tile ||
-          (creq.rect_x == 0U && creq.rect_y == 0U && (creq.clear_write_mask & 0xFU) == 0xFU)) {
+      if (is_full_color_rect(creq.rect_x, creq.rect_y, creq.rect_width, creq.rect_height,
+                             creq.clear_write_mask)) {
+        notify_clear_surface(make_color_surf(eff_h));
         queue_color_clear(/*already_in_rov=*/false, eff_h);
+      } else if (!resolved_in_tile) {
+        // Sub-rect clear-only resolve (e.g. CopyCommand::kNull): preserve surrounding pixels while
+        // honoring the bounded color clear + clear_write_mask via ROV materialization.
+        encode_tier_a_subrect_color_clear(creq.rect_x, creq.rect_y, creq.rect_width,
+                                          creq.rect_height);
       }
     }
     if (do_depth_clear) {

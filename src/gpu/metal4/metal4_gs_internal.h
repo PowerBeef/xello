@@ -77,6 +77,13 @@ void PopulateSystemConstants(
 }
 
 struct Metal4GraphicsSystem::Impl {
+  Impl() = default;
+  ~Impl();
+  Impl(const Impl&) = delete;
+  Impl& operator=(const Impl&) = delete;
+  Impl(Impl&&) = delete;
+  Impl& operator=(Impl&&) = delete;
+
   Metal4GraphicsConfig config{};
   std::atomic<std::uint32_t> active_title_id{0U};
   xello::memory::Memory* memory = nullptr;
@@ -384,6 +391,79 @@ struct Metal4GraphicsSystem::Impl {
   std::size_t dma_index_cache_bytes = 0U;
   std::uint64_t index_cache_lru_seq = 0U;
 
+  // Sprint #16 Wave 1 Track 3: Dirty-page-tracked O(1) intrusive-LRU cache for 3-component RGB*
+  // vertex fetch texture_buffer views (Metal 4.1 read-only MTLTextureViewPool). Eliminates
+  // per-draw CPU byte-swapping, unbounded overflow buffer growth, and transient view pool
+  // exhaustion on big-endian retail vertex streams via DirtyConsumer::kVertexBufferCache +
+  // hardware FEAT_CRC32 false-sharing elimination + dynamic ring bypass hysteresis.
+  struct RgbVFetchCacheKey {
+    std::uint32_t phys_addr = 0U;
+    std::uint32_t full_size_bytes = 0U;
+    std::uint16_t pixel_format = 0U;
+    std::uint8_t endian = 0U;
+    std::uint8_t zero_copy = 0U;
+
+    [[nodiscard]] bool operator==(const RgbVFetchCacheKey&) const noexcept = default;
+  };
+
+  struct RgbVFetchCacheKeyHash {
+    [[nodiscard]] std::size_t operator()(const RgbVFetchCacheKey& k) const noexcept {
+      std::uint64_t h = (static_cast<std::uint64_t>(k.phys_addr) << 32ULL) |
+                        static_cast<std::uint64_t>(k.full_size_bytes);
+      const std::uint64_t meta = static_cast<std::uint64_t>(k.pixel_format) |
+                                 (static_cast<std::uint64_t>(k.endian) << 16ULL) |
+                                 (static_cast<std::uint64_t>(k.zero_copy) << 24ULL);
+      h ^= meta * 0x9E3779B97F4A7C15ULL;
+      h ^= h >> 30U;
+      h *= 0xBF58476D1CE4E5B9ULL;
+      h ^= h >> 27U;
+      h *= 0x94D049BB133111EBULL;
+      h ^= h >> 31U;
+      return static_cast<std::size_t>(h);
+    }
+  };
+
+  struct RgbVFetchCacheEntry {
+    id<MTLBuffer> buffer = nil;
+    MTLResourceID view_id{};
+    std::uint32_t view_slot = 0U;
+    std::size_t alloc_bytes = 0U;
+    std::uint32_t first_page = 0U;
+    std::uint32_t last_page = 0U;
+    std::uint32_t hash_len = 0U;
+    std::uint64_t validated_epoch_sum = 0U;
+    std::uint64_t validated_global_epoch = 0U;
+    std::uint32_t content_crc32 = 0U;
+    std::uint64_t last_used_fence = 0U;
+    std::uint32_t consecutive_mutations = 0U;
+    std::uint32_t clean_draws_while_bypassed = 0U;
+    bool bypass_cache = false;
+    std::list<RgbVFetchCacheKey>::iterator lru_it{};
+  };
+
+  static constexpr std::size_t k_rgb_vfetch_cache_max_bytes = 64ULL * 1024ULL * 1024ULL;
+  static constexpr std::size_t k_rgb_vfetch_cache_max_entry_bytes = 8ULL * 1024ULL * 1024ULL;
+  static constexpr std::size_t k_rgb_vfetch_cache_max_entries = 2048U;
+  static constexpr std::uint32_t k_rgb_vfetch_persistent_view_headroom = 512U;
+  static constexpr std::uint32_t k_rgb_vfetch_dynamic_demote_mutations = 3U;
+  static constexpr std::uint32_t k_rgb_vfetch_dynamic_large_demote_mutations = 2U;
+  static constexpr std::uint32_t k_rgb_vfetch_dynamic_promote_clean_draws = 8U;
+  static constexpr std::uint32_t k_rgb_vfetch_window_promote_clean_draws = 4U;
+
+  std::vector<std::uint64_t> rgb_vfetch_page_epochs;
+  std::uint64_t rgb_vfetch_global_dirty_epoch = 0U;
+  std::unordered_map<RgbVFetchCacheKey, RgbVFetchCacheEntry, RgbVFetchCacheKeyHash>
+      rgb_vfetch_cache;
+  // O(1) LRU order: front() = oldest (evict first), back() = most recently used.
+  std::list<RgbVFetchCacheKey> rgb_vfetch_lru;
+  std::size_t rgb_vfetch_cache_bytes = 0U;
+  const void* rgb_vfetch_cache_pool_tag = nullptr;
+  const xello::memory::Memory* rgb_vfetch_cache_memory_tag = nullptr;
+  std::uint64_t rgb_vfetch_cache_hits = 0U;
+  std::uint64_t rgb_vfetch_cache_misses = 0U;
+  std::uint64_t rgb_vfetch_cache_evictions = 0U;
+  std::uint64_t rgb_vfetch_cache_bypass_draws = 0U;
+
   bool state_force_rebind = true;
   bool pipeline_dirty = true;
   std::uint64_t last_seen_spec_gen = 0U;
@@ -417,6 +497,41 @@ struct Metal4GraphicsSystem::Impl {
   std::uint64_t cached_fetch_gpu_addr = 0U;
   ucode::XelloSystemConstantsLayout cached_sys_layout{};
   ucode::XelloFetchConstantsLayout cached_fetch_layout{};
+
+  // Per-draw constant, ROV OM, texture binding & dynamic render state deduplication caches.
+  bool cached_sys_valid = false;
+  bool cached_fetch_valid = false;
+  bool cached_vs_const_valid = false;
+  bool cached_ps_const_valid = false;
+  std::array<std::uint32_t, vs_float4_const_count * 4U> cached_vs_const_words{};
+  std::array<std::uint32_t, ps_float4_const_count * 4U> cached_ps_const_words{};
+
+  ucode::XelloRovOmParamsLayout cached_rov_om_layout{};
+  std::uint64_t cached_rov_om_gpu_addr = 0U;
+  std::uint64_t cached_rov_om_edram_addr = 0U;
+  std::uint64_t cached_rov_om_occ_addr = 0U;
+  std::uint64_t cached_rov_om_frame_fence = 0U;
+  const void* cached_rov_om_tbl_tag = nullptr;
+  bool cached_rov_om_bound = false;
+
+  std::array<std::uint64_t, ucode::max_texture_bindings> bound_vs_tex_ids{};
+  std::array<std::uint64_t, ucode::max_sampler_bindings> bound_vs_smp_ids{};
+  std::array<std::uint64_t, ucode::max_texture_bindings> bound_fs_tex_ids{};
+  std::array<std::uint64_t, ucode::max_sampler_bindings> bound_fs_smp_ids{};
+  std::uint64_t bound_tex_frame_fence = 0U;
+  const void* bound_tex_tbl_tag = nullptr;
+
+  std::array<std::uint64_t, ucode::max_vertex_fetch_slots> bound_vs_rgb_vfetch_ids{};
+  std::uint64_t bound_rgb_vfetch_frame_fence = 0U;
+  const void* bound_rgb_vfetch_tbl_tag = nullptr;
+
+  MTLScissorRect last_mtl_scissor{.x = 0U, .y = 0U, .width = 0U, .height = 0U};
+  MTLCullMode last_mtl_cull_mode = MTLCullModeNone;
+  MTLWinding last_mtl_winding = MTLWindingClockwise;
+  MTLTriangleFillMode last_mtl_fill_mode = MTLTriangleFillModeFill;
+  MTLDepthClipMode last_mtl_depth_clip_mode = MTLDepthClipModeClip;
+  std::array<float, 4U> last_mtl_blend_color{0.0F, 0.0F, 0.0F, 0.0F};
+  bool dynamic_render_state_cached = false;
 
   // Display mode, swap & VBlank state.
   mutable std::mutex state_mutex;
@@ -525,6 +640,8 @@ struct Metal4GraphicsSystem::Impl {
   void BindRgbVFetchTextureBuffersLocked(const RegisterFile& regs,
                                          const DrawCallInfo* draw_info = nullptr,
                                          bool also_bind_compute = false);
+
+  void ClearRgbVFetchCacheLocked(bool retire_resources = true);
 
   void ApplyDynamicRenderStateLocked(
       const RegisterFile& regs, std::uint32_t dirty_flags,

@@ -5,7 +5,10 @@ xello_add_library(xello-gpu-metal4
   SOURCES
     display_link.mm
     edram_manager.mm
+    edram_pass_continuation.mm
     edram_rov.mm
+    edram_surface_cache.mm
+    edram_tier_sync.mm
     mesh_pipeline.mm
     metal4_barrier_tracker.mm
     metal4_context.mm
@@ -53,7 +56,7 @@ target_include_directories(xello-gpu-metal4 PRIVATE
 )
 
 # Sprint #13 P2-GPU-17 & Sprint #15 Wave 0: Generate C++ raw-string headers directly from canonical
-# .metal shaders so mesh_pipeline.mm, metalfx_presenter.mm, and edram_manager.mm carry zero
+# .metal shaders so mesh_pipeline.mm, metalfx_presenter.mm, and edram_tier_sync.mm carry zero
 # hand-copied MSL source strings.
 set(XELLO_METAL4_GENERATED_SHADERS_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders")
 set(XELLO_METAL4_EMBED_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/embed_shader.cmake")

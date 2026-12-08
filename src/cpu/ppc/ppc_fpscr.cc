@@ -34,6 +34,16 @@ void PPCFPSCR::InitHost() const noexcept {
 
 void PPCFPSCR::InitHost(std::uint32_t ppc_fpscr) noexcept {
   const std::uint64_t current = ReadHostFpcr();
+  if ((ppc_fpscr & (fpscr_rn_mask | fpscr_ni_mask)) == 0U) [[likely]] {
+    constexpr std::uint64_t k_managed_mask = arm64_fpcr_rmode_mask | arm64_fpcr_fz_bit |
+                                             arm64_fpcr_dn_bit | arm64_fpcr_trap_mask |
+                                             arm64_fpcr_ah_bit | arm64_fpcr_fiz_bit;
+    const std::uint64_t target = (current & ~k_managed_mask) | arm64_fpcr_dn_bit;
+    if (target != current) {
+      WriteHostFpcr(target);
+    }
+    return;
+  }
   const std::uint64_t target = ComputeHostScalarFpcr(ppc_fpscr, current);
   if (target != current) {
     WriteHostFpcr(target);

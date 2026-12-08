@@ -1968,11 +1968,30 @@ bool EdramRovEngine::EncodeRovResolveColorToGuest(const EdramRovColorResolveRequ
     impl_->texture_cache->MarkGpuWrittenRange(params.dest_base_bytes, resolved_bytes);
   }
 
-  if (request.clear_edram_after_resolve && (request.clear_write_mask & 0xFU) == 0xFU) {
-    const std::uint32_t ht =
-        std::max<std::uint32_t>(1U, EdramSurfaceHeightTiles(request.rect_y + request.rect_height,
-                                                            request.msaa_samples, is_64bpp));
-    impl_->tier_policy.NotifyClearTiles(params.edram_base, params.edram_pitch_tiles * ht);
+  if (request.clear_edram_after_resolve && (request.clear_write_mask & 0xFU) == 0xFU &&
+      request.rect_x == 0U && request.rect_y == 0U) {
+    const std::uint32_t tile_w_px = EdramTileDimensions(request.msaa_samples, is_64bpp).width_px;
+    const std::uint32_t pitch_px = params.edram_pitch_tiles * tile_w_px;
+    if (xello::base::AlignUp(request.rect_width, tile_w_px) >= pitch_px) {
+      const std::uint32_t ht = std::max<std::uint32_t>(
+          1U, EdramSurfaceHeightTiles(request.rect_height, request.msaa_samples, is_64bpp));
+      const std::uint32_t clear_tiles = params.edram_pitch_tiles * ht;
+      const EdramTileTracker& tracker = impl_->tier_policy.tile_tracker();
+      const TileOwnership& base_tile = tracker.tile(params.edram_base);
+      std::uint32_t tracked_tiles = 0U;
+      if (base_tile.role == TileRole::kColor32 || base_tile.role == TileRole::kColor64) {
+        for (std::uint32_t i = 0U; i < edram_tile_count; ++i) {
+          const TileOwnership& t = tracker.tile((params.edram_base + i) & (edram_tile_count - 1U));
+          if (t.role != base_tile.role || t.owner_surface_hash != base_tile.owner_surface_hash) {
+            break;
+          }
+          ++tracked_tiles;
+        }
+      }
+      if (clear_tiles >= tracked_tiles) {
+        impl_->tier_policy.NotifyClearTiles(params.edram_base, clear_tiles);
+      }
+    }
   }
 
   ++impl_->stats.color_resolves_encoded;
@@ -2074,11 +2093,30 @@ bool EdramRovEngine::EncodeRovResolveDepthToGuest(const EdramRovDepthTransferReq
     impl_->texture_cache->MarkGpuWrittenRange(params.guest_base_bytes, resolved_bytes);
   }
 
-  if (request.clear_after_resolve) {
-    const std::uint32_t ht = std::max<std::uint32_t>(
-        1U,
-        EdramSurfaceHeightTiles(request.rect_y + request.rect_height, request.msaa_samples, false));
-    impl_->tier_policy.NotifyClearTiles(params.edram_base, params.edram_pitch_tiles * ht);
+  if (request.clear_after_resolve && request.rect_x == 0U && request.rect_y == 0U) {
+    const std::uint32_t tile_w_px = EdramTileDimensions(request.msaa_samples, false).width_px;
+    const std::uint32_t pitch_px = params.edram_pitch_tiles * tile_w_px;
+    if (xello::base::AlignUp(request.rect_width, tile_w_px) >= pitch_px) {
+      const std::uint32_t ht = std::max<std::uint32_t>(
+          1U, EdramSurfaceHeightTiles(request.rect_height, request.msaa_samples, false));
+      const std::uint32_t clear_tiles = params.edram_pitch_tiles * ht;
+      const EdramTileTracker& tracker = impl_->tier_policy.tile_tracker();
+      const TileOwnership& base_tile = tracker.tile(params.edram_base);
+      std::uint32_t tracked_tiles = 0U;
+      if (base_tile.role == TileRole::kDepthStencil) {
+        for (std::uint32_t i = 0U; i < edram_tile_count; ++i) {
+          const TileOwnership& t = tracker.tile((params.edram_base + i) & (edram_tile_count - 1U));
+          if (t.role != TileRole::kDepthStencil ||
+              t.owner_surface_hash != base_tile.owner_surface_hash) {
+            break;
+          }
+          ++tracked_tiles;
+        }
+      }
+      if (clear_tiles >= tracked_tiles) {
+        impl_->tier_policy.NotifyClearTiles(params.edram_base, clear_tiles);
+      }
+    }
   }
 
   ++impl_->stats.depth_resolves_encoded;

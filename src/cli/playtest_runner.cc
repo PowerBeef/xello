@@ -133,18 +133,20 @@ void PrintPlaytestSummary(std::string_view label, const xello::runtime::Playtest
             << " | Elapsed=" << std::setprecision(1) << rep.elapsed_ms << " ms\n";
   if (rep.gpu.texture_cache_resident_bytes > 0U || rep.gpu.texture_cache_lru_evictions > 0U ||
       rep.gpu.edram_private_resident_bytes > 0U || rep.gpu.edram_surface_evictions > 0U ||
-      rep.gpu.shader_archive_loaded) {
+      rep.gpu.shader_archive_loaded || rep.gpu.draws_executed > 0U) {
     const double tex_mib =
         static_cast<double>(rep.gpu.texture_cache_resident_bytes) / (1024.0 * 1024.0);
     const double edram_mib =
         static_cast<double>(rep.gpu.edram_private_resident_bytes) / (1024.0 * 1024.0);
+    const std::string_view archive_state = rep.gpu.archive_state.empty()
+                                               ? xello::runtime::ClassifyShaderArchiveState(rep.gpu)
+                                               : std::string_view(rep.gpu.archive_state);
     std::cout << "      GpuLru:  tex=" << std::fixed << std::setprecision(1) << tex_mib
               << " MiB (entries=" << rep.gpu.texture_cache_entries
               << ", evict=" << rep.gpu.texture_cache_lru_evictions << ")"
               << " | edram=" << edram_mib << " MiB (evict=" << rep.gpu.edram_surface_evictions
               << ")"
-              << " | archive=" << (rep.gpu.shader_archive_loaded ? "loaded" : "cold")
-              << " (hits=" << rep.gpu.shader_archive_binary_hits
+              << " | archive=" << archive_state << " (hits=" << rep.gpu.shader_archive_binary_hits
               << ", pso_hitches=" << rep.gpu.pipeline_hitches_gt_100ms << ")\n";
   }
   {
@@ -520,6 +522,11 @@ int RunPlaytestStage(const PlaytestCliOptions& options) {
          << R"(      "cold_boot_hitches_gt_100ms": )" << r.perf.cold_boot_hitches_gt_100ms << ",\n"
          << R"(      "steady_state_hitches_gt_100ms": )" << r.perf.steady_state_hitches_gt_100ms
          << ",\n"
+         << R"(      "archive_state": ")"
+         << JsonEscape(r.gpu.archive_state.empty()
+                           ? xello::runtime::ClassifyShaderArchiveState(r.gpu)
+                           : std::string_view(r.gpu.archive_state))
+         << "\",\n"
          << R"(      "report_json": ")" << JsonEscape(r.report_json_path) << "\"";
       if (r.ab_tier_comparison.has_value() && r.ab_tier_comparison->enabled) {
         const auto& ab = *r.ab_tier_comparison;

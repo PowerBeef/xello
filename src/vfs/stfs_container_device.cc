@@ -558,13 +558,26 @@ VfsStatus StfsContainerDevice::Mount() {
   package_size_ = file_size;
 
   // Authentic STFS hash-tree depth depends strictly on total_allocated_blocks (64-bit, never
-  // inflated by total_unallocated_blocks).
+  // inflated by total_unallocated_blocks). When a header omits total_allocated_blocks (0),
+  // translate backing block count to logical data blocks (excluding hash table blocks) so a full
+  // 170-block 1-level (or 28,900-block 2-level) container never inflates hash_levels_ past EOF.
+  const std::uint64_t backing_blocks = (file_size - header_info_.aligned_header_size) / kBlockSize;
   auto allocated_blocks = static_cast<std::uint64_t>(header_info_.total_allocated_blocks);
   if (allocated_blocks == 0ULL) {
-    allocated_blocks = (file_size - header_info_.aligned_header_size) / kBlockSize;
+    const std::uint64_t l0_table_blocks = 1ULL << table_size_shift_;
+    const std::uint64_t max_l1_backing_blocks = kBlocksPerL1Table + (171ULL << table_size_shift_);
+    if (backing_blocks <= kBlocksPerHashTable + l0_table_blocks) {
+      allocated_blocks =
+          (backing_blocks > l0_table_blocks) ? (backing_blocks - l0_table_blocks) : 0ULL;
+    } else if (backing_blocks <= max_l1_backing_blocks) {
+      allocated_blocks = kBlocksPerL1Table;
+    } else {
+      allocated_blocks = backing_blocks;
+    }
   }
-  const std::uint64_t max_data_blocks = (file_size - header_info_.aligned_header_size) / kBlockSize;
-  const std::uint32_t max_possible_blocks = static_cast<std::uint32_t>(max_data_blocks) + 1U;
+  const std::uint64_t max_data_blocks = backing_blocks;
+  const auto max_possible_blocks =
+      static_cast<std::uint32_t>(std::min<std::uint64_t>(max_data_blocks, 0xFFFFFFFEULL)) + 1U;
 
   StfsHashTableCache hash_cache(backing_reader_.get(), file_size, header_info_.aligned_header_size,
                                 table_size_shift_, header_info_.root_active_index,

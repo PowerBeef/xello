@@ -1,0 +1,242 @@
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# External QA Playtest Scenario: Fez (TitleID 584109C0, XNA 3.1 / .NET CF CLR, 60 FPS)
+# Drives Polytron/Trapdoor boot -> 3D wireframe "FEZ" Press A Title Screen -> starfield Main Menu ->
+# START NEW GAME riding cleanly through the ~500-swap fade-to-black via wait_visual_change
+# (min_non_black_ratio = 0.20) into live Gomez bedroom & village traversal with zero fade errors.
+
+name = "scenario_584109C0_fez"
+description = "External QA scenario for Fez (60 FPS): 3D wireframe FEZ Title -> Main Menu -> live Gomez bedroom with wait_visual_change fade-through timing and zero fade-to-black false errors."
+default_max_ms = 110000
+sample_interval_ms = 4
+warmup_ms = 25000
+
+# Stage 1: Ride Polytron / Trapdoor CLR boot into the bright 3D wireframe "FEZ - Press A to start" title
+[[steps]]
+action = "wait"
+label = "wait_polytron_clr_boot"
+duration_ms = 34000
+wait_swaps = 1650
+
+[[steps]]
+action = "wait_visual_change"
+label = "wait_fez_wireframe_title"
+min_luma_delta = 0.05
+min_hash_hamming = 6
+min_non_black_ratio = 0.50
+max_wait_swaps = 500
+duration_ms = 14000
+
+[[steps]]
+action = "capture"
+label = "title_screen"
+settle_non_black_swaps = 30
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_title_screen_clean"
+max_magenta_ratio = 0.02
+forbid_flat_occlusion_band = true
+
+# Stage 2: Press A ("Press A to start") -> starfield Main Menu ("START NEW GAME" highlighted)
+[[steps]]
+action = "press"
+label = "press_a_fez_title"
+button = "A"
+user_index = 0
+duration_ms = 180
+release_after_ms = 250
+
+[[steps]]
+action = "wait_visual_change"
+label = "wait_starfield_main_menu"
+min_luma_delta = 0.08
+min_hash_hamming = 8
+min_non_black_ratio = 0.02
+max_wait_swaps = 540
+duration_ms = 14000
+
+[[steps]]
+action = "wait"
+label = "settle_starfield_main_menu"
+duration_ms = 1500
+wait_swaps = 45
+
+[[steps]]
+action = "capture"
+label = "main_menu"
+settle_non_black_swaps = 30
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_main_menu_clean"
+max_magenta_ratio = 0.02
+forbid_flat_occlusion_band = true
+
+# Stage 3: Select "START NEW GAME" (A) -> ride cleanly through the full fade-to-black into live Gomez bedroom
+[[steps]]
+action = "press"
+label = "select_start_new_game_a"
+button = "A"
+user_index = 0
+duration_ms = 180
+release_after_ms = 250
+
+[[steps]]
+action = "wait"
+label = "enter_new_game_fade"
+duration_ms = 4000
+wait_swaps = 120
+
+[[steps]]
+action = "wait_visual_change"
+label = "wait_gomez_bedroom_fade_in"
+min_luma_delta = 0.04
+min_non_black_ratio = 0.20
+max_wait_swaps = 1100
+duration_ms = 26000
+
+[[steps]]
+action = "wait"
+label = "settle_gomez_bedroom_full_luma"
+duration_ms = 2000
+wait_swaps = 60
+
+[[steps]]
+action = "capture"
+label = "opening_scene"
+settle_non_black_swaps = 30
+
+[[steps]]
+action = "assert_visual"
+label = "verify_opening_scene_clean"
+max_magenta_ratio = 0.02
+
+# Stage 4: Live Gomez bedroom movement, jump & door exit -> early_gameplay
+[[steps]]
+action = "analog"
+label = "gomez_walk_right_bedroom"
+user_index = 0
+lx = 0.85
+ly = 0.0
+ramp_ms = 80
+duration_ms = 900
+
+[[steps]]
+action = "press"
+label = "gomez_jump_a"
+button = "A"
+user_index = 0
+duration_ms = 160
+release_after_ms = 250
+
+[[steps]]
+action = "press"
+label = "gomez_enter_door_up"
+button = "DPAD_UP"
+user_index = 0
+duration_ms = 180
+release_after_ms = 300
+
+[[steps]]
+action = "wait_visual_change"
+label = "wait_village_or_bedroom_motion"
+min_luma_delta = 0.03
+min_hash_hamming = 6
+min_non_black_ratio = 0.25
+max_wait_swaps = 480
+duration_ms = 12000
+
+[[steps]]
+action = "analog"
+label = "gomez_explore_left"
+user_index = 0
+lx = -0.80
+ly = 0.0
+ramp_ms = 80
+duration_ms = 1000
+
+[[steps]]
+action = "press"
+label = "gomez_rotate_rb"
+button = "RB"
+user_index = 0
+duration_ms = 160
+release_after_ms = 250
+
+[[steps]]
+action = "wait"
+label = "settle_early_gameplay"
+duration_ms = 1500
+wait_swaps = 45
+
+[[steps]]
+action = "capture"
+label = "early_gameplay"
+settle_non_black_swaps = 30
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_early_gameplay_clean"
+max_magenta_ratio = 0.02
+forbid_flat_occlusion_band = true
+
+# Stage 5: Orthographic world rotation & movement sweep -> heavy_lighting_stress
+[[steps]]
+action = "press"
+label = "gomez_rotate_lb"
+button = "LB"
+user_index = 0
+duration_ms = 160
+release_after_ms = 250
+
+[[steps]]
+action = "analog"
+label = "gomez_explore_right"
+user_index = 0
+lx = 0.85
+ly = 0.0
+ramp_ms = 80
+duration_ms = 1100
+
+[[steps]]
+action = "press"
+label = "gomez_jump_2_a"
+button = "A"
+user_index = 0
+duration_ms = 160
+release_after_ms = 250
+
+[[steps]]
+action = "release"
+label = "neutralize_fez_inputs"
+user_index = 0
+duration_ms = 150
+
+[[steps]]
+action = "wait"
+label = "settle_heavy_lighting_stress"
+duration_ms = 2000
+wait_swaps = 60
+
+[[steps]]
+action = "capture"
+label = "heavy_lighting_stress"
+settle_non_black_swaps = 30
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_heavy_lighting_clean"
+max_magenta_ratio = 0.02
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_perf"
+label = "verify_fez_perf"
+max_rss_mib = 3584.0
+max_audio_underruns = 0

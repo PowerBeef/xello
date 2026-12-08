@@ -1550,6 +1550,8 @@ TEST_CASE("Sprint 9 GPU fixes: Live Tier-B ROV translated 2x MSAA shared-edge ad
   for (std::size_t i = 0U; i < quad_mesh.size() * 7U; ++i) {
     dst_u32[i] = GpuEndianSwap32(qsrc_u32[i], Endian::k8in32);
   }
+  mem.dirty_tracker().MarkRangeDirty(
+      k_vb_phys, static_cast<std::uint32_t>(quad_mesh.size() * 7U * sizeof(std::uint32_t)));
   gpu.OnResolve(clr);
   DrawCallInfo qinfo{};
   qinfo.primitive_type = PrimitiveType::kQuadList;
@@ -4336,6 +4338,243 @@ TEST_CASE("Retrospective S15: Multi-draw ROV continuation upper-bound pass invar
 
   gpu.Shutdown();
   restore_mode();
+}
+
+namespace testing {
+
+void ByteSwapCopyDwordsForTest(std::uint8_t* dst, const std::uint8_t* src, std::size_t byte_len,
+                               Endian endian) noexcept;
+
+struct RgbVFetchPolicyTestSummary {
+  bool passed = false;
+  std::uint32_t cache_hits = 0U;
+  std::uint32_t cache_misses = 0U;
+  std::uint32_t false_sharing_hits = 0U;
+  std::uint32_t true_mutations = 0U;
+  std::uint32_t in_place_reuploads = 0U;
+  std::uint32_t retired_replacements = 0U;
+  std::uint32_t demotions = 0U;
+  std::uint32_t promotions = 0U;
+  std::uint32_t lru_evictions = 0U;
+  bool lru_skipped_current_frame = false;
+  bool lru_preferred_retired = false;
+};
+
+[[nodiscard]] RgbVFetchPolicyTestSummary RunRgbVFetchCachePolicyTest(xello::memory::Memory& memory);
+[[nodiscard]] bool VerifyEdramTileBitmaskHelpersForTest() noexcept;
+
+}  // namespace testing
+
+TEST_CASE("Sprint 16 Wave 1: NEON ByteSwapCopyDwords bit-exactness across all Xenos endians",
+          "[gpu][metal4][edram][rgb_vfetch]") {
+  constexpr std::array<Endian, 4U> k_endians = {
+      Endian::kNone,
+      Endian::k8in16,
+      Endian::k8in32,
+      Endian::k16in32,
+  };
+  constexpr std::array<std::size_t, 15U> k_lengths = {
+      0U, 1U, 2U, 3U, 4U, 7U, 12U, 15U, 16U, 17U, 20U, 31U, 32U, 67U, 256U,
+  };
+
+  std::array<std::uint8_t, 272U> src_buf{};
+  for (std::size_t i = 0U; i < src_buf.size(); ++i) {
+    src_buf[i] = static_cast<std::uint8_t>((i * 37U + 13U) & 0xFFU);
+  }
+
+  for (const Endian endian : k_endians) {
+    for (const std::size_t len : k_lengths) {
+      for (const std::size_t unalign : {std::size_t{0U}, std::size_t{1U}, std::size_t{3U}}) {
+        std::array<std::uint8_t, 272U> got{};
+        std::array<std::uint8_t, 272U> ref{};
+        got.fill(0xCDU);
+        ref.fill(0xCDU);
+
+        const std::uint8_t* src = src_buf.data() + unalign;
+        testing::ByteSwapCopyDwordsForTest(got.data() + unalign, src, len, endian);
+
+        const std::size_t full_dwords = len / 4U;
+        for (std::size_t w = 0U; w < full_dwords; ++w) {
+          std::uint32_t raw = 0U;
+          std::memcpy(&raw, src + (w * 4U), sizeof(raw));
+          const std::uint32_t swapped = GpuEndianSwap32(raw, endian);
+          std::memcpy(ref.data() + unalign + (w * 4U), &swapped, sizeof(swapped));
+        }
+        const std::size_t rem_off = full_dwords * 4U;
+        if (rem_off < len) {
+          std::uint32_t tail = 0U;
+          std::memcpy(&tail, src + rem_off, len - rem_off);
+          const std::uint32_t swapped = GpuEndianSwap32(tail, endian);
+          std::memcpy(ref.data() + unalign + rem_off, &swapped, len - rem_off);
+        }
+
+        REQUIRE(std::memcmp(got.data(), ref.data(), got.size()) == 0);
+      }
+    }
+  }
+}
+
+TEST_CASE("Sprint 16 Wave 1: rgbVFetchCache dirty-page invalidation, FEAT_CRC32 false-sharing "
+          "skip, dynamic ring bypass hysteresis, and fence-aware O(1) LRU eviction",
+          "[gpu][metal4][edram][rgb_vfetch]") {
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+
+  const testing::RgbVFetchPolicyTestSummary res = testing::RunRgbVFetchCachePolicyTest(mem);
+  CHECK(res.passed);
+  CHECK(res.cache_hits >= 2U);
+  CHECK(res.false_sharing_hits == 1U);
+  CHECK(res.true_mutations == 3U);
+  CHECK(res.retired_replacements == 1U);
+  CHECK(res.in_place_reuploads == 1U);
+  CHECK(res.demotions == 1U);
+  CHECK(res.promotions == 1U);
+  CHECK(res.lru_skipped_current_frame);
+  CHECK(res.lru_preferred_retired);
+  CHECK(res.lru_evictions >= 1U);
+}
+
+TEST_CASE("Sprint 16 Wave 1: eDRAM 2048-bit word-level tile bitmask overlap & containment parity",
+          "[gpu][metal4][edram][rov_continuation]") {
+  REQUIRE(testing::VerifyEdramTileBitmaskHelpersForTest());
+}
+
+TEST_CASE("Sprint 16 Wave 1: Live GPU rgbVFetchCache persistent reuse & dirty-page invalidation",
+          "[gpu][metal4][edram][rgb_vfetch]") {
+  if (!RequireLiveMetal4Device()) {
+    SKIP("Live Metal 4.1 device unavailable in sandboxed ctest.");
+  }
+
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+
+  constexpr std::uint32_t k_w = 64U;
+  constexpr std::uint32_t k_h = 64U;
+  Metal4GraphicsConfig cfg{};
+  cfg.default_width = k_w;
+  cfg.default_height = k_h;
+  cfg.enable_vblank_thread = false;
+  cfg.start_command_processor_thread = false;
+  cfg.enable_mmio_hooks = false;
+  cfg.enable_readback_capture = true;
+  cfg.enable_rgb_vfetch_texture_buffers = true;
+
+  Metal4GraphicsSystem gpu(cfg);
+  REQUIRE(gpu.Initialize(&mem));
+
+  // Proven retail XDK vertex/pixel shaders adjusted to stride=6 dwords (2 x FMT_32_32_32_FLOAT at
+  // offsets 0 and 3 -> stride % 3 == 0, triggering native RGB32Float texture_buffer vfetch).
+  constexpr std::array<std::uint32_t, 27U> k_xdk_pos_col_vs = {
+      0x30052003U, 0x00001200U, 0xC4000000U, 0x00001005U, 0x00001200U, 0xC2000000U, 0x00001006U,
+      0x10071200U, 0x22000000U, 0x30081000U, 0x00393A88U, 0x00000006U, 0x00080000U, 0x40393A88U,
+      0x00000300U, 0xC80F8000U, 0x00000000U, 0xE2000000U, 0xC80F803EU, 0x00000000U, 0xE2010100U,
+      0xC8000000U, 0x00000000U, 0xE2000000U, 0x00000000U, 0x00000000U, 0x00000000U,
+  };
+  constexpr std::array<std::uint32_t, 9U> k_xdk_passthrough_ps = {
+      0x00000000U, 0x1001C400U, 0x22000000U, 0xC80F8000U, 0x00000000U,
+      0xE2000000U, 0x00000000U, 0x00000000U, 0x00000000U,
+  };
+
+  gpu.OnShaderLoad(ShaderType::kVertex, 0x00110000U, k_xdk_pos_col_vs);
+  gpu.OnShaderLoad(ShaderType::kPixel, 0x00111000U, k_xdk_passthrough_ps);
+
+  constexpr std::uint32_t k_vb_phys = 0x00600000U;
+  auto write_be_fullscreen_tri = [&](float r, float g, float b) {
+    const std::array<float, 18U> verts = {
+        -1.0F, 3.0F,  0.5F, r, g, b,  // v0
+        -1.0F, -1.0F, 0.5F, r, g, b,  // v1
+        3.0F,  -1.0F, 0.5F, r, g, b,  // v2
+    };
+    auto* dst = reinterpret_cast<std::uint32_t*>(mem.TranslatePhysical(k_vb_phys));
+    for (std::size_t i = 0U; i < verts.size(); ++i) {
+      dst[i] = GpuEndianSwap32(std::bit_cast<std::uint32_t>(verts[i]), Endian::k8in32);
+    }
+    mem.dirty_tracker().MarkRangeDirty(k_vb_phys,
+                                       static_cast<std::uint32_t>(verts.size() * sizeof(float)));
+  };
+
+  auto& regs = gpu.command_processor()->register_file();
+  PaClVteCntl vte{};
+  vte.set_vport_x_scale_ena(true);
+  vte.set_vport_x_offset_ena(true);
+  vte.set_vport_y_scale_ena(true);
+  vte.set_vport_y_offset_ena(true);
+  vte.set_vport_z_scale_ena(true);
+  vte.set_vport_z_offset_ena(true);
+  regs.Write(Register::kPaClVteCntl, vte.raw);
+  regs.Write(Register::kPaClVportXScale,
+             std::bit_cast<std::uint32_t>(static_cast<float>(k_w) * 0.5F));
+  regs.Write(Register::kPaClVportXOffset,
+             std::bit_cast<std::uint32_t>(static_cast<float>(k_w) * 0.5F));
+  regs.Write(Register::kPaClVportYScale,
+             std::bit_cast<std::uint32_t>(-static_cast<float>(k_h) * 0.5F));
+  regs.Write(Register::kPaClVportYOffset,
+             std::bit_cast<std::uint32_t>(static_cast<float>(k_h) * 0.5F));
+  regs.Write(Register::kPaClVportZScale, std::bit_cast<std::uint32_t>(1.0F));
+  regs.Write(Register::kPaClVportZOffset, std::bit_cast<std::uint32_t>(0.0F));
+  regs.Write(Register::kPaScWindowScissorTl, 0U);
+  regs.Write(Register::kPaScWindowScissorBr, (k_h << 16U) | k_w);
+  regs.Write(Register::kPaScScreenScissorTl, 0U);
+  regs.Write(Register::kPaScScreenScissorBr, (k_h << 16U) | k_w);
+
+  RbModeControl mc{};
+  mc.set_edram_mode(EdramMode::kColorDepth);
+  regs.Write(Register::kRbModeControl, mc.raw);
+  RbSurfaceInfo si{};
+  si.set_surface_pitch(k_w);
+  si.set_msaa_samples(MsaaSamples::k1X);
+  regs.Write(Register::kRbSurfaceInfo, si.raw);
+  RbColorInfo ci{};
+  ci.set_color_format(ColorRenderTargetFormat::k_8_8_8_8);
+  regs.Write(Register::kRbColorInfo, ci.raw);
+  regs.Write(Register::kRbColorMask, 0xFU);
+
+  VertexFetchConstant vfc{};
+  vfc.words[0] = k_vb_phys | 3U;
+  vfc.words[1] = static_cast<std::uint32_t>(Endian::k8in32) | (18U << 2U);
+  regs.Write(Register::kSqFetchConstBase, vfc.words[0]);
+  regs.Write(static_cast<Register>(static_cast<std::uint32_t>(Register::kSqFetchConstBase) + 1U),
+             vfc.words[1]);
+
+  DrawCallInfo draw{};
+  draw.primitive_type = PrimitiveType::kTriangleList;
+  draw.index_source = IndexSource::kAutoIndex;
+  draw.index_count = 3U;
+
+  // Phase 1: 12 consecutive identical RED draws -> persistent cache hit reuse, 0 transient burn.
+  write_be_fullscreen_tri(1.0F, 0.0F, 0.0F);
+  for (int i = 0; i < 12; ++i) {
+    gpu.OnDraw(draw);
+  }
+  (void)gpu.Swap(0U, k_w, k_h);
+  std::vector<std::uint8_t> rgba;
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+  const std::size_t center_idx = (static_cast<std::size_t>(k_h / 2U) * k_w + (k_w / 2U)) * 4U;
+  CHECK(rgba[center_idx + 0U] >= 250U);
+  CHECK(rgba[center_idx + 1U] <= 5U);
+  CHECK(rgba[center_idx + 2U] <= 5U);
+  CHECK(gpu.Stats().rgb_vfetch_views_stamped >= 12U);
+
+  // Phase 2: Mutate the same physical VB to GREEN + MarkRangeDirty -> cache invalidates cleanly.
+  write_be_fullscreen_tri(0.0F, 1.0F, 0.0F);
+  gpu.OnDraw(draw);
+  (void)gpu.Swap(0U, k_w, k_h);
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+  CHECK(rgba[center_idx + 0U] <= 5U);
+  CHECK(rgba[center_idx + 1U] >= 250U);
+  CHECK(rgba[center_idx + 2U] <= 5U);
+
+  // Phase 3: False sharing on the same 4 KiB page -> GREEN remains intact via FEAT_CRC32 match.
+  std::memset(mem.TranslatePhysical(k_vb_phys + 0x800U), 0xA5, 64U);
+  mem.dirty_tracker().MarkRangeDirty(k_vb_phys + 0x800U, 64U);
+  gpu.OnDraw(draw);
+  (void)gpu.Swap(0U, k_w, k_h);
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+  CHECK(rgba[center_idx + 0U] <= 5U);
+  CHECK(rgba[center_idx + 1U] >= 250U);
+  CHECK(rgba[center_idx + 2U] <= 5U);
+
+  gpu.Shutdown();
 }
 
 }  // namespace xello::gpu::metal4

@@ -1,0 +1,285 @@
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# External QA Playtest Scenario: Gears of War 2 (TitleID 4D53082D, Unreal Engine 3, 30 FPS)
+# Drives MGS/Epic/UE3 Bink logos -> Crimson Omen Press START -> Main Menu -> Campaign ->
+# Difficulty / Save Slot "TIP OF THE SPEAR" Launch -> Act I Jacinto Medical Center 3D combat.
+
+name = "scenario_4D53082D_gears_of_war_2"
+description = "External QA scenario for Gears of War 2 (30 FPS): title -> Main Menu -> Campaign/Continue TIP OF THE SPEAR -> Act I 3D combat with wait_visual_change transitions."
+default_max_ms = 140000
+sample_interval_ms = 4
+warmup_ms = 25000
+
+# Stage 1: Ride MGS / Epic / UE3 Bink logos into the Crimson Omen Press START title screen
+[[steps]]
+action = "wait"
+label = "wait_mgs_epic_bink_logos"
+duration_ms = 26000
+wait_swaps = 690
+
+[[steps]]
+action = "capture"
+label = "title_screen"
+settle_non_black_swaps = 20
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_title_screen_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+# Stage 2: Press START -> Main Menu (CAMPAIGN highlighted)
+[[steps]]
+action = "press"
+label = "press_start_title"
+button = "START"
+user_index = 0
+duration_ms = 200
+release_after_ms = 400
+
+[[steps]]
+action = "wait_visual_change"
+label = "wait_main_menu"
+min_luma_delta = 0.03
+min_hash_hamming = 5
+min_non_black_ratio = 0.30
+max_wait_swaps = 90
+duration_ms = 3500
+
+[[steps]]
+action = "capture"
+label = "main_menu"
+settle_non_black_swaps = 20
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_main_menu_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+# Stage 3: Campaign -> Solo/Continue -> Difficulty (CASUAL) -> Save Slot (TIP OF THE SPEAR) Launch
+[[steps]]
+action = "press"
+label = "select_campaign_a"
+button = "A"
+user_index = 0
+duration_ms = 200
+release_after_ms = 400
+
+[[steps]]
+action = "wait"
+label = "wait_campaign_submenu"
+duration_ms = 2500
+wait_swaps = 50
+
+[[steps]]
+action = "press"
+label = "select_solo_campaign_a"
+button = "A"
+user_index = 0
+duration_ms = 200
+release_after_ms = 400
+
+[[steps]]
+action = "wait"
+label = "wait_difficulty_select"
+duration_ms = 2500
+wait_swaps = 50
+
+[[steps]]
+action = "press"
+label = "confirm_casual_difficulty_a"
+button = "A"
+user_index = 0
+duration_ms = 200
+release_after_ms = 400
+
+[[steps]]
+action = "wait"
+label = "wait_save_slot_or_act1_prompt"
+duration_ms = 3000
+wait_swaps = 60
+
+[[steps]]
+action = "press"
+label = "launch_tip_of_the_spear_a"
+button = "A"
+user_index = 0
+duration_ms = 200
+release_after_ms = 400
+
+[[steps]]
+action = "wait"
+label = "wait_act1_confirm_or_load"
+duration_ms = 3500
+wait_swaps = 75
+
+[[steps]]
+action = "press"
+label = "confirm_storage_or_launch_a"
+button = "A"
+user_index = 0
+duration_ms = 200
+release_after_ms = 400
+
+[[steps]]
+action = "wait"
+label = "wait_act1_jacinto_load"
+duration_ms = 26000
+wait_swaps = 650
+
+[[steps]]
+action = "capture"
+label = "opening_scene"
+settle_non_black_swaps = 25
+forbid_geometry_explosion = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_opening_scene_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+
+# Stage 4: Skip briefing/intro cutscene -> Act I Jacinto Medical Center 3D combat wave 1
+[[steps]]
+action = "press"
+label = "skip_act1_intro_a"
+button = "A"
+user_index = 0
+duration_ms = 180
+release_after_ms = 350
+
+[[steps]]
+action = "press"
+label = "skip_act1_intro_start"
+button = "START"
+user_index = 0
+duration_ms = 180
+release_after_ms = 350
+
+[[steps]]
+action = "wait_visual_change"
+label = "wait_act1_live_control"
+min_luma_delta = 0.04
+min_hash_hamming = 6
+min_non_black_ratio = 0.45
+max_wait_swaps = 480
+duration_ms = 20000
+
+[[steps]]
+action = "analog"
+label = "act1_move_forward_and_aim"
+user_index = 0
+lx = 0.0
+ly = 0.90
+rx = 0.35
+ry = 0.0
+ramp_ms = 150
+duration_ms = 1600
+
+[[steps]]
+action = "press"
+label = "act1_take_cover_a"
+button = "A"
+user_index = 0
+duration_ms = 180
+release_after_ms = 250
+
+[[steps]]
+action = "analog"
+label = "act1_lancer_aim_and_fire"
+user_index = 0
+lx = 0.0
+ly = 0.25
+rx = -0.30
+ry = 0.05
+lt = 0.90
+rt = 0.95
+ramp_ms = 150
+duration_ms = 1200
+
+[[steps]]
+action = "press"
+label = "act1_active_reload_rb"
+button = "RB"
+user_index = 0
+duration_ms = 160
+release_after_ms = 250
+
+[[steps]]
+action = "wait"
+label = "settle_early_gameplay"
+duration_ms = 2000
+wait_swaps = 45
+
+[[steps]]
+action = "capture"
+label = "early_gameplay"
+settle_non_black_swaps = 25
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_early_gameplay_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+# Stage 5: Sustained Act I combat & volumetric lighting camera sweep -> heavy_lighting_stress
+[[steps]]
+action = "analog"
+label = "act1_strafe_fire_and_pan"
+user_index = 0
+lx = -0.45
+ly = 0.80
+rx = 0.55
+ry = 0.10
+lt = 0.80
+rt = 0.90
+ramp_ms = 150
+duration_ms = 1600
+
+[[steps]]
+action = "release"
+label = "neutralize_combat_inputs"
+user_index = 0
+duration_ms = 150
+
+[[steps]]
+action = "wait"
+label = "settle_heavy_lighting_stress"
+duration_ms = 2500
+wait_swaps = 60
+
+[[steps]]
+action = "capture"
+label = "heavy_lighting_stress"
+settle_non_black_swaps = 25
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_heavy_lighting_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_perf"
+label = "verify_gow2_perf"
+max_rss_mib = 3584.0
+max_audio_underruns = 0

@@ -215,9 +215,9 @@ struct ParsedPassthroughResolveVFetch {
             return {};
           }
           // Require float32 XY format: FMT_32_32_FLOAT (0x25), FMT_32_32_32_FLOAT (0x39), or
-          // FMT_32_32_32_32_FLOAT (0x22), with identity XY destination swizzle (ch0=0, ch1=1).
+          // FMT_32_32_32_32_FLOAT (0x26), with identity XY destination swizzle (ch0=0, ch1=1).
           const std::uint32_t fmt = (sd1 >> 16U) & 0x3FU;
-          if (fmt != 0x25U && fmt != 0x39U && fmt != 0x22U) {
+          if (fmt != 0x25U && fmt != 0x39U && fmt != 0x26U) {
             return {};
           }
           const std::uint32_t dst_swiz = sd1 & 0xFFFU;
@@ -1938,13 +1938,18 @@ void CommandProcessor::ExecuteEventWriteExt(std::span<const std::uint32_t> paylo
 
     std::uint32_t phys_addr = 0U;
     if (NormalizePhysicalAddress(payload[1] & ~0x3U, &phys_addr)) {
+      const PaClVteCntl vte = register_file_.pa_cl_vte_cntl();
+      // Pre-transformed screen-space draws (`VTX_XY_FMT=1`, `VPORT_{X,Y}_SCALE_ENA=0`) bypass
+      // viewport scaling in Xenos hardware, so viewport regs may be stale from an earlier pass.
+      const bool viewport_bypassed =
+          vte.vtx_xy_fmt() && !vte.vport_x_scale_ena() && !vte.vport_y_scale_ena();
       const ViewportState vp = register_file_.GetViewport();
       std::uint32_t min_x = 0U;
       std::uint32_t min_y = 0U;
       std::uint32_t max_x = 2048U;
       std::uint32_t max_y = 2048U;
-      if (std::isfinite(vp.x_offset) && std::isfinite(vp.x_scale) && std::isfinite(vp.y_offset) &&
-          std::isfinite(vp.y_scale) && std::abs(vp.x_scale) >= 1.0F &&
+      if (!viewport_bypassed && std::isfinite(vp.x_offset) && std::isfinite(vp.x_scale) &&
+          std::isfinite(vp.y_offset) && std::isfinite(vp.y_scale) && std::abs(vp.x_scale) >= 1.0F &&
           std::abs(vp.y_scale) >= 1.0F) {
         const float x0 = vp.x_offset - std::abs(vp.x_scale);
         const float x1 = vp.x_offset + std::abs(vp.x_scale);
@@ -1955,6 +1960,14 @@ void CommandProcessor::ExecuteEventWriteExt(std::span<const std::uint32_t> paylo
           min_y = static_cast<std::uint32_t>(std::clamp(std::floor(y0), 0.0F, 8191.0F));
           max_x = static_cast<std::uint32_t>(std::clamp(std::ceil(x1), 1.0F, 8191.0F));
           max_y = static_cast<std::uint32_t>(std::clamp(std::ceil(y1), 1.0F, 8191.0F));
+        }
+      } else if (viewport_bypassed) {
+        const ScissorRect wsc = register_file_.GetWindowScissor();
+        if (wsc.right > wsc.left && wsc.bottom > wsc.top) {
+          min_x = std::min<std::uint32_t>(wsc.left, 8191U);
+          min_y = std::min<std::uint32_t>(wsc.top, 8191U);
+          max_x = std::min<std::uint32_t>(wsc.right, 8191U);
+          max_y = std::min<std::uint32_t>(wsc.bottom, 8191U);
         }
       }
       const std::array<std::uint32_t, 2U> words = {
@@ -2516,7 +2529,12 @@ bool CommandProcessor::ClipResolveToDrawRect(const DrawCallInfo& draw_info,
     return true;
   }
 
-  const std::uint32_t rect_verts = std::min<std::uint32_t>((draw_info.index_count / 3U) * 3U, 192U);
+  constexpr std::uint32_t k_max_resolve_rect_verts = 3072U;
+  const std::uint32_t rect_verts = (draw_info.index_count / 3U) * 3U;
+  if (rect_verts > k_max_resolve_rect_verts) {
+    // Avoid truncating multi-rect bounding boxes (under-clipping vertices beyond the cap).
+    return true;
+  }
   float min_x = std::numeric_limits<float>::infinity();
   float max_x = -std::numeric_limits<float>::infinity();
   float min_y = std::numeric_limits<float>::infinity();

@@ -1,0 +1,285 @@
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# External QA Playtest Scenario: Viva Pinata: Trouble in Paradise (TitleID 4D53085F, Rare Engine, 30 FPS)
+# Drives MGS/Rare Bink logos -> 3D tessellated garden Press START -> Save Profile Yes confirm ->
+# Play Garden / New Garden creation -> live 3D garden cursor, shovel & camera gameplay.
+
+name = "scenario_4D53085F_viva_pinata_tip"
+description = "External QA scenario for Viva Pinata: Trouble in Paradise (30 FPS): 3D garden title -> START -> Save Profile confirm -> active garden 3D with wait_visual_change transitions."
+default_max_ms = 120000
+sample_interval_ms = 4
+warmup_ms = 25000
+
+# Stage 1: Ride MGS/Rare Bink logos + colorful circuit transition into the live 3D tessellated garden Press START screen
+[[steps]]
+action = "wait"
+label = "wait_mgs_rare_bink_logos"
+duration_ms = 24000
+wait_swaps = 540
+
+[[steps]]
+action = "wait_visual_change"
+label = "wait_3d_garden_title_screen"
+min_luma_delta = 0.03
+min_hash_hamming = 5
+min_non_black_ratio = 0.50
+max_wait_swaps = 180
+duration_ms = 10000
+
+[[steps]]
+action = "capture"
+label = "title_screen"
+settle_non_black_swaps = 20
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_title_screen_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+# Stage 2: Press START on 3D garden title -> select "No" (DPAD_RIGHT + A) on Save Profile dialog to bypass save creation -> main_menu
+[[steps]]
+action = "press"
+label = "press_start_garden_title"
+button = "START"
+user_index = 0
+duration_ms = 200
+release_after_ms = 400
+
+[[steps]]
+action = "wait"
+label = "wait_save_profile_dialog"
+duration_ms = 4500
+wait_swaps = 90
+
+[[steps]]
+action = "press"
+label = "highlight_save_profile_no_right"
+button = "DPAD_RIGHT"
+user_index = 0
+duration_ms = 180
+release_after_ms = 350
+
+[[steps]]
+action = "wait"
+label = "wait_save_profile_no_focus"
+duration_ms = 1000
+wait_swaps = 20
+
+[[steps]]
+action = "press"
+label = "confirm_save_profile_no_a"
+button = "A"
+user_index = 0
+duration_ms = 200
+release_after_ms = 400
+
+[[steps]]
+action = "wait"
+label = "wait_main_menu_garden_cards"
+duration_ms = 5000
+wait_swaps = 110
+
+[[steps]]
+action = "capture"
+label = "main_menu"
+settle_non_black_swaps = 20
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_main_menu_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+# Stage 3: Select Play Garden / Create New Garden -> accept garden name -> Leafos garden plot
+[[steps]]
+action = "press"
+label = "select_play_garden_a"
+button = "A"
+user_index = 0
+duration_ms = 180
+release_after_ms = 350
+
+[[steps]]
+action = "wait_visual_change"
+label = "wait_new_garden_prompt"
+min_luma_delta = 0.03
+min_hash_hamming = 5
+max_wait_swaps = 210
+duration_ms = 9000
+
+[[steps]]
+action = "press"
+label = "confirm_new_garden_a"
+button = "A"
+user_index = 0
+duration_ms = 180
+release_after_ms = 350
+
+[[steps]]
+action = "wait_visual_change"
+label = "wait_garden_name_or_load"
+min_luma_delta = 0.03
+min_hash_hamming = 5
+max_wait_swaps = 180
+duration_ms = 8000
+
+[[steps]]
+action = "press"
+label = "accept_garden_name_start"
+button = "START"
+user_index = 0
+duration_ms = 180
+release_after_ms = 350
+
+[[steps]]
+action = "wait_visual_change"
+label = "wait_3d_garden_plot_load"
+min_luma_delta = 0.04
+min_hash_hamming = 6
+min_non_black_ratio = 0.50
+max_wait_swaps = 360
+duration_ms = 16000
+
+[[steps]]
+action = "capture"
+label = "opening_scene"
+settle_non_black_swaps = 20
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_opening_scene_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+# Stage 4: Advance Leafos intro dialogue -> move garden cursor, swing shovel & rotate camera
+[[steps]]
+action = "press"
+label = "advance_leafos_dialogue_a"
+button = "A"
+user_index = 0
+duration_ms = 180
+release_after_ms = 350
+
+[[steps]]
+action = "wait_visual_change"
+label = "wait_active_garden_control"
+min_luma_delta = 0.03
+min_hash_hamming = 5
+min_non_black_ratio = 0.55
+max_wait_swaps = 180
+duration_ms = 8000
+
+[[steps]]
+action = "analog"
+label = "garden_cursor_move_and_orbit"
+user_index = 0
+lx = 0.55
+ly = 0.45
+rx = 0.40
+ry = 0.0
+ramp_ms = 150
+duration_ms = 1600
+
+[[steps]]
+action = "press"
+label = "garden_swing_shovel_x"
+button = "X"
+user_index = 0
+duration_ms = 180
+release_after_ms = 300
+
+[[steps]]
+action = "press"
+label = "garden_interact_a"
+button = "A"
+user_index = 0
+duration_ms = 180
+release_after_ms = 300
+
+[[steps]]
+action = "wait"
+label = "settle_early_gameplay"
+duration_ms = 2000
+wait_swaps = 45
+
+[[steps]]
+action = "capture"
+label = "early_gameplay"
+settle_non_black_swaps = 20
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_early_gameplay_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+# Stage 5: Sweeping camera orbit over tessellated soil, foliage & water -> heavy_lighting_stress
+[[steps]]
+action = "analog"
+label = "garden_pan_camera_and_dig"
+user_index = 0
+lx = -0.50
+ly = 0.55
+rx = -0.55
+ry = 0.15
+ramp_ms = 150
+duration_ms = 1800
+
+[[steps]]
+action = "press"
+label = "garden_tool_action_x"
+button = "X"
+user_index = 0
+duration_ms = 180
+release_after_ms = 250
+
+[[steps]]
+action = "release"
+label = "neutralize_garden_inputs"
+user_index = 0
+duration_ms = 150
+
+[[steps]]
+action = "wait"
+label = "settle_heavy_lighting_stress"
+duration_ms = 2500
+wait_swaps = 60
+
+[[steps]]
+action = "capture"
+label = "heavy_lighting_stress"
+settle_non_black_swaps = 20
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_visual"
+label = "verify_heavy_lighting_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+forbid_geometry_explosion = true
+forbid_flat_occlusion_band = true
+
+[[steps]]
+action = "assert_perf"
+label = "verify_viva_pinata_perf"
+max_rss_mib = 3584.0
+max_audio_underruns = 0

@@ -661,6 +661,8 @@ bool Metal4GraphicsSystem::Impl::TryDispatchGuestMeshDrawLocked(
       constant_ring_drops.fetch_add(1U, std::memory_order_relaxed);
       XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
                      "TryDispatchGuestMeshDrawLocked: constant ring exhausted after flush");
+      // Restore dirty flags so OnDraw's fallback path rebinds full register state cleanly.
+      regs.MarkAllDirty();
       return false;
     }
   } else {
@@ -748,6 +750,7 @@ bool Metal4GraphicsSystem::Impl::TryDispatchGuestMeshDrawLocked(
     constant_ring_drops.fetch_add(1U, std::memory_order_relaxed);
     XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
                    "TryDispatchGuestMeshDrawLocked: constant ring exhausted for mesh params");
+    regs.MarkAllDirty();
     return false;
   }
 

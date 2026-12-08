@@ -4074,4 +4074,271 @@ TEST_CASE(
   }
 }
 
+TEST_CASE(
+    "Sprint 16: passthrough resolve FMT_32_32_32_32_FLOAT (0x26), >192-vert multi-rect resolve, "
+    "horizontal tile offset, and viewport-bypass SCREEN_EXTENT_REPORT",
+    "[gpu][pm4][sprint16]") {
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+  RecordingCommandBackend backend;
+  CommandProcessor cp(&mem, &backend);
+
+  auto append_pkt = [](std::vector<std::uint32_t>& out, std::uint32_t hdr,
+                       std::initializer_list<std::uint32_t> payload) {
+    out.push_back(hdr);
+    out.insert(out.end(), payload.begin(), payload.end());
+  };
+  auto write_phys_words = [&](std::uint32_t phys, std::span<const std::uint32_t> words,
+                              Endian endian) {
+    auto* dst = mem.TranslatePhysical(phys);
+    for (std::size_t i = 0U; i < words.size(); ++i) {
+      const std::uint32_t raw = GpuEndianSwap32(words[i], endian);
+      std::memcpy(dst + (i * sizeof(std::uint32_t)), &raw, sizeof(raw));
+    }
+  };
+
+  // Raw XDK resolve VS with FMT_32_32_32_32_FLOAT (0x26, stride=4) vs invalid INT format (0x22).
+  constexpr std::array<std::uint32_t, 15U> k_xdk_resolve_vs_fmt26 = {{
+      0x10011002U,
+      0x00001200U,
+      0xC4000000U,
+      0x00000000U,
+      0x1003C200U,
+      0x22000000U,
+      0x00080000U,
+      0x00263B48U,  // fmt = 0x26 (FMT_32_32_32_32_FLOAT), dst_swiz = .xy11
+      0x00000004U,  // stride = 4 dwords
+      0xC80F803EU,
+      0x00000000U,
+      0xE2000000U,
+      0x00000000U,
+      0x00000000U,
+      0x00000000U,
+  }};
+  constexpr std::array<std::uint32_t, 15U> k_xdk_resolve_vs_fmt22 = {{
+      0x10011002U,
+      0x00001200U,
+      0xC4000000U,
+      0x00000000U,
+      0x1003C200U,
+      0x22000000U,
+      0x00080000U,
+      0x00223B48U,  // fmt = 0x22 (FMT_32_32 INT -> must NOT be decoded as float32 XY)
+      0x00000002U,
+      0xC80F803EU,
+      0x00000000U,
+      0xE2000000U,
+      0x00000000U,
+      0x00000000U,
+      0x00000000U,
+  }};
+
+  constexpr std::uint32_t k_vs26_phys = 0x00140000U;
+  constexpr std::uint32_t k_vs22_phys = 0x00140100U;
+  constexpr std::uint32_t k_vb_float4_phys = 0x00141000U;
+  constexpr std::uint32_t k_vb_horiz0_phys = 0x00142000U;
+  constexpr std::uint32_t k_vb_horiz1_phys = 0x00142100U;
+  constexpr std::uint32_t k_vb_many_phys = 0x00150000U;
+  constexpr std::uint32_t k_extent_phys = 0x00143000U;
+  write_phys_words(k_vs26_phys, k_xdk_resolve_vs_fmt26, Endian::k8in32);
+  write_phys_words(k_vs22_phys, k_xdk_resolve_vs_fmt22, Endian::k8in32);
+
+  auto write_float4_rect = [&](std::uint32_t phys, float x0, float y0, float x1, float y1) {
+    const std::array<std::uint32_t, 12U> verts = {{
+        std::bit_cast<std::uint32_t>(x0),
+        std::bit_cast<std::uint32_t>(y0),
+        0U,
+        std::bit_cast<std::uint32_t>(1.0F),
+        std::bit_cast<std::uint32_t>(x1),
+        std::bit_cast<std::uint32_t>(y0),
+        0U,
+        std::bit_cast<std::uint32_t>(1.0F),
+        std::bit_cast<std::uint32_t>(x1),
+        std::bit_cast<std::uint32_t>(y1),
+        0U,
+        std::bit_cast<std::uint32_t>(1.0F),
+    }};
+    write_phys_words(phys, verts, Endian::k8in32);
+  };
+  write_float4_rect(k_vb_float4_phys, -0.5F, -0.5F, 319.5F, 159.5F);
+  // Horizontal multi-tile rects: Tile 0 [0, 240), Tile 1 [240, 480).
+  write_float4_rect(k_vb_horiz0_phys, -0.5F, -0.5F, 239.5F, 255.5F);
+  write_float4_rect(k_vb_horiz1_phys, 239.5F, -0.5F, 479.5F, 255.5F);
+
+  // 80 rects = 240 verts (> old 192-vert cap), where rect #79 reaches (1024, 512).
+  {
+    std::vector<std::uint32_t> many_verts;
+    many_verts.reserve(80U * 12U);
+    for (std::uint32_t r = 0U; r < 80U; ++r) {
+      const float x0 = (r < 79U) ? -0.5F : 511.5F;
+      const float y0 = (r < 79U) ? -0.5F : 255.5F;
+      const float x1 = (r < 79U) ? 63.5F : 1023.5F;
+      const float y1 = (r < 79U) ? 63.5F : 511.5F;
+      const std::array<std::uint32_t, 12U> rv = {{
+          std::bit_cast<std::uint32_t>(x0),
+          std::bit_cast<std::uint32_t>(y0),
+          0U,
+          std::bit_cast<std::uint32_t>(1.0F),
+          std::bit_cast<std::uint32_t>(x1),
+          std::bit_cast<std::uint32_t>(y0),
+          0U,
+          std::bit_cast<std::uint32_t>(1.0F),
+          std::bit_cast<std::uint32_t>(x1),
+          std::bit_cast<std::uint32_t>(y1),
+          0U,
+          std::bit_cast<std::uint32_t>(1.0F),
+      }};
+      many_verts.insert(many_verts.end(), rv.begin(), rv.end());
+    }
+    write_phys_words(k_vb_many_phys, many_verts, Endian::k8in32);
+  }
+
+  auto make_vfc0 = [](std::uint32_t phys,
+                      std::uint32_t size_dwords) -> std::array<std::uint32_t, 2U> {
+    return {(phys & ~0x3U) | 3U, (size_dwords << 2U) | static_cast<std::uint32_t>(Endian::k8in32)};
+  };
+  auto make_resolve_draw = [](std::uint32_t count) {
+    VgtDrawInitiator init{};
+    init.set_prim_type(PrimitiveType::kRectangleList);
+    init.set_source_select(IndexSource::kAutoIndex);
+    init.set_num_indices(count);
+    return init.raw;
+  };
+
+  const std::uint32_t fetch_const_base = RegIndex(Register::kSqFetchConstBase);
+  RbModeControl copy_mc{};
+  copy_mc.set_edram_mode(EdramMode::kCopy);
+  RbCopyControl copy_ctrl{};
+  copy_ctrl.set_color_clear_enable(true);
+  PaSuScModeCntl su_mode{};
+  su_mode.set_vtx_window_offset_enable(true);
+
+  std::vector<std::uint32_t> ib;
+  append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kRbModeControl), 1U), {copy_mc.raw});
+  append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kRbCopyControl), 1U), {copy_ctrl.raw});
+  append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kPaClVteCntl), 1U), {0x00000300U});
+  append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kPaSuVtxCntl), 1U), {0x00000004U});
+  append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kPaSuScModeCntl), 1U), {su_mode.raw});
+  append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kPaScScreenScissorTl), 2U),
+             {0U, (8192U << 16U) | 8192U});
+
+  // 1. FMT_32_32_32_32_FLOAT (0x26) clips tightly to [0, 0, 320, 160].
+  append_pkt(ib, Pm4MakeType3Header(Pm4Opcode::kImLoad, 2U),
+             {k_vs26_phys | 0U, static_cast<std::uint32_t>(k_xdk_resolve_vs_fmt26.size())});
+  append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kPaScWindowOffset), 1U), {0U});
+  append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kPaScWindowScissorTl), 2U),
+             {0U, (720U << 16U) | 1280U});
+  append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kRbCopyDestBase), 1U), {0x18100000U});
+  {
+    const auto fc = make_vfc0(k_vb_float4_phys, 12U);
+    append_pkt(ib, Pm4MakeType0Header(fetch_const_base, 2U), {fc[0], fc[1]});
+    append_pkt(ib, Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 1U), {make_resolve_draw(3U)});
+  }
+
+  // 2. 240-vert (80-rect) multi-rect resolve includes rect #79 at [512..1024, 256..512].
+  append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kRbCopyDestBase), 1U), {0x18200000U});
+  {
+    const auto fc = make_vfc0(k_vb_many_phys, 80U * 12U);
+    append_pkt(ib, Pm4MakeType0Header(fetch_const_base, 2U), {fc[0], fc[1]});
+    append_pkt(ib, Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 1U), {make_resolve_draw(240U)});
+  }
+
+  // 3. >3072-vert resolve falls back safely unclipped instead of truncating rects beyond the cap.
+  append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kRbCopyDestBase), 1U), {0x18250000U});
+  append_pkt(ib, Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 1U), {make_resolve_draw(3075U)});
+
+  // 4. Horizontal predicated tiling: Tile 1 woff_x = -240, wsc = [240, 0, 480, 256].
+  //    Tile 0 rect [0, 240) is culled; Tile 1 rect [240, 480) clips to eDRAM-local [0, 0, 240,
+  //    256].
+  PaScWindowOffset woff_h{};
+  woff_h.set_window_x_offset(-240);
+  woff_h.set_window_y_offset(0);
+  append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kPaScWindowOffset), 1U), {woff_h.raw});
+  append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kPaScWindowScissorTl), 2U),
+             {240U, (256U << 16U) | 480U});
+  append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kRbCopyDestBase), 1U), {0x18300000U});
+  {
+    const auto fc0 = make_vfc0(k_vb_horiz0_phys, 12U);
+    append_pkt(ib, Pm4MakeType0Header(fetch_const_base, 2U), {fc0[0], fc0[1]});
+    append_pkt(ib, Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 1U), {make_resolve_draw(3U)});
+    const auto fc1 = make_vfc0(k_vb_horiz1_phys, 12U);
+    append_pkt(ib, Pm4MakeType0Header(fetch_const_base, 2U), {fc1[0], fc1[1]});
+    append_pkt(ib, Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 1U), {make_resolve_draw(3U)});
+  }
+
+  // 5. FMT_32_32 INT (0x22) must be rejected by ExtractPassthroughResolveVFetch (passes unclipped).
+  append_pkt(ib, Pm4MakeType3Header(Pm4Opcode::kImLoad, 2U),
+             {k_vs22_phys | 0U, static_cast<std::uint32_t>(k_xdk_resolve_vs_fmt22.size())});
+  append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kPaScWindowOffset), 1U), {0U});
+  append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kPaScWindowScissorTl), 2U),
+             {0U, (256U << 16U) | 512U});
+  append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kRbCopyDestBase), 1U), {0x18400000U});
+  {
+    const auto fc = make_vfc0(k_vb_float4_phys, 12U);
+    append_pkt(ib, Pm4MakeType0Header(fetch_const_base, 2U), {fc[0], fc[1]});
+    append_pkt(ib, Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 1U), {make_resolve_draw(3U)});
+  }
+
+  // 6. SCREEN_EXTENT_REPORT (0x1A) under screen-space VTE=0x300 ignores stale 32x32 viewport and
+  //    reports window scissor [0, 0, 1280, 720].
+  append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kPaClVportXScale), 4U),
+             {std::bit_cast<std::uint32_t>(16.0F), std::bit_cast<std::uint32_t>(16.0F),
+              std::bit_cast<std::uint32_t>(-16.0F), std::bit_cast<std::uint32_t>(16.0F)});
+  append_pkt(ib, Pm4MakeType0Header(RegIndex(Register::kPaScWindowScissorTl), 2U),
+             {0U, (720U << 16U) | 1280U});
+  append_pkt(ib, Pm4MakeType3Header(Pm4Opcode::kEventWriteExt, 2U),
+             {0x1AU, k_extent_phys | static_cast<std::uint32_t>(Endian::k8in16)});
+
+  constexpr std::uint32_t k_ib_addr = 0xA0160000U;
+  WriteBufferWords(mem, k_ib_addr, ib);
+  REQUIRE(cp.ExecuteIndirectBuffer(k_ib_addr, static_cast<std::uint32_t>(ib.size())));
+
+  const auto resolves = backend.Resolves();
+  REQUIRE(resolves.size() == 5U);
+  // 1. FMT_32_32_32_32_FLOAT clipped tightly to [0, 0, 320, 160].
+  CHECK(resolves[0].copy_dest_base_phys == 0x18100000U);
+  CHECK(resolves[0].window_scissor.left == 0U);
+  CHECK(resolves[0].window_scissor.top == 0U);
+  CHECK(resolves[0].window_scissor.right == 320U);
+  CHECK(resolves[0].window_scissor.bottom == 160U);
+  CHECK(resolves[0].window_scissor.window_offset_disable);
+
+  // 2. 240-vert multi-rect resolve includes rect #79 -> [0, 0, 1024, 512].
+  CHECK(resolves[1].copy_dest_base_phys == 0x18200000U);
+  CHECK(resolves[1].window_scissor.right == 1024U);
+  CHECK(resolves[1].window_scissor.bottom == 512U);
+  CHECK(resolves[1].window_scissor.window_offset_disable);
+
+  // 3. >3072-vert resolve passes unclipped [0, 0, 1280, 720].
+  CHECK(resolves[2].copy_dest_base_phys == 0x18250000U);
+  CHECK(resolves[2].window_scissor.right == 1280U);
+  CHECK(resolves[2].window_scissor.bottom == 720U);
+  CHECK_FALSE(resolves[2].window_scissor.window_offset_disable);
+
+  // 4. Horizontal Tile 1 survived and clipped to eDRAM-local [0, 0, 240, 256] (Tile 0 culled).
+  CHECK(resolves[3].copy_dest_base_phys == 0x18300000U);
+  CHECK(resolves[3].window_scissor.left == 0U);
+  CHECK(resolves[3].window_scissor.right == 240U);
+  CHECK(resolves[3].window_scissor.bottom == 256U);
+  CHECK(resolves[3].window_scissor.window_offset_disable);
+
+  // 5. FMT_32_32 INT (0x22) rejected -> unclipped [0, 0, 512, 256].
+  CHECK(resolves[4].copy_dest_base_phys == 0x18400000U);
+  CHECK(resolves[4].window_scissor.right == 512U);
+  CHECK(resolves[4].window_scissor.bottom == 256U);
+  CHECK_FALSE(resolves[4].window_scissor.window_offset_disable);
+
+  // 6. SCREEN_EXTENT_REPORT under VTE=0x300 reported window scissor [0, 1280] x [0, 720].
+  std::uint32_t raw0 = 0U;
+  std::uint32_t raw1 = 0U;
+  std::memcpy(&raw0, mem.TranslatePhysical(k_extent_phys + 0U), sizeof(raw0));
+  std::memcpy(&raw1, mem.TranslatePhysical(k_extent_phys + 4U), sizeof(raw1));
+  const std::uint32_t w0 = GpuEndianSwap32(raw0, Endian::k8in16);
+  const std::uint32_t w1 = GpuEndianSwap32(raw1, Endian::k8in16);
+  CHECK((w0 & 0xFFFFU) == 0U);
+  CHECK(((w0 >> 16U) & 0xFFFFU) == 1280U);
+  CHECK((w1 & 0xFFFFU) == 0U);
+  CHECK(((w1 >> 16U) & 0xFFFFU) == 720U);
+}
+
 }  // namespace xello::gpu

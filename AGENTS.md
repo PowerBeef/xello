@@ -12,7 +12,7 @@ Manual for Antigravity & `/swarm` building **Xello** (`com.xello.emulator`, **BS
 
 **Specs & Handbooks:** [REFERENCE_HANDBOOK.md](docs/REFERENCE_HANDBOOK.md) · [ARCHITECTURE.md](docs/ARCHITECTURE.md) · [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) · [PRODUCT.md](docs/PRODUCT.md) · [DESIGN.md](docs/DESIGN.md) · [THIRD_PARTY_LICENSES.md](packaging/THIRD_PARTY_LICENSES.md) · [playtest](tests/playtest/README.md) · [reference_specs](tests/playtest/reference_specs/README.md) · [hw_fixtures](tests/hw_fixtures/README.md)
 **8 Research Dossiers ([research/README.md](docs/research/README.md)):** [1:xenia-canary](docs/research/xenia-canary.md) · [2:rexglue-sdk](docs/research/rexglue-sdk.md) · [3:apple-macos27-metal41](docs/research/apple-macos27-metal41.md) · [4:antigravity-apple-tooling](docs/research/antigravity-apple-tooling.md) · [5:xbox360-ecosystem-survey](docs/research/xbox360-ecosystem-survey.md) · [6:xbox360-hardware-and-dev-docs](docs/research/xbox360-hardware-and-dev-docs.md) · [7:ppc-to-arm64-translation](docs/research/ppc-to-arm64-translation.md) · [8:xbox360-d3d9-to-metal41](docs/research/xbox360-d3d9-to-metal41.md)
-**Audits ([audits/README.md](docs/audits/README.md)):** [sprint15-031e972](docs/audits/audit-sprint15-031e972.md) (latest; 15 audits indexed)
+**Audits ([audits/README.md](docs/audits/README.md)):** [sprint16-815a39d](docs/audits/audit-sprint16-815a39d.md) (latest; 16 audits indexed)
 **SDK:** `MacOSX.sdk/.../Frameworks/` (`MTL4*.h`, `MTL4FX*.h`, `GameController/`, `AudioWorkInterval.h`) & `AdditionalDocumentation/`.
 
 ## 2. Locked-In ADRs (1–5), Hardware Tiers & Module DAG
@@ -38,23 +38,23 @@ Manual for Antigravity & `/swarm` building **Xello** (`com.xello.emulator`, **BS
 | **Corpus/Clean-Room** | Modifying/committing/bundling `games/`, `SystemUpdate/`, `.local-baselines/`; reversing `SystemUpdate/`; leaked XDK/CPU keys/KV/NAND/BIOS; unprompted `git push` | `games/` & `SystemUpdate/` `.gitignore`d **RO** (0 firmware; public XEX2 keys ok); `.local-baselines/` via `xello-cli` only. |
 | **Copyleft Firewall** | **NO CODE COPYING** from `GPL-2.0` (`xenon`, `xenra`/`xemu`, `RPCS3`, `Dolphin`, `QEMU`, `SheepShaver`, `PearPC`), `MPL-2.0` (`Cemu`), `AGPL-3.0` (`Xendroid+`), `GPL-3.0` (`Velocity`, `DingusPPC`, `Darling`), or binary-only (`X360 Mobile`, Rosetta 1/2) | 100% clean-room BSD-3-Clause code; conceptual invariants only ([research/README.md §4](docs/research/README.md#4-strict-clean-room--spdx-licensing-governance)). |
 
-## 4. 48 Verified Apple M6 / macOS 27.2.1 / Metal 4.1 (`AGX G18G`) & Xenon/Xenos Pitfalls
+## 4. 49 Verified Apple M6 / macOS 27.2.1 / Metal 4.1 (`AGX G18G`) & Xenon/Xenos Pitfalls
 
-Full canonical ledger of all 48 empirically verified field notes lives in [REFERENCE_HANDBOOK.md §2](docs/REFERENCE_HANDBOOK.md#2-verified-live-apple-m6--macos-2721--metal-41-agx-g18g-engineering-field-notes).
+Full canonical ledger of all 49 empirically verified field notes lives in [REFERENCE_HANDBOOK.md §2](docs/REFERENCE_HANDBOOK.md#2-verified-live-apple-m6--macos-2721--metal-41-agx-g18g-engineering-field-notes).
 
 - **Foundational Guardrails (`#1–#32`, full details in `REFERENCE_HANDBOOK.md §2`):**
   - **Metal 4.1 / macOS 27 (`#1–#10`):** `CaptureBinaries`-only serializer; skip archive/ms KPIs under `MTL_SHADER_VALIDATION=1`; `vertex void` on `rasterizationEnabled=NO` `memexport`; additive ALU swizzles `(lane_i-i)&3` (`.xyzw=0x00`, `.xxxx=0x6C`); DVFS warmup (`>=4x8`, batch `>=4`); `MacOSX27.2.sdk` Liquid Glass symbols only (`.backgroundExtensionEffect()`, `.scrollEdgeEffectStyle`, `.glassEffect(_:in:)`); `codesign -d --entitlements -`; crystal-locked AUHAL `frames_rendered()`; SwiftPM `.cxx2b` + writable `CLANG_MODULE_CACHE_PATH`.
   - **Xenon CPU / ARM64 (`#11–#12`, `#16`, `#18`, `#24`, `#27`, `#30`):** 2x64 B `DC ZVA` (`DCZID_EL0.BS=4`); 12-bit `FEAT_RPRES` requires `FPCR.AH=1`; 24 KiB `TBZ`/`TBNZ` threshold; 32-bit `MSR[SF]=0` `CR0`/`XER`; `FastmemMmioTrampoline`/`KPCR+0x00`/UserMode I/O APC; `ccmp #4` `fsel`; bounded 64-insn CFG/FPCR passes.
   - **Xenos GPU / PM4 / XMA2 / Kernel (`#13–#15`, `#17`, `#19–#23`, `#25–#26`, `#28–#29`, `#31–#32`):** `SQ_TEX_3` swizzle `[12:1]`; eDRAM `10`/`12` are 32-bpp; `VdSwap` NOP-fill `+0x40..+0xFC`; raw XDK hex tests; CF `w1[11]`=`0:Abs,1:Rel`; `MmQueryAllocationSize` remaining bytes; `vfetch_latched_vidx`; 256 B linear Bink pitch & 3D `SQ_TEX_2`; `0x4908` loop bank `-0x908` & masked `WAIT_REG_MEM`; XMA2 `SKIP_MANUAL`+128-trim; `GAMMA`-only PWL+toe; `RegisterGuestObject` sentinels & `FetchGuestIndex16` `(hw^1)`; `SQ_INTERPOLATOR_CNTL` `[15:0]=shade`; ROV `[[sample_id]]` + `@autoreleasepool`; LE `ZPD` & 24 B `GuestXamEnumeratorHeader`.
 
-**Active-Frontier Pitfalls (`#33–#48`):**
+**Active-Frontier Pitfalls (`#33–#49`):**
 
 | # | Verified Pitfall | Mandatory Fix |
 | :-: | :--- | :--- |
 | **33–35** | Skipping L0/shorter-axis `packed_mips` kills UI/props; sync `OnDeferredMemoryWrite`/`OnInterrupt` adds 37% `psynch`; 720p eDRAM clips `>720p` RTs. | Pack L0/shorter-axis mips; GPU-timeline callbacks+smart `kAuto`; high-water eDRAM w/ tight per-pass canvas. |
 | **36–40** | `vupkhsh128`/`vupklsh128` (`raw&0x420`) misdecoded; `WakeBatch` barging/cross-thread CS/`<512M` `VdEnableRingBufferRPtrWriteBack`; synth XMA MMIO/`512B` stereo/3-arg `MmMapIoSpace`; UserMode FPR drop/`_vscwprintf`; missing `SCREEN_EXTENT_REPORT`/32-blk 3D LUT/ROV clear alias. | Split `0x420`+cone at `s1->def`; FIFO handoff+cross-thread CS+`0xA0000000|ptr`; LE `0x1800..1AA4`+`256B` stereo+`320×64B` phys+4-arg `MmMapIoSpace`; FPR+VR snap+`_vscwprintf`; `PM4_EVENT_WRITE_EXT`+32-blk 3D LUT+4.1 `tfetch`+`.rgb` bias+ROV flush. |
 | **41–44** | MXFP8/4 `MTLTensor` rejects `UsageMachineLearning`; `MTL4FXFrameInterpolator` needs 2-frame prime (`F1` stutter); `setMaximumDrawableCount:` throws under `CAMetalDisplayLink`; `serializeAsArchiveAndFlushToURL:` drains serializer (`BySpecialization` unharvested). | `MTLTensorUsageCompute` (`MTLTensor.h:280`); `interp_frames_since_reset` (`0→1→≥2`); guard `maximumDrawableCount` (`!=`+`@try`); additive `.s001..s064` shards in `lookupArchives`. |
-| **45–48** | `KeLeaveUserMode` clobbers UserMode FPR/VR (`ContextFlags=5` freezes *Fez*); `VGT_HOS_*` `0x2284..2288`/implicit `0x10..12`/`QuadPatch` ABI breaks *Viva*; unclipped `kCopy` `kRectangleList`/swapped `getGradients` blanks *Forza 4*; ROV span clear/self-alias/unclamped canvas thrashes. | Preserve FPR/VR on `KeLeaveUserMode`, gate `KeEnterUserMode` on `ContextFlags`; `VGT_HOS_*`+`kImplicit`+symmetric `QuadPatch`+edge cull; `ClipResolveToDrawRect`+`(du/dx,du/dy,dv/dx,dv/dy)`; exact-base clear+`SamePixelMapping`+clamped canvas. |
+| **45–49** | `KeLeaveUserMode` clobbers UserMode FPR/VR (*Fez*); `VGT_HOS_*` `0x2284..2288`/implicit `0x10..12`/`QuadPatch` ABI (*Viva*); unclipped `kCopy` `kRectangleList`/swapped `getGradients` (*Forza 4*); ROV span clear/self-alias/unclamped canvas thrashes; `EdramMode::kDepthOnly` (`5`) alpha-test discards Z-clears (*Forza 4* `x=239` clip). | Preserve FPR/VR on `KeLeaveUserMode`+gate `KeEnterUserMode` on `ContextFlags`; `VGT_HOS_*`+`kImplicit`+symmetric `QuadPatch`+edge cull; `ClipResolveToDrawRect`+`(du/dx,du/dy,dv/dx,dv/dy)`; exact-base clear+`SamePixelMapping`+clamped canvas; gate alpha test on `!depth_only` (3 sites). |
 
 ## 5. Exact Build, Test, Lint, Hygiene, Coverage & Release Commands
 
@@ -75,8 +75,8 @@ XELLO_REQUIRE_GPU=1 ./build/macos-arm64-debug/bin/xello-tests "[gpu][metal4]"
 ./scripts/coverage.sh "[cpu][a64]" src/cpu/a64 # /tmp build + llvm-cov
 ./scripts/bisect_subsystem.sh -s cpu/a64 -r "{CLI} --headless --verify-golden"
 ./scripts/inspect_png.py <frame.png> [--roi name:0.3,0.8,0.7,0.92]
-./scripts/diff_playtest.py --wave-table .local-baselines/playtest --glob 's15_w2_*'
-./scripts/playable_readiness.py --playtest-glob 's15_w2_*'
+./scripts/diff_playtest.py --wave-table .local-baselines/playtest --glob 's16_w2_*'
+./scripts/playable_readiness.py --playtest-glob 's16_w2_*'
 ./scripts/verify_milestone.sh --quick # or --full / --host-gpu
 
 # Xcode Bridge, GUI QA & Release DMG

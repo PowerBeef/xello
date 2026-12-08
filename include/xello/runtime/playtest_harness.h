@@ -71,6 +71,7 @@ enum class PlaytestAction : std::uint8_t {
   kAssertVisual = 6U,
   kAssertPerf = 7U,
   kSwapDisc = 8U,
+  kWaitVisualChange = 9U,
 };
 
 [[nodiscard]] std::string_view ToString(PlaytestAction action) noexcept;
@@ -146,8 +147,13 @@ struct PlaytestStep {
   std::uint32_t release_after_ms = 0U;
   std::uint32_t ramp_ms = 0U;
   std::uint32_t wait_swaps = 0U;
+  std::uint32_t max_wait_swaps = 0U;
+  std::uint32_t poll_interval_swaps = 0U;
   std::uint32_t settle_non_black_swaps = 0U;
   std::optional<double> settle_min_non_black_ratio;
+  std::optional<double> min_luma_delta;
+  std::optional<std::uint32_t> min_hash_hamming;
+  bool fail_on_timeout = false;
 
   // Multi-disc runtime swap target (`{DISC2}` placeholder, sibling filename, or path).
   std::string disc_path;
@@ -518,7 +524,12 @@ struct PlaytestGpuSummary {
   std::uint64_t pipeline_hitches_gt_100ms = 0U;
   double pipeline_max_get_or_create_ms = 0.0;
   std::uint64_t async_specializations_completed = 0U;
+  std::string archive_state;
 };
+
+// Classifies Metal 4.1 shader archive warm/partial/cold/n/a state matching
+// scripts/diff_playtest.py::classify_archive_state().
+[[nodiscard]] std::string_view ClassifyShaderArchiveState(const PlaytestGpuSummary& gpu) noexcept;
 
 struct PlaytestCapturedFrame {
   std::uint64_t capture_index = 0U;
