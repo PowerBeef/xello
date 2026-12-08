@@ -1,62 +1,124 @@
+<div align="center">
+
+<img src="docs/assets/xello-logo.png" width="128" height="128" alt="Xello App Icon" />
+
 # Xello
 
-**Xello** is a clean-room, ground-up Xbox 360 emulator built specifically for Apple Silicon Macs running **macOS 27** and **Metal 4.1**.
+**A ground-up, clean-room Xbox 360 emulator built exclusively for Apple Silicon, macOS 27, and Metal 4.1.**
 
-Instead of porting an older x86-64 desktop emulator or routing graphics through translation layers like MoltenVK, SPIR-V, or DXIL, Xello is designed from scratch around how Apple Silicon actually works: unified memory, Tile-Based Deferred Rendering (TBDR), ARM64 NEON, Efficiency-core background compilation, and native `MTL4*` Metal 4.1 execution. It runs retail Xbox 360 software with zero proprietary firmware or BIOS dumps required.
+[![macOS 27.0+](https://img.shields.io/badge/macOS-27.0%2B-000000?style=flat-square&logo=apple&logoColor=white)](#system-requirements)
+[![Apple Silicon M3-M6](https://img.shields.io/badge/Apple%20Silicon-M3%20%E2%80%93%20M6-1f6feb?style=flat-square&logo=apple&logoColor=white)](#system-requirements)
+[![Metal 4.1](https://img.shields.io/badge/Graphics-Metal%204.1-2ea043?style=flat-square)](#under-the-hood)
+[![Retail Suite](https://img.shields.io/badge/Local%20Retail%20Suite-6%2F10%20In--Game%20%7C%204%2F10%20Menus-238636?style=flat-square)](#retail-game-status)
+[![License: BSD-3-Clause](https://img.shields.io/badge/License-BSD--3--Clause-555555?style=flat-square)](LICENSE)
 
-> **Early Development Status:** Xello is under active development. All **10 local retail titles (11 packages)** in our retail test suite currently boot and render clean 1280x720 output on Apple Silicon with **zero guest crashes, zero unimplemented kernel ordinals, zero AUHAL audio underruns, and zero per-game hacks in core code**: **6 of 10 local anchors run live interactive 3D gameplay (`in_game`)** (*Diablo III: Reaper of Souls*, *Fable II*, *Resident Evil 5*, *Resident Evil: Revelations 2*, *Fez*, and *Midnight Club: Los Angeles*) and **4 of 10 reach interactive `menus`** (*Halo 4*, *Forza Motorsport 4*, *Gears of War 2*, and *Viva Piñata: Trouble in Paradise*). We are intentionally holding our first public `v1.0` macOS release until at least **80% (40 of 50 titles)** in our multi-engine compatibility manifest ([docs/COMPATIBILITY_MATRIX.toml](docs/COMPATIBILITY_MATRIX.toml)) reach certified `Playable` status.
+[Showcase](#live-showcase-on-apple-silicon) ·
+[Game Status](#retail-game-status) ·
+[Why Xello](#why-xello) ·
+[macOS Experience](#native-macos-27-experience) ·
+[Build from Source](#building-from-source) ·
+[Roadmap](#roadmap-to-v10) ·
+[Docs](#documentation)
+
+</div>
 
 ---
 
-## Live Screenshots on Apple Silicon (Metal 4.1)
+> [!NOTE]
+> **Active Pre-v1.0 Development:** Xello runs unmodified retail Xbox 360 discs and digital packages on Apple Silicon with **zero proprietary firmware or BIOS dumps** and **zero per-game hacks** in core code. All **10 local retail test titles (11 packages)** currently boot cleanly with **0 guest crashes, 0 unimplemented kernel ordinals, and 0 audio underruns**, with **6 of 10 running live 3D gameplay (`In-Game`)** and **4 of 10 reaching interactive 3D `Menus`**.
+>
+> We are intentionally holding our first public **`v1.0` macOS DMG release** until at least **80% (40 of 50 titles)** across 12 major Xbox 360 engine families in [docs/COMPATIBILITY_MATRIX.toml](docs/COMPATIBILITY_MATRIX.toml) pass automated 15-minute `Playable` certification.
 
-Every screenshot below is an unmodified retail Xbox 360 disc running live on an **Apple M6 Mac (`macOS 27.2.1`, pure Metal 4.1)** with zero proprietary firmware dumps and zero per-game hacks in the core emulator:
+---
 
-| ![Diablo III: Reaper of Souls 3D Hero Creation](docs/assets/screenshots/diablo3-hero-creation-3d.png) | ![Diablo III: Reaper of Souls 3D Main Menu](docs/assets/screenshots/diablo3-main-menu-3d.png) |
+## Live Showcase on Apple Silicon
+
+Every screenshot below is an unmodified retail Xbox 360 disc or package running live on an **Apple M6 Mac (`macOS 27.2.1`, pure Metal 4.1)** with zero firmware dumps and zero per-game core hacks.
+
+### Live 3D Gameplay (`6 / 10` Local Anchors `In-Game`)
+
+| ![Diablo III: Reaper of Souls Act I Overlook Road](docs/assets/screenshots/diablo3-overlook-road-3d.png) | ![Fable II Bowerstone Old Town Gameplay](docs/assets/screenshots/fable2-bowerstone-3d.png) |
 | :---: | :---: |
-| ***Diablo III: Reaper of Souls (UEE)***<br>Live 3D Barbarian Hero Creation with animated character skinning and volumetric lighting | ***Diablo III: Reaper of Souls (UEE)***<br>Interactive 3D Main Menu, character banner, persistent saves, and Act I loading |
-| ![Resident Evil: Revelations 2 Title Screen](docs/assets/screenshots/re-revelations2-title.png) | ![Gears of War 2 Epic Games Intro](docs/assets/screenshots/gow2-epic-games.png) |
-| ***Resident Evil: Revelations 2***<br>Title screen running through automatic Tier-B ROV eDRAM emulation after in-place PIRS STFS launch | ***Gears of War 2***<br>1280x720 HD Unreal Engine 3 intro mosaic and Microsoft Game Studios video |
-| ![Halo 4 Bootlogo](docs/assets/screenshots/halo4-bootlogo.png) | ![Halo 4 343 Industries Intro](docs/assets/screenshots/halo4-343-industries.png) |
-| ***Halo 4***<br>Metallic bootlogo following clean-room RSA-2048/PKCS#1 verification | ***Halo 4***<br>343 Industries HD intro sequence rendered at 1280x720 with pure-black letterboxing |
-| ![Forza Motorsport 4 Disc 2](docs/assets/screenshots/forza4-disc2-ferrari.png) | ![Forza Motorsport 4 Disc 1](docs/assets/screenshots/forza4-disc1-disclaimer.png) |
-| ***Forza Motorsport 4 (Disc 2)***<br>Smooth dark-shadow gradation (1280x720 capture; full 2560x1440 2x MetalFX spatial scaling supported) | ***Forza Motorsport 4 (Disc 1)***<br>Legal screen with accurate Xenos PWL-to-sRGB gamma tone mapping |
-| ![Midnight Club: Los Angeles](docs/assets/screenshots/midnight-club-la-rockstar.png) | ![Resident Evil 5 Capcom Logo](docs/assets/screenshots/resident-evil5-capcom-logo.png) |
-| ***Midnight Club: Los Angeles***<br>Live Rockstar Games Bink video intro using 256-byte linear video planes | ***Resident Evil 5***<br>Full-resolution Capcom splash and menu transition sequence |
+| ***Diablo III: Reaper of Souls (UEE)***<br>Live 60 FPS Act I Overlook Road 3D gameplay with volumetric fog, real-time shadows, minimap, and persistent saves | ***Fable II***<br>Live 3D Bowerstone Old Town gameplay with falling snow, glowing fire brazier, and multi-voice XMA2 audio |
+| ![Midnight Club: Los Angeles Wilshire Blvd Lamborghini Miura](docs/assets/screenshots/mcla-wilshire-miura-3d.png) | ![Resident Evil: Revelations 2 Episode 1 Claire 3D](docs/assets/screenshots/re-revelations2-claire-3d.png) |
+| ***Midnight Club: Los Angeles***<br>Live 3D RAGE Engine rendering on Wilshire Blvd with real-time dynamic cubemap hood reflections and Sunset Strip story mode | ***Resident Evil: Revelations 2***<br>Live 3D Episode 1 gameplay running through automatic Tier-B ROV eDRAM with auto-mounted disc DLC and specular reflections |
+| ![Resident Evil 5 Chapter 1-1 Kijuju 3D](docs/assets/screenshots/re5-kijuju-bsaa-3d.png) | ![Fez Gomez Bedroom Gameplay](docs/assets/screenshots/fez-bedroom-gameplay.png) |
+| ***Resident Evil 5***<br>Live 3D Chapter 1-1 Kijuju arrival on MT Framework 1.4 with HDR lighting and multi-voice dialogue | ***Fez***<br>Live ~60 FPS gameplay running the Xbox 360 XNA / .NET CF CLR runtime with range-precise self-modifying JIT code |
+
+### Interactive 3D Menus (`4 / 10` Local Anchors `Menus`)
+
+| ![Forza Motorsport 4 Ferrari 458 Italia Title Screen](docs/assets/screenshots/forza4-ferrari-title-3d.png) | ![Viva Pinata: Trouble in Paradise 3D Tessellated Garden](docs/assets/screenshots/viva-pinata-garden-3d.png) |
+| :---: | :---: |
+| ***Forza Motorsport 4***<br>Console-accurate 3D Ferrari 458 Italia showcase with `kDepthOnly` Z-clears, PWL-to-sRGB gamma, and multi-disc swap support | ***Viva Pinata: Trouble in Paradise***<br>Live 3D garden terrain rendered via Metal 4.1 Object+Mesh hardware domain tessellation and reflective water |
+| ![Halo 4 3D UNSC Infinity Orbital Main Menu](docs/assets/screenshots/halo4-orbital-menu-3d.png) | ![Gears of War 2 Campaign Menu](docs/assets/screenshots/gow2-campaign-menu.png) |
+| ***Halo 4***<br>Live 3D UNSC Infinity orbital backdrop with 3D LUT color grading, anamorphic lens flare, and `7e3` HDR ROV | ***Gears of War 2***<br>Live Unreal Engine 3 Campaign Menu backed by lock-free critical sections, 2x MSAA predicated tiling, and Bink FMV |
 
 ---
 
-## What Makes Xello Different
+## Retail Game Status
 
-Most cross-platform console emulators treat macOS as a secondary target, layering x86-era memory traps and Vulkan-to-Metal shims on top of Apple hardware. Xello takes the opposite approach:
+| Local Anchor Suite | `In-Game` (Live 3D) | `Menus` (Interactive) | `Booting` | Crashes / Audio Underruns | `v1.0` Playable Gate |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| **10 / 10 Titles** *(11 packages)* | **6 / 10** | **4 / 10** | **0 / 10** | **0 / 0** | **0 / 50** *(Target: 40 / 50)* |
 
-- **Direct Xenos-to-Metal 4.1 Shader Pipeline (No Translation Layers):** Xello translates ATI Xenos R500 shader microcode directly through a custom SSA IR into native Metal 4.1 Shading Language (`MTLLanguageVersion4_1`). There is no MoltenVK, no SPIR-V, no SPIRV-Cross, no DXIL, and no closed-source converter library. Shaders compile asynchronously on Efficiency cores through `MTL4Compiler` and persist across launches in per-title `MTL4Archive` caches.
-- **Built for Apple Silicon Unified Memory (No 16 KiB Page-Fault Storms):** The Xbox 360 uses 4 KiB memory pages while Apple Silicon uses 16 KiB pages, which causes heavy `mprotect`/`SIGSEGV` false-sharing overhead in traditional emulators. Xello keeps the entire 512 MiB Xbox 360 RAM permanently read/write in a single zero-copy `MTLBuffer` (`newBufferWithBytesNoCopy:`) and tracks GPU-visible writes through a 128 KiB software dirty-page table paired with hardware `FEAT_CRC32` hashing.
-- **Two-Tier 10 MiB eDRAM Engine:** The Xbox 360's fast on-die 10 MiB eDRAM is notoriously difficult to emulate accurately without tanking performance. Xello combines a fast **Tier-A native Apple TBDR path** (`MTLStorageModeMemoryless` MSAA + Programmable Blending + Tile Shader resolves) with automatic per-pass escalation to a **Tier-B bit-exact Raster Order Group (ROV) path** whenever a game uses tricky eDRAM memory aliasing, `7e3` HDR, or `20e4` depth-as-color tricks.
-- **Hybrid ARM64 Dynamic JIT + Persistent AOT Cache:** Cold PowerPC code compiles immediately through a fast Tier-1 ARM64 `MAP_JIT` compiler using native NEON for VMX128 vectors, relaxed ARM64 memory ordering (no Rosetta TSO overhead), and Apple M4-M6 `FEAT_RPRES` 12-bit reciprocals. Hot functions are optimized in the background on Efficiency cores into a persistent `.xlaot` cache that reloads in under a millisecond with zero gameplay W^X toggles.
-- **Real-Time Pure C++23 Audio & Native macOS 27 Integration:** Audio runs entirely in lock-free C++23 on CoreAudio AUHAL with `AudioWorkIntervalCreate`, `os_workgroup_t`, Accelerate `vDSP` 5.1 mixing, and a 320-context XMA/XMA2 decoder (zero Swift, Obj-C, mutexes, or heap allocations on the audio thread). The native Swift 6 app uses macOS 27 Liquid Glass in the library and pause menus, then completely unmounts all glass surfaces during active gameplay for 0% GPU overhead, alongside Apple Game Mode, `GameController` haptics, and Bonjour LAN System Link.
-- **Raw Hardware Accuracy Over Game Hacks:** Xello focuses on faithful Xenon, Xenos, XMA2, and Xbox 360 kernel behavior so fixes lift the entire game library at once. Core C++ and Obj-C++ code contains zero hardcoded Title-ID workarounds, keeping per-game profiles and patches strictly as an optional last resort.
+| Title | Engine | Status | Apple M6 Pacing | Verified Progress & Next Milestone |
+| :--- | :--- | :---: | :---: | :--- |
+| ***Diablo III: Reaper of Souls (UEE)*** | Blizzard Console | **In-Game** | **~60 FPS** (`p50 16.7 ms`) | Live Act I gameplay, 3D Hero Creation, persistent saves; ready for 15-min `Playable` soak |
+| ***Fez*** | XNA / .NET CF CLR | **In-Game** | **~60 FPS** (`p50 16.7 ms`) | Live Gomez bedroom & XNA CLR JIT SMC; ready for 15-min `Playable` soak |
+| ***Fable II*** | Lionhead Engine | **In-Game** | **~30 FPS** (`p50 33.3 ms`) | Live 3D Bowerstone Old Town gameplay & multi-voice XMA2; ready for 15-min `Playable` soak |
+| ***Resident Evil 5*** | MT Framework 1.4 | **In-Game** | **~30 FPS** (`p50 33.7 ms`) | Live Chapter 1-1 Kijuju 3D & saves; ready for 15-min `Playable` soak |
+| ***Resident Evil: Revelations 2*** | MT Framework 2.x | **In-Game** | **~30 FPS** (`p50 35.5 ms`) | Live Episode 1 Claire 3D via auto-mounted disc DLC & PIRS relaunch; ready for `Playable` soak |
+| ***Midnight Club: Los Angeles*** | RAGE | **In-Game** | Open World *(WIP perf)* | Live 3D Vehicle Select, Wilshire Miura & Sunset Strip opening; Sprint #17 cuts UMA RSS & residency |
+| ***Forza Motorsport 4*** *(2 Discs)* | ForzaTech | **Menus** | **30-60 FPS** (`p50 33.3 ms`) | Console-accurate 3D title & multi-disc swap; Sprint #17 `XamNui*` + keystroke fix unlocks racing |
+| ***Viva Pinata: Trouble in Paradise*** | Rare Engine | **Menus** | **~30 FPS** (`p50 33.5 ms`) | Hardware-tessellated 3D garden; Sprint #17 `XamShowDeviceSelectorUI` fix unlocks save & garden |
+| ***Gears of War 2*** | Unreal Engine 3 | **Menus** | **~30 FPS** (`p50 33.3 ms`) | Reaches live Act I HUD; Sprint #17 `kMulPrev2` `pow()` + ROV fixes restore the full 3D hospital |
+| ***Halo 4*** | Blam! | **Menus** | **~30 FPS** (`p50 33.4 ms`) | Crisp 3D UNSC Infinity menu & campaign launch; Sprint #17 calibration & Dawn mission push |
+
+<details>
+<summary><strong>View full 50-title, 12-engine v1.0 compatibility roadmap breakdown</strong></summary>
+
+Xello tracks **50 representative commercial titles** across **12 major Xbox 360 engine families** in [docs/COMPATIBILITY_MATRIX.toml](docs/COMPATIBILITY_MATRIX.toml):
+
+- **Blam!** (*Halo 4*, *Halo 3*, *Halo: Reach*, *Halo 3: ODST*)
+- **ForzaTech** (*Forza Motorsport 4*, *Forza Motorsport 3*, *Forza Horizon*)
+- **Unreal Engine 3** (*Gears of War 2*, *Gears of War*, *Mass Effect 2*, *Borderlands 2*, *BioShock*, *Batman: Arkham City*, *Mirror's Edge*)
+- **RAGE** (*Midnight Club: Los Angeles*, *Red Dead Redemption*, *Grand Theft Auto IV*, *Max Payne 3*)
+- **MT Framework** (*Resident Evil 5*, *Resident Evil: Revelations 2*, *Devil May Cry 4*, *Lost Planet 2*, *Dead Rising*, *Street Fighter IV*)
+- **Blizzard, Lionhead & Rare** (*Diablo III: RoS*, *Fable II*, *Fable III*, *Viva Pinata: TiP*, *Banjo-Kazooie: Nuts & Bolts*, *Kameo*)
+- **Source Engine** (*The Orange Box*, *Portal 2*, *Left 4 Dead 2*)
+- **Creation / Gamebryo** (*Skyrim*, *Oblivion*, *Fallout: New Vegas*)
+- **Frostbite, CryEngine & idTech / 3P Action** (*Battlefield: Bad Company 2*, *Crysis 2*, *Alan Wake*, *Bayonetta*, *Dark Souls*, *Metal Gear Solid HD*, *Vanquish*, *PGR 4*, *Tekken Tag Tournament 2*)
+- **XBLA / XNA** (*Fez*, *Braid*, *Castle Crashers*, *Super Meat Boy*, *Geometry Wars 2*)
+
+Each title must pass an automated **15-minute `Playable` rubric** (sustained 30/60 FPS, `0` crashes/softlocks, real-hardware visual parity, `0` audio dropouts, working saves, and `<= 3.5 GiB` peak RSS) before earning a `Playable` badge.
+
+</details>
 
 ---
 
-## What Is Implemented Today
+## Why Xello
 
-| Subsystem | Current Capabilities |
+Most multi-platform console emulators treat macOS as an afterthought, layering x86 memory traps and Vulkan-to-Metal shims on top of Apple hardware. Xello is architected from day one around Apple Silicon's real hardware advantages:
+
+| Pillar | How Xello Works on Apple Silicon |
 | :--- | :--- |
-| **Xenon PPC64 CPU & JIT/AOT** | Full PPC64 + VMX128 frontend, SSA HIR optimizer (register-resident big-endian `REV` elimination, cross-call ABI register promotion, `f32` fusion, `O(1)` jump tables, loop-hoisted `FPCR` tracking), unified `A64HirInstructionLowerer<RelocPolicy>` serving both Tier-1 `MAP_JIT` and persistent Tier-2 `.xlaot` AOT caches, `0x7F` fastmem MMIO trampoline, 128-byte LL/SC + `FEAT_LSE` atomics, and `.pdata` SEH `RtlUnwind`. |
-| **512 MiB UMA Memory** | Zero-copy 512 MiB shared RAM buffer, `mach_vm_remap` physical mirrors (`0xA0000000` / `0xC0000000`), branchless `+0x1000` `0xE0000000` mapping, 4 KiB shadow-page permissions, `O(1)` TLSF guest allocator, `MADV_FREE` virtual reclamation, and 128 KiB dirty tracking with `FEAT_CRC32`. |
-| **Xenos GPU & Metal 4.1** | Pure `MTL4*` command queue, triple-buffered allocators, bindless `MTL4ArgumentTable` + `MTLTextureViewPool`, direct R500 UCODE -> MSL 4.1 compiler with `TowardZero` rounding and additive multi-shard `MTL4Archive` `BySpecialization` pipelines, Two-Tier eDRAM (TBDR + bit-exact ROV with attachmentless pass continuation and `kDepthOnly` alpha-test bypass), multi-tile Predicated Tiling, FP32 HDR constant & dual-source `SRC1` blending, dynamic cubemaps, `20e4` depth-as-color ROV, Object+Mesh shaders for `kRectangleList`/`kQuadList`/point sprites/4-part guest domain tessellation, dirty-tracked `rgbVFetchCache`, `MEMEXPORT`, 3D LUTs, Bink 256-byte linear planes, PWL-to-sRGB/EDR presentation, bounded 16 GiB UMA LRU residency eviction, `MTL4FX*` upscaling (`1x`/`2x`/`3x`), Apple M5/M6 MXFP8/MXFP4 `MTLTensor` neural optical flow for `MTL4FXFrameInterpolator`, and 120 Hz ProMotion VRR. |
-| **Kernel HLE, VFS & Storage** | Clean-room `xboxkrnl.exe`, `xam.xex`, and `xbdm.xex` implementation (480+ exports, 382 `xboxkrnl` exports covering 98.23% of the 10-title retail corpus) with zero firmware required: XEX2 AES/LZX (`libmspack` `LDI*`) loading, multi-DLL PE relocation, `DllMain` & PE TLS callbacks, unified negative-offset multi-module DLL TLS, FIFO-fair lock-free guest-RAM critical sections, async overlapped file I/O with APC/IOCP completion, streaming RSA/SHA/MD5/DES/AES/RC4 crypto, XAM profiles/storage/atomic `content/<XUID>/<TitleID>/00000001/` STFS saves, disc-embedded `00000002/` DLC auto-mounting, live multi-disc swapping, `0x000B0000` Title Update VFS overlays (`OverlayDevice`), and five VFS backends (XGD3, XGD2, XISO, `.zar` ZArchive, STFS/PIRS in-place relaunch, GOD/SVOD). |
-| **Audio (APU)** | 320-context lock-free XMA1/XMA2 hardware decoder with retail little-endian XMA MMIO, cross-buffer loop wrapping, and 128-sample subframe trim, crystal-locked 48 kHz CoreAudio AUHAL output (`0` underruns across all 10 retail anchors), 5-rate `vDSP` resampling and 5.1-to-stereo downmix, and lock-free SPSC ring buffers. |
-| **Input & Networking** | 4-player `GameController` XInput support with hot-plug, raw 1:1 zero-deadzone passthrough by default (with optional 0%-25% anti-drift deadzone sliders), `VK_PAD_*` menu keystrokes, 60 Hz dual-motor `GCDeviceHaptics`, macOS 27 Guide button routing, keyboard fallback, and native `Network.framework` + Bonjour (`_xello-syslink._udp`) System Link LAN auto-discovery, directed subnet broadcast, QoS payloads, and UDP/TCP/WSA async packet routing across Xello's 16 acyclic C++23 core targets. |
-| **macOS App & Testing** | Single-window native Swift 6.4.2 / macOS 27 Liquid Glass app (`XelloApp`) with game library, compatibility matrix badges, Save/DLC/Title-Update management, per-title settings and patch toggles, non-glass gameplay HUD overlay (0% gameplay glass GPU overhead), deterministic playtest harness (`xello-cli --stage=playtest`), `805` Debug/ASan unit tests, `180` TSan concurrency tests, `128` live Metal 4.1 GPU tests, `79` XCTests, and `10/10` clean-room hardware micro-test ROM goldens (`--verify-golden` auto-selecting Metal 4.1 on supported Macs). |
+| **Direct Xenos-to-Metal 4.1 Pipeline** | Translates ATI Xenos R500 shader microcode straight through a custom SSA IR into native Metal 4.1 (`MTLLanguageVersion4_1`). No MoltenVK, no SPIR-V, no SPIRV-Cross, no DXIL, and no closed-source converters. |
+| **True Unified Memory (Zero Page-Fault Storms)** | Keeps the entire 512 MiB Xbox 360 RAM permanently read/write inside one zero-copy `MTLBuffer` (`newBufferWithBytesNoCopy:`), eliminating 16 KiB `mprotect`/`SIGSEGV` storms via a 128 KiB dirty table and hardware `FEAT_CRC32`. |
+| **Two-Tier 10 MiB eDRAM Engine** | Runs fast native Apple Silicon TBDR (`MTLStorageModeMemoryless` MSAA + Programmable Blending + Tile Shaders) by default, seamlessly escalating to a bit-exact Raster Order Group (ROV) path whenever a game aliases eDRAM, uses `7e3` HDR, or reads `20e4` depth-as-color. |
+| **Hybrid ARM64 JIT + Background AOT Cache** | Compiles cold PowerPC code instantaneously in a Tier-1 ARM64 `MAP_JIT` emitter (using NEON for VMX128, relaxed memory ordering, and M4-M6 `FEAT_RPRES` 12-bit reciprocals), while Efficiency cores build persistent `.xlaot` caches and multi-shard `MTL4Archive` shader caches for hitch-free subsequent launches. |
+| **Zero-Overhead Real-Time Audio** | 100% lock-free C++23 CoreAudio AUHAL with `AudioWorkIntervalCreate`, `os_workgroup_t`, Accelerate `vDSP` 5.1 mixing, and a 320-context XMA1/XMA2 decoder (zero Swift, Obj-C, locks, or heap allocations on the audio thread). |
+| **Raw Hardware Accuracy First** | Zero hardcoded Title-ID workarounds in core emulator C++/Obj-C++ code. Every CPU, GPU, audio, and kernel fix improves the entire Xbox 360 catalog at once. |
 
-### What Is Still Ahead
+---
 
-We are actively working through Phase II (**Sprint #17**, scoped by our [Post-Sprint #16 Deep Repository Audit](docs/audits/audit-post-sprint16-408122e.md)) to graduate commercial 3D titles into full, sustained 30/60 FPS `Playable` status:
-- **Sprint #17 Wave 1 (`6/10 -> 9-10/10` Local Anchors `in_game`):** Fix the four newly root-caused retail hardware & playtest blockers: `kMulPrev2` (`pow(x <= 1, y)`) + ROV parity for *Gears of War 2* Act I, `XamNui*` disconnected semantics + `XamInputGetKeystroke[Ex]` flags for *Forza Motorsport 4*, `XamShowDeviceSelectorUI` spurious storage notifications for *Viva Piñata: TiP*, and pixel-art / full-bleed backdrop playtest calibration for *Fez* and *Halo 4*.
-- **Sprint #17 Waves 2-4 (Memory, Concurrency & Release Readiness):** Eliminate eager `VirtualHeap` zero-fault RSS (`~1.17 GiB` on *Midnight Club: LA*) and sub-allocate GPU DMA index / `rgbVFetch` caches via TLSF slabs (`residencyCount 9,983 -> <100`), close the remaining CPU/AOT, `XelloBridge`, Runtime, and `MacNetworkSystem` `P0`/`P1` concurrency defects, and clear Release DMG binary privacy (`N_OSO` STABS / `#filePath`) & clean-checkout signing blockers.
-- **Playable Certification & `v1.0` Gate (`>= 40/50`):** Stage real Xbox 360 HDMI reference baselines, execute automated 15-minute `Playable` rubric certification soaks across all 12 engine families in [docs/COMPATIBILITY_MATRIX.toml](docs/COMPATIBILITY_MATRIX.toml) (rotating titles through our local workspace while persisting per-title certification records), and ship Developer ID-signed, Apple-notarized, Gatekeeper-stapled `Xello.dmg` once the `>= 80%` (`40/50`) `Playable` release gate is met.
+## Native macOS 27 Experience
+
+Xello ships as a single-window, native **Swift 6.4.2** macOS 27 application (`XelloApp`) designed to feel right at home on a Mac:
+
+- **macOS 27 Liquid Glass Where It Counts, 0% GPU Overhead in Gameplay:** Rich Liquid Glass surfaces frame your Game Library, Game Inspector, and Quick Pause overlay, then **completely unmount during active gameplay** so 100% of GPU bandwidth goes to your game.
+- **Display & Upscaling:** 120 Hz ProMotion VRR presentation via `CAMetalDisplayLink`, `MTL4FX` spatial/temporal upscaling (`1x`/`2x`/`3x`), EDR/HDR tone mapping, and Apple M5/M6 MXFP8/MXFP4 `MTLTensor` neural optical flow for `MTL4FXFrameInterpolator`.
+- **Controllers & Haptics:** 4-player `GameController` XInput support with raw 1:1 zero-deadzone passthrough by default (plus optional 0% to 25% anti-drift sliders), 60 Hz dual-motor `GCDeviceHaptics`, macOS 27 Guide button routing, and Apple Game Mode (`LSSupportsGameMode`).
+- **Library, Saves, DLC & LAN System Link:** Built-in compatibility badges, atomic STFS save backup/export, disc-embedded DLC & `0x000B0000` Title Update management, live multi-disc swapping (`Swap Disc...`), per-title settings/patch toggles, and zero-config Bonjour (`_xello-syslink._udp`) System Link LAN discovery.
 
 ---
 
@@ -65,37 +127,28 @@ We are actively working through Phase II (**Sprint #17**, scoped by our [Post-Sp
 | Component | Requirement |
 | :--- | :--- |
 | **Mac** | Apple Silicon **M3, M4, M5, or M6** (`MTLGPUFamilyApple9`+ and `MTLGPUFamilyMetal4`) |
-| **OS** | **macOS 27.0 or later** (`arm64`) |
-| **Build Tools** | Xcode 27.2+ (Apple Clang 21, C++23, Swift 6.4.2), CMake 4.5+, Ninja, XcodeGen |
+| **Operating System** | **macOS 27.0 or later** (`arm64`) |
+| **Build Toolchain** | Xcode 27.2+ (Apple Clang 21, C++23, Swift 6.4.2), CMake 4.5+, Ninja, XcodeGen |
 
-At startup, Xello verifies `Apple9` + `Metal4` support and dynamically probes optional M4-M6 features such as `FEAT_RPRES` (12-bit reciprocals), `FEAT_AFP`, `FEAT_CSSC`, `Apple10`/`Apple11` tensor hardware, and multi-tier core layouts (`hw.nperflevels`).
+At startup, Xello verifies `Apple9` + `Metal4` hardware support and automatically enables optional M4-M6 accelerators (`FEAT_RPRES`, `FEAT_AFP`, `FEAT_CSSC`, `Apple10`/`Apple11` tensor hardware, and multi-tier core topology).
 
 ---
 
 ## Building from Source
 
-### 1. Clone the Repository with Submodules
+### 1. Clone with Submodules
 
 ```bash
 git clone --recursive https://github.com/PowerBeef/xello.git
 cd xello
 ```
 
-### 2. Build and Test the C++23 Core
+### 2. Build the C++23 Core & Run Tests
 
 ```bash
-# Build Debug preset and run unit tests
 cmake --preset macos-arm64-debug && cmake --build --preset macos-arm64-debug
 ctest --preset macos-arm64-debug --output-on-failure
-
-# Run live Apple Silicon Metal 4.1 GPU tests
-XELLO_REQUIRE_GPU=1 ./build/macos-arm64-debug/bin/xello-tests "[gpu][metal4]"
-
-# Run the 10 clean-room hardware micro-test ROM goldens (no game files needed)
-./build/macos-arm64-debug/bin/xello-cli --headless --verify-golden --gpu=metal4
 ```
-
-Available CMake presets: `macos-arm64-debug`, `macos-arm64-profile`, `macos-arm64-release`, `macos-arm64-asan`, `macos-arm64-tsan`, and `macos-arm64-coverage`.
 
 ### 3. Build the Native macOS App (`XelloApp`)
 
@@ -105,25 +158,71 @@ xcodegen generate
 xcodebuild -project Xello.xcodeproj -scheme XelloApp -configuration Debug build
 ```
 
-### 4. Run a Local Disc or Package via CLI
+### 4. Launch a Local Disc or Package via CLI
 
 ```bash
 ./build/macos-arm64-profile/bin/xello-cli run --gpu=metal4 --audio=auhal "/path/to/game.iso"
 ```
 
+<details>
+<summary><strong>More build presets, live Metal 4.1 GPU tests, and hardware goldens</strong></summary>
+
+Available CMake presets: `macos-arm64-debug`, `macos-arm64-profile`, `macos-arm64-release`, `macos-arm64-asan`, `macos-arm64-tsan`, and `macos-arm64-coverage`.
+
+```bash
+# Run live Apple Silicon Metal 4.1 GPU tests (128 tests)
+XELLO_REQUIRE_GPU=1 ./build/macos-arm64-debug/bin/xello-tests "[gpu][metal4]"
+
+# Run all 10 clean-room hardware micro-test ROM goldens (no game files required)
+./build/macos-arm64-debug/bin/xello-cli --headless --verify-golden --gpu=metal4
+
+# Run the 12-gate repository hygiene suite
+./scripts/check_hygiene.sh
+```
+
+</details>
+
+---
+
+## Under the Hood
+
+Xello is organized into **16 strictly acyclic C++23 core libraries**, a narrow C99 interop bridge (`XelloBridge`), native Metal 4.1 shaders (`XelloShaders.metallib`), and a Swift 6.4.2 app (`XelloApp`).
+
+| Subsystem | Key Capabilities Implemented Today |
+| :--- | :--- |
+| **Xenon PPC64 CPU & JIT/AOT** | Full PPC64 + VMX128 frontend, SSA HIR optimizer (big-endian `REV` elimination, cross-call register promotion, `f32` fusion, `O(1)` jump tables, loop-hoisted `FPCR`), unified `A64HirInstructionLowerer<RelocPolicy>` powering Tier-1 `MAP_JIT` and Efficiency-core `.xlaot` caches, `0x7F` fastmem MMIO trampoline, 128 B LL/SC + `FEAT_LSE` atomics, and `.pdata` SEH `RtlUnwind`. |
+| **512 MiB UMA Memory** | Zero-copy 512 MiB shared RAM `MTLBuffer`, `mach_vm_remap` physical mirrors (`0xA0000000` / `0xC0000000`), branchless `+0x1000` `0xE0000000` mapping, 4 KiB shadow-page permissions, `O(1)` TLSF guest allocator, and 128 KiB dirty tracking with `FEAT_CRC32`. |
+| **Xenos GPU & Metal 4.1** | Pure `MTL4*` queues/allocators/bindless `MTL4ArgumentTable` + `MTLTextureViewPool`, direct R500 UCODE -> MSL 4.1 (`TowardZero`), multi-shard `BySpecialization` `MTL4Archive`, Two-Tier eDRAM (TBDR + ROV with pass continuation & `kDepthOnly` alpha-test bypass), Predicated Tiling, FP32 HDR & `SRC1` blending, dynamic cubemaps, `20e4` depth-as-color, Object+Mesh primitives & 4-part hardware tessellation, dirty-tracked `rgbVFetchCache`, `MEMEXPORT`, 3D LUTs, Bink linear planes, `MTL4FX*`, and M5/M6 neural optical flow. |
+| **Kernel HLE & VFS** | Clean-room `xboxkrnl.exe`, `xam.xex`, and `xbdm.xex` (480+ exports, 382 `xboxkrnl` covering 98.23% of the 10-title corpus) with zero firmware: XEX2 AES/LZX (`libmspack` `LDI*`), multi-DLL PE relocation & static TLS, FIFO-fair lock-free critical sections, async APC/IOCP I/O, streaming crypto, atomic STFS saves, disc-embedded `00000002/` DLC auto-mount, live multi-disc swap, `0x000B0000` TU overlays, and 5 VFS formats (XGD3, XGD2, XISO, `.zar`, STFS/PIRS/GOD/SVOD). |
+| **Audio, Input & Networking** | 320-context XMA1/XMA2 decoder with retail LE MMIO & 128-sample loop trim, crystal-locked 48 kHz AUHAL (`0` underruns across 10/10 anchors), 5-rate `vDSP` resampling & 5.1 downmix, 4-player `GameController` + `GCDeviceHaptics` + raw zero-deadzone default, and native `Network.framework` + Bonjour System Link LAN. |
+| **Verification & Testing** | Automated playtest harness (`xello-cli --stage=playtest`), **`805`** Debug/ASan CTests, **`180`** TSan host-concurrency tests (`0` races), **`128`** live Apple M6 `[gpu][metal4]` tests, **`79`** Swift/XCTest integration tests, and **`10/10`** clean-room hardware micro-test ROM goldens. |
+
+---
+
+## Roadmap to v1.0
+
+1. **Now: Sprint #17 (Post-Sprint #16 Audit Closure & `9-10/10` Local Anchors `In-Game`)**
+   - Unblock the 4 remaining `Menus` titles via authentic hardware fixes documented in [audit-post-sprint16-408122e.md](docs/audits/audit-post-sprint16-408122e.md): `kMulPrev2` `pow()` + ROV parity (*Gears of War 2* Act I), `XamNui*` + `XamInputGetKeystroke[Ex]` flags (*Forza Motorsport 4*), `XamShowDeviceSelectorUI` storage notification (*Viva Pinata: TiP*), and playtest calibration (*Fez* / *Halo 4*).
+   - Reclaim eager `VirtualHeap` RSS (`~1.17 GiB` on *MCLA*) and move GPU index/vfetch caches onto TLSF slabs (`residencyCount 9,983 -> <100`), harden remaining CPU/AOT/Bridge/Runtime/Net concurrency `P0`s, and clear Release DMG privacy & signing gates.
+2. **Next: 15-Minute `Playable` Certification & Multi-Engine Expansion**
+   - Stage real Xbox 360 HDMI reference baselines, certify all 10 local anchors through automated 15-minute `--playable-soak` runs, and expand across all 12 engine families in [docs/COMPATIBILITY_MATRIX.toml](docs/COMPATIBILITY_MATRIX.toml).
+3. **Public `v1.0` Milestone (`>= 40 / 50` `Playable`)**
+   - Ship the first public Developer ID-signed, Apple-notarized, Gatekeeper-stapled **`Xello.dmg`** once at least **80% (40/50)** of the manifest reaches certified `Playable` status.
+
 ---
 
 ## Documentation
 
-- [System Architecture](docs/ARCHITECTURE.md): Subsystem design across CPU, UMA memory, Metal 4.1 GPU, APU, HID, VFS, kernel HLE, networking, and `XelloBridge`
-- [50-Title Compatibility Matrix](docs/COMPATIBILITY_MATRIX.toml): Tracked commercial game list and objective `Playable` rubric for our `v1.0` release gate
-- [Implementation Plan & Roadmap](IMPLEMENTATION_PLAN.md): Full engineering plan and active Phase II roadmap
-- [Engineering Reference Handbook](docs/REFERENCE_HANDBOOK.md): Xenon, Xenos, and Apple Silicon technical reference notes and verification workflows
-- [Clean-Room Research Corpus](docs/research/README.md): 8 technical dossiers covering Xbox 360 hardware, PPC-to-ARM64 translation, D3D9-to-Metal 4.1, and macOS 27 APIs
-- [Product & Liquid Glass Design Specs](docs/PRODUCT.md) ([DESIGN.md](docs/DESIGN.md)): macOS 27 `Operate` vs. `Experience` UI design contract
-- [Playtest Harness](tests/playtest/README.md), [Real-Hardware Reference Specs](tests/playtest/reference_specs/README.md), and [Hardware Micro-Test ROMs](tests/hw_fixtures/README.md)
-- [Engineering Audits](docs/audits/README.md) ([Post-Sprint 16 Audit](docs/audits/audit-post-sprint16-408122e.md), [Sprint 16](docs/audits/audit-sprint16-815a39d.md), [Sprint 15](docs/audits/audit-sprint15-031e972.md), [Sprint 14](docs/audits/audit-sprint14-090ae70.md)) and [Contributor / Agent Handbook](AGENTS.md)
-- [Third-Party Licenses](packaging/THIRD_PARTY_LICENSES.md)
+| Document | Description |
+| :--- | :--- |
+| [Implementation Plan & Roadmap](IMPLEMENTATION_PLAN.md) | Complete engineering plan, sprint history, and active Sprint #17+ Phase II roadmap |
+| [50-Title Compatibility Matrix](docs/COMPATIBILITY_MATRIX.toml) | Tracked commercial game manifest and objective `Playable` rubric for the `v1.0` gate |
+| [System Architecture](docs/ARCHITECTURE.md) | Deep-dive design across CPU, UMA memory, Metal 4.1 GPU, APU, HID, VFS, kernel, networking, and `XelloBridge` |
+| [Engineering Reference Handbook](docs/REFERENCE_HANDBOOK.md) | 49 empirically verified Apple Silicon, macOS 27, Metal 4.1, Xenon, and Xenos field notes |
+| [Product & Liquid Glass Design](docs/PRODUCT.md) · [DESIGN.md](docs/DESIGN.md) | macOS 27 `Operate` vs. `Experience` UI design contract and verified Liquid Glass APIs |
+| [Clean-Room Research Corpus](docs/research/README.md) | 8 clean-room dossiers covering Xbox 360 hardware, PPC-to-ARM64 translation, D3D9-to-Metal 4.1, and macOS 27 |
+| [Engineering Audits](docs/audits/README.md) | 17 sprint & adversarial audits ([Post-Sprint 16](docs/audits/audit-post-sprint16-408122e.md), [Sprint 16](docs/audits/audit-sprint16-815a39d.md), [Sprint 15](docs/audits/audit-sprint15-031e972.md), [Sprint 14](docs/audits/audit-sprint14-090ae70.md)) |
+| [Playtest & Hardware Fixtures](tests/playtest/README.md) | [Reference Specs](tests/playtest/reference_specs/README.md), [Hardware Micro-Test ROMs](tests/hw_fixtures/README.md), and [Contributor Handbook](AGENTS.md) |
 
 ---
 
