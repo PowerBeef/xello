@@ -4,7 +4,7 @@
 
 # Xello
 
-**A ground-up, clean-room Xbox 360 emulator built exclusively for Apple Silicon, macOS 27, and Metal 4.1.**
+**A ground-up, from-scratch Xbox 360 emulator built exclusively for Apple Silicon, macOS 27, and Metal 4.1.**
 
 [![macOS 27.0+](https://img.shields.io/badge/macOS-27.0%2B-000000?style=flat-square&logo=apple&logoColor=white)](#system-requirements)
 [![Apple Silicon M3-M6](https://img.shields.io/badge/Apple%20Silicon-M3%20%E2%80%93%20M6-1f6feb?style=flat-square&logo=apple&logoColor=white)](#system-requirements)
@@ -173,7 +173,7 @@ Available CMake presets: `macos-arm64-debug`, `macos-arm64-profile`, `macos-arm6
 # Run live Apple Silicon Metal 4.1 GPU tests (128 tests)
 XELLO_REQUIRE_GPU=1 ./build/macos-arm64-debug/bin/xello-tests "[gpu][metal4]"
 
-# Run all 10 clean-room hardware micro-test ROM goldens (no game files required)
+# Run all 10 independent hardware micro-test ROM goldens (no game files required)
 ./build/macos-arm64-debug/bin/xello-cli --headless --verify-golden --gpu=metal4
 
 # Run the 12-gate repository hygiene suite
@@ -193,9 +193,9 @@ Xello is organized into **16 strictly acyclic C++23 core libraries**, a narrow C
 | **Xenon PPC64 CPU & JIT/AOT** | Full PPC64 + VMX128 frontend, SSA HIR optimizer (big-endian `REV` elimination, cross-call register promotion, `f32` fusion, `O(1)` jump tables, loop-hoisted `FPCR`), unified `A64HirInstructionLowerer<RelocPolicy>` powering Tier-1 `MAP_JIT` and Efficiency-core `.xlaot` caches, `0x7F` fastmem MMIO trampoline, 128 B LL/SC + `FEAT_LSE` atomics, and `.pdata` SEH `RtlUnwind`. |
 | **512 MiB UMA Memory** | Zero-copy 512 MiB shared RAM `MTLBuffer`, `mach_vm_remap` physical mirrors (`0xA0000000` / `0xC0000000`), branchless `+0x1000` `0xE0000000` mapping, 4 KiB shadow-page permissions, `O(1)` TLSF guest allocator, and 128 KiB dirty tracking with `FEAT_CRC32`. |
 | **Xenos GPU & Metal 4.1** | Pure `MTL4*` queues/allocators/bindless `MTL4ArgumentTable` + `MTLTextureViewPool`, direct R500 UCODE -> MSL 4.1 (`TowardZero`), multi-shard `BySpecialization` `MTL4Archive`, Two-Tier eDRAM (TBDR + ROV with pass continuation & `kDepthOnly` alpha-test bypass), Predicated Tiling, FP32 HDR & `SRC1` blending, dynamic cubemaps, `20e4` depth-as-color, Object+Mesh primitives & 4-part hardware tessellation, dirty-tracked `rgbVFetchCache`, `MEMEXPORT`, 3D LUTs, Bink linear planes, `MTL4FX*`, and M5/M6 neural optical flow. |
-| **Kernel HLE & VFS** | Clean-room `xboxkrnl.exe`, `xam.xex`, and `xbdm.xex` (480+ exports, 382 `xboxkrnl` covering 98.23% of the 10-title corpus) with zero firmware: XEX2 AES/LZX (`libmspack` `LDI*`), multi-DLL PE relocation & static TLS, FIFO-fair lock-free critical sections, async APC/IOCP I/O, streaming crypto, atomic STFS saves, disc-embedded `00000002/` DLC auto-mount, live multi-disc swap, `0x000B0000` TU overlays, and 5 VFS formats (XGD3, XGD2, XISO, `.zar`, STFS/PIRS/GOD/SVOD). |
+| **Kernel HLE & VFS** | From-scratch `xboxkrnl.exe`, `xam.xex`, and `xbdm.xex` (480+ exports, 382 `xboxkrnl` covering 98.23% of the 10-title corpus) with zero firmware: XEX2 AES/LZX (`libmspack` `LDI*`), multi-DLL PE relocation & static TLS, FIFO-fair lock-free critical sections, async APC/IOCP I/O, streaming crypto, atomic STFS saves, disc-embedded `00000002/` DLC auto-mount, live multi-disc swap, `0x000B0000` TU overlays, and 5 VFS formats (XGD3, XGD2, XISO, `.zar`, STFS/PIRS/GOD/SVOD). |
 | **Audio, Input & Networking** | 320-context XMA1/XMA2 decoder with retail LE MMIO & 128-sample loop trim, crystal-locked 48 kHz AUHAL (`0` underruns across 10/10 anchors), 5-rate `vDSP` resampling & 5.1 downmix, 4-player `GameController` + `GCDeviceHaptics` + raw zero-deadzone default, and native `Network.framework` + Bonjour System Link LAN. |
-| **Verification & Testing** | Automated playtest harness (`xello-cli --stage=playtest`), **`805`** Debug/ASan CTests, **`180`** TSan host-concurrency tests (`0` races), **`128`** live Apple M6 `[gpu][metal4]` tests, **`79`** Swift/XCTest integration tests, and **`10/10`** clean-room hardware micro-test ROM goldens. |
+| **Verification & Testing** | Automated playtest harness (`xello-cli --stage=playtest`), **`805`** Debug/ASan CTests, **`180`** TSan host-concurrency tests (`0` races), **`128`** live Apple M6 `[gpu][metal4]` tests, **`79`** Swift/XCTest integration tests, and **`10/10`** independent hardware micro-test ROM goldens. |
 
 ---
 
@@ -220,7 +220,7 @@ Xello is organized into **16 strictly acyclic C++23 core libraries**, a narrow C
 | [System Architecture](docs/ARCHITECTURE.md) | Deep-dive design across CPU, UMA memory, Metal 4.1 GPU, APU, HID, VFS, kernel, networking, and `XelloBridge` |
 | [Engineering Reference Handbook](docs/REFERENCE_HANDBOOK.md) | 49 empirically verified Apple Silicon, macOS 27, Metal 4.1, Xenon, and Xenos field notes |
 | [Product & Liquid Glass Design](docs/PRODUCT.md) · [DESIGN.md](docs/DESIGN.md) | macOS 27 `Operate` vs. `Experience` UI design contract and verified Liquid Glass APIs |
-| [Clean-Room Research Corpus](docs/research/README.md) | 8 clean-room dossiers covering Xbox 360 hardware, PPC-to-ARM64 translation, D3D9-to-Metal 4.1, and macOS 27 |
+| [Research Corpus](docs/research/README.md) | 8 technical dossiers covering Xbox 360 hardware, PPC-to-ARM64 translation, D3D9-to-Metal 4.1, and macOS 27 (strict no-code-copying policy) |
 | [Engineering Audits](docs/audits/README.md) | 17 sprint & adversarial audits ([Post-Sprint 16](docs/audits/audit-post-sprint16-408122e.md), [Sprint 16](docs/audits/audit-sprint16-815a39d.md), [Sprint 15](docs/audits/audit-sprint15-031e972.md), [Sprint 14](docs/audits/audit-sprint14-090ae70.md)) |
 | [Playtest & Hardware Fixtures](tests/playtest/README.md) | [Reference Specs](tests/playtest/reference_specs/README.md), [Hardware Micro-Test ROMs](tests/hw_fixtures/README.md), and [Contributor Handbook](AGENTS.md) |
 
@@ -228,7 +228,7 @@ Xello is organized into **16 strictly acyclic C++23 core libraries**, a narrow C
 
 ## Licensing
 
-All clean-room Xello source code is licensed under the **BSD 3-Clause License**. See [LICENSE](LICENSE) for details.
+All original Xello source code is written from scratch under the **BSD 3-Clause License** with a strict no-code-copying policy (see [docs/research/README.md](docs/research/README.md#4-no-code-copying--spdx-licensing-governance) and [LICENSE](LICENSE)).
 
 Permissive third-party dependencies (`xbyak_aarch64` under Apache-2.0, `zarchive` under MIT-0, `tlsf` and `zstd` under BSD-3-Clause, and `spdlog` and `tomlplusplus` under MIT) are pinned as Git submodules under `third_party/` and statically linked into `libxello_core.a` (with `Catch2` under BSL-1.0 linked strictly into `xello-tests`).
 

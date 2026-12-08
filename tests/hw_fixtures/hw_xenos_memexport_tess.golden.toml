@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Xello Contributors
 # SPDX-License-Identifier: BSD-3-Clause
-# Clean-room hardware-derived micro-test ROM & deterministic golden manifest.
+# Independent BSD-3-Clause hardware-derived micro-test ROM & deterministic golden manifest.
 # Zero proprietary code, firmware, keys, or retail assets; zero GPL/libxenon code.
 
 suite_id = "hw_xenos_memexport_tess"

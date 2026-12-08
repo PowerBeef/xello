@@ -59,7 +59,7 @@ Automated, background-safe native macOS 27 GUI verification suite for **Xello** 
 
 ## Isolation, Synthetic Fixture & Cleanup Guarantees
 
-- **Zero Dependency on `games/` or `SystemUpdate/`:** The suite **never** reads, writes, lists, or depends on `games/` or `SystemUpdate/`. For Scenario 4 (`Experience` mode & Zero-Gameplay-Glass), `run_cua_qa.sh` generates a clean-room, unencrypted looping PPC64 XEX2 binary (`synthetic_loop.xex`, TitleID `584D0009`, importing `xboxkrnl.exe!VdSwap` `0x025B`, matching `tests/unit/runtime/phase9_bridge_test.cc`) inside an ephemeral `/tmp/xello_ui_qa_*` directory marked read-only (`0444`).
+- **Zero Dependency on `games/` or `SystemUpdate/`:** The suite **never** reads, writes, lists, or depends on `games/` or `SystemUpdate/`. For Scenario 4 (`Experience` mode & Zero-Gameplay-Glass), `run_cua_qa.sh` generates a synthetic, unencrypted looping PPC64 XEX2 binary (`synthetic_loop.xex`, TitleID `584D0009`, importing `xboxkrnl.exe!VdSwap` `0x025B`, matching `tests/unit/runtime/phase9_bridge_test.cc`) inside an ephemeral `/tmp/xello_ui_qa_*` directory marked read-only (`0444`).
 - **No-Foreground Contract (`agent_display`):** Live runs create an isolated `1440x900` virtual display via `cua-driver call agent_display '{"action":"create",...}'` and position `Xello.app` windows there via `set_window_frame`. The runner never calls `open -a`, `osascript activate`, or `cliclick`, and uses snapshot-bound `element_token` (`<snapshot_id>:N`) actions via `run_steps` and native `invoke_menu`.
 - **Mandatory `trap` Cleanup (`EXIT INT TERM`):** On normal exit, assertion failure, or interruption, `run_cua_qa.sh` deterministically:
   1. Stops trajectory recording (`stop_recording` / `cua-driver recording stop`),

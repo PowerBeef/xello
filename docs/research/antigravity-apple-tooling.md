@@ -122,7 +122,7 @@ Verified directly inside `/Applications/Xcode.app/Contents/Applications/Instrume
 #### 7. Bonus Pre-Installed Non-Apple-Exclusive MCPs Useful for Xello
 Inspection of `~/.gemini/antigravity/mcp/` revealed three additional configured MCP servers that directly fill gaps in an Xbox 360 emulator workflow:
 - **`lldb-mcp`** (2 tools: `debugger_list`, `command`) — fills the **macOS native LLDB gap** left by MobileBuildMCP's simulator-only `debugging` workflow; essential for live inspection of ARM64 JIT code buffers, `SIGSEGV`/`EXC_BAD_ACCESS` writewatch traps, register state, and C++23/Swift mixed stacks.
-- **`pyghidra-mcp`** (20 tools: `import_binary`, `decompile_function`, `disassemble`, `list_imports`, `list_exports`, `list_xrefs`, `search_code`, `gen_callgraph`, etc.) — valuable for clean-room analysis of homebrew / test PPC64 XEX2 binaries, ABI/calling-convention verification, and kernel ordinal dispatch inspection.
+- **`pyghidra-mcp`** (20 tools: `import_binary`, `decompile_function`, `disassemble`, `list_imports`, `list_exports`, `list_xrefs`, `search_code`, `gen_callgraph`, etc.) — valuable for analysis of open-source homebrew / test PPC64 XEX2 binaries, ABI/calling-convention verification, and kernel ordinal dispatch inspection.
 - **`perfetto-mcp`** (12 tools) — Android-oriented by default (`anr_*`, `binder_*`), **but** its generic `execute_sql_query` and `find_slices` work on standard Perfetto `.pftrace` files if Xello instruments its C++23 JIT/GPU scheduler with Perfetto SDK track events for cross-thread timeline SQL queries.
 
 ### 2.2 Installed Apple-Relevant Skills Summary

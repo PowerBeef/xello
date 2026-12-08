@@ -18,7 +18,7 @@
 | **Foundation, Memory & CPU (`hir`/`ppc`/`a64`/`aot`)** | **6** | **11** | **8** | **10** | Tier-1 flush/execute UAFs, BE `kAtomicAdd` LL/SC deadlock, AOT SMC/jump-table bugs, and exact *MCLA* `~1,167 MiB` `memory_` RSS root cause |
 | **APU, HID, Net, Runtime & Playtest** | **1** *(+1 shared HID)* | **10** | **10** | **3** | `SyncRuntimeCVarsToSubsystems` UAF, both Sprint #16 *Fez*/*Halo 4* playtest false positives, and 4 `MacNetworkSystem` socket concurrency bugs |
 | **App (Swift 6.4.2), Bridge, Build & Packaging** | **3** | **7** | **4** | **3** | 30+ C99 bridge raw-pointer UAFs, `CallbackHub` drain deadlock, Release DMG `/Users/` privacy abort, and Swift/C++ cache path mismatch |
-| **Deduplicated Repo Total** | **16** | **54** | **36** | **19** | **100% clean-room BSD-3-Clause remediation plan (0 Title-ID hacks)** |
+| **Deduplicated Repo Total** | **16** | **54** | **36** | **19** | **100% original BSD-3-Clause remediation plan (no code copying, 0 Title-ID hacks)** |
 
 **Verified-Clean Controls (Excluded From Findings):**
 - `auhal_driver.cc` hard-RT IOProc purity (`0` allocs, `0` locks, `0` Obj-C/Swift, `0` syscalls).

@@ -6,7 +6,7 @@
 
 ---
 
-## 1. Executive Summary & Headline Deliverables (100% Clean-Room BSD-3-Clause)
+## 1. Executive Summary & Headline Deliverables (100% Original BSD-3-Clause)
 
 Sprint #12 executed **3 parallel Wave 1 engineering tracks** and **full Wave 2 certification + remediation** (zero Title-ID hacks, zero copyleft code copying, zero proprietary firmware, zero `swift-mlx` on the emulation hot path, and strict preservation of the `>= 40/50 Playable` v1.0 public release gate):
 
@@ -50,7 +50,7 @@ All 6 official Axiom audit playbooks (`memory-auditor`, `swiftui-performance-ana
 | **CMake Builds (`Debug`, `Profile`, `Release`, `ASan+UBSan`)** | **PASS** | `0` warnings, `0` errors across all 4 presets + `build_core_for_xcode.sh` (`Debug` & `Profile`) |
 | **CTest (`Debug` & `ASan+UBSan`)** | **PASS** | **`717 / 717`** Debug (`+1` live `CAMetalDisplayLink ReconfigureLayer` test), **`716 / 716`** ASan+UBSan (pre-last-test + rebuilt clean) |
 | **Live Apple M6 Metal 4.1 GPU Unit Suite (`XELLO_REQUIRE_GPU=1`)** | **PASS** | **`107 / 107` test cases (`5,048,453` assertions)** in `Release` |
-| **10/10 Clean-Room HW Micro-ROM Goldens (`Release`)** | **PASS** | CPU: **`10 / 10` in `20.48 ms`** (`< 30 ms` KPI); Live Metal 4.1: **`10 / 10` in `598.02 ms`** (`Tier-2 .xlaot 3/3`, `Metal 4.1 PM4 6/6`) |
+| **10/10 Independent HW Micro-ROM Goldens (`Release`)** | **PASS** | CPU: **`10 / 10` in `20.48 ms`** (`< 30 ms` KPI); Live Metal 4.1: **`10 / 10` in `598.02 ms`** (`Tier-2 .xlaot 3/3`, `Metal 4.1 PM4 6/6`) |
 | **Xcode `XelloAppTests` (`mobilebuildmcp` solo `test_macos`)** | **PASS** | **`71 / 71` passed**, `0` failed, `0` skipped (`14.0 s`) |
 | **Live `cua-driver` L4 GUI QA (`Profile` `Xello.app`, `1440×900` virtual display)** | **PASS** | **`6 / 6` scenarios PASS**; `0%` glass during active unpaused gameplay; non-truncating cover badges; 5 distinct crisp pause capsules (`Resume`, `Swap Disc…`, `Reset`, `Settings…`, `Stop`) |
 | **5-Cycle Live CLI Memory Soak (`Profile` `xello-cli`, live Metal 4.1 + AUHAL)** | **PASS** | **`0` leaks (`0 B`)**, **`0` retain cycles**, **`0.00 MiB` drift**, peak RSS **`112.06 MiB`** (`0.11 GiB <= 3.5 GiB`), cold CLI `27.38 ms` |

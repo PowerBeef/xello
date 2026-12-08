@@ -7,7 +7,7 @@ title_name = "Fable II (Rev 2)"
 title_id = "4D5307F1"
 notes = """Lionhead Engine (Lionhead Studios / Microsoft Game Studios):
 - Native 1120x720 2x MSAA sub-HD framebuffer with 7e3 FP10 HDR storybook bloom, dynamic character morphing, and automatic Tier-A/Tier-B eDRAM management.
-- Clean-room hardware-accurate baseline defaults (zero title-specific hacks)."""
+- Hardware-accurate baseline defaults (zero title-specific hacks)."""
 
 [engine]
 family = "Lionhead Engine"

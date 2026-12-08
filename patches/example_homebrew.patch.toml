@@ -1,10 +1,10 @@
 # Copyright (c) 2026 Xello Contributors
 # SPDX-License-Identifier: BSD-3-Clause
 #
-# Clean-room self-test & schema reference patch file for a synthetic homebrew TitleID (584D0001).
+# Synthetic self-test & schema reference patch file for a synthetic homebrew TitleID (584D0001).
 # Contains zero copyrighted bytes and is disabled by default (is_enabled = false).
 
-title_name = "Xello Clean-Room Homebrew Self-Test"
+title_name = "Xello Synthetic Homebrew Self-Test"
 title_id = "584D0001"
 media_id = "00000000"
 hash = ["0000000000000000"]

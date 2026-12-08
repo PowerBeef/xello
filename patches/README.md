@@ -5,7 +5,7 @@ Xello's load-time patcher (`xello::runtime::Patcher`, defined in
 `*.patch.toml` files and applies opt-in memory patches atomically after an XEX2 module is mapped
 into guest RAM and before guest execution begins.
 
-Core emulator code remains **100% title-agnostic** and clean-room BSD-3-Clause; all game-specific
+Core emulator code remains **100% title-agnostic** and original from-scratch BSD-3-Clause; all game-specific
 tuning lives strictly in declarative `profiles/<TitleID>.toml` CVar profiles and user-enabled
 `patches/*.patch.toml` files.
 
@@ -25,7 +25,7 @@ tuning lives strictly in declarative `profiles/<TitleID>.toml` CVar profiles and
 ## Top-Level Schema
 
 ```toml
-title_name = "Example Clean-Room Homebrew Title"
+title_name = "Example Homebrew Title"
 title_id = "584D0001"        # Required: 8-digit hex string (with or without 0x) or uint32
 media_id = "00000000"        # Optional informational metadata (Media ID from XEX2 execution info)
 hash = ["0123456789ABCDEF"]  # Optional: string or array of uppercase/lowercase hex module hashes
@@ -48,7 +48,7 @@ Each file may declare one or more `[[patch]]` tables. Patches are **disabled by 
 ```toml
 [[patch]]
 name = "Example 60 FPS Frame Interval"
-desc = "Clean-room example demonstrating typed big-endian patch tables (disabled by default)."
+desc = "Synthetic example demonstrating typed big-endian patch tables (disabled by default)."
 author = "Xello Contributors"
 is_enabled = false
 
@@ -93,5 +93,5 @@ Xbox 360 **big-endian** byte order:
    `Patcher` temporarily elevates write permissions on the targeted 4 KiB shadow pages and restores
    exact original permissions immediately after writing. Physical mirrors (`>= 0xA0000000`) remain
    permanently `PROT_READ | PROT_WRITE` (never calling `mprotect` on zero-copy UMA backing RAM).
-3. **Clean-room hygiene:** Never commit copyrighted retail game bytes, console keys, or private
+3. **Repository & IP hygiene:** Never commit copyrighted retail game bytes, console keys, or private
    disassemblies into `patches/`.

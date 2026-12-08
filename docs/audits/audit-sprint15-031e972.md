@@ -6,7 +6,7 @@
 
 ---
 
-## 1. Executive Summary & Headline Deliverables (100% Clean-Room BSD-3-Clause)
+## 1. Executive Summary & Headline Deliverables (100% Original BSD-3-Clause)
 
 Sprint #15 executed **Wave 0 (`pipeline_cache.mm` split + baseline telemetry)**, **Wave 1 (5-track parallel `/swarm` fixes)**, **Wave 2 (ROV continuation regression catch + solo 10-anchor Metal 4.1 verification)**, and **full multi-preset / ASan+UBSan / TSan / live Apple M6 Metal 4.1 / Xcode / read-only corpus certification** with zero Title-ID hacks in C++/Obj-C++ core, zero copyleft code copying, zero proprietary firmware, and strict adherence to the `>= 40/50 Playable` v1.0 gate:
 
@@ -59,7 +59,7 @@ All **10 staged local anchor titles (`0` SSD swaps)** ran solo on Apple M6 Relea
 | **CTest (`Debug` & `ASan+UBSan`)** | **PASS** | **`790 / 790`** Debug (`+15` new tests vs S14), **`790 / 790`** ASan+UBSan (`0` leaks / `0` UB) |
 | **ThreadSanitizer (`macos-arm64-tsan`)** | **PASS** | **`178 / 178`** host-concurrency tests (`2,781,868` assertions), **`0` data races** |
 | **Live Apple M6 Metal 4.1 GPU Unit Suite (`Release`, `XELLO_REQUIRE_GPU=1`)** | **PASS** | **`122 / 122` test cases (`394,593` assertions, `0` skipped, `+4` vs S14)** including ROV continuation & `1152×640` dual-`7e3` tests |
-| **10/10 Clean-Room HW Micro-ROM Goldens** | **PASS** | Solo Profile CPU: **`10 / 10` in `26.38 ms`** (`< 30 ms` KPI); Live Release Metal 4.1: **`10 / 10` in `555.81 ms`** (`Tier-2 .xlaot 3/3`, `Metal 4.1 PM4 6/6`) |
+| **10/10 Independent HW Micro-ROM Goldens** | **PASS** | Solo Profile CPU: **`10 / 10` in `26.38 ms`** (`< 30 ms` KPI); Live Release Metal 4.1: **`10 / 10` in `555.81 ms`** (`Tier-2 .xlaot 3/3`, `Metal 4.1 PM4 6/6`) |
 | **Xcode `XelloApp`, `XelloAppTests` & Entitlements (`mobilebuildmcp`)** | **PASS** | `build_macos` (`5.5 s`, compiles `XelloShaders.metallib` incl. `edram_tier_sync.metal`) + solo `test_macos` **`79 / 79` passed (`8.9 s`)**; `app/Xello.entitlements` + `codesign -d --entitlements -` + `package_dmg.sh --dry-run` confirm ONLY `allow-jit = true` for Release; `./tests/ui/run_cua_qa.sh --dry-run` PASS |
 | **Read-Only Retail Corpus Smoke (`--games-dir ./games --smoke`)** | **PASS** | **`10 / 10` retail ISOs + `16 / 16` Forza 4 STFS DLC** clean (`0` errors, strictly read-only) |
 

@@ -4,7 +4,7 @@
 # Xello Sprint #8 (`6df75e7`) External Audit — Counter-Verification & Remediation Matrix
 
 > [!IMPORTANT]
-> **Baseline & Scope:** Line-by-line counter-verification and full clean-room BSD-3-Clause remediation of the 23-item post-Sprint #7 external adversarial audit (`S7-CPU-01..06`, `S7-GPU-01..05`, `S7-KRN-01..06`, `S7-NET-01..03`, `S7-RT-01`, `S7-APP-01`, `S7-QA-01`) conducted against commit `6df75e7`, delivered alongside **Phase II Sprint #8** (Unified `A64HirInstructionLowerer<RelocPolicy>`, Predicated Tiling / FP32 HDR / Dual-Source / Cubemaps / `20e4`, 64-voice XMA2 & HID calibration, STFS/save hardening, and live Apple M6 verification across all 8 local retail discs).
+> **Baseline & Scope:** Line-by-line counter-verification and full original BSD-3-Clause remediation of the 23-item post-Sprint #7 external adversarial audit (`S7-CPU-01..06`, `S7-GPU-01..05`, `S7-KRN-01..06`, `S7-NET-01..03`, `S7-RT-01`, `S7-APP-01`, `S7-QA-01`) conducted against commit `6df75e7`, delivered alongside **Phase II Sprint #8** (Unified `A64HirInstructionLowerer<RelocPolicy>`, Predicated Tiling / FP32 HDR / Dual-Source / Cubemaps / `20e4`, 64-voice XMA2 & HID calibration, STFS/save hardening, and live Apple M6 verification across all 8 local retail discs).
 
 **Related Documents:** [ARCHITECTURE.md](../ARCHITECTURE.md) · [REFERENCE_HANDBOOK.md](../REFERENCE_HANDBOOK.md) · [IMPLEMENTATION_PLAN.md](../../IMPLEMENTATION_PLAN.md) · [COMPATIBILITY_MATRIX.toml](../COMPATIBILITY_MATRIX.toml) · Prior Audits: [audit-sprint7-1f2b258.md](audit-sprint7-1f2b258.md) · [audit-sprint5-5b79c46.md](audit-sprint5-5b79c46.md)
 

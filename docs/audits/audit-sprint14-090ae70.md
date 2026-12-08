@@ -6,7 +6,7 @@
 
 ---
 
-## 1. Executive Summary & Headline Deliverables (100% Clean-Room BSD-3-Clause)
+## 1. Executive Summary & Headline Deliverables (100% Original BSD-3-Clause)
 
 Sprint #14 executed **Wave 0 (GPU monolith splits)**, **Wave 1 (`P1`/`P2` GPU, Kernel/XAM, and `kAuhal` buffering)**, **Wave 2 (ROV throughput, PSO hitch elimination, `LDI*`/XAM profile unblocks, and live 10-anchor benchmarks)**, and **full multi-preset / ASan+UBSan / TSan / live Apple M6 Metal 4.1 / Xcode / `cua-driver` / read-only corpus verification** (zero Title-ID hacks in C++/Obj-C++ core, zero copyleft code copying, zero proprietary firmware, and strict preservation of the `>= 40/50 Playable` v1.0 release gate):
 
@@ -57,7 +57,7 @@ All **10 local anchor retail titles (`11` disc/STFS packages)** ran live on Appl
 | **CTest (`Debug` & `ASan+UBSan`)** | **PASS** | **`775 / 775`** Debug (`+20` new cases vs S13), **`775 / 775`** ASan+UBSan (`42.89 s`, `0` leaks / `0` UB) |
 | **ThreadSanitizer (`macos-arm64-tsan`)** | **PASS** | **`177 / 177`** host-concurrency tests (`679,736` assertions), **`0` TSan warnings** |
 | **Live Apple M6 Metal 4.1 GPU Unit Suite (`Release`, `XELLO_REQUIRE_GPU=1`)** | **PASS** | **`118 / 118` test cases (`390,419` assertions, `+9` vs S13)** including Wave-2 PSO specialization/shards & MSAA Tier-B retention tests |
-| **10/10 Clean-Room HW Micro-ROM Goldens** | **PASS** | Solo Profile CPU: **`10 / 10` in `23.13 ms`** (`< 30 ms`); Live Release Metal 4.1: **`10 / 10` in `542.11 ms`** (`Tier-2 .xlaot 3/3`, `Metal 4.1 PM4 6/6`) |
+| **10/10 Independent HW Micro-ROM Goldens** | **PASS** | Solo Profile CPU: **`10 / 10` in `23.13 ms`** (`< 30 ms`); Live Release Metal 4.1: **`10 / 10` in `542.11 ms`** (`Tier-2 .xlaot 3/3`, `Metal 4.1 PM4 6/6`) |
 | **Xcode `XelloApp` & `XelloAppTests` (`mobilebuildmcp`)** | **PASS** | `build_macos` (`13.1 s`) + solo `test_macos` **`79 / 79` passed (`9.9 s`)**; `app/Xello.entitlements` + `package_dmg.sh --dry-run` confirm ONLY `allow-jit = true` for Release |
 | **Live `cua-driver` Native macOS GUI QA (`agent_display`)** | **PASS** | Verified Library (`Apple11 · Metal 4.1`), Hardware Diagnostics sheet (`16` C++23 modules, `MAP_JIT W^X`, `Apple11`, `XelloShaders.metallib`, `FEAT_RPRES`), and `./tests/ui/run_cua_qa.sh --dry-run` |
 | **Read-Only Retail Corpus Smoke (`--games-dir ./games --smoke`)** | **PASS** | **`10 / 10` retail ISOs + `16 / 16` Forza 4 STFS DLC** clean (`0` errors, strictly read-only) |

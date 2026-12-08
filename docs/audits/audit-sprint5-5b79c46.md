@@ -4,7 +4,7 @@
 # Xello Sprint #5 (`5b79c46`) External Audit — Counter-Verification & Remediation Matrix
 
 > [!IMPORTANT]
-> **Baseline & Scope:** Line-by-line counter-verification and full clean-room BSD-3-Clause remediation of the 25-item external technical audit conducted against commit `5b79c46` (post-Sprint #4) across all 15 C++23/Obj-C++23 modules, Metal 4.1 (`MTLLanguageVersion4_1`) shaders, `XelloBridge`, `XelloApp` (Swift `6.4.2`), per-title `profiles/*.toml`, and `scripts/check_hygiene.sh`.
+> **Baseline & Scope:** Line-by-line counter-verification and full original BSD-3-Clause remediation of the 25-item external technical audit conducted against commit `5b79c46` (post-Sprint #4) across all 15 C++23/Obj-C++23 modules, Metal 4.1 (`MTLLanguageVersion4_1`) shaders, `XelloBridge`, `XelloApp` (Swift `6.4.2`), per-title `profiles/*.toml`, and `scripts/check_hygiene.sh`.
 
 **Related Documents:** [ARCHITECTURE.md](../ARCHITECTURE.md) · [REFERENCE_HANDBOOK.md](../REFERENCE_HANDBOOK.md) · [IMPLEMENTATION_PLAN.md](../../IMPLEMENTATION_PLAN.md) · Historical Pre-Sprint #2 Baselines (`37f12ec`): [audit-tooling-workflow.md](audit-tooling-workflow.md) · [audit-cpu-memory.md](audit-cpu-memory.md) · [audit-gpu-metal4.md](audit-gpu-metal4.md) · [audit-kernel-vfs-apu-hid.md](audit-kernel-vfs-apu-hid.md) · [audit-app-bridge.md](audit-app-bridge.md)
 
@@ -15,7 +15,7 @@
 Every claim in the 25-item external audit of commit `5b79c46` (`SHOT-01..02`, `TITLE-H4`, `TITLE-GOW2`, `CPU-NEW-01..04`, `GPU-NEW-01..06`, `KRN-NEW-01..06`, and `APP-NEW-01..04`) was independently verified against live source anchors, retail Xbox 360 hardware invariants (`tests/playtest/reference_specs/*.reference.toml`), and Apple M6 (`macOS 27.2.1`, `Xcode 27.2`, `AGX G18G`) behavior:
 
 - **25 / 25 audit items confirmed valid** (including subtle sub-details refined during counter-verification, such as Xenos 3-segment piecewise-linear `PWL` gamma transfer in `SHOT-02`, Special Kernel APC vs. Normal Kernel APC gating under `KeEnterCriticalRegion` in `TITLE-H4`/`KRN-NEW-04`, and `HostToGuestThunk` `host_return_lr` re-binding on dynamic `blr` loops in `CPU-NEW-01`).
-- **25 / 25 items remediated and regression-locked** with dedicated Catch2 and XCTest suites in Sprint #5 without violating any architectural boundary (zero `mprotect` on the 512 MiB `physicalRAMBackingRW` arena, zero `x18` touches, zero Obj-C/allocs/locks on the AUHAL RT thread, zero Liquid Glass during active unpaused gameplay, and 100% clean-room BSD-3-Clause code).
+- **25 / 25 items remediated and regression-locked** with dedicated Catch2 and XCTest suites in Sprint #5 without violating any architectural boundary (zero `mprotect` on the 512 MiB `physicalRAMBackingRW` arena, zero `x18` touches, zero Obj-C/allocs/locks on the AUHAL RT thread, zero Liquid Glass during active unpaused gameplay, and 100% original from-scratch BSD-3-Clause code).
 
 ---
 

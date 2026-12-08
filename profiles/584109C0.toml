@@ -7,7 +7,7 @@ title_name = "Fez"
 title_id = "584109C0"
 notes = """XNA 3.1 / .NET Compact Framework CLR (Polytron / Trapdoor):
 - Managed XBLA STFS title with runtime CLR PPC JIT code generation (64 KiB aligned thread stacks and range-precise SMC icache invalidation) and native 1280x720 orthographic trixel rendering.
-- Clean-room hardware-accurate baseline defaults with standard full retail offline license mask."""
+- Hardware-accurate baseline defaults with standard full retail offline license mask."""
 
 [engine]
 family = "XNA / .NET CF CLR"

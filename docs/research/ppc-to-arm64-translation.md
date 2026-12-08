@@ -1,10 +1,10 @@
 <!-- Copyright (c) 2026 Xello Contributors -->
 <!-- SPDX-License-Identifier: BSD-3-Clause -->
 
-# PowerPC → Apple Silicon ARM64 Binary Translation — Clean-Room Architectural Study & Xello CPU Optimization Dossier
+# PowerPC → Apple Silicon ARM64 Binary Translation — Architectural Study & Xello CPU Optimization Dossier
 
 **Target Project:** **Xello** — Ground-Up Xbox 360 Emulator for Apple Silicon Macs (`macOS 27+`, `Metal 4.1`, `BSD-3-Clause`)  
-**Legal Provenance:** **100% Clean-Room Public Research.** Every architectural rule, ISA mapping, translation technique, and project comparison in this dossier is derived strictly from public ISA manuals, peer-reviewed concurrency literature, published U.S. patents, public engineering documentation, and clean-room inspection of Xello's own source code. **ZERO source code** is copied, translated, or derived from copyleft (`GPL-2.0`, `GPL-3.0`, `MPL-2.0`) or proprietary translators.  
+**Legal Provenance:** **Public Architectural Research (Strict No-Code-Copying Policy).** Every architectural rule, ISA mapping, translation technique, and project comparison in this dossier is derived strictly from public ISA manuals, peer-reviewed concurrency literature, published U.S. patents, public engineering documentation, and direct inspection of Xello's own source code. **ZERO source code** is copied, translated, or derived from copyleft (`GPL-2.0`, `GPL-3.0`, `MPL-2.0`) or proprietary translators.  
 **Cross-Referenced Against:** [docs/ARCHITECTURE.md](../ARCHITECTURE.md), [docs/research/xenia-canary.md](xenia-canary.md), [docs/research/rexglue-sdk.md](rexglue-sdk.md), [docs/research/apple-macos27-metal41.md](apple-macos27-metal41.md), and Xello's live CPU stack (`src/cpu/hir/`, `src/cpu/ppc/`, `src/cpu/a64/`, `src/cpu/aot/`).
 
 ---
@@ -102,7 +102,7 @@ Apple Silicon P-cores and Super-cores (M3–M6 Firestorm/Avalanche/Everest/M6 li
    - When guest `bl` executes, both guest `ctx->lr = next_guest_pc` and host `x30 = next_host_pc` are set.
    - Inside the callee, normal `blr` executes native ARM64 `RET`—popping the hardware RSB with ~99% accuracy!
    - **Critical Accuracy Trap:** Retail Xbox 360 games frequently execute `mtlr rX; blr` (C++ exception unwinders, XDK `__restgprlr_14..31` epilogue millicode, computed jumps, coroutine yields, and `bcl 20,31,.+4` PIC probes). If `blr` blindly executes host `RET` without verifying `ctx->lr`, control returns to the *wrong* caller whenever `LR` was modified!
-   - **Clean-Room Solution (Fast-Return with Guard):** On function entry (or at each `bl` call site, after returning from `BL`), compare `ctx->lr` against the expected `next_guest_pc` (`ldr w16, [x19, #lr]; cmp w16, #expected_pc; b.ne slow_lr_dispatch`)—or inside the callee, only elide the guard when static analysis proves the callee never modifies `LR` (`mtspr LR`) before `blr` and is not a millicode epilogue! On the 99% common path, the predicted-not-taken `b.ne` costs ~0 cycles in out-of-order execution while guaranteeing 100% architectural correctness for `mtlr; blr`!
+   - **Original Solution (Fast-Return with Guard):** On function entry (or at each `bl` call site, after returning from `BL`), compare `ctx->lr` against the expected `next_guest_pc` (`ldr w16, [x19, #lr]; cmp w16, #expected_pc; b.ne slow_lr_dispatch`)—or inside the callee, only elide the guard when static analysis proves the callee never modifies `LR` (`mtspr LR`) before `blr` and is not a millicode epilogue! On the 99% common path, the predicted-not-taken `b.ne` costs ~0 cycles in out-of-order execution while guaranteeing 100% architectural correctness for `mtlr; blr`!
 4. **Counted Loops (`bdnz` / `bdz`):** `SUBS Xctr, Xctr, #1; B.NE loop_head` (2 instructions, fused into 1 macro-op on Apple Silicon!) replaces loading `CTR` from memory, subtracting, comparing to 0, storing `CTR`, and branching (6–8 instructions in Tier-1 today).
 
 ### 1.6 Weakly-Ordered Memory Models, 128 B LL/SC Reservations & `dcbz128`
@@ -142,13 +142,13 @@ Building on the landmark formalizations of POWER and ARMv8 concurrency by Peter 
 
 ## 2. Verified Ecosystem Survey & SPDX License Audit
 
-### 2.1 Master SPDX License & Clean-Room Firewall Matrix
+### 2.1 Master SPDX License & No-Code-Copying Firewall Matrix
 
 > [!CAUTION]
-> **STRICT CLEAN-ROOM LICENSE FIREWALL (ADR-1 / ADR-5):**  
-> Xello core source code is **100% clean-room `BSD-3-Clause`**. Contributors and swarm agents MUST **NEVER** copy, port, or translate source code from any `GPL-2.0`, `GPL-3.0`, `MPL-2.0`, or proprietary project below. Even for permissive `MIT` / `BSD-3-Clause` peers, Xello studies **only high-level architectural designs, ISA algebra, and public empirical insights**.
+> **STRICT NO-CODE-COPYING LICENSE FIREWALL (ADR-1 / ADR-5):**  
+> Xello core source code is **100% original from-scratch `BSD-3-Clause`**. Contributors and swarm agents MUST **NEVER** copy, port, or translate source code from any `GPL-2.0`, `GPL-3.0`, `MPL-2.0`, or proprietary project below. Even for permissive `MIT` / `BSD-3-Clause` peers, Xello studies **only high-level architectural designs, ISA algebra, and public empirical insights**.
 
-| # | Project / Engine | Category | Verified Repository / Primary Reference | Verified SPDX License | PPC Guest → Host Target | Clean-Room Firewall Ruling |
+| # | Project / Engine | Category | Verified Repository / Primary Reference | Verified SPDX License | PPC Guest → Host Target | License Firewall Ruling |
 | :---: | :--- | :--- | :--- | :---: | :--- | :--- |
 | **1** | **RPCS3** (`PPU LLVM`) | Console (PS3 Cell PPE) | [RPCS3/rpcs3](https://github.com/RPCS3/rpcs3) | **`GPL-2.0-only`** | PPC64 + AltiVec (`MSR[SF]=0`) → `ARM64` (LLVM AOT) | **NO CODE COPYING** — architectural study only |
 | **2** | **Dolphin Emulator** (`JitArm64`) | Console (GC / Wii PPC750) | [dolphin-emu/dolphin](https://github.com/dolphin-emu/dolphin) | **`GPL-2.0-or-later`** | PPC32 + Paired Singles → `ARM64` (Native JIT) | **NO CODE COPYING** — architectural study only |
@@ -157,7 +157,7 @@ Building on the landmark formalizations of POWER and ARMv8 concurrency by Peter 
 | **5** | **XenonRecomp** | Xbox 360 Static Recompiler | [hedge-dev/XenonRecomp](https://github.com/hedge-dev/XenonRecomp) | **`MIT`** | Xenon PPC64 + VMX128 → C++ (`arm64` via host clang) | Permissive reference — architectural study only |
 | **6** | **ReXGlue SDK** | Xbox 360 Recomp Runtime/SDK | [rexglue/rexglue-sdk](https://github.com/rexglue/rexglue-sdk) | **`BSD-3-Clause`** | Xenon PPC64 + VMX128 → C++ (`arm64`/`x64`) | Permissive reference — architectural study only |
 | **7** | **Xenia Edge** (`a64` backend) | Xbox 360 Emulator Fork | [has207/xenia-edge](https://github.com/has207/xenia-edge) | **`BSD-3-Clause`** | Xenon PPC64 + VMX128 → `ARM64` (`xbyak_aarch64`) | Permissive reference — architectural study only |
-| **8** | **Apple Rosetta 1** (Transitive QuickTransit) | Classic OS X User-Space DBT | U.S. Patents `6,502,237` & `7,107,580`; *Mac OS X Internals* (Singh); 23C3 | **Proprietary** *(Apple / Transitive / IBM)* | PowerPC G3/G4 (+ AltiVec) OS X → Intel `x86` | **Clean-room published patent/literature study only** |
+| **8** | **Apple Rosetta 1** (Transitive QuickTransit) | Classic OS X User-Space DBT | U.S. Patents `6,502,237` & `7,107,580`; *Mac OS X Internals* (Singh); 23C3 | **Proprietary** *(Apple / Transitive / IBM)* | PowerPC G3/G4 (+ AltiVec) OS X → Intel `x86` | **Published patent/literature study only (no code copying)** |
 | **9** | **DingusPPC** | Classic PowerPC Mac Emulator | [dingusdev/dingusppc](https://github.com/dingusdev/dingusppc) | **`GPL-3.0-or-later`** | PPC 601/603/604/G3/G4 Mac → `ARM64` (macOS/Linux/Win) | **NO CODE COPYING** — architectural study only |
 | **10** | **SheepShaver / Basilisk II** (`macemu`) | Classic Mac OS 7.5–9.0.4 Runtime | [cebix/macemu](https://github.com/cebix/macemu) · [kanjitalk755/macemu](https://github.com/kanjitalk755/macemu) | **`GPL-2.0-or-later`** | PPC Mac OS 7.5.2–9.0.4 (ROM-patched) → `ARM64` | **NO CODE COPYING** — architectural study only |
 | **11** | **PearPC** | Classic PowerPC OS X Emulator | [sebastianbiallas/pearpc](https://github.com/sebastianbiallas/pearpc) | **`GPL-2.0-only`** | PPC G3/G4 Mac OS X 10.2–10.4 → Generic / x86 JIT | **NO CODE COPYING** — architectural study only |
@@ -215,10 +215,10 @@ Apple's original **Rosetta** (Mac OS X 10.4.4 Tiger through 10.6 Snow Leopard, l
 | Project | Role on Apple Silicon (`arm64`) | Translation Engine | Key Lesson for Xello |
 | :--- | :--- | :--- | :--- |
 | **DingusPPC** (`GPL-3.0-or-later`) | Hardware-accurate Old World & New World PowerPC Mac emulator (Mac OS 7.5–9, OS X Public Beta, BeOS) | Hardware-faithful PPC interpreter/CPU core on macOS `arm64` | Demonstrates the cost of full-machine MMU + hardware chipset accuracy vs. user-space HLE + JIT. |
-| **SheepShaver** (`kanjitalk755/macemu`, `GPL-2.0-or-later`) | Classic PowerPC Mac OS 7.5.2–9.0.4 runtime natively on Apple Silicon | Patched Mac ROM + fast CPU loop (note: upstream `arm64` universal builds run natively without Rosetta 2) | Shows how high-level ROM/OS call interception eliminates 90% of hardware emulation overhead (the same leverage Xello gets from clean-room `xboxkrnl`/`xam` HLE). |
+| **SheepShaver** (`kanjitalk755/macemu`, `GPL-2.0-or-later`) | Classic PowerPC Mac OS 7.5.2–9.0.4 runtime natively on Apple Silicon | Patched Mac ROM + fast CPU loop (note: upstream `arm64` universal builds run natively without Rosetta 2) | Shows how high-level ROM/OS call interception eliminates 90% of hardware emulation overhead (the same leverage Xello gets from from-scratch `xboxkrnl`/`xam` HLE). |
 | **PearPC** (`GPL-2.0-only`) | Historical Mac OS X 10.2–10.4 PowerPC machine emulator | Generic interpreter on `arm64` (original `jitc_x86` was x86-only) | Illustrates why architecture-portable SSA HIR (`xello-cpu-hir`) beats ISA-coupled translators. |
 | **UTM** (`Apache-2.0` UI) & **`ppcosxkvm` / `ppc-osx-vgpu`** (`GPL-2.0` QEMU core) | Primary way users run PowerPC Mac OS X Tiger (10.4) / Leopard (10.5) on Apple Silicon today | Full-system `qemu-system-ppc` / `qemu-system-ppc64` (TCG `aarch64` JIT) + Metal-bridged emulated ATI Radeon 9700 PRO (`ppc-osx-vgpu`) for Quartz Extreme / OpenGL | Proves Apple Silicon + Metal handles full-system PPC OS X smoothly, but full-system soft-MMU TLB lookup remains ~3–5× slower than Xello's zero-TLB `4 GiB` direct `virtual_membase` fastmem! |
-| **User-Space PPC Mach-O on ARM64 (`darwin-user`, `Darling`, Rosetta 2)** | **No official or production open-source PPC→ARM64 Mach-O user-space translator exists.** | Apple retired Rosetta 1 in OS X 10.7 Lion; **Rosetta 2** (`Inokinoki/attesor`) translates **`x86_64 → ARM64` only** (zero PPC support). QEMU's legacy `darwin-user/` was removed years ago; `darlinghq/darling` targets `x86_64` macOS-on-Linux. | User-space PPC OS X translation is uniquely hard because modern macOS dropped 32-bit binaries, Carbon, QuickDraw, and big-endian Mach/Cocoa ABIs—requiring a full legacy OS userspace. By contrast, Xbox 360's narrow, self-contained `xboxkrnl`/`xam` surface makes Xello's clean-room user-space HLE + Tier-1/Tier-2 ARM64 JIT+AOT feasible at near-native speed! |
+| **User-Space PPC Mach-O on ARM64 (`darwin-user`, `Darling`, Rosetta 2)** | **No official or production open-source PPC→ARM64 Mach-O user-space translator exists.** | Apple retired Rosetta 1 in OS X 10.7 Lion; **Rosetta 2** (`Inokinoki/attesor`) translates **`x86_64 → ARM64` only** (zero PPC support). QEMU's legacy `darwin-user/` was removed years ago; `darlinghq/darling` targets `x86_64` macOS-on-Linux. | User-space PPC OS X translation is uniquely hard because modern macOS dropped 32-bit binaries, Carbon, QuickDraw, and big-endian Mach/Cocoa ABIs—requiring a full legacy OS userspace. By contrast, Xbox 360's narrow, self-contained `xboxkrnl`/`xam` surface makes Xello's from-scratch user-space HLE + Tier-1/Tier-2 ARM64 JIT+AOT feasible at near-native speed! |
 
 ---
 

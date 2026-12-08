@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # Real Xbox 360 Hardware Graphics Reference Manifest for Midnight Club: Los Angeles (RAGE Engine).
-# Strictly clean-room metadata + verified real Xbox 360 sources (excludes PS3 960x720 QAA, Xbox One/Series X BC, Xenia, and LARecomp).
+# Original BSD-3-Clause metadata + verified real Xbox 360 sources (excludes PS3 960x720 QAA, Xbox One/Series X BC, Xenia, and LARecomp).
 # Local reference keyframes extracted by developers live ONLY under:
 #   .local-baselines/playtest/545407F8/reference/<checkpoint_id>.png  (strictly .gitignore'd)
 

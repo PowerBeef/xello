@@ -1,11 +1,11 @@
 # Copyright (c) 2026 Xello Contributors
 # SPDX-License-Identifier: BSD-3-Clause
-# Clean-room hardware-derived micro-test ROM & deterministic golden manifest.
+# Independent BSD-3-Clause hardware-derived micro-test ROM & deterministic golden manifest.
 # Zero proprietary code, firmware, keys, or retail assets; zero GPL/libxenon code.
 
 suite_id = "hw_xma2_loop_straddle"
 subsystem = "apu + memory (XMA2 Cross-Buffer Loop)"
-description = "Clean-room XMA2 bitstream straddling input_buffer_0 -> input_buffer_1 with loop_count=255 & finite loop_count=2 plus 128-sample loop_subframe_start/end seam trimming"
+description = "Synthetic XMA2 bitstream straddling input_buffer_0 -> input_buffer_1 with loop_count=255 & finite loop_count=2 plus 128-sample loop_subframe_start/end seam trimming"
 output_word_count = 12
 infinite_loop_ticks = 14
 infinite_loop_subframe_start = 1

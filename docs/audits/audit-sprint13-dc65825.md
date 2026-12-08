@@ -6,7 +6,7 @@
 
 ---
 
-## 1. Executive Summary & Headline Deliverables (100% Clean-Room BSD-3-Clause)
+## 1. Executive Summary & Headline Deliverables (100% Original BSD-3-Clause)
 
 Sprint #13 executed **Wave 1 (6 parallel tracks)**, **Wave 2 (monolith splits + doc/matrix reconciliation)**, and **full multi-preset / TSan / live Apple M6 Metal 4.1 + `kAuhal` / `cua-driver` verification** (zero Title-ID hacks in C++/Obj-C++ core, zero copyleft code copying, zero proprietary firmware, and strict preservation of the `>= 40/50 Playable` v1.0 release gate):
 
@@ -24,7 +24,7 @@ Sprint #13 executed **Wave 1 (6 parallel tracks)**, **Wave 2 (monolith splits + 
 
 3. **Pre-Existing Sprint #11 GPU Regression Root-Caused & Fixed — Tier-A `k_2_10_10_10_AS_16_16_16_16` Parity ([metal4_context.mm](../../src/gpu/metal4/metal4_context.mm), [pipeline_cache.mm](../../src/gpu/metal4/pipeline_cache.mm), [edram_rov_test.mm](../../tests/unit/gpu/metal4/edram_rov_test.mm)):**
    - **Root Cause:** Sprint #11 (`c1a7bbd`) rightly unified `EdramSurfaceDesc::FormatId(k_2_10_10_10_AS_16_16_16_16) == FormatId(k_2_10_10_10)` (matching Xenos R500's bit-identical 32-bpp eDRAM storage), keeping alternating passes in Tier-A. However, `MapXenosColorRenderTargetFormat(k_2_10_10_10_AS_16_16_16_16)` still returned `MTLPixelFormatRGBA16Float` instead of `MTLPixelFormatRGB10A2Unorm`. When *Fable II* drew its 140 UI/storybook quads to `c0(base=0, k_2_10_10_10_AS_16_16_16_16)` (`RGBA16Float`) and then resolved `src(base=0, k_2_10_10_10)` via `ReopenTierARenderEncoderForResolveLocked`, `EdramManager::surface_cache` reopened the empty `RGB10A2Unorm` texture, producing a 100% pitch-black screen in both `auto` and `tier_a` modes.
-   - **Clean-Room Fix:** Mapped `ColorRenderTargetFormat::k_2_10_10_10_AS_16_16_16_16` to `MTLPixelFormatRGB10A2Unorm` in [metal4_context.mm](../../src/gpu/metal4/metal4_context.mm), bumped `k_archive_meta_schema` `4 -> 5` in [pipeline_cache.mm](../../src/gpu/metal4/pipeline_cache.mm) to auto-invalidate stale `RGBA16Float` archives, and added a live Metal 4.1 pass-split + reopen-for-resolve regression test in [edram_rov_test.mm](../../tests/unit/gpu/metal4/edram_rov_test.mm).
+   - **Fix:** Mapped `ColorRenderTargetFormat::k_2_10_10_10_AS_16_16_16_16` to `MTLPixelFormatRGB10A2Unorm` in [metal4_context.mm](../../src/gpu/metal4/metal4_context.mm), bumped `k_archive_meta_schema` `4 -> 5` in [pipeline_cache.mm](../../src/gpu/metal4/pipeline_cache.mm) to auto-invalidate stale `RGBA16Float` archives, and added a live Metal 4.1 pass-split + reopen-for-resolve regression test in [edram_rov_test.mm](../../tests/unit/gpu/metal4/edram_rov_test.mm).
    - **Verified Live Impact:** Restored *Fable II* storybook menus and unlocked **first-ever live 3D Bowerstone Old Town gameplay** (`1,994,564` draws, `584` textures, `7` active XMA2 voice/music streams, `0` errors, `0` skin vertex corruption, `0` NaN bloom, `0` eDRAM seams).
 
 ---
@@ -50,7 +50,7 @@ Under Sprint #13's hardened fail-closed Playable Rubric (`[P1-PT-01]` real-Xbox-
 | **CTest (`Debug` & `ASan+UBSan`)** | **PASS** | **`755 / 755`** Debug (`#420` solo `2.20 s`), **`755 / 755`** ASan+UBSan (`0` leaks / `0` UB) |
 | **ThreadSanitizer (`macos-arm64-tsan`)** | **PASS** | **`174 / 174` host-concurrency tests (`673,802` assertions), `0` TSan warnings** |
 | **Live Apple M6 Metal 4.1 GPU Unit Suite (`Release`, `XELLO_REQUIRE_GPU=1`)** | **PASS** | **`109 / 109` test cases (`4,261,669` assertions)** including Sprint #13 `k_2_10_10_10_AS_16` reopen-resolve test |
-| **10/10 Clean-Room HW Micro-ROM Goldens** | **PASS** | Profile CPU: **`10 / 10` in `25.59 ms`** (`< 30 ms`); Live Release Metal 4.1: **`10 / 10` in `517.62 ms`** (`Tier-2 .xlaot 3/3`, `Metal 4.1 PM4 6/6`) |
+| **10/10 Independent HW Micro-ROM Goldens** | **PASS** | Profile CPU: **`10 / 10` in `25.59 ms`** (`< 30 ms`); Live Release Metal 4.1: **`10 / 10` in `517.62 ms`** (`Tier-2 .xlaot 3/3`, `Metal 4.1 PM4 6/6`) |
 | **Xcode `XelloApp` & `XelloAppTests` (`mobilebuildmcp`)** | **PASS** | `build_macos` (`2.8 s`) + solo `test_macos` **`79 / 79` passed (`8.9 s`)**; `codesign -dv --entitlements -` confirms `allow-jit = true` ONLY |
 | **Live `cua-driver` Native macOS GUI QA (`agent_display`)** | **PASS** | Verified Library (`Apple11 · Metal 4.1`), Hardware Diagnostics (`16` C++23 modules + `FEAT_RPRES`), and Settings -> Input (`0% (Raw)` deadzone & trigger sliders) |
 | **Read-Only Retail Corpus Smoke (`--games-dir ./games --smoke`)** | **PASS** | **`10 / 10` retail ISOs + `16 / 16` Forza 4 STFS DLC** clean (`0` errors, strictly read-only) |

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # Real Xbox 360 Hardware Graphics Reference Manifest for Viva Pinata: Trouble in Paradise (Rare Engine).
-# Strictly clean-room metadata + verified real Xbox 360 sources (Xbox 360 exclusive; excludes
+# Original BSD-3-Clause metadata + verified real Xbox 360 sources (Xbox 360 exclusive; excludes
 # Xbox One X / Series X|S 4K backwards compatibility enhancements and Xenia).
 # Local reference keyframes extracted by developers live ONLY under:
 #   .local-baselines/playtest/4D53085F/reference/<checkpoint_id>.png  (strictly .gitignore'd)

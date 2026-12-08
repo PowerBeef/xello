@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # Real Xbox 360 Hardware Graphics Reference Manifest for Halo 4 (Blam! Engine).
-# Strictly clean-room metadata + verified real Xbox 360 sources (no PC / Halo MCC / Xenia footage).
+# Original BSD-3-Clause metadata + verified real Xbox 360 sources (no PC / Halo MCC / Xenia footage).
 # Local reference keyframes extracted by developers live ONLY under:
 #   .local-baselines/playtest/4D530919/reference/<checkpoint_id>.png  (strictly .gitignore'd)
 

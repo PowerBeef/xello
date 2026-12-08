@@ -3,13 +3,13 @@
 
 # Real Xbox 360 Hardware Graphics Reference Manifests (`tests/playtest/reference_specs/`)
 
-This directory holds clean-room, BSD-3-Clause **real Xbox 360 hardware graphics reference manifests** (`<TITLE_ID>.reference.toml`) consumed by Xello's deterministic playtest harness (`xello-cli --stage=playtest --playtest-ref-spec=...`).
+This directory holds original, BSD-3-Clause **real Xbox 360 hardware graphics reference manifests** (`<TITLE_ID>.reference.toml`) consumed by Xello's deterministic playtest harness (`xello-cli --stage=playtest --playtest-ref-spec=...`).
 
 Each manifest captures verified **original retail Xbox 360 hardware** ground truth — native framebuffer resolution, anti-aliasing mode, frame-rate & v-sync behavior, ATI Xenos 10 MiB eDRAM / `7e3` HDR / `20e4` depth / `memexport` characteristics, calibrated perceptual comparison thresholds, verified hardware reference sources, and concrete visual checkpoints — so Xello's Metal 4.1 renderer can be continuously audited against authentic 2005–2015 Xbox 360 output.
 
 ---
 
-## Clean-Room Architecture & Hygiene Contract
+## Original Manifest & Hygiene Contract
 
 | Layer | Location | Git Status | Contents |
 | :--- | :--- | :--- | :--- |

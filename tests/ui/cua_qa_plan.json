@@ -52,7 +52,7 @@
       "import_library": "xboxkrnl.exe",
       "import_ordinal": "0x025B",
       "import_symbol": "VdSwap",
-      "description": "Clean-room unencrypted looping PPC64 XEX2 fixture generated ephemerally in /tmp; zero dependency on games/ or SystemUpdate/."
+      "description": "Synthetic unencrypted looping PPC64 XEX2 fixture generated ephemerally in /tmp; zero dependency on games/ or SystemUpdate/."
     }
   },
   "normative_menu_paths": [
@@ -563,7 +563,7 @@
       "id": "04_synthetic_xex_experience_zero_glass",
       "name": "Synthetic read-only XEX launch and Zero-Gameplay-Glass verification",
       "mode": "Experience",
-      "description": "Launch an ephemeral clean-room read-only XEX2 fixture in /tmp (never touching games/ or SystemUpdate/) into Experience mode and verify viewport.metalHost is mounted while viewport.pauseHud and HUD controls are completely unmounted from the accessibility tree.",
+      "description": "Launch an ephemeral synthetic read-only XEX2 fixture in /tmp (never touching games/ or SystemUpdate/) into Experience mode and verify viewport.metalHost is mounted while viewport.pauseHud and HUD controls are completely unmounted from the accessibility tree.",
       "steps": [
         {
           "action": "create_synthetic_xex_fixture",

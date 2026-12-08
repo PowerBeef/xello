@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # Real Xbox 360 Hardware Graphics Reference Manifest for Resident Evil: Revelations 2 (MT Framework 2.x).
-# Strictly clean-room metadata + verified real Xbox 360 sources (excludes PS4/Xbox One 1080p/60fps, PC, Switch, PS3, and Xenia).
+# Original BSD-3-Clause metadata + verified real Xbox 360 sources (excludes PS4/Xbox One 1080p/60fps, PC, Switch, PS3, and Xenia).
 # Local reference keyframes extracted by developers live ONLY under:
 #   .local-baselines/playtest/43430840/reference/<checkpoint_id>.png  (strictly .gitignore'd)
 

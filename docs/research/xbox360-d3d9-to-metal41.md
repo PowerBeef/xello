@@ -5,11 +5,11 @@
 
 **Project:** Xello (`com.xello.emulator`) — Ground-Up Xbox 360 Emulator for Apple Silicon (`MTLGPUFamilyApple9`+ / `MTLGPUFamilyMetal4`, macOS 27.0+)  
 **Target Graphics Stack:** Pure Metal 4.1 (`MTL4*`, `MTLLanguageVersion4_1`, `MacOSX27.2.sdk`) — ZERO `d3d9.dll` shim, ZERO MoltenVK, ZERO SPIR-V/SPIRV-Cross, ZERO DXIL/`libmetalirconverter`  
-**Audit Date:** December 1, 2026 · **License:** Clean-Room `BSD-3-Clause`
+**Audit Date:** December 1, 2026 · **License:** Original `BSD-3-Clause` (strict no-code-copying policy)
 
 ---
 
-## 0. Verification Provenance, Clean-Room Sources & Executive Answer
+## 0. Verification Provenance, Public Sources & Executive Answer
 
 ### Executive Answer: What Exact DirectX / Direct3D Version Runs on Xbox 360?
 
@@ -26,7 +26,7 @@ The Xbox 360 runs a **heavily extended, statically linked Direct3D 9.0c (Shader 
   7. **Pre-Recorded PM4 Command Buffers & Low-Level Sync:** `IDirect3DCommandBuffer9` (pre-baked PM4 indirect buffers replayed via `PM4_INDIRECT_BUFFER`), explicit GPU fences (`InsertFence` / `IsFencePending` / `BlockUntilIdle`), and hardware visibility/occlusion queries (`IDirect3DQuery9` → `PM4_VIZ_QUERY` / `PM4_EVENT_WRITE_ZPD`).
   8. **Companion Xbox 360 DirectX Subsystems:** **XAudio2** (hardware-accelerated by the 320-context **XMA/XMA2** decoder), **XACT**, **XInput** (4-controller HID + dual-motor rumble), and **XNAMath / DirectXMath** (VMX128 SIMD math).
 
-### Provenance Tags & Legitimate Public Primary Sources (100% Clean-Room)
+### Provenance Tags & Legitimate Public Primary Sources (Zero Proprietary/NDA Assets)
 
 Every statement in this dossier is tagged with its verification provenance and grounded strictly in publicly published primary documentation and live Xello source inspection (**never** leaked NDA XDK headers or PDFs):
 

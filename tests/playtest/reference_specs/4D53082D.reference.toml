@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # Real Xbox 360 Hardware Graphics Reference Manifest for Gears of War 2 (Unreal Engine 3).
-# Strictly clean-room metadata + verified real Xbox 360 sources (Xbox 360 exclusive; excludes
+# Original BSD-3-Clause metadata + verified real Xbox 360 sources (Xbox 360 exclusive; excludes
 # Xbox One / Series X|S backwards compatibility enhancements and Xenia emulator footage).
 # Local reference keyframes extracted by developers live ONLY under:
 #   .local-baselines/playtest/4D53082D/reference/<checkpoint_id>.png  (strictly .gitignore'd)

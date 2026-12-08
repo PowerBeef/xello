@@ -1,6 +1,6 @@
 # Xello Third-Party Software Notices and Licenses
 
-**Xello** clean-room source code is licensed under the **BSD-3-Clause License** (`Copyright (c) 2026 Xello Contributors`).
+**Xello** original first-party source code is written from scratch under the **BSD-3-Clause License** (`Copyright (c) 2026 Xello Contributors`; strict no-code-copying policy).
 
 Xello incorporates or dynamically links the pinned open-source third-party libraries listed below under `third_party/`. Every third-party component is built strictly offline from its pinned Git submodule commit with zero proprietary console firmware, keys, or game assets bundled.
 

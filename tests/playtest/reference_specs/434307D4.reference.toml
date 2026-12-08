@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # Real Xbox 360 Hardware Graphics Reference Manifest for Resident Evil 5 (MT Framework 1.4).
-# Strictly clean-room metadata + verified real Xbox 360 sources (excludes PS4/Xbox One remaster, PC, and Xenia).
+# Original BSD-3-Clause metadata + verified real Xbox 360 sources (excludes PS4/Xbox One remaster, PC, and Xenia).
 # Local reference keyframes extracted by developers live ONLY under:
 #   .local-baselines/playtest/434307D4/reference/<checkpoint_id>.png  (strictly .gitignore'd)
 

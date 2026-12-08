@@ -7,7 +7,7 @@ title_name = "Viva Pinata: Trouble in Paradise"
 title_id = "4D53085F"
 notes = """Rare Engine (Rare / Microsoft Game Studios):
 - Native 1280x720 2x MSAA framebuffer with ATI Xenos hardware tessellation (diggable garden terrain, ponds, and procedural fur shells lowered via Metal 4 Object+Mesh shaders) and 7e3 FP10 HDR daylight lighting.
-- Clean-room hardware-accurate baseline defaults (zero title-specific hacks)."""
+- Hardware-accurate baseline defaults (zero title-specific hacks)."""
 
 [engine]
 family = "Rare Engine"
